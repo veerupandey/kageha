@@ -1,0 +1,42 @@
+name: Browser live regression
+
+on:
+  schedule:
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-live-codex
+  cancel-in-progress: false
+
+jobs:
+  heldout:
+    # The laptop scheduler covers the nightly run until a dedicated Actions runner is registered.
+    if: vars.KAGEHA_BROWSER_RUNNER_ENABLED == '1'
+    runs-on: [self-hosted, macOS, kageha-live-browser]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Qualify the nightly candidate
+        run: |
+          set -euo pipefail
+          reports=$(mktemp -d "$RUNNER_TEMP/browser-live.XXXXXXXX")
+          trap 'rm -rf -- "$reports"' EXIT
+          if ! scripts/qualify_live_browser.sh --nightly "$reports" >"$reports/qualification.log" 2>&1; then
+            echo "::error::The nightly candidate did not pass the held-out browser cases."
+            exit 1
+          fi
+          receipt="$RUNNER_TEMP/browser-live-${{ github.run_id }}-${{ github.run_attempt }}.json"
+          install -m 600 "$reports/receipt.json" "$receipt"
+          cat "$receipt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-live-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/browser-live-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error
+          retention-days: 30

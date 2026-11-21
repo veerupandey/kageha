@@ -1,0 +1,164 @@
+#!/bin/sh
+# Foreground launcher for the extracted release.
+set -eu
+umask 077
+bundle=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+data=${KAGEHA_DATA_DIR:-"$HOME/.kageha-local"}
+case "$data" in /*) ;; *) echo 'KAGEHA_DATA_DIR must be an absolute path.' >&2; exit 2 ;; esac
+platform=$(uname -s)
+read_token() {
+  if [ -n "${KAGEHA_SERVER_TOKEN:-}" ]; then printf '%s' "$KAGEHA_SERVER_TOKEN"; return; fi
+  if [ ! -s "$data/state/server.token" ]; then echo 'Start Kageha first to create your login token.' >&2; return 1; fi
+  cat "$data/state/server.token"
+}
+port=${KAGEHA_WEBUI_PORT:-8788}
+
+copy_token() {
+  if [ "$platform" = Darwin ]; then
+    token=$(read_token) && printf '%s' "$token" | pbcopy
+  elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    token=$(read_token) && printf '%s' "$token" | wl-copy
+  elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
+    token=$(read_token) && printf '%s' "$token" | xclip -selection clipboard
+  else
+    return 1
+  fi
+}
+
+open_sign_in() {
+  url="http://$1/"
+  printf 'Open %s if your browser does not open.\n' "$url"
+  if [ "$platform" = Darwin ]; then
+    open "$url" || return 1
+  elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$url" </dev/null >/dev/null 2>&1 &
+  else
+    return 1
+  fi
+  copy_token || return 1
+  printf 'If asked to sign in, paste the access token copied to your clipboard.\n'
+}
+
+action=${1:-start}
+if [ "$(basename "$0")" = 'Start Kageha.command' ]; then
+  action=${1:-open}
+fi
+if [ "$(basename "$0")" = 'Sign in.command' ]; then
+  # The user explicitly opened this shortcut to copy their local login token.
+  copy_token
+  open "http://127.0.0.1:$port/"
+  printf 'If asked to sign in, paste the access token copied to your clipboard.\n'
+  exit
+fi
+case "$action" in
+  token)
+    read_token
+    printf '\n'
+    exit ;;
+  doctor)
+    exec "$bundle/bin/kageha" doctor ;;
+  -h|--help)
+    printf 'Usage: ./start [start|open|token|doctor]\n'
+    printf '  start   Start Kageha in the foreground (default).\n'
+    printf '  open    Start Kageha and open your desktop browser.\n'
+    printf '  token   Show the local Kageha access token.\n'
+    printf '  doctor  Check the installed binaries and resources.\n'
+    exit ;;
+  start|open) ;;
+  *) echo 'Usage: ./start [start|open|token|doctor]' >&2; exit 2 ;;
+esac
+if [ ! -x "$bundle/bin/kageha" ]; then
+  echo 'The Kageha binary is missing. Extract the full release archive and run ./start again.' >&2
+  exit 1
+fi
+export KAGEHA_HOME=${KAGEHA_HOME:-"$data/home"}
+export KAGEHA_MODEL_ENV_FILE=${KAGEHA_MODEL_ENV_FILE:-"$data/model.env"}
+if [ -x "$bundle/bin/kageha-linux-session" ]; then
+  export KAGEHA_LINUX_SESSION_BIN=${KAGEHA_LINUX_SESSION_BIN:-"$bundle/bin/kageha-linux-session"}
+fi
+mkdir -p "$data/workspace" "$KAGEHA_HOME"
+# Linux deployments use a private file key. Install it atomically so restarts
+# and concurrent launches cannot rotate an existing credential vault key.
+if [ "$platform" = Linux ] && [ -z "${KAGEHA_CREDENTIAL_KEY_FILE:-}" ]; then
+  export KAGEHA_CREDENTIAL_KEY_FILE="$data/vault.key"
+  if [ ! -e "$KAGEHA_CREDENTIAL_KEY_FILE" ]; then
+    tmp=$(mktemp "$data/.vault.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    dd if=/dev/urandom of="$tmp" bs=32 count=1 2>/dev/null
+    ln "$tmp" "$KAGEHA_CREDENTIAL_KEY_FILE" 2>/dev/null || [ -f "$KAGEHA_CREDENTIAL_KEY_FILE" ]
+    rm -f "$tmp"
+    trap - EXIT
+  fi
+fi
+if [ "$action" = open ]; then
+  printf 'Starting Kageha…\n'
+else
+  printf 'Open http://127.0.0.1:%s when the server is listening.\n' "$port"
+  printf 'To sign in, run ./start token in a second terminal in the extracted folder.\n'
+fi
+printf 'Choose your provider in Settings → Models. Press Ctrl-C here to stop Kageha.\n'
+
+ready_dir=
+if [ "$action" = open ]; then
+  ready_dir=$(mktemp -d "$data/.launch.XXXXXXXX")
+  export KAGEHA_LOCAL_READY_FILE="$ready_dir/address"
+  trap 'rm -f "$ready_dir/address"; rmdir "$ready_dir"' EXIT
+fi
+cd "$data/workspace"
+set -- "$bundle/bin/kageha" up --workspace "$data/workspace" --state-dir "$data/state" --bind "127.0.0.1:$port"
+
+browser_watch() {
+  browser_pid=
+  trap 'if [ -n "$browser_pid" ]; then kill "$browser_pid" 2>/dev/null || :; wait "$browser_pid" 2>/dev/null || :; fi; exit 0' INT TERM HUP
+  set -- "$bundle/bin/kageha-browser" --state-dir "$KAGEHA_BROWSER_STATE_DIR" --instance-id release --application-id kageha --standalone on
+  if [ -n "$chromium" ]; then set -- "$@" --chromium "$chromium"; fi
+  while :; do
+    "$@" &
+    browser_pid=$!
+    wait "$browser_pid" || :
+    browser_pid=
+    sleep 2
+  done
+}
+
+watch_pid=
+if [ -z "${KAGEHA_BROWSER_STATE_DIR:-}" ] && [ -x "$bundle/bin/kageha-browser" ]; then
+  export KAGEHA_BROWSER_STATE_DIR="$data/browser"
+  mkdir -p "$KAGEHA_BROWSER_STATE_DIR"
+  chromium=${KAGEHA_LINUX_CHROMIUM:-${KAGEHA_CHROMIUM:-}}
+  if [ -z "$chromium" ]; then
+    for candidate in '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+      if [ -x "$candidate" ]; then chromium=$candidate; break; fi
+    done
+  fi
+  browser_watch &
+  watch_pid=$!
+elif [ "$action" = start ]; then
+  exec "$@"
+fi
+"$@" &
+host_pid=$!
+cleanup() {
+  kill "$host_pid" 2>/dev/null || :
+  if [ -n "$watch_pid" ]; then kill "$watch_pid" 2>/dev/null || :; fi
+  wait "$host_pid" 2>/dev/null || :
+  if [ -n "$watch_pid" ]; then wait "$watch_pid" 2>/dev/null || :; fi
+}
+trap 'cleanup; exit 143' INT TERM HUP
+if [ "$action" = open ]; then
+  # The host reports its own bound address. A different process on the port
+  # cannot trigger a browser launch or access token copy.
+  while kill -0 "$host_pid" 2>/dev/null; do
+    if [ -s "$KAGEHA_LOCAL_READY_FILE" ] && IFS= read -r address <"$KAGEHA_LOCAL_READY_FILE"; then
+      if ! open_sign_in "$address"; then
+        printf 'To sign in, run ./start token in a second terminal in the extracted folder.\n'
+      fi
+      break
+    fi
+    sleep 0.1
+  done
+fi
+result=0
+wait "$host_pid" || result=$?
+cleanup
+exit "$result"

@@ -4,8 +4,7 @@
 //! After each foreground command that finished in the chat's session, [`ShellManager`]
 //! runs [`CAPTURE`] in the same session and writes the result to
 //! `workspace/.kageha/shell-env` ([`SHELL_ENV`], JSON, mode 0600). When the chat gets a new
-//! session (the old one broke, became a background job, or the shell service or the
-//! server restarted), the new session changes to the saved directory and exports the saved
+//! session (the old one broke, became a background job, or the server restarted), the new session changes to the saved directory and exports the saved
 //! variables before its first command ([`restore_command`]).
 //!
 //! What is saved:

@@ -1,4 +1,4 @@
-use kageha_contracts::{execution::Control, ErrorCode};
+use kageha_core::contracts::{execution::Control, ErrorCode};
 use kageha_credentials::{keys::SuppliedKey, repository::SqliteRepository, *};
 use std::{
     collections::BTreeSet,
@@ -74,7 +74,8 @@ async fn fixture() -> (Arc<Vault>, Arc<SqliteRepository>) {
 }
 #[tokio::test]
 async fn cas_idempotency_and_revocation_fence() {
-    let (v, _) = fixture().await;
+    let (vault, _) = fixture().await;
+    let v: &dyn CredentialStore = vault.as_ref();
     let f = AtomicBool::new(false);
     let c = control(&f);
     let a = access();
@@ -625,8 +626,8 @@ async fn revoked_workloads_cannot_resolve_or_reuse_a_lease() {
 struct LockedProtector;
 #[async_trait::async_trait]
 impl KeyProtector for LockedProtector {
-    async fn unlock(&self, _: &str, _: &Control<'_>) -> kageha_contracts::Result<SecretBytes> {
-        Err(kageha_contracts::ServiceError::new(
+    async fn unlock(&self, _: &str, _: &Control<'_>) -> kageha_core::contracts::Result<SecretBytes> {
+        Err(kageha_core::contracts::ServiceError::new(
             ErrorCode::Unavailable,
             "Key protector locked",
         ))

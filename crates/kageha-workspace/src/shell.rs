@@ -1,6 +1,6 @@
-//! Shell service: one persistent, sandboxed `zsh` (macOS) or `bash` (Linux) session per chat.
+//! Embedded shell: one persistent, sandboxed `zsh` (macOS) or `bash` (Linux) session per chat.
 //!
-//! Each session runs under [`kageha_sandbox::ProcessSandbox`]. If the OS sandbox is
+//! Each session runs under [`kageha_core::sandbox::ProcessSandbox`]. If the OS sandbox is
 //! unavailable, opening a session fails; there is no unconfined fallback.
 //!
 //! Confinement:
@@ -31,10 +31,6 @@
 //! and no variable whose name matches `*_TOKEN`, `*_KEY`, `*_SECRET` or
 //! `KAGEHA_SERVER_TOKEN` (case-insensitive) is ever present.
 //!
-//! The service runs as its own process (`kageha-shell-service`) so that shells survive a
-//! restart of the main server. It speaks JSON lines over a local Unix socket; see
-//! [`ShellService::handle_line`].
-//!
 //! Command framing: each command is given a job id up front and is written to the shell as
 //!
 //! ```text
@@ -52,8 +48,7 @@
 //!
 //! Session restore: after each finished foreground command the manager saves the session's
 //! working directory and non-secret exported variables to `.kageha/shell-env`, and every new
-//! session of the chat (after a timeout, an `exit`, or a restart of the shell service or
-//! the server) starts from that saved state. See [`state`].
+//! session of the chat (after a timeout, an `exit`, or a restart of the server) starts from that saved state. See [`state`].
 //!
 //! The nonce is 128 bits from `/dev/urandom`, new for every call, and never appears in the
 //! command text, so the command cannot print it. A pipe stream ends only at an exact
@@ -68,16 +63,15 @@
 //! stream over [`OUTPUT_LIMIT`] (64 MiB) is not loaded into memory: its job file is left in
 //! place and named in the result instead.
 use crate::task::{TaskWorkspace, STATE_DIR, WORKSPACE_DIR};
-use kageha_sandbox::ProcessSandbox;
+use kageha_core::sandbox::ProcessSandbox;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::DirBuilderExt, fs::PermissionsExt, net::UnixStream, process::CommandExt},
+        unix::{fs::DirBuilderExt, fs::PermissionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
@@ -115,9 +109,9 @@ pub const SYSTEM_READ_ROOTS: &[&str] = &[
     "/usr/share/zoneinfo",
     "/etc/alternatives",
 ];
-/// Default and maximum foreground timeouts for the socket protocol.
+/// Default and maximum foreground command timeouts.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
-pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(86400);
 /// Per-stream bound on output held in memory for one command. Exceeding it breaks the session.
 pub const OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 /// A stream longer than this (in bytes) is spilled to `.kageha/tool-output/`.
@@ -126,7 +120,6 @@ pub const SPILL_THRESHOLD: usize = 32 * 1024;
 pub const EXCERPT_BYTES: usize = 16 * 1024;
 /// Longest accepted `call_id`; it becomes part of a file name.
 pub const MAX_CALL_ID: usize = 128;
-const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
 const DEFAULT_LANG: &str = "en_US.UTF-8";
 
 /// The directories a chat's shell session uses. Fields are public so hosts and tests can
@@ -323,7 +316,7 @@ pub fn ensure_python_venv(toolchain_cache: &Path) -> io::Result<PathBuf> {
 
 /// Whether the OS process sandbox shell sessions require is available on this host.
 pub fn sandbox_available() -> bool {
-    kageha_sandbox::available()
+    kageha_core::sandbox::available()
 }
 
 /// `$HOME/.kageha/toolchains` for the given host environment.
@@ -532,6 +525,42 @@ enum Exchange {
     Cancelled,
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_shell(command: Command) -> io::Result<Child> {
+    use std::sync::{mpsc, Mutex};
+
+    // Bubblewrap's parent-death signal is tied to the thread that creates it.
+    // Keep that thread alive for the host lifetime so a finished tool call does not
+    // terminate its persistent shell or background jobs.
+    type Request = (Command, mpsc::SyncSender<io::Result<Child>>);
+    static LAUNCHER: Mutex<Option<mpsc::SyncSender<Request>>> = Mutex::new(None);
+    let launcher = {
+        let mut slot = LAUNCHER.lock().map_err(|_| io::Error::other("Shell launcher lock poisoned"))?;
+        if slot.is_none() {
+            let (send, receive) = mpsc::sync_channel::<Request>(0);
+            std::thread::Builder::new().name("kageha-shell-launcher".into()).spawn(move || {
+                for (mut command, reply) in receive {
+                    if let Err(mpsc::SendError(Ok(mut child))) = reply.send(command.spawn()) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            })?;
+            *slot = Some(send);
+        }
+        slot.as_ref().unwrap().clone()
+    };
+    let (reply, result) = mpsc::sync_channel(0);
+    let stopped = |_| io::Error::other("Shell launcher stopped");
+    launcher.send((command, reply)).map_err(stopped)?;
+    result.recv().map_err(|_| io::Error::other("Shell launcher stopped"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_shell(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
 impl ShellSession {
     /// Starts the chat's shell under the OS sandbox. Fails if the sandbox is unavailable.
     pub fn open(paths: ShellPaths) -> io::Result<Self> {
@@ -541,17 +570,22 @@ impl ShellSession {
     /// Like [`ShellSession::open`] with a caller-chosen launcher. A launcher error is
     /// returned as is; the shell is never started without it.
     pub fn open_with(paths: ShellPaths, launch: &Launcher) -> io::Result<Self> {
+        let environment = shell_environment(&host_environment(), &paths);
+        Self::open_with_environment(paths, launch, environment)
+    }
+
+    fn open_with_environment(paths: ShellPaths, launch: &Launcher, environment: BTreeMap<String, String>) -> io::Result<Self> {
         let (program, args) = shell_program();
         let mut command = launch(&paths.sandbox(), program, &args)?;
         command
             .env_clear()
-            .envs(shell_environment(&host_environment(), &paths))
+            .envs(environment)
             .current_dir(&paths.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = command.spawn()?;
+        let mut child = spawn_shell(command)?;
         let stdin = child.stdin.take();
         let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
             (Some(out), Some(err)) => (out, err),
@@ -885,7 +919,8 @@ impl ShellSession {
                 return Ok(Exchange::Cancelled);
             }
             let now = Instant::now();
-            if now >= deadline {
+            // The request clock is authoritative even for a day-long shell timeout.
+            if now >= deadline || kageha_core::contracts::request_budget::check().is_err() {
                 return Ok(Exchange::Deadline);
             }
             let wait = (deadline - now).min(Duration::from_millis(200));
@@ -1112,78 +1147,6 @@ fn excerpt(text: &str, path: &str) -> String {
     )
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    OpenSession {
-        chat: String,
-        workspace: PathBuf,
-        #[serde(default)]
-        read_roots: Vec<PathBuf>,
-        #[serde(default)]
-        state_dir: Option<PathBuf>,
-        #[serde(default)]
-        hidden_roots: Vec<PathBuf>,
-    },
-    Run {
-        chat: String,
-        command: String,
-        call_id: String,
-        #[serde(default)]
-        timeout_s: Option<u64>,
-    },
-    Close {
-        chat: String,
-    },
-    StartJob {
-        chat: String,
-        command: String,
-    },
-    JobStatus {
-        chat: String,
-        job_id: String,
-    },
-    JobOutput {
-        chat: String,
-        job_id: String,
-        #[serde(default)]
-        offset: u64,
-        #[serde(default)]
-        max_bytes: Option<usize>,
-    },
-    StopJob {
-        chat: String,
-        job_id: String,
-    },
-    AdoptJob {
-        workspace: PathBuf,
-        record: JobRecord,
-        #[serde(default)]
-        state_dir: Option<PathBuf>,
-    },
-    RunOnce {
-        chat: String,
-        workspace: PathBuf,
-        #[serde(default)]
-        roots: SessionRoots,
-        cwd: PathBuf,
-        #[serde(default)]
-        write_roots: Vec<PathBuf>,
-        command: String,
-        call_id: String,
-        #[serde(default)]
-        timeout_s: Option<u64>,
-    },
-    Cancel {
-        chat: String,
-        call_id: String,
-    },
-    SessionDir {
-        chat: String,
-    },
-    Ping,
-}
-
 fn valid_chat(chat: &str) -> bool {
     !chat.is_empty()
         && chat.len() <= 128
@@ -1194,284 +1157,9 @@ fn valid_chat(chat: &str) -> bool {
         && chat != ".."
 }
 
-/// Serves a [`ShellManager`] (one shell session per chat plus its jobs) as JSON-lines
-/// requests:
-///
-/// ```text
-/// {"op":"open_session","chat":"c1","workspace":"/abs/workspace","read_roots":[]}
-///   -> {"ok":true,"chat":"c1","pid":123,"reused":false,"restored":false}
-///      (`restored`: a new session started from the saved `.kageha/shell-env`)
-/// {"op":"run","chat":"c1","command":"echo hi","call_id":"call_1","timeout_s":600}
-///   -> {"ok":true,"timed_out":false,"exit_code":0,"stdout":"hi\n","stderr":"",
-///       "duration_ms":4,"stdout_truncated":false,"stderr_truncated":false,
-///       "stdout_path":null,"stderr_path":null}
-///   -> {"ok":true,"timed_out":true,"job":{"job_id":"job-…","state":"running",…}}
-/// {"op":"start_job","chat":"c1","command":"npm run dev"}
-///   -> {"ok":true,"job":{"job_id":"job-…","state":"running","pid":…,…}}
-/// {"op":"job_status","chat":"c1","job_id":"job-…"}       -> {"ok":true,"job":{…}}
-/// {"op":"job_output","chat":"c1","job_id":"job-…","offset":0}
-///   -> {"ok":true,"output":{"output":"…","offset":0,"next_offset":120,…}}
-/// {"op":"stop_job","chat":"c1","job_id":"job-…"}         -> {"ok":true,"job":{…}}
-/// {"op":"adopt_job","workspace":"/abs/workspace","record":{…}} -> {"ok":true,"job":{…}}
-/// {"op":"close","chat":"c1"}
-///   -> {"ok":true,"closed":true}
-/// {"op":"run_once","chat":"c1","workspace":"/abs/workspace","cwd":"/abs/workspace/sub",
-///  "write_roots":["/Users/me"],"command":"cp a ~/b","call_id":"call_2","timeout_s":600}
-///   -> same replies as `run` (see `ShellManager::run_once`)
-/// {"op":"cancel","chat":"c1","call_id":"call_1"}
-///   -> {"ok":true,"cancelled":true}   (false when no such call is running)
-/// {"op":"session_dir","chat":"c1"}
-///   -> {"ok":true,"dir":"/abs/workspace/sub"}   (null without an idle session)
-/// {"op":"ping"}
-///   -> {"ok":true,"pid":123,"toolchain_cache":"/Users/me/.kageha/toolchains"}
-/// ```
-///
-/// `open_session` also takes optional `state_dir` (a state directory outside the workspace)
-/// and `hidden_roots`, `adopt_job` an optional `state_dir`, and `run_once` an optional
-/// `roots` object with the same three fields ([`SessionRoots`]).
-///
-/// A `run` stream over 32 KiB comes back as an excerpt with `*_truncated: true` and
-/// `*_path` set to the workspace-relative spill file
-/// (`.kageha/tool-output/<call_id>-stdout.txt`). A `run` still going at `timeout_s`
-/// continues as a job. A `cancel` from another connection makes a running `run` or
-/// `run_once` with that chat and `call_id` continue as a job right away
-/// (`"cancelled":true`), like setting `cancel` on [`ShellManager::run`]. Errors are
-/// `{"ok":false,"error":"...","kind":"not_found"}`, where `kind` names the
-/// [`io::ErrorKind`] ([`error_kind_name`]).
-pub struct ShellService {
-    manager: ShellManager,
-    /// Cancellation flags of the `run` and `run_once` requests in progress, by chat and
-    /// call id.
-    running: std::sync::Mutex<std::collections::HashMap<(String, String), std::sync::Arc<AtomicBool>>>,
-}
-
-/// Removes a request's cancellation flag when the request ends.
-struct Running<'a> {
-    service: &'a ShellService,
-    key: (String, String),
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.service
-            .running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-    }
-}
-
-/// The `kind` of a socket protocol error reply, so a client can rebuild the error's
-/// [`io::ErrorKind`] with [`error_kind`].
-pub fn error_kind_name(kind: io::ErrorKind) -> &'static str {
-    match kind {
-        io::ErrorKind::InvalidInput => "invalid_input",
-        io::ErrorKind::NotFound => "not_found",
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::TimedOut => "timed_out",
-        io::ErrorKind::Interrupted => "interrupted",
-        io::ErrorKind::Unsupported => "unsupported",
-        _ => "other",
-    }
-}
-
-/// The [`io::ErrorKind`] named by [`error_kind_name`]; `Other` for anything else.
-pub fn error_kind(name: &str) -> io::ErrorKind {
-    match name {
-        "invalid_input" => io::ErrorKind::InvalidInput,
-        "not_found" => io::ErrorKind::NotFound,
-        "permission_denied" => io::ErrorKind::PermissionDenied,
-        "timed_out" => io::ErrorKind::TimedOut,
-        "interrupted" => io::ErrorKind::Interrupted,
-        "unsupported" => io::ErrorKind::Unsupported,
-        _ => io::ErrorKind::Other,
-    }
-}
-
-fn foreground_reply(foreground: Foreground) -> io::Result<Value> {
-    match foreground {
-        Foreground::Finished(output) => {
-            let mut value = serde_json::to_value(output).map_err(io::Error::other)?;
-            value["timed_out"] = json!(false);
-            Ok(value)
-        }
-        Foreground::Detached { job, cancelled } => {
-            Ok(json!({"timed_out": true, "cancelled": cancelled, "job": job}))
-        }
-    }
-}
-
-impl ShellService {
-    pub fn new(toolchain_cache: PathBuf) -> Self {
-        Self {
-            manager: ShellManager::new(toolchain_cache),
-            running: Default::default(),
-        }
-    }
-
-    /// Docker supplies process and filesystem isolation for this service.
-    pub fn in_container(toolchain_cache: PathBuf) -> Self {
-        Self {
-            manager: ShellManager::in_container(toolchain_cache),
-            running: Default::default(),
-        }
-    }
-
-    /// Registers the cancellation flag of a `run` or `run_once` request. A second request
-    /// with the same chat and call id while the first runs is refused.
-    fn running(&self, chat: &str, call_id: &str) -> io::Result<(Running<'_>, std::sync::Arc<AtomicBool>)> {
-        let key = (chat.to_owned(), call_id.to_owned());
-        let flag = std::sync::Arc::new(AtomicBool::new(false));
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        if running.contains_key(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "A command with this call_id is already running",
-            ));
-        }
-        running.insert(key.clone(), flag.clone());
-        Ok((Running { service: self, key }, flag))
-    }
-
-    pub fn manager(&self) -> &ShellManager {
-        &self.manager
-    }
-
-    pub fn handle_line(&self, line: &str) -> String {
-        let response = match serde_json::from_str::<Request>(line) {
-            Ok(request) => self.handle(request),
-            Err(error) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Invalid request: {error}"),
-            )),
-        };
-        match response {
-            Ok(mut value) => {
-                value["ok"] = json!(true);
-                value.to_string()
-            }
-            Err(error) => {
-                json!({"ok": false, "error": error.to_string(), "kind": error_kind_name(error.kind())})
-                    .to_string()
-            }
-        }
-    }
-
-    fn handle(&self, request: Request) -> io::Result<Value> {
-        let job = |status: JobStatus| Ok(json!({ "job": status }));
-        match request {
-            Request::OpenSession {
-                chat,
-                workspace,
-                read_roots,
-                state_dir,
-                hidden_roots,
-            } => {
-                let roots = SessionRoots { state_dir, read_roots, hidden_roots };
-                let info = self.manager.open_session_in(&chat, &workspace, &roots)?;
-                Ok(json!({"chat": chat, "pid": info.pid, "reused": info.reused, "restored": info.restored}))
-            }
-            Request::Run {
-                chat,
-                command,
-                call_id,
-                timeout_s,
-            } => {
-                let timeout = timeout_s
-                    .map(Duration::from_secs)
-                    .unwrap_or(DEFAULT_TIMEOUT)
-                    .min(MAX_TIMEOUT);
-                let (_running, cancel) = self.running(&chat, &call_id)?;
-                foreground_reply(self.manager.run(&chat, &command, &call_id, timeout, &cancel)?)
-            }
-            Request::RunOnce {
-                chat,
-                workspace,
-                roots,
-                cwd,
-                write_roots,
-                command,
-                call_id,
-                timeout_s,
-            } => {
-                let timeout = timeout_s
-                    .map(Duration::from_secs)
-                    .unwrap_or(DEFAULT_TIMEOUT)
-                    .min(MAX_TIMEOUT);
-                let (_running, cancel) = self.running(&chat, &call_id)?;
-                foreground_reply(self.manager.run_once_in(
-                    &chat, &workspace, &roots, &cwd, write_roots, &command, &call_id, timeout, &cancel,
-                )?)
-            }
-            Request::Cancel { chat, call_id } => {
-                let flag = self
-                    .running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(chat, call_id))
-                    .cloned();
-                if let Some(flag) = &flag {
-                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(json!({"cancelled": flag.is_some()}))
-            }
-            Request::SessionDir { chat } => Ok(json!({"dir": self.manager.session_dir(&chat)})),
-            Request::Ping => Ok(json!({
-                "pid": std::process::id(),
-                "toolchain_cache": self.manager.toolchain_cache(),
-            })),
-            Request::Close { chat } => Ok(json!({"closed": self.manager.close_session(&chat)})),
-            Request::StartJob { chat, command } => job(self.manager.start_job(&chat, &command)?),
-            Request::JobStatus { chat, job_id } => job(self.manager.job_status(&chat, &job_id)?),
-            Request::JobOutput {
-                chat,
-                job_id,
-                offset,
-                max_bytes,
-            } => {
-                let max = max_bytes.unwrap_or(JOB_OUTPUT_WINDOW);
-                let output = self.manager.job_output(&chat, &job_id, offset, max)?;
-                Ok(json!({ "output": output }))
-            }
-            Request::StopJob { chat, job_id } => job(self.manager.stop_job(&chat, &job_id)?),
-            Request::AdoptJob { workspace, record, state_dir } => {
-                job(self.manager.adopt_job_in(&workspace, state_dir.as_deref(), record)?)
-            }
-        }
-    }
-
-    /// Answers requests on one connection until it closes. One request per line.
-    pub fn serve_connection(&self, stream: UnixStream) -> io::Result<()> {
-        let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
-        loop {
-            let mut line = Vec::new();
-            let n = (&mut reader)
-                .take(REQUEST_LIMIT as u64 + 1)
-                .read_until(b'\n', &mut line)?;
-            if n == 0 {
-                return Ok(());
-            }
-            if line.len() > REQUEST_LIMIT {
-                let reply = json!({"ok": false, "error": "Request exceeds 16 MiB"});
-                writeln!(writer, "{reply}")?;
-                return Ok(());
-            }
-            let reply = match std::str::from_utf8(&line) {
-                Ok(text) if text.trim().is_empty() => continue,
-                Ok(text) => self.handle_line(text.trim_end()),
-                Err(_) => json!({"ok": false, "error": "Request is not UTF-8"}).to_string(),
-            };
-            writeln!(writer, "{reply}")?;
-            writer.flush()?;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn fake_paths() -> ShellPaths {
         ShellPaths::layout(Path::new("/w/chat"), Path::new("/h/.kageha/toolchains"))
@@ -1558,7 +1246,7 @@ mod tests {
             .err()
             .expect("must not start an unconfined shell");
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             assert!(ShellSession::open(paths).is_err());
         }
     }
@@ -1697,7 +1385,7 @@ mod tests {
 
     #[test]
     fn sandboxed_framing_exit_codes_partial_lines_and_spill() {
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             eprintln!("skipping: OS process sandbox unavailable");
             return;
         }
@@ -1764,26 +1452,19 @@ mod tests {
     }
 
     #[test]
-    fn service_rejects_bad_requests() {
+    fn manager_rejects_invalid_chats_and_missing_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let service = ShellService::new(dir.path().join("tc"));
-        let reply: Value = serde_json::from_str(&service.handle_line("{\"op\":\"nope\"}")).unwrap();
-        assert_eq!(reply["ok"], false);
-        let reply: Value = serde_json::from_str(
-            &service.handle_line(r#"{"op":"run","chat":"c","command":"true","call_id":"c"}"#),
-        )
-        .unwrap();
-        assert_eq!(reply["error"], "No session for chat");
-        let reply: Value = serde_json::from_str(&service.handle_line(
-            r#"{"op":"open_session","chat":"../x","workspace":"/tmp"}"#,
-        ))
-        .unwrap();
-        assert_eq!(reply["error"], "Invalid chat id");
+        let manager = ShellManager::new(dir.path().join("tc"));
+        let error = manager.run("c", "true", "c", DEFAULT_TIMEOUT, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(error.to_string(), "No session for chat");
+        let error = manager.open_session("../x", dir.path(), Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "Invalid chat id");
     }
 
     #[test]
     fn pip_installs_into_the_shared_toolchain_venv() {
-        if !kageha_sandbox::available() || !PYTHON_CANDIDATES.iter().any(|p| Path::new(p).is_file()) {
+        if !kageha_core::sandbox::available() || !PYTHON_CANDIDATES.iter().any(|p| Path::new(p).is_file()) {
             eprintln!("skipping: OS process sandbox or python3 unavailable");
             return;
         }
@@ -1818,7 +1499,7 @@ mod tests {
 
     #[test]
     fn sandboxed_session_runs_in_workspace_and_denies_outside_writes() {
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             eprintln!("skipping: OS process sandbox unavailable");
             return;
         }
@@ -1896,7 +1577,7 @@ mod tests {
 
     #[test]
     fn sandboxed_session_runs_heredocs_process_substitution_and_lists_its_directory() {
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             eprintln!("skipping: OS process sandbox unavailable");
             return;
         }
@@ -1964,36 +1645,66 @@ mod tests {
         shell.close();
     }
 
-    /// Text recognition with Vision in a Swift script that draws its own image.
+    /// Swift renders an image in the shell so the fixture can verify its text with Vision.
     const VISION_SCRIPT: &str = r#"
 import CoreGraphics
+import CoreML
 import CoreText
 import Foundation
+import ImageIO
 import Vision
-let context = CGContext(data: nil, width: 640, height: 160, bitsPerComponent: 8, bytesPerRow: 0,
-    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-context.fill(CGRect(x: 0, y: 0, width: 640, height: 160))
-let text = NSAttributedString(string: "KAGEHA 42", attributes: [
-    NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 72, nil),
-    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
-])
-context.textPosition = CGPoint(x: 40, y: 50)
-CTLineDraw(CTLineCreateWithAttributedString(text), context)
+let path = URL(fileURLWithPath: "ocr-input.png")
+if CommandLine.arguments.dropFirst().first == "--render" {
+    let context = CGContext(data: nil, width: 640, height: 160, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 640, height: 160))
+    let text = NSAttributedString(string: "KAGEHA 42", attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 72, nil),
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
+    ])
+    context.textPosition = CGPoint(x: 40, y: 50)
+    CTLineDraw(CTLineCreateWithAttributedString(text), context)
+    let png = CGImageDestinationCreateWithURL(path as CFURL, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(png, context.makeImage()!, nil)
+    precondition(CGImageDestinationFinalize(png))
+    exit(0)
+}
 let request = VNRecognizeTextRequest()
-try VNImageRequestHandler(cgImage: context.makeImage()!, options: [:]).perform([request])
+// Use the CPU devices offered by Vision so the test also runs on virtual Macs.
+if #available(macOS 14.0, *) {
+    for (stage, devices) in try request.supportedComputeStageDevices {
+        if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+            request.setComputeDevice(cpu, for: stage)
+        }
+    }
+} else {
+    request.usesCPUOnly = true
+}
+try VNImageRequestHandler(url: path).perform([request])
 print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " "))
 "#;
 
     #[test]
     #[cfg(target_os = "macos")]
     fn sandboxed_session_runs_macos_framework_tools() {
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             eprintln!("skipping: OS process sandbox unavailable");
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (paths, _) = framework_fixture(dir.path());
+        let (mut paths, _) = framework_fixture(dir.path());
+        let selected = Command::new("/usr/bin/xcode-select").arg("-p").output().unwrap();
+        if selected.status.success() {
+            let developer = PathBuf::from(String::from_utf8_lossy(&selected.stdout).trim());
+            // Hosted runners select a full Xcode app. Grant this fixture read access
+            // to the selected bundle, including libraries alongside Developer/.
+            if let Some(bundle) = developer.ancestors().find(|path| {
+                path.starts_with("/Applications") && path.extension().is_some_and(|ext| ext == "app")
+            }) {
+                paths.extra_read_roots.push(bundle.to_path_buf());
+            }
+        }
         let mut shell = ShellSession::open(paths.clone()).unwrap();
         let mut run = |command: &str, timeout: u64| {
             let out = shell.run(command, "call", Duration::from_secs(timeout)).unwrap();
@@ -2002,10 +1713,37 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
         };
         assert_eq!(run("osascript -e 'return 1'", 60).stdout, "1\n");
         run("sips --help > /dev/null", 60);
-        if Path::new("/usr/bin/swift").exists() && Command::new("/usr/bin/xcrun").args(["--find", "swift"]).output().is_ok_and(|o| o.status.success()) {
+        // Resolve the compiler and SDK before confinement so xcrun's host cache
+        // remains outside the chat. The compiler and executable run inside it.
+        let swiftc = Command::new("/usr/bin/xcrun").args(["--find", "swiftc"]).output().unwrap();
+        let sdk = Command::new("/usr/bin/xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().unwrap();
+        if swiftc.status.success() && sdk.status.success() {
+            let swiftc = single_quoted(String::from_utf8_lossy(&swiftc.stdout).trim());
+            let sdk = single_quoted(String::from_utf8_lossy(&sdk.stdout).trim());
             fs::write(paths.workspace.join("ocr.swift"), VISION_SCRIPT).unwrap();
-            let out = run("swiftc -O ocr.swift -o ocr 2>&1 && ./ocr", 600);
-            assert!(out.stdout.contains("KAGEHA"), "{out:?}");
+            run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr"), 600);
+            run("./ocr --render", 120);
+            let out = run("./ocr", 120);
+            if !out.stdout.contains("KAGEHA") {
+                // Some macOS guests require protected WindowServer services for Vision
+                // image preprocessing. Check the shell's rendered image with Vision
+                // in the test host for that case. Physical Macs must pass in Seatbelt.
+                let vm = Command::new("/usr/sbin/sysctl")
+                    .args(["-n", "kern.hv_vmm_present"])
+                    .output().unwrap();
+                let virtual_mac = vm.status.success() && vm.stdout == b"1\n";
+                assert!(virtual_mac && out.stdout.trim().is_empty()
+                    && out.stderr.contains("AppleM2ScalerParavirtDriver"),
+                    "sandboxed: {out:?}; virtualization: {vm:?}");
+                let host = Command::new(paths.workspace.join("ocr"))
+                    .current_dir(&paths.workspace)
+                    .env_clear()
+                    .envs(shell_environment(&host_environment(), &paths))
+                    .output().unwrap();
+                assert!(host.status.success() && String::from_utf8_lossy(&host.stdout).contains("KAGEHA"),
+                    "Vision could not recognize the image produced in the sandbox: {host:?}");
+                eprintln!("Verified the sandbox-rendered image with Vision in the test host");
+            }
             // Framework caches land in the per-chat HOME.
             assert!(paths.home.join("Library/Caches").is_dir());
         } else {
@@ -2014,136 +1752,4 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
         shell.close();
     }
 
-    #[test]
-    fn service_round_trip_over_socket() {
-        if !kageha_sandbox::available() {
-            eprintln!("skipping: OS process sandbox unavailable");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = TaskWorkspace::open(&dir.path().join("chat"))
-            .unwrap()
-            .root()
-            .to_path_buf();
-        let service = Arc::new(ShellService::new(dir.path().join("tc")));
-        let (client, server) = UnixStream::pair().unwrap();
-        let worker = {
-            let service = service.clone();
-            std::thread::spawn(move || service.serve_connection(server))
-        };
-        let mut writer = client.try_clone().unwrap();
-        let mut reader = BufReader::new(client);
-        let mut ask = |request: Value| -> Value {
-            writeln!(writer, "{request}").unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            serde_json::from_str(&line).unwrap()
-        };
-        let open = ask(json!({"op":"open_session","chat":"c1","workspace":workspace}));
-        assert_eq!(open["ok"], true, "{open}");
-        let again = ask(json!({"op":"open_session","chat":"c1","workspace":workspace}));
-        assert_eq!(again["reused"], true, "{again}");
-        let run = ask(json!({"op":"run","chat":"c1","command":"echo hi","call_id":"c_1","timeout_s":20}));
-        assert_eq!((run["exit_code"].clone(), run["stdout"].clone()), (json!(0), json!("hi\n")));
-        assert_eq!(run["stdout_truncated"], false, "{run}");
-        assert_eq!(run["stdout_path"], Value::Null);
-        assert!(run["duration_ms"].is_u64());
-        let big = ask(json!({
-            "op":"run","chat":"c1","call_id":"c_2","timeout_s":20,
-            "command":"printf '%40000s' '' | tr ' ' y"
-        }));
-        assert_eq!(big["stdout_truncated"], true, "{big}");
-        assert_eq!(big["stdout_path"], ".kageha/tool-output/c_2-stdout.txt");
-        assert_eq!(big["stderr_truncated"], false);
-        let spilled = fs::read(workspace.join(".kageha/tool-output/c_2-stdout.txt")).unwrap();
-        assert_eq!(spilled, vec![b'y'; 40000]);
-        let missing = ask(json!({"op":"run","chat":"c1","command":"true"}));
-        assert_eq!(missing["ok"], false, "{missing}");
-        // Jobs over the socket: start, read, stop.
-        let job = ask(json!({"op":"start_job","chat":"c1","command":"echo bg; sleep 30"}));
-        assert_eq!(job["job"]["state"], "running", "{job}");
-        let id = job["job"]["job_id"].as_str().unwrap().to_owned();
-        let mut output = Value::Null;
-        for _ in 0..200 {
-            output = ask(json!({"op":"job_output","chat":"c1","job_id":id,"offset":0}));
-            if output["output"]["output"] == "bg\n" {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(output["output"]["output"], "bg\n", "{output}");
-        assert_eq!(output["output"]["next_offset"], 3);
-        let stopped = ask(json!({"op":"stop_job","chat":"c1","job_id":id}));
-        assert_eq!(stopped["job"]["state"], "killed", "{stopped}");
-        let status = ask(json!({"op":"job_status","chat":"c2","job_id":id}));
-        assert_eq!(status["ok"], false, "{status}");
-        // A run past its timeout continues as a job.
-        let slow = ask(json!({"op":"run","chat":"c1","command":"sleep 30","call_id":"c_3","timeout_s":0}));
-        assert_eq!(slow["timed_out"], true, "{slow}");
-        let slow_id = slow["job"]["job_id"].as_str().unwrap().to_owned();
-        let stopped = ask(json!({"op":"stop_job","chat":"c1","job_id":slow_id}));
-        assert_eq!(stopped["job"]["state"], "killed", "{stopped}");
-        // That session became the job; the chat opens a new one.
-        let reopened = ask(json!({"op":"open_session","chat":"c1","workspace":workspace}));
-        assert_eq!(reopened["reused"], false, "{reopened}");
-        let close = ask(json!({"op":"close","chat":"c1"}));
-        assert_eq!(close["closed"], true);
-        drop(writer);
-        drop(reader);
-        worker.join().unwrap().unwrap();
-    }
-    #[test]
-    fn service_ping_session_dir_run_once_and_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = Arc::new(ShellService::new(dir.path().join("tc")));
-        let ask = |request: Value| -> Value { serde_json::from_str(&service.handle_line(&request.to_string())).unwrap() };
-        let ping = ask(json!({"op":"ping"}));
-        assert_eq!((ping["ok"].clone(), ping["pid"].clone()), (json!(true), json!(std::process::id())), "{ping}");
-        assert_eq!(ask(json!({"op":"session_dir","chat":"c1"}))["dir"], Value::Null);
-        assert_eq!(ask(json!({"op":"cancel","chat":"c1","call_id":"none"}))["cancelled"], false);
-        if !kageha_sandbox::available() {
-            eprintln!("skipping the shell part: OS process sandbox unavailable");
-            return;
-        }
-        let workspace = TaskWorkspace::open(&dir.path().join("chat")).unwrap().root().to_path_buf();
-        assert_eq!(ask(json!({"op":"open_session","chat":"c1","workspace":workspace}))["ok"], true);
-        assert_eq!(ask(json!({"op":"run","chat":"c1","command":"mkdir -p sub && cd sub","call_id":"c_1","timeout_s":20}))["exit_code"], 0);
-        let sub = workspace.join("sub").canonicalize().unwrap();
-        let session_dir = |ask: &dyn Fn(Value) -> Value| {
-            ask(json!({"op":"session_dir","chat":"c1"}))["dir"].as_str().map(|dir| Path::new(dir).canonicalize().unwrap())
-        };
-        assert_eq!(session_dir(&ask), Some(sub.clone()));
-        // run_once: a new shell in `cwd` with an extra write root; the session is untouched.
-        let extra = tempfile::tempdir().unwrap();
-        let extra_root = extra.path().canonicalize().unwrap();
-        let once = ask(json!({"op":"run_once","chat":"c1","workspace":workspace,"cwd":workspace.join("sub"),
-            "write_roots":[extra_root],"command":format!("pwd; echo x > {}/granted; cd /", single_quoted(extra_root.to_str().unwrap())),
-            "call_id":"c_2","timeout_s":20}));
-        assert_eq!(once["exit_code"], 0, "{once}");
-        assert_eq!(Path::new(once["stdout"].as_str().unwrap().trim_end()).canonicalize().unwrap(), sub);
-        assert!(extra_root.join("granted").exists());
-        assert_eq!(session_dir(&ask), Some(sub.clone()));
-        let outside = ask(json!({"op":"run_once","chat":"c1","workspace":workspace,"cwd":"/","command":"true","call_id":"c_3"}));
-        assert_eq!(outside["ok"], false, "{outside}");
-        // A cancel from another connection makes a running command continue as a job.
-        let running = {
-            let service = service.clone();
-            std::thread::spawn(move || service.handle_line(&json!({"op":"run","chat":"c1","command":"sleep 30","call_id":"c_4","timeout_s":60}).to_string()))
-        };
-        let mut cancelled = false;
-        for _ in 0..200 {
-            if ask(json!({"op":"cancel","chat":"c1","call_id":"c_4"}))["cancelled"] == true {
-                cancelled = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(cancelled);
-        let reply: Value = serde_json::from_str(&running.join().unwrap()).unwrap();
-        assert_eq!((reply["timed_out"].clone(), reply["cancelled"].clone()), (json!(true), json!(true)), "{reply}");
-        let job = reply["job"]["job_id"].as_str().unwrap();
-        assert_eq!(ask(json!({"op":"stop_job","chat":"c1","job_id":job}))["job"]["state"], "killed");
-        // The flag is removed once the request ends.
-        assert_eq!(ask(json!({"op":"cancel","chat":"c1","call_id":"c_4"}))["cancelled"], false);
-    }
 }

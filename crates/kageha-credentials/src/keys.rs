@@ -2,7 +2,7 @@ use crate::{
     crypto::{check, err},
     KeyProtector, SecretBytes,
 };
-use kageha_contracts::{execution::Control, ErrorCode, Result};
+use kageha_core::contracts::{execution::Control, ErrorCode, Result};
 use std::{collections::BTreeMap, path::PathBuf};
 /// Explicit operator mappings; no implicit path lookup and no key-file creation.
 pub struct FileKeys(pub BTreeMap<String, PathBuf>);

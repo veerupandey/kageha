@@ -4,7 +4,7 @@ use crate::{
     *,
 };
 use hmac::{Hmac, Mac};
-use kageha_contracts::{execution::Control, ErrorCode, Result};
+use kageha_core::contracts::{execution::Control, ErrorCode, Result};
 use sha2::Sha256;
 use std::{collections::BTreeMap, io::Read, path::PathBuf, sync::Mutex};
 pub enum Source {

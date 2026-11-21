@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Enforce the Python source boundary
+        run: scripts/qualify_core.sh --audit-only
+      - run: scripts/check_rust_components.sh
+      - name: Scripted browser regressions
+        if: runner.os == 'macOS'
+        run: scripts/check_browser_regressions.sh
+      - name: Test channels and native integrations
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target/migration-acceptance"
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+          cargo build --locked -p kageha-browser
+          export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"
+          export KAGEHA_BROWSER_BIN="$CARGO_TARGET_DIR/debug/kageha-browser"
+          npm --prefix integrations/whatsapp-qr ci
+          if [ "$RUNNER_OS" = Linux ]; then
+            export CHROMIUM_BIN="$(command -v google-chrome || command -v chromium)"
+          fi
+          node --test integrations/whatsapp-qr/*.test.mjs
+          node crates/kageha-loop/tests/whatsapp_native_e2e.mjs
+          node crates/kageha-loop/tests/shell_wait_e2e.mjs
+          node crates/kageha-loop/tests/research_briefing_e2e.mjs
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run test
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webui-dist
+          path: frontend/dist/
+          retention-days: 7

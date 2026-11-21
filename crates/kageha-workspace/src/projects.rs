@@ -1,5 +1,4 @@
 //! Project catalog and chat/turn bindings. Hosts validate chat ownership before binding.
-pub mod import;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,7 +102,6 @@ impl Projects {
         }
         db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;BEGIN IMMEDIATE;
             INSERT INTO project_schema SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM project_schema);
-            CREATE TABLE IF NOT EXISTS project_imports(owner TEXT NOT NULL,source TEXT NOT NULL,digest TEXT NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(owner,source));
             CREATE TABLE IF NOT EXISTS projects(owner TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(owner,id));
             CREATE TABLE IF NOT EXISTS project_history(owner TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(owner,id,revision));
             CREATE TABLE IF NOT EXISTS session_projects(owner TEXT NOT NULL,session TEXT NOT NULL,project TEXT NOT NULL,PRIMARY KEY(owner,session));

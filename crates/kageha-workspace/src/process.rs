@@ -1,5 +1,5 @@
 //! Single-threaded, bounded subprocess I/O. No shell and no detached reader/writer threads.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use std::{
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::process::CommandExt},

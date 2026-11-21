@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -90,6 +90,7 @@ pub fn install(toolchain_cache: &Path) -> io::Result<PathBuf> {
 /// Whether `path` is a regular, executable file whose SHA-256 is [`shim_sha256`]. The file is
 /// opened with `O_NOFOLLOW`, so a symlink is never trusted.
 pub fn is_installed(path: &Path) -> io::Result<bool> {
+    static VERIFIED: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, i64)>>> = OnceLock::new();
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -97,6 +98,12 @@ pub fn is_installed(path: &Path) -> io::Result<bool> {
     };
     if !meta.is_file() || meta.len() != SHIM_BINARY.len() as u64 || meta.permissions().mode() & 0o755 != 0o755 {
         return Ok(false);
+    }
+    let stamp = (meta.len(), meta.mtime() * 1_000_000_000 + meta.mtime_nsec());
+    if let Ok(cache) = VERIFIED.get_or_init(Default::default).lock() {
+        if cache.get(path) == Some(&stamp) {
+            return Ok(true);
+        }
     }
     let mut file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
         Ok(file) => file,
@@ -112,7 +119,13 @@ pub fn is_installed(path: &Path) -> io::Result<bool> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex(&hasher.finalize()) == shim_sha256())
+    let ok = hex(&hasher.finalize()) == shim_sha256();
+    if ok {
+        if let Ok(mut cache) = VERIFIED.get_or_init(Default::default).lock() {
+            cache.insert(path.to_path_buf(), stamp);
+        }
+    }
+    Ok(ok)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -219,7 +232,7 @@ mod tests {
     fn sandboxed_shell_has_kageha_on_path() {
         use crate::shell::{ShellPaths, ShellSession};
         use std::time::Duration;
-        if !kageha_sandbox::available() {
+        if !kageha_core::sandbox::available() {
             eprintln!("skipping: OS process sandbox unavailable");
             return;
         }

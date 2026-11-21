@@ -1,0 +1,30 @@
+[package]
+name = "kageha-browser"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "Lean isolated Kageha browser daemon"
+publish = false
+
+[dependencies]
+axum = "0.8"
+data-encoding = "2"
+fs2 = "0.4"
+futures-util = { version = "0.3", features = ["sink"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "signal", "time", "process", "fs"] }
+tokio-tungstenite = "0.30"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+reqwest.workspace = true
+sha2 = "0.11"
+scraper = { version = "0.24", default-features = false }
+ego-tree = "0.10"
+encoding_rs = "0.8"
+quick-xml = { version = "0.41", features = ["serialize"] }
+zeroize = { version = "1", features = ["serde"] }
+url = "2"
+kageha-credentials = { path = "../kageha-credentials" }
+kageha-core = { path = "../kageha-core" }

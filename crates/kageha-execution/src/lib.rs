@@ -1,9 +1,13 @@
 //! Reusable SSH execution, scoped file transfer and durable outcomes. No runtime/WebUI/database imports from a host.
+pub mod browser_client;
+pub mod integrations;
+pub mod mcp;
+pub mod tools;
 pub mod http;
 pub mod journal;
 pub mod hooks;
 pub mod remote;
-use kageha_contracts::{execution::*, policy::ActionClass};
+use kageha_core::contracts::{execution::*, policy::ActionClass};
 use kageha_workspace::{ReadWorkspace, Snapshot};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

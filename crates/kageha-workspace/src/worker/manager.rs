@@ -1,7 +1,7 @@
 //! Checkout lifecycle shared by embedded and service hosts; no runtime/database types.
 use super::Options;
 use crate::worktrees::{Cleanup, Git, Operation, Worktrees};
-use kageha_contracts::execution::{uncertain_stop, Control};
+use kageha_core::contracts::execution::{uncertain_stop, Control};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,

@@ -1,0 +1,337 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e0f12;
+  --bg-subtle: #141518;
+  --surface: #191b20;
+  --surface-elevated: #1e2027;
+  --surface-hover: #22252d;
+  --surface-active: #272b35;
+  --user-bubble: var(--surface-elevated);
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.135);
+  --text: #eff0f3;
+  --text-secondary: #a2a6b3;
+  --text-muted: #828798;
+  --accent: #7aa2ff;
+  --chart-1: var(--accent);
+  --chart-2: var(--success);
+  --chart-3: var(--warning);
+  --chart-4: var(--danger);
+  --chart-5: #c084fc;
+  --accent-strong: #5c8af7;
+  --accent-soft: rgba(122, 162, 255, 0.13);
+  --accent-ring: rgba(122, 162, 255, 0.28);
+  --success: #34d399;
+  --success-soft: rgba(52, 211, 153, 0.12);
+  --warning: #f5b942;
+  --warning-soft: rgba(245, 185, 66, 0.12);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.11);
+  --code-bg: var(--bg-subtle);
+  --code-header: var(--surface);
+  --shadow-composer: 0 8px 30px rgba(0, 0, 0, 0.36), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #fbfbfa;
+  --bg-subtle: #f4f3ef;
+  --surface: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-hover: #eeede8;
+  --surface-active: #e6e4de;
+  --user-bubble: var(--bg-subtle);
+  --border: rgba(24, 24, 27, 0.085);
+  --border-strong: rgba(24, 24, 27, 0.15);
+  --text: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #63636e;
+  --accent: #2563eb;
+  --chart-5: #7c3aed;
+  --accent-strong: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.09);
+  --accent-ring: rgba(37, 99, 235, 0.22);
+  --success: #059669;
+  --success-soft: rgba(5, 150, 105, 0.1);
+  --warning: #d97706;
+  --warning-soft: rgba(217, 119, 6, 0.1);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.08);
+  --code-bg: var(--bg-subtle);
+  --code-header: var(--surface);
+  --shadow-composer: 0 6px 24px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-bg-subtle: var(--bg-subtle);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-accent: var(--accent);
+  --color-foreground: var(--text);
+  --color-secondary: var(--text-secondary);
+  --color-muted: var(--text-muted);
+  --text-meta: 12px;
+  --text-meta--line-height: 1.5;
+  --text-control: 13px;
+  --text-control--line-height: 1.5;
+  --text-body: 14px;
+  --text-body--line-height: 1.6;
+  --radius-control: 6px;
+  --radius-surface: 12px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--bg);
+    color: var(--text);
+    overflow: hidden;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  body { font-size: 14px; }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+
+  * {
+    border-color: var(--border);
+  }
+}
+
+/* Subtle custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Editorial prose typography (Antigravity-dense rhythm) */
+.kageha-prose {
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--text);
+  word-break: break-word;
+}
+.kageha-prose > *:first-child {
+  margin-top: 0;
+}
+.kageha-prose > *:last-child {
+  margin-bottom: 0;
+}
+.kageha-prose p {
+  margin: 0.55rem 0;
+}
+.kageha-prose h1,
+.kageha-prose h2,
+.kageha-prose h3,
+.kageha-prose h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 1rem 0 0.35rem;
+  line-height: 1.32;
+  color: var(--text);
+}
+.kageha-prose h1 { font-size: 1.15rem; }
+.kageha-prose h2 { font-size: 1.02rem; }
+.kageha-prose h3 { font-size: 0.92rem; }
+.kageha-prose strong {
+  font-weight: 600;
+  color: var(--text);
+}
+.kageha-prose ul,
+.kageha-prose ol {
+  margin: 0.45rem 0;
+  padding-left: 1.35rem;
+}
+.kageha-prose ul { list-style: disc; }
+.kageha-prose ol { list-style: decimal; }
+.kageha-prose li { margin: 0.22rem 0; }
+.kageha-prose li::marker {
+  color: var(--text-muted);
+}
+.kageha-prose a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-ring);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 120ms ease;
+}
+.kageha-prose a:hover {
+  text-decoration-color: var(--accent);
+}
+.kageha-prose a[data-session-file] {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.06rem 0.42rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8em;
+  font-weight: 500;
+  line-height: 1.45;
+  text-decoration: none;
+  vertical-align: baseline;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.kageha-prose a[data-session-file]:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent-ring);
+  color: var(--text);
+}
+.kageha-prose blockquote {
+  margin: 0.65rem 0;
+  padding: 0.3rem 0.85rem;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border-radius: 0 0.45rem 0.45rem 0;
+}
+.kageha-prose hr {
+  margin: 1rem 0;
+  border-top: 1px solid var(--border);
+}
+.kageha-prose :not(pre) > code {
+  font-size: 0.85em;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.kageha-prose .kageha-codeblock {
+  margin: 0.7rem 0;
+  border-radius: 0.625rem;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+  overflow: hidden;
+}
+.kageha-prose .kageha-codeblock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.35rem 0.7rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--code-header);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.kageha-prose .kageha-codeblock pre {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+  font-size: 0.785rem;
+  line-height: 1.52;
+}
+.kageha-prose pre {
+  margin: 0.7rem 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.625rem;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  font-size: 0.785rem;
+  line-height: 1.52;
+}
+.kageha-prose .kageha-table-scroll {
+  margin: 0.7rem 0;
+}
+.kageha-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+  border: 1px solid var(--border);
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.kageha-prose th,
+.kageha-prose td {
+  padding: 0.42rem 0.65rem;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.kageha-prose th {
+  white-space: nowrap;
+  background: var(--bg-subtle);
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Refined syntax highlight palette (crisp in dark + light) */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in { color: var(--accent); }
+.hljs-string,
+.hljs-attr { color: var(--success); }
+.hljs-number,
+.hljs-literal { color: var(--warning); }
+.hljs-comment,
+.hljs-quote { color: var(--text-muted); font-style: italic; }
+.hljs-title,
+.hljs-section { color: var(--text); font-weight: 600; }
+.hljs-deletion { color: var(--danger); }
+.hljs-addition { color: var(--success); }
+
+@keyframes kageha-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes kageha-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.kageha-fade-in {
+  animation: kageha-fade-in 160ms ease-out both;
+}
+.kageha-shimmer-text {
+  background: linear-gradient(90deg, var(--text-muted) 25%, var(--text) 50%, var(--text-muted) 75%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: kageha-shimmer 2.4s linear infinite;
+}
+@keyframes kageha-loading-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+.kageha-loading-bar {
+  animation: kageha-loading-slide 1.2s ease-in-out infinite;
+}

@@ -3,7 +3,7 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
-use kageha_contracts::{ErrorCode, Result, ServiceError};
+use kageha_core::contracts::{ErrorCode, Result, ServiceError};
 pub(crate) fn err(code: ErrorCode, message: &str) -> ServiceError {
     ServiceError::new(code, message)
 }
@@ -66,7 +66,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-pub(crate) fn check(control: &kageha_contracts::execution::Control<'_>) -> Result<()> {
+pub(crate) fn check(control: &kageha_core::contracts::execution::Control<'_>) -> Result<()> {
     control.check().map_err(|e| {
         err(
             if e.kind() == std::io::ErrorKind::TimedOut {
@@ -80,7 +80,7 @@ pub(crate) fn check(control: &kageha_contracts::execution::Control<'_>) -> Resul
 }
 
 pub(crate) async fn controlled<T>(
-    control: &kageha_contracts::execution::Control<'_>,
+    control: &kageha_core::contracts::execution::Control<'_>,
     future: impl std::future::Future<Output = Result<T>>,
 ) -> Result<T> {
     check(control)?;

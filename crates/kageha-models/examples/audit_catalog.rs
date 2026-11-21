@@ -1,5 +1,5 @@
 //! Read-only provider discovery using an explicitly selected source. Never prints keys.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use kageha_models::catalog::{Catalog, Environment};
 use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf, sync::atomic::AtomicBool};

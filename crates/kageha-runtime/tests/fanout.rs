@@ -225,7 +225,7 @@ fn terminal_policy_stop_prevents_admission_past_the_barrier() {
         }
         fn execute(&self, _: &ToolCall, _: &Control<'_>) -> io::Result<ToolReply> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(kageha_contracts::policy::stop("denied"))
+            Err(kageha_core::contracts::policy::stop("denied"))
         }
     }
     let tools = Denied(AtomicUsize::new(0));
@@ -240,7 +240,7 @@ fn terminal_policy_stop_prevents_admission_past_the_barrier() {
         4,
     )
     .unwrap_err();
-    assert!(kageha_contracts::policy::is_stop(&error));
+    assert!(kageha_core::contracts::policy::is_stop(&error));
     assert_eq!(tools.0.load(Ordering::SeqCst), 1);
 }
 

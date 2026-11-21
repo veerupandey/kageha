@@ -5,7 +5,7 @@ use std::{
 };
 const MAX: usize = 1024 * 1024;
 pub fn extract(path: &Path) -> io::Result<String> {
-    let control = kageha_contracts::execution::Control {
+    let control = kageha_core::contracts::execution::Control {
         cancelled: &std::sync::atomic::AtomicBool::new(false),
         deadline: None,
     };
@@ -30,22 +30,25 @@ pub fn extract_bytes(bytes: &[u8], suffix: &str) -> io::Result<String> {
             if zip.len() > 10000 {
                 return Err(io::Error::other("Too many Office entries"));
             }
-            let mut names: Vec<String> = zip
-                .file_names()
-                .filter(|name| match suffix.as_str() {
+            let mut names = Vec::new();
+            for name in zip.file_names() {
+                let name = name.map_err(io::Error::other)?;
+                let document_part = match suffix.as_str() {
                     "docx" => {
-                        *name == "word/document.xml"
+                        name == "word/document.xml"
                             || name.starts_with("word/header")
                             || name.starts_with("word/footer")
                     }
                     "pptx" => name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
                     _ => {
-                        *name == "xl/sharedStrings.xml"
+                        name == "xl/sharedStrings.xml"
                             || name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")
                     }
-                })
-                .map(str::to_owned)
-                .collect();
+                };
+                if document_part {
+                    names.push(name.into_owned());
+                }
+            }
             names.sort_by_key(|name| {
                 (
                     name.chars()
@@ -206,7 +209,7 @@ fn excel_strings(bytes: &[u8]) -> io::Result<Vec<String>> {
     Ok(values)
 }
 fn excel_sheet(bytes: &[u8], shared: &[String]) -> io::Result<String> {
-    use quick_xml::{events::Event, Reader};
+    use quick_xml::{events::Event, Reader, XmlVersion};
     let mut reader = Reader::from_reader(bytes);
     let mut output = String::new();
     let (mut cell, mut value, mut kind) = (String::new(), String::new(), String::new());
@@ -219,7 +222,9 @@ fn excel_sheet(bytes: &[u8], shared: &[String]) -> io::Result<String> {
                 kind.clear();
                 for attr in e.attributes() {
                     let attr = attr.map_err(io::Error::other)?;
-                    let decoded = attr.unescape_value().map_err(io::Error::other)?;
+                    let decoded = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .map_err(io::Error::other)?;
                     if attr.key.as_ref() == b"r" {
                         cell = decoded.into_owned();
                     } else if attr.key.as_ref() == b"t" {

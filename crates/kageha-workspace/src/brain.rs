@@ -1,6 +1,6 @@
 //! Bounded workspace instructions and declarative project recipes. No execution.
 use crate::ReadWorkspace;
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

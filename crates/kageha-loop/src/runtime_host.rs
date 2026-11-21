@@ -1,0 +1,804 @@
+//! Application composition and compatibility projections for the independent runtime.
+use crate::{
+    ui_store::{db_error, ApiResult},
+    webui::{self, Controls, Database},
+};
+use kageha_core::contracts::{ErrorCode, ServiceError};
+use kageha_runtime::lifecycle::*;
+use kageha_runtime::store::SqliteRunStore;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
+};
+// Turn liveness and startup cleanup, also exported under the compatibility module path.
+pub(crate) const WAITING_FOR_UNLOCK: &str = "waiting_for_unlock";
+pub(crate) const LIVE_STATUSES: &str = "('running','waiting_for_unlock')";
+/// On server startup, mark any leftover `running` or `waiting_for_unlock` turns as `interrupted`
+/// so sessions never remain wedged across restarts.
+pub(crate) fn startup(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        &format!("UPDATE native_chat_turns SET status='interrupted' WHERE status IN {LIVE_STATUSES}"),
+        [],
+    )
+}
+
+pub(crate) struct Host {
+    pub supervisor: Arc<Supervisor>,
+    pub controls: Controls,
+    db: Database,
+}
+struct Executor {
+    store: Arc<dyn RunStore>,
+    db: Database,
+    controls: Controls,
+}
+static STORES: OnceLock<Mutex<HashMap<PathBuf, (Arc<SqliteRunStore>, Database)>>> = OnceLock::new();
+static HOSTS: OnceLock<Mutex<HashMap<PathBuf, Arc<Host>>>> = OnceLock::new();
+fn runtime_error(e: impl std::fmt::Display) -> ServiceError {
+    ServiceError::new(ErrorCode::Unavailable, e.to_string())
+}
+fn api(e: ServiceError) -> (u16, String) {
+    (
+        if matches!(e.code, ErrorCode::Invalid) {
+            400
+        } else if matches!(e.code, ErrorCode::Conflict | ErrorCode::StaleGeneration) {
+            409
+        } else {
+            500
+        },
+        e.message,
+    )
+}
+
+fn runtime_receipt(db: &Connection, turn: &str) -> kageha_core::contracts::Result<Option<(String, Value)>> {
+    let receipt: Option<(String, String)> = db.query_row(
+        "SELECT status,result FROM ui_runtime_results WHERE turn=?",
+        [turn],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(runtime_error)?;
+    receipt.map(|(status, result)| {
+        Ok((status, serde_json::from_str(&result).map_err(runtime_error)?))
+    }).transpose()
+}
+
+fn native_receipt(db: &Connection, spec: &RunSpec) -> kageha_core::contracts::Result<Option<(String, Value)>> {
+    let receipt: Option<(String, Option<String>)> = db.query_row(
+        "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
+        params![spec.session, spec.request],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(runtime_error)?;
+    let Some((status, answer)) = receipt else {
+        return Ok(None);
+    };
+    let configuration: Option<String> = db.query_row(
+        "SELECT spec FROM ui_run_specs WHERE chat_id=? AND request_id=?",
+        params![spec.session, spec.request],
+        |row| row.get(0),
+    ).optional().map_err(runtime_error)?;
+    let configuration: Value = configuration
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or(Value::Null);
+    let persona = &configuration["persona"];
+    Ok(Some((status, json!({
+        "message":answer.unwrap_or_default(),
+        "speaker":{"id":persona["id"],"name":persona["name"],"avatar":persona["avatar"]},
+        "artifacts":[],"turn_artifacts":[],
+    }))))
+}
+
+/// One terminal event projection for managed and direct chat turns. Tool cards
+/// retain their own errors and receipt certainty; they never judge the answer.
+pub(crate) fn publish_done(
+    db: &Connection, chat: &str, turn: &str, native: &str, detail: &Value,
+) -> rusqlite::Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_events WHERE chat_id=? AND turn_id=? AND event='done')",
+        params![chat, turn], |row| row.get(0),
+    )?;
+    if exists { return Ok(()) }
+    let waiting = detail["task_completion_status"] == "waiting_input";
+    let status = if waiting { "waiting_input" } else {
+        match native {
+            "completed" => "success",
+            "cancelled" => "cancelled",
+            "unverified" => "unverified",
+            _ => "error",
+        }
+    };
+    let message = detail["message"].as_str().unwrap_or("");
+    let failure_code = detail["failure_code"].as_str().or(match native {
+        "interrupted" => Some("runtime_disconnected"),
+        "cancelled" => Some("cancelled"),
+        _ => None,
+    });
+    let failure_cause = if native == "completed" || waiting { "" } else {
+        detail["failure_cause"].as_str().unwrap_or(message)
+    };
+    let artifacts = crate::native_media::curated_chat_artifacts(db, chat, turn)?;
+    let turn_artifacts = crate::native_media::turn_artifacts(db, chat, turn)?;
+    webui::insert_event(db, chat, turn, "done", json!({
+        "run_id":chat,"status":status,"message":message,"speaker":detail["speaker"],
+        "failure_cause":failure_cause,"failure_code":failure_code,
+        "failure_id":detail["failure_id"],"failure_detail":detail["failure_detail"],
+        "storefront_limit":detail["storefront_limit"],"task_completion_status":detail["task_completion_status"],
+        "artifacts":artifacts,"turn_artifacts":turn_artifacts,"sources":[],
+    }))?;
+    Ok(())
+}
+
+fn saved_completion(spec: &RunSpec, status: &str, result: Value) -> Option<Completion> {
+    let state = match status {
+        "completed" => RunState::Succeeded,
+        "failed" | "unverified" => RunState::Failed,
+        "cancelled" => RunState::Cancelled,
+        "interrupted" if result["interrupted"] == true => RunState::Interrupted,
+        _ => return None,
+    };
+    let mut result = result_document(result);
+    result["job_reply_id"] = json!(format!("job:{}:result", spec.id));
+    if result["chat_reply"].is_null() {
+        result["chat_reply"] = json!({"attachments":[]});
+    }
+    if status == "unverified" && !result["uncertain"].is_boolean() {
+        result["uncertain"] = json!(true);
+    }
+    result["native_status"] = json!(status);
+    Some(Completion { state, result })
+}
+
+fn result_document(result: Value) -> Value {
+    match result {
+        Value::Object(_) => result,
+        Value::String(message) => json!({"message":message}),
+        Value::Null => json!({}),
+        result => json!({"saved_result":result}),
+    }
+}
+
+pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ui_turn_restarts(turn_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,
+             state TEXT NOT NULL,created REAL NOT NULL);",
+    )?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_runtime_runs(id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,projected_revision INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state); CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn')); CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session')); CREATE TABLE IF NOT EXISTS ui_runtime_results(turn TEXT PRIMARY KEY,status TEXT NOT NULL,result TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ui_runtime_steering(run TEXT,id TEXT,turn TEXT,body TEXT,PRIMARY KEY(run,id));")?;
+    for (column, definition) in [("bridge_id", "TEXT"), ("bridge_fencing", "INTEGER NOT NULL DEFAULT 0")] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_runtime_runs') WHERE name=?)",
+            [column], |row| row.get(0),
+        )?;
+        if !exists {
+            db.execute(&format!("ALTER TABLE ui_runtime_runs ADD COLUMN {column} {definition}"), [])?;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn spec(
+    workspace: &Path,
+    session: &str,
+    request: &str,
+    id: &str,
+    agent: &str,
+    objective: &str,
+    depth: u32,
+    parent: Option<&str>,
+    parent_run: Option<String>,
+    messages: Vec<Value>,
+    configuration: Value,
+    max_model_calls: u32,
+) -> RunSpec {
+    RunSpec {
+        id: id.into(),
+        session: session.into(),
+        turn: webui::turn_id(session, request),
+        request: request.into(),
+        parent: parent.map(str::to_owned),
+        parent_run,
+        agent: agent.into(),
+        objective: objective.into(),
+        depth,
+        input: json!({"workspace":workspace,"messages":messages,"configuration":configuration,"max_model_calls":max_model_calls}),
+    }
+}
+pub(crate) fn prepare(db: &Connection, spec: &RunSpec) -> rusqlite::Result<()> {
+    let body = serde_json::to_string(spec)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    db.execute(
+        "INSERT INTO ui_runtime_runs(id,spec,state) VALUES (?,?,'prepared')",
+        params![spec.id, body],
+    )?;
+    Ok(())
+}
+fn path(db: &Database) -> ApiResult<PathBuf> {
+    let connection = db.lock().map_err(db_error)?;
+    Ok(connection
+        .path()
+        .filter(|file| !file.is_empty() && *file != ":memory:")
+        .map(|p| {
+            Path::new(p)
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join("components/runtime.sqlite")
+        })
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "kageha-runtime-{}-{:p}/journal.sqlite",
+                std::process::id(),
+                Arc::as_ptr(db)
+            ))
+        }))
+}
+pub(crate) fn store(db: &Database) -> ApiResult<Arc<SqliteRunStore>> {
+    let path = path(db)?;
+    let mut stores = STORES
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(db_error)?;
+    if let Some((store, _)) = stores.get(&path) {
+        return Ok(store.clone());
+    }
+    let store = Arc::new(SqliteRunStore::open(&path).map_err(api)?);
+    stores.insert(path, (store.clone(), db.clone()));
+    Ok(store)
+}
+pub(crate) fn get(db: &Database) -> ApiResult<Arc<Host>> {
+    let path = path(db)?;
+    let mut hosts = HOSTS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(db_error)?;
+    if let Some(host) = hosts.get(&path) {
+        return Ok(host.clone());
+    }
+    let store = store(db)?;
+    let controls: Controls = Arc::new(Mutex::new(HashMap::new()));
+    let executor = Arc::new(Executor {
+        store: store.clone(),
+        db: db.clone(),
+        controls: controls.clone(),
+    });
+    let supervisor = Supervisor::new(store.clone(), executor, Limits::default()).map_err(api)?;
+    let host = Arc::new(Host {
+        supervisor,
+        controls,
+        db: db.clone(),
+    });
+    host.reconcile()?;
+    host.supervisor.recover().map_err(api)?;
+    let goal_host = Arc::downgrade(&host);
+    std::thread::Builder::new().name("goal-dispatch".into()).spawn(move || {
+        while let Some(host) = goal_host.upgrade() {
+            let _ = host.dispatch_continuations();
+            drop(host);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }).map_err(db_error)?;
+    hosts.insert(path, host.clone());
+    Ok(host)
+}
+impl Host {
+    pub fn start(&self) -> ApiResult<()> {
+        self.supervisor.start().map_err(api)
+    }
+    pub fn submit(&self, id: &str) -> ApiResult<RunRecord> {
+        let (spec, state, revision) = {
+            let db = self.db.lock().map_err(db_error)?;
+            db.query_row(
+                "SELECT spec,state,projected_revision FROM ui_runtime_runs WHERE id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or((404, "Runtime preparation missing".into()))?
+        };
+        let spec: RunSpec = serde_json::from_str(&spec).map_err(db_error)?;
+        if state == "rejected" || state == "cancelled" {
+            if let Some(record) = self.supervisor.store.get(id).map_err(api)? {
+                if !record.state.terminal() {
+                    return self.supervisor.cancel(id).map_err(api);
+                }
+                return Ok(record);
+            }
+            let record = RunRecord {
+                spec,
+                state: if state == "cancelled" {
+                    RunState::Cancelled
+                } else {
+                    RunState::Failed
+                },
+                revision: revision + 1,
+                lease: None,
+                completion: Some(Completion {
+                    state: if state == "cancelled" {
+                        RunState::Cancelled
+                    } else {
+                        RunState::Failed
+                    },
+                    result: json!({"message":"Runtime admission was stopped","not_dispatched":true}),
+                }),
+                cancel_requested: state == "cancelled",
+            };
+            self.supervisor.store.import_run(&record).map_err(api)?;
+            self.supervisor.flush().map_err(api)?;
+            return Ok(record);
+        }
+        let previous = self.supervisor.store.get(id).map_err(api)?;
+        if previous.is_none() && state == "submitted" {
+            let mut record = RunRecord {
+                spec,
+                state: RunState::Staged,
+                revision: revision + 1,
+                lease: None,
+                completion: None,
+                cancel_requested: false,
+            };
+            let executor = Executor {
+                store: self.supervisor.store.clone(),
+                db: self.db.clone(),
+                controls: self.controls.clone(),
+            };
+            let completion=executor.inspect(&record).map_err(api)?.unwrap_or(Completion{state:RunState::Interrupted,result:json!({"interrupted":true,"message":"Kageha restarted while working on this request, so it stopped before finishing. Reply again to retry."})});
+            record.state = completion.state;
+            record.completion = Some(completion);
+            self.supervisor.store.import_run(&record).map_err(api)?;
+            self.supervisor.flush().map_err(api)?;
+            return Ok(record);
+        }
+        let record = match self.supervisor.stage(&spec) {
+            Ok(record) => record,
+            Err(e) => {
+                if matches!(e.code, ErrorCode::Invalid | ErrorCode::Conflict) {
+                    let record = RunRecord {
+                        spec: spec.clone(),
+                        state: RunState::Failed,
+                        revision: revision + 1,
+                        lease: None,
+                        completion: Some(Completion {
+                            state: RunState::Failed,
+                            result: json!({"message":e.message,"not_dispatched":true}),
+                        }),
+                        cancel_requested: false,
+                    };
+                    self.supervisor.store.import_run(&record).map_err(api)?;
+                    self.db.lock().map_err(db_error)?.execute("UPDATE ui_runtime_runs SET state='rejected' WHERE id=? AND state='prepared'",[id]).map_err(db_error)?;
+                    self.supervisor.flush().map_err(api)?;
+                }
+                return Err(api(e));
+            }
+        };
+        if record.state.terminal() {
+            self.supervisor.flush().map_err(api)?;
+            return Ok(record);
+        }
+        let cancelled = {
+            let db = self.db.lock().map_err(db_error)?;
+            let state: String = db
+                .query_row("SELECT state FROM ui_runtime_runs WHERE id=?", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(db_error)?;
+            if matches!(state.as_str(), "cancelled" | "rejected") {
+                true
+            } else {
+                db.execute(
+                    "UPDATE ui_runtime_runs SET state='submitted' WHERE id=?",
+                    [id],
+                )
+                .map_err(db_error)?;
+                false
+            }
+        };
+        if cancelled {
+            return self.supervisor.cancel(id).map_err(api);
+        }
+        self.supervisor.activate(id).map_err(api)
+    }
+    fn dispatch_continuations(&self) -> ApiResult<()> {
+        let ids = {
+            let db = self.db.lock().map_err(db_error)?;
+            let mut query = db.prepare(
+                "SELECT r.id FROM ui_runtime_runs r
+                 WHERE r.state='prepared' AND
+                 ((json_extract(r.spec,'$.input.configuration.input_continuation')=1
+                         AND json_extract(r.spec,'$.request') LIKE 'input-%')
+                     OR json_extract(r.spec,'$.input.configuration.scheduled_occurrence')=1
+                     OR (json_extract(r.spec,'$.input.configuration.throttle_continuation')=1
+                         AND json_extract(r.spec,'$.input.configuration.resume_not_before')<=?1))
+                 ORDER BY r.rowid LIMIT 16",
+            ).map_err(db_error)?;
+            let rows = query.query_map([crate::ui_store::now()], |row| row.get::<_, String>(0)).map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
+            rows
+        };
+        for id in ids {
+            self.submit(&id)?;
+        }
+        Ok(())
+    }
+
+    fn reconcile(&self) -> ApiResult<()> {
+        let ids = {
+            let db = self.db.lock().map_err(db_error)?;
+            let mut q = db
+                .prepare("SELECT id FROM ui_runtime_runs ORDER BY rowid")
+                .map_err(db_error)?;
+            let rows = q
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(db_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_error)?;
+            rows
+        };
+        for id in ids {
+            match self.submit(&id) {
+                Ok(_) => {}
+                Err((409, _)) => {}
+                Err(e) => {
+                    eprintln!("runtime_host: reconcile skipping run {id}: {e:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn cancel_turn(&self, session: &str, turn: &str) -> ApiResult<bool> {
+        if let Some(record) = self.supervisor.store.find_turn(turn).map_err(api)? {
+            if record.spec.session != session || record.state.terminal() {
+                return Ok(false);
+            }
+            self.supervisor.cancel(&record.spec.id).map_err(api)?;
+            return Ok(true);
+        }
+        let id: Option<String> = {
+            let db = self.db.lock().map_err(db_error)?;
+            db.query_row("SELECT id FROM ui_runtime_runs WHERE json_extract(spec,'$.session')=? AND json_extract(spec,'$.turn')=?",params![session,turn],|r|r.get(0)).optional().map_err(db_error)?
+        };
+        if let Some(id) = id {
+            self.db
+                .lock()
+                .map_err(db_error)?
+                .execute(
+                    "UPDATE ui_runtime_runs SET state='cancelled' WHERE id=? AND state='prepared'",
+                    [&id],
+                )
+                .map_err(db_error)?;
+            self.submit(&id)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+impl RunExecutor for Executor {
+    fn restart(&self, _run: &RunRecord) -> kageha_core::contracts::Result<Restart> {
+        Ok(Restart::Inspect)
+    }
+    fn execute(
+        &self,
+        run: &RunRecord,
+        cancel: Arc<AtomicBool>,
+    ) -> kageha_core::contracts::Result<Completion> {
+        let configuration = run
+            .spec
+            .input
+            .get("configuration")
+            .ok_or_else(|| runtime_error("Pinned run configuration missing"))?;
+        {
+            let db = self.db.lock().map_err(runtime_error)?;
+            let saved: Option<String> = db
+                .query_row(
+                    "SELECT spec FROM ui_run_specs WHERE chat_id=? AND request_id=?",
+                    params![run.spec.session, run.spec.request],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(runtime_error)?;
+            let mut saved: Value = saved
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .ok_or_else(|| runtime_error("Pinned execution configuration unavailable"))?;
+            // Older runs journaled acknowledgment usage after pinning the spec.
+            // Ignore the historical accounting field when validating a resumed run.
+            let mut pinned = configuration.clone();
+            for value in [&mut saved, &mut pinned] {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("acknowledgment");
+                }
+            }
+            if saved != pinned {
+                return Err(runtime_error(
+                    "Pinned execution configuration changed before dispatch",
+                ));
+            }
+        }
+        self.controls
+            .lock()
+            .map_err(runtime_error)?
+            .insert(run.spec.turn.clone(), cancel.clone());
+        let workspace = PathBuf::from(
+            run.spec.input["workspace"]
+                .as_str()
+                .ok_or_else(|| runtime_error("Pinned workspace missing"))?,
+        );
+        crate::ui_job_worktrees::prepare(&self.db,run,&cancel).map_err(runtime_error)?;
+        let (budget,activity)=crate::ui_persistence::begin(&self.db,configuration,&run.spec.id,run.lease.as_deref().unwrap_or("local")).map_err(runtime_error)?;
+        kageha_core::contracts::request_budget::inherited(budget, || webui::execute(
+            self.db.clone(),
+            self.controls.clone(),
+            workspace,
+            run.spec.session.clone(),
+            run.spec.request.clone(),
+            run.spec.input["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            cancel.clone(),
+            run.spec.input["max_model_calls"].as_u64().unwrap_or(128) as u32,
+        ));
+        drop(activity);
+        crate::ui_persistence::publish(&self.db,configuration,&run.spec.session,&run.spec.turn).map_err(runtime_error)?;
+        crate::native_channels::deliver_run(&self.db, &run.spec, &cancel)
+            .map_err(|(_, e)| runtime_error(e))?;
+        self.inspect(run)?
+            .ok_or_else(|| runtime_error("Run finished without a committed result"))
+    }
+
+    fn inspect(&self, run: &RunRecord) -> kageha_core::contracts::Result<Option<Completion>> {
+        let receipt = {
+            let db = self.db.lock().map_err(runtime_error)?;
+            runtime_receipt(&db, &run.spec.turn)?
+        };
+        let receipt = if receipt.is_some() {
+            receipt
+        } else {
+            let db = self.db.lock().map_err(runtime_error)?;
+            native_receipt(&db, &run.spec)?
+        };
+        let Some(mut completion) = receipt.and_then(|(status, result)| saved_completion(&run.spec, &status, result)) else {
+            return Ok(None);
+        };
+        if completion.state == RunState::Succeeded && !run.spec.input["delivery"].is_null() {
+            let effect = self.store.effect_get(&run.spec.turn, "channel-reply")?;
+            let delivery = match effect {
+                Some(e) if e.receipt.is_some() => "confirmed",
+                Some(_) => "uncertain",
+                None => "not_dispatched",
+            };
+            completion.result["delivery_status"] = json!(delivery);
+            if delivery != "confirmed" {
+                completion.state = RunState::Interrupted;
+                completion.result["interrupted"] = json!(true);
+            }
+        }
+        Ok(Some(completion))
+    }
+    fn publish(&self, run: &RunRecord) -> kageha_core::contracts::Result<()> {
+        let telegram_reply = if run.state == RunState::Succeeded && run.spec.input["delivery"]["id"] == "telegram" {
+            self.store.effect_get(&run.spec.turn, "channel-reply")?.and_then(|effect|effect.receipt)
+        } else { None };
+        let workspace_result=crate::ui_job_worktrees::settle(&self.db,run).unwrap_or_else(|e|Some(json!({"mode":"worktree","retained":true,"error":e.to_string()})));
+        let steering = self.store.steering_history(&run.spec.id)?;
+        let mut db = self.db.lock().map_err(runtime_error)?;
+        let tx = db.transaction().map_err(runtime_error)?;
+        for message in steering {
+            tx.execute(
+                "INSERT OR IGNORE INTO ui_runtime_steering VALUES (?,?,?,?)",
+                params![run.spec.id, message.id, run.spec.turn, message.body],
+            )
+            .map_err(runtime_error)?;
+        }
+        let previous: Option<u64> = tx
+            .query_row(
+                "SELECT projected_revision FROM ui_runtime_runs WHERE id=?",
+                [&run.spec.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(runtime_error)?;
+        if previous.is_some_and(|r| r >= run.revision) {
+            return Ok(());
+        }
+        let state = match run.state {
+            RunState::Staged | RunState::Queued => "queued",
+            RunState::Running => "running",
+            RunState::Cancelling => "cancelling",
+            RunState::Interrupted => "interrupted",
+            RunState::Succeeded => "succeeded",
+            RunState::Cancelled => "cancelled",
+            _ => "failed",
+        };
+        let result = run.completion.as_ref().map(|c| {
+            let mut result = result_document(c.result.clone());
+            if let Some(workspace)=&workspace_result {result["workspace"]=workspace.clone();}
+            if run.state == RunState::Interrupted {
+                result["interrupted"] = json!(true);
+            }
+            result
+        });
+        let job_id = run.spec.input["configuration"]["job_id"]
+            .as_str()
+            .unwrap_or(&run.spec.id);
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM ui_job_current WHERE job_id=?",
+                [job_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(runtime_error)?;
+        if current.as_deref().unwrap_or(job_id) == run.spec.id {
+            tx.execute("UPDATE ui_jobs SET state=?,revision=revision+1,result=COALESCE(?,result) WHERE id=?",params![state,result.as_ref().map(Value::to_string),job_id]).map_err(runtime_error)?;
+            if run.state == RunState::Running {
+                tx.execute("INSERT INTO ui_job_times(job_id,started,ended) VALUES (?,?,NULL) ON CONFLICT(job_id) DO UPDATE SET started=COALESCE(started,excluded.started),ended=NULL",params![job_id,crate::ui_store::now()]).map_err(runtime_error)?;
+            }
+            if run.state.terminal() {
+                tx.execute("INSERT INTO ui_job_times(job_id,started,ended) VALUES (?,?,?) ON CONFLICT(job_id) DO UPDATE SET ended=COALESCE(ended,excluded.ended)",params![job_id,crate::ui_store::now(),crate::ui_store::now()]).map_err(runtime_error)?;
+            }
+            crate::ui_session_events::publish_worker(&tx, job_id, &run.spec.turn)
+                .map_err(runtime_error)?;
+        }
+
+        let exists_session: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
+                [&run.spec.session],
+                |r| r.get(0),
+            )
+            .map_err(runtime_error)?;
+        let native = if run.state.terminal() && exists_session {
+            let detail = result.clone().unwrap_or(json!({}));
+            let native = match run.state {
+                RunState::Succeeded => "completed",
+                RunState::Cancelled => "cancelled",
+                RunState::Interrupted => "interrupted",
+                _ if detail["native_status"] == "unverified" => "unverified",
+                _ => "failed",
+            };
+            tx.execute(
+                "UPDATE native_chat_turns SET status=?,answer=COALESCE(answer,?) WHERE chat_id=? AND request_id=?",
+                params![native,detail["message"].as_str().unwrap_or(""),run.spec.session,run.spec.request],
+            )
+            .map_err(runtime_error)?;
+            if let Some(receipt) = &telegram_reply {
+                crate::native_channels::publish_telegram_reply(&tx,&run.spec,receipt)
+                    .map_err(|(_,e)|runtime_error(e))?;
+            }
+            crate::ui_approvals::cancel_turn(&tx, &run.spec.session, &run.spec.turn)
+                .map_err(runtime_error)?;
+            publish_done(&tx, &run.spec.session, &run.spec.turn, native, &detail)
+                .map_err(runtime_error)?;
+            Some(native)
+        } else { None };
+        if run.state.terminal() && exists_session {
+            if !run.cancel_requested && result.as_ref().is_some_and(|result| result["task_completion_status"] == "waiting_input") {
+                crate::ui_job_controls::prepare_input_resume(&tx, &run.spec.session).map_err(runtime_error)?;
+            }
+        }
+        tx.execute(
+            "UPDATE ui_runtime_runs SET projected_revision=? WHERE id=?",
+            params![run.revision, run.spec.id],
+        )
+        .map_err(runtime_error)?;
+        tx.commit().map_err(runtime_error)?;
+        drop(db);
+        if let Some(native) = native {
+            webui::publish_global_event(&run.spec.session, &run.spec.turn, "done");
+            crate::ui_storage_hygiene::prune_finished_turn(
+                &self.db,
+                &run.spec.session,
+                &run.spec.turn,
+                native == "completed",
+            );
+        }
+        crate::ui_session_events::notify();
+        Ok(())
+    }
+}
+
+/// Consume only the current turn's durable steering at a model checkpoint.
+pub(crate) fn steering(db: &Database, session: &str, turn: &str) -> ApiResult<Vec<String>> {
+    let store = store(db)?;
+    let Some(run) = store.find_turn(turn).map_err(api)? else {
+        return Ok(Vec::new());
+    };
+    if run.spec.session != session {
+        return Err((409, "Steering session mismatch".into()));
+    }
+    let messages = store.steering(&run.spec.id).map_err(api)?;
+    for message in &messages {
+        webui::emit(db, session, turn, "event", json!({"kind":"user_inject","payload":{"source_kind":"user_inject","message":message.body,"message_id":message.id}})).map_err(db_error)?;
+    }
+    Ok(messages.into_iter().map(|m| m.body).collect())
+}
+
+pub(crate) fn steering_projection(db: &Connection, turn: &str) -> rusqlite::Result<Vec<String>> {
+    let mut q = db.prepare("SELECT body FROM ui_runtime_steering WHERE turn=? ORDER BY rowid")?;
+    let rows = q.query_map([turn], |r| r.get(0))?.collect();
+    rows
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    #[test]
+    fn an_incomplete_saved_result_keeps_its_receipt_certainty() {
+        let run = spec(
+            Path::new("."), "chat", "request", "run", "main", "Test outcome",
+            0, None, None, Vec::new(), json!({}), 1,
+        );
+        for (receipt, uncertain) in [
+            (json!({"task_completion_status":"goal_progress","uncertain":false}), false),
+            (json!({"uncertain":true}), true),
+            (json!({"message":"An older result with no certainty recorded"}), true),
+        ] {
+            let completion = saved_completion(&run, "unverified", receipt).unwrap();
+            assert_eq!(completion.state, RunState::Failed);
+            assert_eq!(completion.result["uncertain"], uncertain);
+        }
+    }
+}
+
+#[cfg(test)]
+mod global_event_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn idle_stream_receives_approval_question_terminal_and_notification_invalidations() {
+        let chat = "idle-global-client";
+        let fixture = crate::audited_session_tests::Fixture::for_chat(chat);
+        let request = crate::audited_session_tests::REQUEST;
+        let turn = &fixture.turn;
+        let spec: RunSpec = {
+            let connection = fixture.db.lock().unwrap();
+            connection.execute(
+                "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
+                params![chat, request, "Scheduled report"],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO ui_schedule_runs(schedule_id,due,due_local,session,request,turn,name,delivery,channel)
+                 VALUES ('idle-schedule',1700000000,'2026-12-07T08:00:00-07:00',?,?,?,'Report','chat','chat')",
+                params![chat, request, turn],
+            ).unwrap();
+            let raw: String = connection.query_row("SELECT spec FROM ui_runtime_runs WHERE id=?", [turn], |row| row.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let mut reader = crate::ui_global_events::reader_at_head();
+
+        webui::emit(&fixture.db, chat, turn, "event", json!({"kind":"approval_required",
+            "payload":{"approval_id":"browser-action"}})).unwrap();
+        let question = crate::ui_questions::ask(
+            &fixture.db, chat, turn, Some("question-call"), &json!({"question":"Which report?"}), &AtomicBool::new(false),
+        ).unwrap();
+        let question: Value = serde_json::from_str(&question).unwrap();
+        crate::ui_questions::answer(&fixture.db, chat, question["question_id"].as_str().unwrap(), &json!({"answer":"Current"})).unwrap();
+        Executor { store: store(&fixture.db).unwrap(), db: fixture.db.clone(), controls: Controls::default() }
+            .publish(&RunRecord {
+                spec, state: RunState::Succeeded, revision: 10, lease: None, cancel_requested: false,
+                completion: Some(Completion { state: RunState::Succeeded, result: json!({"message":"Report ready"}) }),
+            }).unwrap();
+        crate::ui_schedules::notify_completed_runs(&fixture.db, 1700000100).unwrap();
+
+        let mut bytes = vec![0; 64 * 1024];
+        let len = reader.read(&mut bytes).unwrap();
+        let events: Vec<_> = std::str::from_utf8(&bytes[..len]).unwrap().lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["session_id"] == chat)
+            .map(|event| (event["kind"].as_str().unwrap().to_owned(), event["data"]["event"].as_str().map(str::to_owned)))
+            .collect();
+        assert_eq!(events, [
+            ("approval_changed".into(), Some("approval_required".into())),
+            ("approval_changed".into(), Some("approval_required".into())),
+            ("approval_changed".into(), Some("approval_resolved".into())),
+            ("session_updated".into(), Some("done".into())),
+            ("notification".into(), None),
+        ]);
+    }
+}

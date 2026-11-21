@@ -1,5 +1,5 @@
 //! Explicit OpenSSH adapter. Shell scripts execute remotely; local argv never goes through a shell.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -28,7 +28,7 @@ pub struct Config {
     #[serde(default)]
     pub accept_new_host_keys: bool,
     #[serde(default)]
-    pub sandbox: Option<kageha_sandbox::ProcessSandbox>,
+    pub sandbox: Option<kageha_core::sandbox::ProcessSandbox>,
 }
 fn port() -> u16 {
     22
@@ -68,7 +68,7 @@ impl Config {
                 "SSH key and known-host paths must be absolute",
             ));
         }
-        if kageha_sandbox::required()? && self.sandbox.is_none() {
+        if kageha_core::sandbox::required()? && self.sandbox.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Managed policy requires an SSH process sandbox",

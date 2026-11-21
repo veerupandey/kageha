@@ -1,7 +1,7 @@
 //! Host-independent hook execution. The caller owns approval, scope and event
 //! selection; this executor owns dispatch and durable, non-replayable receipts.
 use crate::{hash, journal::Journal};
-use kageha_contracts::execution::{Control, ToolContext, ToolReply};
+use kageha_core::contracts::execution::{Control, ToolContext, ToolReply};
 use kageha_workspace::{
     hooks::{Hook, Outcome},
     ReadWorkspace,
@@ -88,7 +88,7 @@ fn execute_inner(
         return Err(io::Error::other("Invalid hook invocation"));
     }
     if !hook.http.is_empty() && hook.command.is_empty() {
-        kageha_integrations::valid_url(&hook.http)?;
+        crate::integrations::valid_url(&hook.http)?;
     }
     let context = context(hook, payload, workspace)?;
     let identity = hash(
@@ -109,7 +109,7 @@ fn execute_inner(
         verify(hook, control)?;
     }
     if !authorize(&context)? {
-        return Err(kageha_contracts::policy::stop(
+        return Err(kageha_core::contracts::policy::stop(
             "The configured project hook was declined",
         ));
     }
@@ -170,11 +170,11 @@ fn execute_inner(
             let out = kageha_workspace::process::run(&mut command, input, &dispatched, 65536)?;
             kageha_workspace::hooks::output(&out.bytes, out.exit_code)?
         } else {
-            static HTTP: OnceLock<std::result::Result<kageha_integrations::HttpClient, String>> =
+            static HTTP: OnceLock<std::result::Result<crate::integrations::HttpClient, String>> =
                 OnceLock::new();
             let http = HTTP
                 .get_or_init(|| {
-                    kageha_integrations::HttpClient::new(Default::default())
+                    crate::integrations::HttpClient::new(Default::default())
                         .map_err(|e| e.to_string())
                 })
                 .as_ref()

@@ -54,7 +54,8 @@ pub const WORKSPACE_DIR: &str = "workspace";
 /// Host-owned state directory inside the workspace. File tools may read it but not write it.
 pub const STATE_DIR: &str = ".kageha";
 /// Below this much free space the Host pauses writes and asks the user (Requirement 3.7).
-pub const DISK_LOW_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// 1 GiB still blocks a runaway write but lets reports and PDFs through on a busy disk.
+pub const DISK_LOW_BYTES: u64 = 1024 * 1024 * 1024;
 /// Local connector API socket, relative to the workspace root (design section 3).
 pub const API_SOCKET: &str = ".kageha/api.sock";
 /// Per-turn connector API capability token, relative to the workspace root. Written with
@@ -303,6 +304,14 @@ pub struct TaskWorkspace {
 pub const AGENTS_DIR: &str = "agents";
 
 impl TaskWorkspace {
+    fn pinned(root: PathBuf, state: PathBuf, root_meta: fs::Metadata, state_meta: fs::Metadata) -> Self {
+        Self {
+            root, state,
+            identity: (root_meta.dev(), root_meta.ino()),
+            state_identity: (state_meta.dev(), state_meta.ino()),
+        }
+    }
+
     /// Opens (creating if needed) `<chat_root>/workspace` and its layout.
     pub fn open(chat_root: &Path) -> Result<Self> {
         fs::DirBuilder::new()
@@ -322,9 +331,7 @@ impl TaskWorkspace {
     /// enter them, so each file belongs to exactly one workspace.
     pub fn open_nested(parent: &TaskWorkspace, name: &str) -> Result<Self> {
         let invalid = |reason| WorkspaceError::InvalidPath { path: name.into(), reason };
-        if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.starts_with(TEMP_PREFIX)
-            || name.contains('/') || name.chars().any(char::is_control)
-        {
+        if !plain_name(name) {
             return Err(invalid("expected a plain directory name"));
         }
         if !parent.state_inside() {
@@ -362,12 +369,7 @@ impl TaskWorkspace {
         if !state_meta.is_dir() {
             return Err(WorkspaceError::InvalidLayout { path: state });
         }
-        let workspace = Self {
-            root,
-            identity: (meta.dev(), meta.ino()),
-            state_identity: (state_meta.dev(), state_meta.ino()),
-            state,
-        };
+        let workspace = Self::pinned(root, state, meta, state_meta);
         for dir in ["tool-output", "jobs"] {
             ensure_dir(&workspace.state.join(dir))?;
         }
@@ -394,12 +396,7 @@ impl TaskWorkspace {
         if !meta.is_dir() || !state_meta.is_dir() {
             return Err(WorkspaceError::InvalidLayout { path: state });
         }
-        Ok(Self {
-            root,
-            identity: (meta.dev(), meta.ino()),
-            state,
-            state_identity: (state_meta.dev(), state_meta.ino()),
-        })
+        Ok(Self::pinned(root, state, meta, state_meta))
     }
 
     /// The layout of a Host-owned root (`open` and `open_nested`): `.kageha/` inside it.
@@ -408,12 +405,7 @@ impl TaskWorkspace {
         let state = path.join(STATE_DIR);
         ensure_dir(&state)?;
         let state_meta = fs::symlink_metadata(&state)?;
-        let workspace = Self {
-            root: path,
-            identity: (meta.dev(), meta.ino()),
-            state,
-            state_identity: (state_meta.dev(), state_meta.ino()),
-        };
+        let workspace = Self::pinned(path, state, meta, state_meta);
         for dir in LAYOUT_DIRS {
             ensure_dir(&workspace.root.join(dir))?;
         }
@@ -462,9 +454,7 @@ impl TaskWorkspace {
     /// `/`-separated path. `None` otherwise.
     pub fn host_path(&self, rel: &str) -> Option<PathBuf> {
         let rest = rel.strip_prefix(STATE_DIR)?.strip_prefix('/')?;
-        let plain = rest
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != ".." && !part.chars().any(char::is_control));
+        let plain = rest.split('/').all(plain_segment);
         plain.then(|| self.state.join(rest))
     }
 
@@ -706,8 +696,32 @@ impl TaskWorkspace {
                 match existing_mode(&dir, &name, &path) {
                     Ok(None) if !exists_at(&dir, &name)? => path,
                     Ok(Some(_)) if sha256 == source.sha256 => {
-                        // In place unless the agent changed it since the last scan.
-                        let held = hash_file(&self.root.join(&path))?;
+                        // Fast path: if (size, mtime_ns) still match the manifest entry for this
+                        // verified sha256, avoid re-reading and re-hashing every upload on every turn.
+                        let full = self.root.join(&path);
+                        let fast_match = fs::symlink_metadata(&full)
+                            .ok()
+                            .filter(|m| m.is_file())
+                            .and_then(|meta| {
+                                let recorded: Option<(i64, i64, String)> = db
+                                    .query_row(
+                                        "SELECT size, mtime_ns, sha256 FROM files WHERE path = ?1",
+                                        [&path],
+                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                    )
+                                    .optional()
+                                    .ok()
+                                    .flatten();
+                                recorded.map(|(s, m, sha)| {
+                                    s == meta.len() as i64 && m == mtime_ns(&meta) && sha == source.sha256
+                                })
+                            })
+                            .unwrap_or(false);
+                        if fast_match {
+                            return Ok(Some(placed(path)));
+                        }
+                        // Fallback: verify bytes with SHA-256.
+                        let held = hash_file(&full)?;
                         if held.as_deref() == Some(source.sha256) {
                             return Ok(Some(placed(path)));
                         }
@@ -831,6 +845,7 @@ impl TaskWorkspace {
         };
         if self.state_inside()
             && relative.components().next() == Some(Component::Normal(OsStr::new(STATE_DIR)))
+            && relative != Path::new(STATE_DIR).join("context.jsonl")
         {
             return Err(WorkspaceError::ReservedPath { path: rel.into() });
         }
@@ -996,15 +1011,7 @@ impl TaskWorkspace {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&self.root)?;
-        let meta = dir.metadata()?;
-        if (meta.dev(), meta.ino()) != self.identity {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "task workspace root was replaced",
-            )
-            .into());
-        }
-        Ok(dir)
+        verify_directory(dir, self.identity, "task workspace root was replaced")
     }
 
     /// The pinned state directory, opened without following a symlink.
@@ -1023,15 +1030,7 @@ impl TaskWorkspace {
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(&self.state)?
         };
-        let meta = dir.metadata()?;
-        if (meta.dev(), meta.ino()) != self.state_identity {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "task workspace state directory was replaced",
-            )
-            .into());
-        }
-        Ok(dir)
+        verify_directory(dir, self.state_identity, "task workspace state directory was replaced")
     }
 
     /// Walks from the pinned root descriptor, or with `host` the pinned state directory,
@@ -1092,7 +1091,10 @@ impl TaskWorkspace {
         let db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS files(
+            "PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA temp_store=MEMORY;
+            CREATE TABLE IF NOT EXISTS files(
                 path TEXT PRIMARY KEY,
                 size INTEGER NOT NULL,
                 mtime_ns INTEGER NOT NULL,
@@ -1120,9 +1122,7 @@ fn host_target(rel: &str) -> Result<Target> {
         return Err(invalid("path is too long"));
     }
     let segments: Vec<&str> = rel.split('/').collect();
-    if segments.iter().any(|part| {
-        part.is_empty() || *part == "." || *part == ".." || part.chars().any(char::is_control)
-    }) {
+    if !segments.iter().all(|part| plain_segment(part)) {
         return Err(invalid("expected a plain relative path"));
     }
     let host_owned = rel == API_TOKEN
@@ -1146,6 +1146,14 @@ fn host_target(rel: &str) -> Result<Target> {
         name: name.into(),
         host: true,
     })
+}
+
+fn verify_directory(dir: File, identity: (u64, u64), message: &'static str) -> Result<File> {
+    let meta = dir.metadata()?;
+    if (meta.dev(), meta.ino()) != identity {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message).into());
+    }
+    Ok(dir)
 }
 
 fn ensure_dir(path: &Path) -> Result<()> {
@@ -1430,16 +1438,14 @@ fn release_input(db: &Connection, path: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn plain_segment(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.chars().any(char::is_control)
+}
+
 /// One plain path segment that a write may create: not `.`, `..`, empty, a temp name, or
 /// with a `/` or control character.
 fn plain_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && name != "."
-        && name != ".."
-        && !name.starts_with(TEMP_PREFIX)
-        && !name.contains('/')
-        && !name.chars().any(char::is_control)
+    name.len() <= 255 && !name.starts_with(TEMP_PREFIX) && !name.contains('/') && plain_segment(name)
 }
 
 /// Whether `dir` has any entry called `name`, without following a symlink.
@@ -1557,26 +1563,15 @@ mod tests {
             let err = workspace.resolve(bad).unwrap_err();
             assert_eq!(err.code(), "path_outside_workspace", "{bad}");
         }
-        assert_eq!(
-            workspace.resolve("notes/../outputs/a.md").unwrap(),
-            root.join("outputs/a.md")
-        );
-        assert_eq!(
-            workspace.resolve("./new/deep/file.txt").unwrap(),
-            root.join("new/deep/file.txt")
-        );
-        assert_eq!(
-            workspace.resolve("in-dir/p.md").unwrap(),
-            root.join("notes/p.md")
-        );
-        assert_eq!(
-            workspace.resolve("in-absolute/r.md").unwrap(),
-            root.join("outputs/r.md")
-        );
-        assert_eq!(
-            workspace.resolve("missing/../todo.md").unwrap(),
-            root.join("todo.md")
-        );
+        for (requested, resolved) in [
+            ("notes/../outputs/a.md", "outputs/a.md"),
+            ("./new/deep/file.txt", "new/deep/file.txt"),
+            ("in-dir/p.md", "notes/p.md"),
+            ("in-absolute/r.md", "outputs/r.md"),
+            ("missing/../todo.md", "todo.md"),
+        ] {
+            assert_eq!(workspace.resolve(requested).unwrap(), root.join(resolved), "{requested}");
+        }
         for invalid in ["", "a\0b", "a\nb"] {
             assert_eq!(
                 workspace.resolve(invalid).unwrap_err().code(),
@@ -1645,34 +1640,16 @@ mod tests {
         let outside = dir.path().join("victim.txt");
         fs::write(&outside, "original").unwrap();
         symlink(&outside, root.join("escape.txt")).unwrap();
-        assert_eq!(
-            workspace.write("escape.txt", b"pwned").unwrap_err().code(),
-            "path_outside_workspace"
-        );
-        assert_eq!(
-            workspace
-                .write("../victim.txt", b"pwned")
-                .unwrap_err()
-                .code(),
-            "path_outside_workspace"
-        );
+        for (path, bytes, code) in [
+            ("escape.txt", b"pwned".as_slice(), "path_outside_workspace"),
+            ("../victim.txt", b"pwned", "path_outside_workspace"),
+            (".kageha/manifest.sqlite", b"x", "path_reserved"),
+            (".", b"x", "invalid_path"),
+            ("notes", b"x", "not_a_file"),
+        ] {
+            assert_eq!(workspace.write(path, bytes).unwrap_err().code(), code, "{path}");
+        }
         assert_eq!(fs::read_to_string(&outside).unwrap(), "original");
-
-        assert_eq!(
-            workspace
-                .write(".kageha/manifest.sqlite", b"x")
-                .unwrap_err()
-                .code(),
-            "path_reserved"
-        );
-        assert_eq!(
-            workspace.write(".", b"x").unwrap_err().code(),
-            "invalid_path"
-        );
-        assert_eq!(
-            workspace.write("notes", b"x").unwrap_err().code(),
-            "not_a_file"
-        );
 
         // No temp files are left behind.
         let leftovers: Vec<_> = fs::read_dir(root.join("outputs/report"))
@@ -1730,33 +1707,15 @@ mod tests {
             matches!(err, WorkspaceError::EditAmbiguous { matches: 2, .. }),
             "{err}"
         );
-        assert_eq!(
-            workspace
-                .edit("notes/b.md", &[edit("", "b")])
-                .unwrap_err()
-                .code(),
-            "invalid_edit"
-        );
-        assert_eq!(
-            workspace.edit("notes/b.md", &[]).unwrap_err().code(),
-            "invalid_edit"
-        );
-        assert_eq!(
-            workspace
-                .edit("notes/none.md", &[edit("a", "b")])
-                .unwrap_err()
-                .code(),
-            "file_not_found"
-        );
-
         workspace.write("notes/bin", &[0xff, 0xfe]).unwrap();
-        assert_eq!(
-            workspace
-                .edit("notes/bin", &[edit("a", "b")])
-                .unwrap_err()
-                .code(),
-            "not_utf8"
-        );
+        for (path, edits, code) in [
+            ("notes/b.md", vec![edit("", "b")], "invalid_edit"),
+            ("notes/b.md", vec![], "invalid_edit"),
+            ("notes/none.md", vec![edit("a", "b")], "file_not_found"),
+            ("notes/bin", vec![edit("a", "b")], "not_utf8"),
+        ] {
+            assert_eq!(workspace.edit(path, &edits).unwrap_err().code(), code, "{path}");
+        }
     }
 
     #[test]
@@ -2052,5 +2011,24 @@ mod tests {
         assert!(TaskWorkspace::open_with_state(&root, &root.join("state")).is_err());
         fs::create_dir(state.join("inner")).unwrap();
         assert!(TaskWorkspace::open_with_state(&state.join("inner"), &state).is_err());
+    }
+
+    #[test]
+    fn context_jsonl_is_editable_while_other_state_files_stay_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = TaskWorkspace::open(dir.path()).unwrap();
+        workspace
+            .write(".kageha/context.jsonl", b"{\"role\":\"user\",\"content\":\"hi\"}\n")
+            .unwrap();
+        let raw = fs::read_to_string(workspace.root().join(".kageha/context.jsonl")).unwrap();
+        assert!(raw.contains("\"hi\""));
+        assert!(matches!(
+            workspace.write(".kageha/api-token", b"evil"),
+            Err(WorkspaceError::ReservedPath { .. })
+        ));
+        assert!(matches!(
+            workspace.write(".kageha/context.jsonl.last_good", b"evil"),
+            Err(WorkspaceError::ReservedPath { .. })
+        ));
     }
 }

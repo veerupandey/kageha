@@ -3,14 +3,14 @@ use crate::{
     crypto::{err, json, parse},
     *,
 };
-use kageha_contracts::{ErrorCode, Result};
+use kageha_core::contracts::{ErrorCode, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 pub struct SqliteRepository {
     db: Arc<Mutex<Connection>>,
 }
-fn storage(_: impl std::fmt::Display) -> kageha_contracts::ServiceError {
+fn storage(_: impl std::fmt::Display) -> kageha_core::contracts::ServiceError {
     err(
         ErrorCode::Unavailable,
         "Credential repository operation failed",
@@ -331,72 +331,6 @@ impl CredentialRepository for SqliteRepository {
             let snapshot = Self::full(&tx)?;
             tx.commit().map_err(storage)?;
             Ok(snapshot)
-        })
-        .await
-    }
-    async fn update_header(
-        &self,
-        expected: u64,
-        h: VaultHeader,
-        require_quiescent: bool,
-        entry: CredentialAudit,
-    ) -> Result<()> {
-        self.run(move|db|{let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(storage)?;if header(&tx)?.is_none_or(|v|v.generation!=expected){return Err(err(ErrorCode::StaleGeneration,"Credential authority changed"));}if require_quiescent{let pending:u64=tx.query_row("SELECT COUNT(*) FROM credential_records WHERE json_extract(body,'$.metadata.state') IN ('refresh_prepared','refresh_dispatching')",[],|r|r.get(0)).map_err(storage)?;if pending>0{return Err(err(ErrorCode::Conflict,"Outstanding OAuth refresh receipts must be resolved before replacement"));}}tx.execute("UPDATE credential_header SET body=? WHERE singleton=1",[json(&h)?]).map_err(storage)?;audit(&tx,&entry)?;tx.commit().map_err(storage)?;Ok(())}).await
-    }
-    async fn replace_all(
-        &self,
-        expected: u64,
-        snapshot: CredentialRepositorySnapshot,
-        entry: CredentialAudit,
-    ) -> Result<()> {
-        self.run(move |db| {
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(storage)?;
-            if header(&tx)?
-                .is_none_or(|v| v.generation != expected || v.admission != VaultAdmission::Fenced)
-            {
-                return Err(err(
-                    ErrorCode::StaleGeneration,
-                    "Credential destination is not fenced at the expected generation",
-                ));
-            }
-            tx.execute("DELETE FROM credential_records", [])
-                .map_err(storage)?;
-            tx.execute("DELETE FROM credential_operations", [])
-                .map_err(storage)?;
-            tx.execute("DELETE FROM credential_audit", [])
-                .map_err(storage)?;
-            for row in snapshot.records {
-                let r = &row.metadata.reference;
-                tx.execute(
-                    "INSERT INTO credential_records VALUES(?,?,?,?)",
-                    params![r.namespace, r.id, row.metadata.revision, json(&row)?],
-                )
-                .map_err(storage)?;
-            }
-            for operation in snapshot.operations {
-                tx.execute(
-                    "INSERT INTO credential_operations VALUES(?,?)",
-                    params![operation.operation.operation_id, json(&operation)?],
-                )
-                .map_err(storage)?;
-            }
-            for item in snapshot.audit {
-                tx.execute(
-                    "INSERT INTO credential_audit(sequence,body) VALUES(?,?)",
-                    params![item.sequence, json(&item)?],
-                )
-                .map_err(storage)?;
-            }
-            tx.execute(
-                "UPDATE credential_header SET body=? WHERE singleton=1",
-                [json(&snapshot.header)?],
-            )
-            .map_err(storage)?;
-            audit(&tx, &entry)?;
-            tx.commit().map_err(storage)?;
-            Ok(())
         })
         .await
     }

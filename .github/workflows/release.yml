@@ -1,0 +1,320 @@
+name: Build installable Kageha
+on:
+  workflow_dispatch:
+    inputs:
+      core_only:
+        description: Build a core-only preview when live Linux qualification is off
+        type: boolean
+        default: false
+      qualify_linux:
+        description: Qualify Linux routes against the configured SSH fixture and live model
+        type: boolean
+        default: false
+  push:
+    branches: ['release/**']
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            integrations/whatsapp-qr/package-lock.json
+      - name: Check HTTP connection pool scheduling
+        run: |
+          rustc --edition=2018 --test crates/vendor/tiny_http/src/util/task_pool.rs -o "$RUNNER_TEMP/tiny-http-scheduling-test"
+          "$RUNNER_TEMP/tiny-http-scheduling-test"
+      - run: scripts/package_release.sh
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nginx bubblewrap
+      - run: node packaging/check-release.mjs dist/kageha-*.tar.gz
+        env:
+          KAGEHA_TEST_HTTPS: ${{ runner.os == 'Linux' && '1' || '0' }}
+          KAGEHA_NGINX: /usr/sbin/nginx
+          KAGEHA_TEST_WHATSAPP_INSTALL: '1'
+      - if: runner.os == 'macOS'
+        name: Check the native Mac app from a copied disk image
+        run: |
+          scripts/package_macos_app.sh --archive dist/kageha-macos-arm64.tar.gz \
+            --output "$RUNNER_TEMP/kageha-macos-local-test" --version 0.0.1 --ad-hoc
+      - if: runner.os == 'Linux'
+        name: Start and restart the packaged systemd installation
+        run: |
+          set -euo pipefail
+          sudo useradd --system --create-home --home-dir /var/lib/kageha --shell /usr/sbin/nologin kageha
+          sudo install -d /opt/kageha
+          sudo tar -xzf dist/kageha-linux-x64.tar.gz -C /opt/kageha
+          sudo ln -s /opt/kageha/kageha-linux-x64 /opt/kageha/current
+          sudo install -m 644 /opt/kageha/current/share/kageha/linux/kageha.service /etc/systemd/system/kageha.service
+          sudo systemctl daemon-reload
+          check_health() {
+            local token
+            token=$(sudo -u kageha env KAGEHA_DATA_DIR=/var/lib/kageha /opt/kageha/current/start token) || return 1
+            printf 'Authorization: Bearer %s\n' "$token" |
+              curl --fail --silent --show-error --max-time 2 --header @- http://127.0.0.1:8788/health |
+              jq -e '.status == "ready"'
+          }
+          wait_for_health() {
+            for attempt in {1..15}; do
+              if check_health; then return; fi
+              sleep 1
+            done
+            sudo journalctl -u kageha -n 30 --no-pager
+            return 1
+          }
+          sudo systemctl start kageha
+          wait_for_health
+          sudo systemctl restart kageha
+          wait_for_health
+          sudo systemctl stop kageha
+          test "$(systemctl show kageha --property=Result --value)" = success
+      - name: Build and test released Docker image
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || inputs.qualify_linux || !inputs.core_only)
+        run: |
+          set -euo pipefail
+          docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .
+          tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          bundle="$RUNNER_TEMP/kageha-linux-x64"
+          KAGEHA_DOCKER_SECCOMP_PROFILE="$bundle/share/kageha/linux/kageha-workstation-seccomp.json" \
+            KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
+            KAGEHA_CHROMIUM="$(command -v google-chrome)" node crates/kageha-loop/tests/docker_machine_e2e.mjs
+          docker save kageha-desktop:machine-v3 | gzip -1 > dist/kageha-desktop-linux-x64.tar.gz
+          (cd dist && sha256sum kageha-desktop-linux-x64.tar.gz > kageha-desktop-linux-x64.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: |
+            dist/kageha-macos-arm64.tar.gz
+            dist/kageha-macos-arm64.tar.gz.sha256
+            dist/kageha-linux-x64.tar.gz
+            dist/kageha-linux-x64.tar.gz.sha256
+            dist/kageha-desktop-linux-x64.tar.gz
+            dist/kageha-desktop-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+  linux-qualification:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.qualify_linux)
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: linux-qualification
+    timeout-minutes: 25
+    outputs:
+      linux_sha256: ${{ steps.prepare.outputs.linux_sha256 }}
+      workstation_sha256: ${{ steps.prepare.outputs.workstation_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-ubuntu-24.04
+          path: dist
+      - name: Prepare Linux host capabilities
+        id: prepare
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            record_digest() {
+              local digest
+              digest=$(sha256sum -- "$2")
+              if ! printf '%s\n' "$digest" | cmp -s -- - "$2.sha256"; then
+                echo "::error::Missing or invalid release archive or checksum for $2."
+                exit 1
+              fi
+              printf '%s_sha256=%s\n' "$1" "${digest%% *}" >> "$GITHUB_OUTPUT"
+            }
+            record_digest linux kageha-linux-x64.tar.gz
+            record_digest workstation kageha-desktop-linux-x64.tar.gz
+          )
+          tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          if ! IFS= read -r packaged_revision < "$RUNNER_TEMP/kageha-linux-x64/RELEASE-INFO" ||
+            [[ "$packaged_revision" != "revision=$(git rev-parse HEAD)" ]]; then
+            echo "::error::The Linux archive revision does not match the qualification checkout."
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap curl socat xvfb xauth openbox xdotool scrot xterm
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          docker load -i dist/kageha-desktop-linux-x64.tar.gz
+          echo "KAGEHA_TEST_BUNDLE=$RUNNER_TEMP/kageha-linux-x64" >> "$GITHUB_ENV"
+          echo "KAGEHA_DOCKER_SECCOMP_PROFILE=$RUNNER_TEMP/kageha-linux-x64/share/kageha/linux/kageha-workstation-seccomp.json" >> "$GITHUB_ENV"
+          echo "KAGEHA_TEST_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Qualify host and SSH routes with a live model
+        env:
+          SSH_FIXTURE_PRIVATE_KEY: ${{ secrets.SSH_FIXTURE_PRIVATE_KEY }}
+          KAGEHA_TEST_SSH_HOST: ${{ vars.SSH_FIXTURE_HOST }}
+          KAGEHA_TEST_SSH_USER: ${{ vars.SSH_FIXTURE_USER }}
+          KAGEHA_TEST_SSH_PORT: ${{ vars.SSH_FIXTURE_PORT }}
+          KAGEHA_TEST_SSH_WORKSPACE: ${{ vars.SSH_FIXTURE_WORKSPACE }}
+          KAGEHA_TEST_SSH_HOST_KEY: ${{ vars.SSH_FIXTURE_HOST_KEY }}
+          KAGEHA_TEST_LIVE_MODEL_URL: ${{ vars.LIVE_MODEL_URL }}
+          KAGEHA_TEST_LIVE_MODEL: ${{ vars.LIVE_MODEL }}
+          KAGEHA_TEST_LIVE_MODEL_KEY: ${{ secrets.LIVE_MODEL_KEY }}
+          KAGEHA_REQUIRE_LIVE_MODEL: '1'
+          KAGEHA_TEST_DOCKER: '1'
+          KAGEHA_DESKTOP_IMAGE: kageha-desktop:machine-v3
+          KAGEHA_TEST_RECEIPT: dist/linux-qualification.json
+        run: |
+          set -euo pipefail
+          key=$(mktemp "$RUNNER_TEMP/kageha-ssh.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SSH_FIXTURE_PRIVATE_KEY" > "$key"
+          KAGEHA_TEST_SSH_IDENTITY="$key" node crates/kageha-loop/tests/linux_routes_e2e.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-qualification
+          path: dist/linux-qualification.json
+          if-no-files-found: error
+  browser-qualification:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: [self-hosted, macOS, kageha-live-browser]
+    timeout-minutes: 25
+    outputs:
+      macos_sha256: ${{ steps.qualify.outputs.macos_sha256 }}
+    concurrency:
+      group: browser-live-codex
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-macos-15
+          path: "${{ runner.temp }}/candidate-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Qualify the exact packaged browser candidate
+        id: qualify
+        run: |
+          set -euo pipefail
+          candidate="$RUNNER_TEMP/candidate-${{ github.run_id }}-${{ github.run_attempt }}"
+          set -- "$candidate"/kageha-macos-*.tar.gz
+          test "$#" -eq 1
+          reports=$(mktemp -d "$RUNNER_TEMP/browser-release.XXXXXXXX")
+          trap 'rm -rf -- "$reports"' EXIT
+          if ! scripts/qualify_live_browser.sh "$1" "$reports" >"$reports/qualification.log" 2>&1; then
+            echo "::error::The packaged candidate did not pass the managed Comet restart or held-out browser cases."
+            exit 1
+          fi
+          receipt="$RUNNER_TEMP/browser-qualification-${{ github.run_id }}-${{ github.run_attempt }}.json"
+          install -m 600 "$reports/receipt.json" "$receipt"
+          macos_sha256=$(node -p 'require(process.argv[1]).archiveSha256' "$receipt")
+          printf 'macos_sha256=%s\n' "$macos_sha256" >> "$GITHUB_OUTPUT"
+          cat "$receipt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-qualification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/browser-qualification-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error
+          retention-days: 90
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, linux-qualification, browser-qualification]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-draft-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Create a draft with the tested downloads
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          QUALIFIED_MACOS_SHA256: ${{ needs.browser-qualification.outputs.macos_sha256 }}
+          QUALIFIED_LINUX_SHA256: ${{ needs.linux-qualification.outputs.linux_sha256 }}
+          QUALIFIED_WORKSTATION_SHA256: ${{ needs.linux-qualification.outputs.workstation_sha256 }}
+        run: |
+          set -euo pipefail
+          archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
+          qualified_digests=("$QUALIFIED_MACOS_SHA256" "$QUALIFIED_LINUX_SHA256" "$QUALIFIED_WORKSTATION_SHA256")
+          assets=()
+          for index in "${!archives[@]}"; do
+            archive=${archives[index]}
+            digest=$(sha256sum -- "$archive")
+            if ! printf '%s\n' "$digest" | cmp -s -- - "$archive.sha256"; then
+              echo "::error::Missing or invalid release archive or checksum for $archive."
+              exit 1
+            fi
+            if [[ "${digest%% *}" != "${qualified_digests[index]}" ]]; then
+              echo "::error::Release archive $archive does not match the qualified candidate."
+              exit 1
+            fi
+            assets+=("$archive" "$archive.sha256")
+          done
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("Multiple releases match the tag") else .[0] // empty end')
+          case "$(jq -r '.draft' <<<"$existing")" in
+            true)
+              release_id=$(jq -r '.id' <<<"$existing")
+              remote_assets=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" |
+                jq -cs 'add // []')
+              missing=()
+              for asset in "${assets[@]}"; do
+                remote_state=$(jq -r --arg name "$asset" '.[] | select(.name == $name) |
+                  if .state == "uploaded" then "uploaded:\(.digest)" else "incomplete" end' <<<"$remote_assets")
+                if [[ -z "$remote_state" ]]; then
+                  missing+=("$asset")
+                  continue
+                fi
+                digest=$(sha256sum -- "$asset")
+                if [[ "$remote_state" != "uploaded:sha256:${digest%% *}" ]]; then
+                  echo "::error::Draft asset $asset is incomplete or does not match the qualified release files."
+                  exit 1
+                fi
+              done
+              if ((${#missing[@]})); then
+                gh release upload "$TAG" "${missing[@]}"
+              fi
+              ;;
+            '')
+              gh release create "$TAG" --verify-tag --draft --prerelease --title "Kageha $TAG" \
+                --notes-file - "${assets[@]}" <<'NOTES'
+          Kageha is Rakesh Pandey’s self-hosted AI assistant. You can chat, work with files, and follow the assistant’s work in its browser and terminal.
+
+          ## Install Kageha
+
+          Download the file for your system and its matching SHA-256 file. Follow the included README to verify the download and open Kageha. [Kageha quick start](https://github.com/veerupandey/kageha#quick-start)
+
+          - **macOS on Apple silicon** · If this release includes a notarized disk image, open `kageha-macos-arm64.dmg`, drag **Kageha** to **Applications**, and open it there. For the preview archive `kageha-macos-arm64.tar.gz`, extract it and open **Start Kageha.command**.
+          - **Ubuntu 24.04 x64** · `kageha-linux-x64.tar.gz`. Run `./start open` from the extracted directory.
+
+          If the browser asks you to sign in, paste the local access token. If needed, use **Kageha → Copy Access Token** in the Mac app or run `./start token` for an archive. The Mac preview archive uses ad-hoc signing. Follow [Apple's guidance](https://support.apple.com/en-us/102445) if macOS shows a security alert.
+
+          ## Try your first task
+
+          Connect one chat provider in the first-run setup. Reuse your Codex CLI sign-in, enter an OpenAI or Anthropic API key, or connect a compatible endpoint. You can add a Gemini API key for image generation later.
+
+          > Save a three-item day-trip packing checklist as `first-run.md` in this chat’s workspace.
+
+          Open **Files** to see the checklist.
+          NOTES
+              ;;
+            *)
+              echo "::error::Expected at most one unpublished release for $TAG"
+              exit 1
+              ;;
+          esac

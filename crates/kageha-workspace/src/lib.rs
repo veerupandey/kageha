@@ -1,5 +1,9 @@
-//! Independent workspace read capabilities and bounded document/process execution.
+//! Independent workspace read capabilities, memory, knowledge, skills, and secrets.
 //! Hosts supply roots, worker executables, ownership and authority; this library has no WebUI/database dependency.
+pub mod knowledge;
+pub mod secrets;
+pub mod memory;
+pub mod skills;
 pub mod documents;
 pub mod process;
 pub mod projects;
@@ -11,7 +15,7 @@ pub mod handoff;
 pub mod task;
 pub mod shell;
 pub mod api_cli;
-use kageha_contracts::{execution::*, policy::ActionClass};
+use kageha_core::contracts::{execution::*, policy::ActionClass};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -311,7 +315,7 @@ impl DocumentWorker {
         if !program.is_file() {
             return Err(io::Error::other("Document worker unavailable"));
         }
-        if kageha_sandbox::required()? && !kageha_sandbox::available() {
+        if kageha_core::sandbox::required()? && !kageha_core::sandbox::available() {
             return Err(denied("Required document worker sandbox is unavailable"));
         }
         Ok(Self { program })
@@ -345,8 +349,8 @@ impl DocumentWorker {
             }
             _ => "txt",
         };
-        let mut command = if kageha_sandbox::required()? {
-            kageha_sandbox::ProcessSandbox::default().command(
+        let mut command = if kageha_core::sandbox::required()? {
+            kageha_core::sandbox::ProcessSandbox::default().command(
                 self.program
                     .to_str()
                     .ok_or_else(|| denied("Invalid worker executable path"))?,
@@ -370,97 +374,6 @@ impl DocumentWorker {
     }
 }
 
-/// Optional read_document tool. The host chooses both root and native worker.
-pub struct DocumentTools {
-    workspace: ReadWorkspace,
-    worker: DocumentWorker,
-}
-impl DocumentTools {
-    pub fn new(root: &Path, worker: &Path) -> io::Result<Self> {
-        Ok(Self {
-            workspace: ReadWorkspace::new(root)?,
-            worker: DocumentWorker::new(worker)?,
-        })
-    }
-    fn normalized(&self, call: &ToolCall) -> io::Result<ToolCall> {
-        if call.name != "read_document" {
-            return Err(denied("Unknown document tool"));
-        }
-        let normalized = ToolCall {
-            name: "read_file".into(),
-            ..call.clone()
-        };
-        self.workspace.arguments(&normalized)?;
-        Ok(normalized)
-    }
-    fn fingerprint(&self, file: &File) -> io::Result<String> {
-        let root = self.workspace.directory.metadata()?;
-        let file = file.metadata()?;
-        Ok(hash(json!({"root_device":root.dev(),"root_inode":root.ino(),"file_device":file.dev(),"file_inode":file.ino(),"worker":self.worker.program}).to_string().as_bytes()))
-    }
-}
-impl ToolPort for DocumentTools {
-    fn discover(&self) -> io::Result<Vec<serde_json::Value>> {
-        Ok(vec![
-            json!({"type":"function","function":{"name":"read_document","description":"Extract text from a PDF, Office or text document inside the configured workspace using an isolated native worker.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}}),
-        ])
-    }
-    fn binding(&self, _: &ToolContext, call: &ToolCall) -> io::Result<ToolBinding> {
-        let normalized = self.normalized(call)?;
-        let path = self.workspace.arguments(&normalized)?;
-        let file = self.workspace.open(path)?;
-        Ok(ToolBinding {
-            binding: "tools.workspace.documents".into(),
-            generation: 1,
-            resource: path.into(),
-            class: ActionClass::ReadOnly,
-            detail: format!("Read workspace document {path}"),
-            fingerprint: self.fingerprint(&file)?,
-        })
-    }
-    fn dispatch_access(&self, _: &ToolCall) -> io::Result<DispatchAccess> {
-        Ok(DispatchAccess::Resource(String::new()))
-    }
-    fn execute(&self, call: &ToolCall, control: &Control<'_>) -> io::Result<ToolReply> {
-        let context = ToolContext {
-            session: "embedded".into(),
-            turn: "read".into(),
-        };
-        let authority = self.binding(&context, call)?;
-        self.execute_authorized_in(&context, call, &authority, control)
-    }
-    fn execute_authorized_in(
-        &self,
-        _: &ToolContext,
-        call: &ToolCall,
-        authority: &ToolBinding,
-        control: &Control<'_>,
-    ) -> io::Result<ToolReply> {
-        control.check()?;
-        let normalized = self.normalized(call)?;
-        let path = self.workspace.arguments(&normalized)?;
-        let file = self.workspace.open(path)?;
-        let current = ToolBinding {
-            binding: "tools.workspace.documents".into(),
-            generation: 1,
-            resource: path.into(),
-            class: ActionClass::ReadOnly,
-            detail: format!("Read workspace document {path}"),
-            fingerprint: self.fingerprint(&file)?,
-        };
-        if current != *authority {
-            return Err(denied("Document authority changed before read"));
-        }
-        let bytes = snapshot(file, DOCUMENT_LIMIT, control)?.bytes;
-        let suffix = Path::new(path)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("txt");
-        Ok(ToolReply::success(
-            self.worker.extract(bytes, suffix, control)?,
-        ))
-    }
-}
 /// Apply limits only inside a dedicated worker process, never inside an embedding host.
 pub fn worker_limits() {
     unsafe {

@@ -1,5 +1,5 @@
 //! Explicit, bounded operator probe. Does not print keys or model response text.
-use kageha_contracts::execution::{Control, ModelPort, ModelRequest};
+use kageha_core::contracts::execution::{Control, ModelPort, ModelRequest};
 use kageha_models::{
     catalog::{Catalog, Environment},
     HttpModel,
@@ -25,9 +25,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|model| {
             model.complete(
                 ModelRequest {
-                    role: Default::default(),
                     messages: vec![json!({"role":"user","content":"Reply with OK."})],
                     tools: vec![],
+                    role: Default::default(),
                 },
                 &Control {
                     cancelled: &AtomicBool::new(false),

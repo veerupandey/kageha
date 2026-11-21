@@ -62,13 +62,20 @@ Usage:
   kageha [--json] [--refresh] gmail message <id>
   kageha [--json] [--refresh] gmail thread <id>
   kageha [--json] <integration> status
-  kageha [--json] [--refresh] <integration> path <path>   (github, linkedin)
+  kageha [--json] [--refresh] [--account <id>] <integration> path <path>
+  kageha [--json] browser status [--mode <m>]
+  kageha [--json] browser tab <open|navigate|select|close|list> [url_or_tab] [--mode <m>] [--tab <id>]
+  kageha [--json] browser observe [--mode <m>] [--url <url>] [--tab <id>] [--screenshot]
+  kageha [--json] browser run [--mode <m>] [--url <url>] [--tab <id>] (--js <expr> | --js-file <path> | --cdp <method> [--params <json>] | --input <json>)
+  kageha [--json] browser handoff [--reason <text>]
+  kageha [--json] browser --raw <json>
   kageha --help
 
 Options (anywhere on the line; use -- before an argument that starts with --):
   --json      Print the result as compact single-line JSON (for scripts).
               The default is pretty-printed JSON.
   --refresh   Bypass the read cache and read from the connector again.
+  --account   Read an account label or ID returned by <integration> status.
   -h, --help  Show this help.
 
 Output: the read's result JSON on stdout. Several search words are joined with spaces.
@@ -89,12 +96,14 @@ Exit codes:
 pub enum Invocation {
     Help,
     Read { request: Request, compact: bool },
+    Browser { arguments_json: String, compact: bool },
 }
 
 /// A connector API read request, without the token.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub integration: String,
+    pub account: Option<String>,
     pub operation: &'static str,
     pub query: Option<String>,
     pub id: Option<String>,
@@ -104,21 +113,33 @@ pub struct Request {
 
 /// Parses the arguments after the program name. `Err` is a usage message.
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
+    if is_browser_invocation(args) {
+        return parse_browser(args);
+    }
     let (mut compact, mut refresh, mut help, mut literal) = (false, false, false, false);
+    let mut account = None;
     let mut words: Vec<&str> = Vec::new();
-    for arg in args {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
         if literal {
             words.push(arg);
             continue;
         }
-        match arg.as_str() {
+        match arg {
             "--" => literal = true,
             "--json" => compact = true,
             "--refresh" => refresh = true,
+            "--account" => {
+                if account.is_some() { return Err("Use --account once per read.".into()); }
+                let id = args.next().filter(|id| (1..=64).contains(&id.trim().chars().count()) && !id.starts_with("--")
+                    && !id.chars().any(char::is_control))
+                    .ok_or("--account needs an account ID or label from status.")?;
+                account = Some(id.to_owned());
+            }
             "-h" | "--help" => help = true,
             // A single dash is a normal argument: Gmail queries use `-label:x` for negation.
             option if option.starts_with("--") => {
-                return Err(format!("Unknown option {option}. Options are --json, --refresh and --help."))
+                return Err(format!("Unknown option {option}. Options are --json, --refresh, --account and --help."))
             }
             word => words.push(word),
         }
@@ -144,6 +165,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     };
     let mut request = Request {
         integration: integration.to_string(),
+        account,
         operation,
         query: None,
         id: None,
@@ -173,6 +195,208 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     Ok(Invocation::Read { request, compact })
 }
 
+fn is_browser_invocation(args: &[String]) -> bool {
+    args.iter().find(|arg| arg.as_str() != "--json").is_some_and(|arg| arg == "browser")
+}
+
+fn parse_browser(args: &[String]) -> Result<Invocation, String> {
+    let mut compact = false;
+    let mut iter = args.iter().map(String::as_str).peekable();
+    while let Some(&arg) = iter.peek() {
+        if arg == "--json" {
+            compact = true;
+            iter.next();
+        } else if arg == "browser" {
+            iter.next();
+            break;
+        } else {
+            break;
+        }
+    }
+    let mut mode: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut tab: Option<String> = None;
+    let mut frame: Option<String> = None;
+    let mut screenshot = false;
+    let mut screenshot_name: Option<String> = None;
+    let mut js: Option<String> = None;
+    let mut cdp_method: Option<String> = None;
+    let mut cdp_params: Option<String> = None;
+    let mut input_json: Option<String> = None;
+    let mut reason: Option<String> = None;
+    let mut raw_json: Option<String> = None;
+    let mut words: Vec<String> = Vec::new();
+    let mut literal = false;
+
+    fn need<'a>(flag: &str, iter: &mut impl Iterator<Item = &'a str>) -> Result<String, String> {
+        iter.next()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{flag} requires a value."))
+    }
+
+    while let Some(arg) = iter.next() {
+        if literal {
+            words.push(arg.to_owned());
+            continue;
+        }
+        match arg {
+            "--" => literal = true,
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "--json" => compact = true,
+            "--mode" => mode = Some(need("--mode", &mut iter)?),
+            "--url" => url = Some(need("--url", &mut iter)?),
+            "--tab" => tab = Some(need("--tab", &mut iter)?),
+            "--frame" => frame = Some(need("--frame", &mut iter)?),
+            "--screenshot" => screenshot = true,
+            "--screenshot-name" => {
+                screenshot = true;
+                screenshot_name = Some(need("--screenshot-name", &mut iter)?);
+            }
+            "--js" => js = Some(need("--js", &mut iter)?),
+            "--js-file" => {
+                let path = need("--js-file", &mut iter)?;
+                let content = fs::read_to_string(&path)
+                    .map_err(|e| format!("Cannot read --js-file {path}: {e}"))?;
+                js = Some(content);
+            }
+            "--cdp" => cdp_method = Some(need("--cdp", &mut iter)?),
+            "--params" => cdp_params = Some(need("--params", &mut iter)?),
+            "--input" => input_json = Some(need("--input", &mut iter)?),
+            "--reason" => reason = Some(need("--reason", &mut iter)?),
+            "--raw" => raw_json = Some(need("--raw", &mut iter)?),
+            opt if opt.starts_with("--") => {
+                return Err(format!("Unknown browser option {opt}. Run 'kageha --help' for usage."));
+            }
+            word => words.push(word.to_owned()),
+        }
+    }
+
+    if let Some(raw) = raw_json {
+        return Ok(Invocation::Browser { arguments_json: browser_object(&raw, "--raw")?, compact });
+    }
+
+    let action = words
+        .first()
+        .map(String::as_str)
+        .ok_or("Name a browser action: status, tab, observe, run, or handoff (or pass --raw <json>).")?;
+    if !matches!(action, "status" | "tab" | "observe" | "run" | "handoff") {
+        return Err(format!("Unknown browser action '{action}'. Use status, tab, observe, run, or handoff."));
+    }
+
+    let mut fields: Vec<(String, String)> = Vec::new();
+    fields.push(("action".into(), quote(action)));
+    if let Some(m) = mode {
+        fields.push(("mode".into(), quote(&m)));
+    }
+
+    match action {
+        "status" => {}
+        "tab" => {
+            let op = words.get(1).map(String::as_str).unwrap_or("list");
+            if !matches!(op, "open" | "navigate" | "select" | "close" | "list") {
+                return Err(format!("Unknown tab operation '{op}'. Use open, navigate, select, close, or list."));
+            }
+            fields.push(("tab_op".into(), quote(op)));
+            if let Some(arg2) = words.get(2) {
+                match op {
+                    "open" | "navigate" => {
+                        if url.is_none() {
+                            url = Some(arg2.clone());
+                        }
+                    }
+                    "select" | "close" => {
+                        if tab.is_none() {
+                            tab = Some(arg2.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "observe" => {
+            if let Some(arg1) = words.get(1) {
+                if url.is_none() {
+                    url = Some(arg1.clone());
+                }
+            }
+            if screenshot {
+                fields.push(("screenshot".into(), "true".into()));
+            }
+            if let Some(name) = screenshot_name {
+                fields.push(("screenshot_name".into(), quote(&name)));
+            }
+        }
+        "run" => {
+            if js.is_none() && cdp_method.is_none() && input_json.is_none() {
+                if let Some(expr) = words.get(1) {
+                    js = Some(expr.clone());
+                } else {
+                    return Err("browser run needs --js <expr>, --js-file <path>, --cdp <method>, or --input <json>.".into());
+                }
+            }
+            if let Some(expr) = js {
+                fields.push(("js".into(), quote(&expr)));
+            }
+            if let Some(method) = cdp_method {
+                let params_str = match cdp_params {
+                    Some(raw) => browser_object(&raw, "--params")?,
+                    None => "{}".into(),
+                };
+                fields.push(("cdp".into(), format!("{{\"method\":{},\"params\":{params_str}}}", quote(&method))));
+            }
+            if let Some(raw_input) = input_json {
+                fields.push(("input".into(), browser_object(&raw_input, "--input")?));
+            }
+        }
+        "handoff" => {
+            if reason.is_none() && words.len() > 1 {
+                reason = Some(words[1..].join(" "));
+            }
+            if let Some(r) = reason {
+                fields.push(("reason".into(), quote(&r)));
+            }
+        }
+        _ => {}
+    }
+    if let Some(u) = url {
+        fields.push(("url".into(), quote(&u)));
+    }
+    if let Some(t) = tab {
+        fields.push(("tab".into(), quote(&t)));
+    }
+    if let Some(f) = frame {
+        fields.push(("frame".into(), quote(&f)));
+    }
+
+    let mut out = String::from("{");
+    for (i, (k, v)) in fields.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&quote(&k));
+        out.push(':');
+        out.push_str(&v);
+    }
+    out.push('}');
+    Ok(Invocation::Browser { arguments_json: out, compact })
+}
+
+/// Validates and normalizes a browser option without changing its JSON values.
+fn browser_object(raw: &str, flag: &str) -> Result<String, String> {
+    let expected = if flag == "--raw" { "a JSON object" } else { "valid JSON" };
+    let parsed = parse_json(raw).map_err(|error| format!("{flag} must be {expected}: {error}"))?;
+    if !matches!(parsed, Json::Obj(_)) {
+        return Err(format!("{flag} must be a JSON object."));
+    }
+    let mut compact = String::new();
+    parsed.write(&mut compact, None);
+    Ok(compact)
+}
+
+pub fn browser_request_line(arguments_json: &str, token: &str) -> String {
+    format!("{{\"token\":{},\"kind\":\"browser\",\"arguments\":{arguments_json}}}\n", quote(token))
+}
+
 /// The request line sent to the API (with its trailing newline).
 pub fn request_line(request: &Request, token: &str) -> String {
     let mut line = format!(
@@ -181,7 +405,7 @@ pub fn request_line(request: &Request, token: &str) -> String {
         quote(&request.integration),
         quote(request.operation)
     );
-    for (name, value) in [("query", &request.query), ("id", &request.id), ("path", &request.path)] {
+    for (name, value) in [("account", &request.account), ("query", &request.query), ("id", &request.id), ("path", &request.path)] {
         if let Some(value) = value {
             line.push_str(&format!(",\"{name}\":{}", quote(value)));
         }
@@ -299,8 +523,8 @@ fn read_token(state: &Path) -> Result<String, Failure> {
     Ok(token.to_string())
 }
 
-/// Sends `request` and returns the reply envelope and the state directory (`.kageha`).
-fn exchange(location: &Location, request: &Request) -> Result<(Json, PathBuf), Failure> {
+/// Sends one raw request line and returns the reply envelope and the state directory (`.kageha`).
+fn exchange_line(location: &Location, build_line: impl FnOnce(&str) -> String) -> Result<(Json, PathBuf), Failure> {
     let Connection { mut stream, state } = connect(location)?;
     let token = read_token(&state)?;
     let io_failure = |error: io::Error| {
@@ -312,7 +536,7 @@ fn exchange(location: &Location, request: &Request) -> Result<(Json, PathBuf), F
         unavailable("api_unavailable", message)
     };
     stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(io_failure)?;
-    stream.write_all(request_line(request, &token).as_bytes()).map_err(io_failure)?;
+    stream.write_all(build_line(&token).as_bytes()).map_err(io_failure)?;
     drop(token);
     let mut line = Vec::new();
     BufReader::new(stream.take(REPLY_LIMIT)).read_until(b'\n', &mut line).map_err(io_failure)?;
@@ -365,18 +589,31 @@ fn result_of(reply: &Json, state: &Path) -> Result<Json, Failure> {
 /// path it changes the process's working directory, so in-process callers other than the
 /// standalone executable should only use it for help and usage errors.
 pub fn run(args: &[String], location: &Location, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let (request, compact) = match parse(args) {
+    let invocation = match parse(args) {
         Ok(Invocation::Help) => {
             let _ = out.write_all(USAGE.as_bytes());
             return EXIT_OK;
         }
-        Ok(Invocation::Read { request, compact }) => (request, compact),
+        Ok(other) => other,
         Err(message) => {
             let _ = writeln!(err, "kageha: usage: {message}\nRun 'kageha --help' for usage.");
             return EXIT_USAGE;
         }
     };
-    let outcome = exchange(location, &request).and_then(|(reply, state)| result_of(&reply, &state));
+    let (outcome, compact, disconnected_label) = match invocation {
+        Invocation::Read { request, compact } => (
+            exchange_line(location, |token| request_line(&request, token)).and_then(|(reply, state)| result_of(&reply, &state)),
+            compact,
+            Some(request.integration),
+        ),
+        Invocation::Browser { arguments_json, compact } => (
+            exchange_line(location, |token| browser_request_line(&arguments_json, token))
+                .and_then(|(reply, state)| result_of(&reply, &state)),
+            compact,
+            None,
+        ),
+        Invocation::Help => unreachable!(),
+    };
     match outcome {
         Ok(result) => {
             let mut text = String::new();
@@ -385,12 +622,14 @@ pub fn run(args: &[String], location: &Location, out: &mut dyn Write, err: &mut 
             if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
                 return EXIT_UNAVAILABLE;
             }
-            if result.get("status").and_then(Json::as_str).as_deref() == Some("disconnected") {
-                let _ = writeln!(
-                    err,
-                    "kageha: note: {} is not connected (status: disconnected). This is a successful read; the result explains how to reconnect.",
-                    request.integration
-                );
+            if let Some(integration) = disconnected_label {
+                if result.get("status").and_then(Json::as_str).as_deref() == Some("disconnected") {
+                    let _ = writeln!(
+                        err,
+                        "kageha: note: {} is not connected (status: disconnected). This is a successful read; the result explains how to reconnect.",
+                        integration
+                    );
+                }
             }
             EXIT_OK
         }
@@ -755,6 +994,7 @@ mod tests {
         match parse(&args(list)).unwrap() {
             Invocation::Read { request, compact } => (request, compact),
             Invocation::Help => panic!("help for {list:?}"),
+            Invocation::Browser { .. } => panic!("browser for {list:?}"),
         }
     }
 
@@ -764,7 +1004,7 @@ mod tests {
         assert!(compact);
         assert_eq!(request, Request {
             integration: "gmail".into(), operation: "search", query: Some("from:alice is:unread".into()),
-            id: None, path: None, refresh: false,
+            account: None, id: None, path: None, refresh: false,
         });
         // Flags anywhere; unquoted search words are joined; a single dash is a query word.
         let (request, compact) = read(&["--refresh", "gmail", "search", "-in:spam", "invoice"]);
@@ -796,6 +1036,7 @@ mod tests {
             (&["gmail", "status", "x"], "takes no arguments"),
             (&["github", "path"], "needs one path"),
             (&["gmail", "status", "--verbose"], "Unknown option --verbose"),
+            (&["github", "status", "--account"], "--account needs an account ID"),
             (&["../x", "status"], "not an integration name"),
             (&["-x", "status"], "not an integration name"),
         ] {
@@ -815,6 +1056,12 @@ mod tests {
         let (request, _) = read(&["github", "path", "repos/o/r"]);
         let value: serde_json::Value = serde_json::from_str(&request_line(&request, "t")).unwrap();
         assert_eq!(value, serde_json::json!({"token":"t","integration":"github","operation":"path","path":"repos/o/r"}));
+        let (request, _) = read(&["--account", "google-drive-fixture", "google-drive", "path", "files"]);
+        let value: serde_json::Value = serde_json::from_str(&request_line(&request, "t")).unwrap();
+        assert_eq!(value, serde_json::json!({"token":"t","integration":"google-drive","operation":"path",
+            "account":"google-drive-fixture","path":"files"}));
+        let (request, _) = read(&["gmail", "search", "invoice", "--account", "Work team"]);
+        assert_eq!(request.account.as_deref(), Some("Work team"));
     }
 
     #[test]
@@ -870,5 +1117,65 @@ mod tests {
             assert_eq!(result_of(&reply, dir.path()).unwrap_err().code, "invalid_reply", "{path}");
         }
         assert_eq!(result_of(&parse_json("[]").unwrap(), dir.path()).unwrap_err().code, "invalid_reply");
+    }
+
+    #[test]
+    fn parses_browser_subcommands_and_raw_json() {
+        let inv = parse(&args(&["--json", "browser", "status"])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r#"{"action":"status"}"#.into(),
+                compact: true,
+            }
+        );
+
+        let inv = parse(&args(&["browser", "tab", "open", "https://example.com", "--mode", "chrome"])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r#"{"action":"tab","mode":"chrome","tab_op":"open","url":"https://example.com"}"#.into(),
+                compact: false,
+            }
+        );
+
+        let inv = parse(&args(&["browser", "observe", "--mode", "safari", "--screenshot"])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r#"{"action":"observe","mode":"safari","screenshot":true}"#.into(),
+                compact: false,
+            }
+        );
+
+        let inv = parse(&args(&["browser", "run", "--mode", "headless", "--url", "https://a.test", "--js", "document.title"])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r#"{"action":"run","mode":"headless","js":"document.title","url":"https://a.test"}"#.into(),
+                compact: false,
+            }
+        );
+
+        let inv = parse(&args(&["browser", "run", "--input", r##"{"click":"#go"}"##])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r##"{"action":"run","input":{"click":"#go"}}"##.into(),
+                compact: false,
+            }
+        );
+
+        let inv = parse(&args(&["browser", "--raw", r#"{"mode":"comet","action":"status"}"#])).unwrap();
+        assert_eq!(
+            inv,
+            Invocation::Browser {
+                arguments_json: r#"{"mode":"comet","action":"status"}"#.into(),
+                compact: false,
+            }
+        );
+
+        assert!(parse(&args(&["browser", "run"])).is_err());
+        assert!(parse(&args(&["browser", "--raw", "[]"])).is_err());
     }
 }

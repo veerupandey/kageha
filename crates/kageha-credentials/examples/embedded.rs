@@ -1,5 +1,5 @@
 //! Disposable example; a real host supplies a KeyProtector rather than an in-memory test key.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use kageha_credentials::{keys::SuppliedKey, repository::SqliteRepository, *};
 use std::{
     collections::BTreeSet,
@@ -41,25 +41,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &control,
     )
     .await?;
-    #[cfg(feature = "client")]
-    let service = std::env::var_os("KAGEHA_CREDENTIAL_EXAMPLE_CONNECTION")
-        .map(|p| -> kageha_contracts::Result<_> {
-            let data = config::protected_input(std::path::Path::new(&p), 65536)?;
-            let connection: config::Connection =
-                serde_json::from_slice(data.expose()).map_err(|_| {
-                    kageha_contracts::ServiceError::new(
-                        kageha_contracts::ErrorCode::Invalid,
-                        "Invalid example connection",
-                    )
-                })?;
-            connection.connect()
-        })
-        .transpose()?;
-    #[cfg(feature = "client")]
-    let vault: &dyn CredentialStore = service
-        .as_ref()
-        .map(|c| c as &dyn CredentialStore)
-        .unwrap_or(&vault);
     vault
         .put(
             &access,

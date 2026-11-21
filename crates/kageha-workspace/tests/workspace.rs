@@ -1,5 +1,5 @@
-use kageha_contracts::execution::*;
-use kageha_workspace::{DocumentTools, DocumentWorker, ReadWorkspace, TEXT_LIMIT};
+use kageha_core::contracts::execution::*;
+use kageha_workspace::{DocumentWorker, ReadWorkspace, TEXT_LIMIT};
 use serde_json::json;
 use std::{
     fs,
@@ -98,18 +98,12 @@ fn document_worker_consumes_verified_bytes_and_has_its_own_cli() {
     let path = dir.path().join("note.html");
     fs::write(&path, "<h1>Hello</h1><script>hidden</script><p>worker</p>").unwrap();
     let worker = Path::new(env!("CARGO_BIN_EXE_kageha-workspace"));
-    let adapter = DocumentTools::new(dir.path(), worker).unwrap();
-    let call = ToolCall {
-        id: "doc".into(),
-        name: "read_document".into(),
-        arguments: json!({"path":"note.html"}),
-    };
+    let parser = DocumentWorker::new(worker).unwrap();
     let cancel = AtomicBool::new(false);
     let control = control(&cancel);
-    let reply = adapter.execute(&call, &control).unwrap();
-    assert!(reply.content.contains("Hello"));
-    assert!(!reply.content.contains("hidden"));
-    let parser = DocumentWorker::new(worker).unwrap();
+    let text = parser.read(&path, None, &control).unwrap();
+    assert!(text.contains("Hello"));
+    assert!(!text.contains("hidden"));
     assert_eq!(
         parser
             .extract(

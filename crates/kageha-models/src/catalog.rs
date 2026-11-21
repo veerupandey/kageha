@@ -68,12 +68,12 @@ pub fn default_env_paths(workspace: &Path) -> Vec<PathBuf> {
 }
 
 pub fn supported(protocol: &str) -> bool {
-    matches!(protocol, "openai_compat" | "anthropic_compat")
+    matches!(protocol, "openai_compat" | "openai_responses" | "anthropic_compat" | "codex_app_server")
 }
 
 /// Resolve a base URL or an already complete completion endpoint without vendor-name branches.
 pub fn completion_url(base: &str, protocol: &str) -> io::Result<String> {
-    if !supported(protocol) && !matches!(protocol, "system_one" | "clef" | "openai_decisions") {
+    if protocol == "codex_app_server" || !supported(protocol) {
         return Err(io::Error::other("Unsupported provider protocol"));
     }
     let mut url = reqwest::Url::parse(base.trim())
@@ -87,19 +87,11 @@ pub fn completion_url(base: &str, protocol: &str) -> io::Result<String> {
         return Err(io::Error::other("Invalid provider endpoint"));
     }
     let path = url.path().trim_end_matches('/');
-    let endpoint = if protocol == "openai_decisions" {
-        if path.ends_with("/decisions") {
+    let endpoint = if protocol == "openai_responses" {
+        if path.ends_with("/responses") {
             path.to_owned()
         } else {
-            format!("{path}/decisions")
-        }
-    } else if protocol == "clef" {
-        path.to_owned()
-    } else if protocol == "system_one" {
-        if path.ends_with("/systemone") {
-            path.to_owned()
-        } else {
-            format!("{path}/systemone")
+            format!("{path}/responses")
         }
     } else if protocol == "anthropic_compat" {
         if path.ends_with("/messages") {
@@ -223,6 +215,7 @@ impl Catalog {
                 .ok_or_else(|| io::Error::other("Catalog model name missing"))?
                 .into(),
             protocol: protocol.into(),
+            reasoning_effort: None,
         };
         let endpoint = reqwest::Url::parse(&provider.url)
             .map_err(|_| io::Error::other("Invalid provider endpoint"))?;
@@ -281,6 +274,7 @@ impl Catalog {
                     "id" | "provider"
                         | "model"
                         | "roles"
+                        | "harness"
                         | "usd_per_1k"
                         | "usd_per_1k_input"
                         | "usd_per_1k_output"
@@ -332,6 +326,7 @@ impl Catalog {
                 .as_str()
                 .filter(|v| !v.is_empty())
                 .unwrap_or(id));
+            row["vision"] = json!(vision(entry));
             for role in entry["roles"]
                 .as_array()
                 .into_iter()
@@ -354,6 +349,25 @@ impl Catalog {
             roles: Value::Object(roles),
         })
     }
+}
+/// The context window in tokens of a catalog or settings model entry: its optional
+/// `context_window` field, else the conservative
+/// [`DEFAULT_CONTEXT_WINDOW`](kageha_core::contracts::execution::DEFAULT_CONTEXT_WINDOW).
+/// Zero, negative and non-integer values are treated as absent.
+pub fn context_window(entry: &Value) -> u64 {
+    entry["context_window"]
+        .as_u64()
+        .filter(|tokens| *tokens > 0)
+        .unwrap_or(kageha_core::contracts::execution::DEFAULT_CONTEXT_WINDOW)
+}
+/// Whether a catalog or settings model entry accepts image input: its `vision` flag, else
+/// `vision` in its `capabilities` list (Requirement 20.2).
+pub fn vision(entry: &Value) -> bool {
+    entry["vision"].as_bool().unwrap_or_else(|| {
+        entry["capabilities"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c == "vision"))
+    })
 }
 /// Same precedence as the retained Python catalog, with an explicit file override for service hosts.
 pub fn default_paths(workspace: &Path) -> Vec<PathBuf> {
@@ -392,6 +406,40 @@ pub fn default_paths(workspace: &Path) -> Vec<PathBuf> {
         .filter(|p| p.is_file())
         .filter(|p| seen.insert(p.canonicalize().unwrap_or(p.clone())))
         .collect()
+}
+
+/// Default harness mode (`"lean"` for frontier models, `"guided"` for smaller/fast/local models).
+/// An explicit `harness: lean | guided` field in `models.yaml` always takes precedence.
+pub fn default_harness(entry: &Value) -> &'static str {
+    if let Some(explicit) = entry["harness"].as_str() {
+        if explicit.eq_ignore_ascii_case("lean") {
+            return "lean";
+        }
+        if explicit.eq_ignore_ascii_case("guided") {
+            return "guided";
+        }
+    }
+    let id = entry["id"].as_str().unwrap_or("");
+    let model = entry["model"].as_str().unwrap_or("");
+    let provider = entry["provider"].as_str().unwrap_or("");
+    let combined = format!("{id} {model} {provider}");
+    default_harness_for_model(&combined)
+}
+
+pub fn default_harness_for_model(identifier: &str) -> &'static str {
+    let lower = identifier.to_ascii_lowercase();
+    let guided_tokens = [
+        "mini", "flash", "flashx", "haiku", "nano", "small", "lite", "micro", "tiny",
+        "air", "luna", "hydrogen", "local", "ollama", "lmstudio", "fast",
+        "3b", "4b", "7b", "8b", "9b", "12b", "14b", "24b", "27b", "32b",
+    ];
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| guided_tokens.contains(&tok))
+    {
+        return "guided";
+    }
+    "lean"
 }
 
 #[cfg(test)]
@@ -485,6 +533,39 @@ mod tests {
             .models
             .iter()
             .any(|v| v["context_window"].as_u64().unwrap_or(0) > 0));
+        let flag = |id: &str| catalog.models.iter().find(|v| v["id"] == id).unwrap()["vision"].clone();
+        assert_eq!((flag("local-model"), flag("messages-model")), (json!(true), json!(false)));
+    }
+    #[test]
+    fn the_vision_flag_overrides_the_capability_list() {
+        assert!(vision(&json!({"capabilities":["vision"]})));
+        assert!(!vision(&json!({"capabilities":["vision"],"vision":false})));
+        assert!(vision(&json!({"vision":true})));
+        assert!(!vision(&json!({})));
+    }
+    #[test]
+    fn default_harness_respects_explicit_field_and_classifies_model_tiers() {
+        assert_eq!(default_harness(&json!({"id":"gpt-5.4-mini","harness":"lean"})), "lean");
+        assert_eq!(default_harness(&json!({"id":"gemini-4-carbon","harness":"guided"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"gemini-4-carbon"})), "lean");
+        assert_eq!(default_harness(&json!({"id":"claude-opus-5.5"})), "lean");
+        assert_eq!(default_harness(&json!({"id":"gpt-5.4-mini"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"antigravity/gemini-3.8-flash"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"claude-haiku-5.5"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"z-ai/glm-5.3-flashx"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"deepseek/deepseek-v4.1-flash"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"deepseek/deepseek-v4.1-flash-fast"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"glm-4.5-air"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"gpt-6.1-terra"})), "lean");
+        assert_eq!(default_harness(&json!({"id":"gpt-5.4"})), "lean");
+        assert_eq!(default_harness(&json!({"id":"qwen3","provider":"ollama"})), "guided");
+    }
+    #[test]
+    fn context_window_uses_the_entry_or_a_conservative_default() {
+        assert_eq!(context_window(&json!({"context_window":200000})), 200_000);
+        for missing in [json!({}), json!({"context_window":0}), json!({"context_window":"big"})] {
+            assert_eq!(context_window(&missing), 128_000);
+        }
     }
     #[test]
     fn environment_aliases_and_missing_destination_variables() {

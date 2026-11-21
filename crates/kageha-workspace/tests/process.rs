@@ -1,4 +1,4 @@
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use kageha_workspace::process::run;
 use std::{
     process::Command,

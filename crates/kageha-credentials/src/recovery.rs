@@ -3,7 +3,7 @@ use crate::{
     crypto::{self, check, err, json, parse},
     *,
 };
-use kageha_contracts::{execution::Control, ErrorCode, Result};
+use kageha_core::contracts::{execution::Control, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

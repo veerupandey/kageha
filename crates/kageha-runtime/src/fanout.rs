@@ -1,5 +1,6 @@
 //! Bounded, work-conserving tool dispatch. Adapters own permissions and durable receipts.
 use crate::execution::*;
+use crate::lifecycle::worker_slots::{current_slot, with_slot};
 use std::{io, sync::mpsc};
 
 /// Serialize conflicting resources and global barriers in model order, while
@@ -12,7 +13,7 @@ pub fn execute_parallel(
     control: &Control<'_>,
     max_parallel: usize,
 ) -> io::Result<Vec<ToolReply>> {
-    if !(1..=16).contains(&max_parallel) || calls.len() > 16 {
+    if !(1..=16).contains(&max_parallel) || calls.len() > 64 {
         return Err(io::Error::other("Invalid tool fan-out limit"));
     }
     let mut ids = std::collections::HashSet::new();
@@ -59,20 +60,28 @@ pub fn execute_parallel(
                     }
                     let tx = tx.clone();
                     let call = &calls[index];
-                    let budget = kageha_contracts::request_budget::current();
+                    let budget = kageha_core::contracts::request_budget::current();
+                    // An exclusive tool owns the whole batch while the run's
+                    // worker waits for it. It may lend that worker's slot.
+                    let slot = match &access[index] {
+                        DispatchAccess::Exclusive => current_slot(),
+                        DispatchAccess::Resource(_) => None,
+                    };
                     // Builder returns an admission error instead of panicking on OS thread exhaustion.
                     match std::thread::Builder::new()
                         .name("kageha-tool".into())
                         .spawn_scoped(scope, move || {
                             let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kageha_contracts::request_budget::inherited(budget, || {
-                                    control.check()?;
-                                    tools.execute(call, control)
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_slot(slot, || {
+                                    kageha_core::contracts::request_budget::inherited(budget, || {
+                                        control.check()?;
+                                        tools.execute(call, control)
+                                    })
                                 })));
                             let panicked = result.is_err();
                             let result = result.unwrap_or_else(|_| {
-                                Err(io::Error::other(kageha_contracts::ServiceError::new(
-                                    kageha_contracts::ErrorCode::Uncertain,
+                                Err(io::Error::other(kageha_core::contracts::ServiceError::new(
+                                    kageha_core::contracts::ErrorCode::Uncertain,
                                     "Tool executor panicked; inspect its receipt before retrying",
                                 )))
                             });
@@ -104,14 +113,14 @@ pub fn execute_parallel(
             done[index] = true;
             if panicked {
                 stopped.get_or_insert_with(|| {
-                    io::Error::other(kageha_contracts::ServiceError::new(
-                        kageha_contracts::ErrorCode::Uncertain,
+                    io::Error::other(kageha_core::contracts::ServiceError::new(
+                        kageha_core::contracts::ErrorCode::Uncertain,
                         "Tool executor panicked; inspect its receipt before retrying",
                     ))
                 });
             }
             match reply {
-                Err(error) if kageha_contracts::policy::is_stop(&error) || kageha_contracts::execution::is_uncertain(&error) || kageha_contracts::request_budget::is_exceeded(&error) => {
+                Err(error) if kageha_core::contracts::policy::is_stop(&error) || kageha_core::contracts::execution::is_uncertain(&error) || kageha_core::contracts::request_budget::is_exceeded(&error) => {
                     stopped.get_or_insert(error);
                 }
                 other => {

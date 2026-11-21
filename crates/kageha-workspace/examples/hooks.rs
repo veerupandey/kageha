@@ -1,5 +1,5 @@
 //! Framework-independent hook composition. The host supplies authorization and effects.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use kageha_workspace::hooks::{Executor, Hook, Outcome, Set};
 use serde_json::{json, Value};
 use std::{io, path::Path, sync::atomic::AtomicBool};

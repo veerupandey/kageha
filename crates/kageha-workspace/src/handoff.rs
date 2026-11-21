@@ -7,13 +7,13 @@
 //! external writer can leave an uncertain outcome, which the host must reconcile
 //! rather than replay automatically.
 use crate::process;
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, ffi::{CString, OsStr}, fs::{self, File, OpenOptions}, io::{self, Read, Write}, os::{fd::{AsRawFd, FromRawFd}, unix::{ffi::OsStrExt, fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt}}}, path::{Component, Path, PathBuf}, process::Command, sync::{atomic::{AtomicU64, Ordering}, Mutex}, time::{Duration, Instant}};
 
 const MAX_FILES: usize = 128;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BYTES: usize = 64 * 1024 * 1024;
 static APPLY_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 fn fail(s: &str) -> io::Error { io::Error::other(s) }
@@ -530,14 +530,6 @@ fn recover_locked(dir:&Path,mut tx:Transaction)->io::Result<Recovery> {
 pub fn recover(journal_dir:&Path)->io::Result<Recovery> {
     let _guard=APPLY_LOCK.lock().map_err(|_|fail("Handoff lock unavailable"))?;
     recover_locked(journal_dir,journal_read(journal_dir)?)
-}
-/// Recheck a committed handoff's current files without mutating the target.
-pub fn verify_applied(proposal:&Proposal)->io::Result<bool> {
-    if proposal.version!=1 || !proposal.conflicts.is_empty(){return Err(fail("Invalid handoff proposal"));}
-    bounded(&proposal.changes)?;
-    let root=open_root(&proposal.target)?;
-    for change in &proposal.changes {if read_at(&root,&change.path)?!=change.after{return Ok(false);}}
-    Ok(true)
 }
 /// Apply a conflict-free preview under a private, unique durable journal.
 /// Reusing the same committed journal is idempotent. On failure, reverse all

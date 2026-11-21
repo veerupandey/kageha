@@ -1,21 +1,25 @@
 [package]
 name = "kageha-execution"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 publish = false
+
 [dependencies]
-kageha-contracts = { path = "../kageha-contracts" }
+async-trait.workspace = true
+axum.workspace = true
+fs2.workspace = true
+futures-util = "0.3"
+httpdate = "1"
+kageha-core = { path = "../kageha-core" }
 kageha-workspace = { path = "../kageha-workspace" }
-kageha-integrations = { path = "../kageha-integrations" }
-kageha-sandbox = { path = "../kageha-sandbox" }
+libc = "0.2"
+reqwest = { workspace = true, features = ["socks"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-rusqlite.workspace = true
-fs2.workspace = true
-uuid.workspace = true
-axum.workspace = true
-tokio.workspace = true
 tempfile = "3"
-[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true
+zeroize = "1"

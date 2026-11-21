@@ -4,10 +4,9 @@
 //! - [`ScriptedModel`] returns queued replies in order and records every request.
 //! - [`FakeTools`] returns configured replies per tool, queued gate results and
 //!   keeps the recovery checkpoint in memory. It records every dispatch.
-use kageha_contracts::execution::{
+use kageha_core::contracts::execution::{
     AssistantMessage, CompactionSummary, CompletionCheck, Control, ModelFailure, ModelPort,
-    ModelRequest,
-    PersistencePolicy, ProgressInputs, ToolCall, ToolPort, ToolReply,
+    ModelRequest, PersistencePolicy, ProgressInputs, ToolCall, ToolPort, ToolReply,
 };
 use serde_json::{json, Value};
 use std::{
@@ -109,6 +108,7 @@ pub fn text_reply(text: impl Into<String>) -> AssistantMessage {
         content: Value::String(text.into()),
         tool_calls: Vec::new(),
         continuation: None,
+        truncated: false,
     }
 }
 
@@ -118,6 +118,7 @@ pub fn tool_calls_reply(calls: impl IntoIterator<Item = ToolCall>) -> AssistantM
         content: Value::Null,
         tool_calls: calls.into_iter().collect(),
         continuation: None,
+        truncated: false,
     }
 }
 
@@ -367,7 +368,7 @@ impl ToolPort for FakeTools {
 mod tests {
     use super::*;
     use crate::{execution::execute_turn, turn::Start};
-    use kageha_contracts::execution::{CompletionStatus, ModelFailureKind};
+    use kageha_core::contracts::execution::{CompletionStatus, ModelFailureKind};
     use std::sync::atomic::AtomicBool;
 
     fn start() -> Start {
@@ -403,7 +404,7 @@ mod tests {
         assert_eq!(model.complete(request(), &control).unwrap().content, "one");
         let error = model.complete(request(), &control).unwrap_err();
         assert_eq!(
-            kageha_contracts::execution::model_failure(&error)
+            kageha_core::contracts::execution::model_failure(&error)
                 .unwrap()
                 .kind,
             ModelFailureKind::Transport
@@ -452,50 +453,14 @@ mod tests {
     }
 
     #[test]
-    fn fakes_drive_a_turn_through_the_gate() {
-        let model = ScriptedModel::new([
-            text_reply("too early"),
-            tool_calls_reply([tool_call("w1", "write", json!({"path":"outputs/a.md"}))]),
-            text_reply("done"),
-        ]);
-        let tools = FakeTools::new().with_tool("write", ToolReply::success("written".into()));
-        tools.queue_gate(CompletionCheck {
-            status: CompletionStatus::Continue,
-            instruction: "Write the file first".into(),
-            evidence: vec![],
-            ..Default::default()
-        });
-        let cancel = AtomicBool::new(false);
-        let answer = execute_turn(
-            start(),
-            &model,
-            &tools,
-            &Control {
-                cancelled: &cancel,
-                deadline: None,
-            },
-            |_| Ok(()),
-        )
-        .unwrap();
-        assert_eq!(answer, "done");
-        assert_eq!(tools.call_ids(), ["w1"]);
-        assert_eq!(tools.gate_candidates(), ["too early", "done"]);
-        assert_eq!(model.remaining(), 0);
-        assert!(model.requests()[1]
-            .messages
-            .iter()
-            .any(|m| m["content"] == "Write the file first"));
-    }
-
-    #[test]
-    fn partial_gate_ends_the_turn_with_blocked_outcomes_listed() {
+    fn legacy_completion_summaries_do_not_override_the_model_answer() {
         let model = ScriptedModel::new([text_reply("Report written")]);
         let tools = FakeTools::new();
         tools.queue_gate(CompletionCheck {
             status: CompletionStatus::Partial,
             instruction: "Blocked outcomes: submit: Submit it (missing_access: No login).".into(),
             evidence: vec!["report.md".into()],
-            blocked: vec![kageha_contracts::execution::BlockedOutcome {
+            blocked: vec![kageha_core::contracts::execution::BlockedOutcome {
                 id: "submit".into(),
                 description: "Submit it".into(),
                 category: "missing_access".into(),
@@ -521,12 +486,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            answer,
-            "Report written\n\nStill unmet:\n- submit: Submit it (blocked): No login"
-        );
+        assert_eq!(answer, "Report written");
         assert_eq!(model.remaining(), 0);
         assert_eq!(tools.gate_candidates(), ["Report written"]);
-        assert_eq!(status, "blocked");
+        assert_eq!(status, "not_required");
     }
 }

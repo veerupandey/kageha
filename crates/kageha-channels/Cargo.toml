@@ -1,0 +1,25 @@
+[package]
+name = "kageha-channels"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+data-encoding = "2"
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
+kageha-auth = { path = "../kageha-auth" }
+kageha-core = { path = "../kageha-core" }
+kageha-workspace = { path = "../kageha-workspace" }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+libc = "0.2"
+tempfile = "3"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

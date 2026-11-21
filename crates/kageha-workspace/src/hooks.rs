@@ -1,6 +1,6 @@
 //! Declarative lifecycle hooks. Hosts provide approved, journaled execution ports.
 use crate::ReadWorkspace;
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

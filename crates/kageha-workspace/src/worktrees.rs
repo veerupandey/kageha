@@ -3,7 +3,7 @@
 mod cleanup;
 use crate::process;
 pub use cleanup::Cleanup;
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

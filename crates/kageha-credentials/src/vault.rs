@@ -3,7 +3,7 @@ use crate::{
     *,
 };
 use hmac::{Hmac, Mac};
-use kageha_contracts::{execution::Control, ErrorCode, Result};
+use kageha_core::contracts::{execution::Control, ErrorCode, Result};
 use sha2::Sha256;
 use std::sync::Arc;
 
@@ -746,5 +746,89 @@ impl CredentialAdmin for Vault {
             ));
         }
         Ok(old.map(|v| v.operation))
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialControl for Vault {
+    async fn revoke_workload(
+        &self,
+        a: &CredentialAccess,
+        principal: &str,
+        expected: u64,
+        id: &str,
+        c: &Control<'_>,
+    ) -> Result<CredentialOperation> {
+        self.authorize(
+            a,
+            &CredentialRef { namespace: "system".into(), id: "vault".into() },
+            Permission::Admin,
+            c,
+        ).await?;
+        if principal.is_empty() || principal.len() > 128 || principal.chars().any(char::is_control)
+        {
+            return Err(err(ErrorCode::Invalid, "Invalid credential workload"));
+        }
+        self.write(
+            a,
+            CredentialWrite {
+                operation_id: id.into(),
+                reference: CredentialRef {
+                    namespace: "system".into(),
+                    id: format!("workload:{principal}"),
+                },
+                expected_revision: expected,
+                kind: "workload_authority".into(),
+                expires_at_ms: None,
+                secret: SecretBytes::new(Vec::new()),
+            },
+            CredentialState::Revoked,
+            "revoke_workload",
+            c,
+        )
+        .await
+    }
+
+    async fn binding_generation(&self, control: &Control<'_>) -> Result<u64> {
+        Ok(self.material_unchecked(control).await?.0.generation)
+    }
+    async fn authentication_generation(&self, control: &Control<'_>) -> Result<u64> {
+        Vault::authentication_generation(self, control).await
+    }
+    async fn fence(
+        &self,
+        a: &CredentialAccess,
+        r: &CredentialRef,
+        revision: u64,
+        id: &str,
+        c: &Control<'_>,
+    ) -> Result<CredentialOperation> {
+        Vault::fence(self, a, r, revision, id, c).await
+    }
+    async fn fail_refresh(
+        &self,
+        a: &CredentialAccess,
+        t: &RefreshTicket,
+        id: &str,
+        c: &Control<'_>,
+    ) -> Result<CredentialOperation> {
+        Vault::fail_refresh(self, a, t, id, c).await
+    }
+    async fn export_record(
+        &self,
+        a: &CredentialAccess,
+        r: &CredentialRef,
+        c: &Control<'_>,
+    ) -> Result<(CredentialMetadata, SecretBytes)> {
+        Vault::export_record(self, a, r, c).await
+    }
+    async fn audits(
+        &self,
+        a: &CredentialAccess,
+        namespace: &str,
+        after: u64,
+        c: &Control<'_>,
+    ) -> Result<Vec<CredentialAudit>> {
+        Vault::audits(self, a, namespace, after, c).await
     }
 }

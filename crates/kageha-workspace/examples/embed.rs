@@ -1,5 +1,5 @@
 //! Another framework needs only this component and the public contracts.
-use kageha_contracts::execution::Control;
+use kageha_core::contracts::execution::Control;
 use kageha_workspace::ReadWorkspace;
 use std::{path::Path, sync::atomic::AtomicBool};
 fn main() -> Result<(), Box<dyn std::error::Error>> {

@@ -1,0 +1,24 @@
+[package]
+name = "kageha-auth"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+data-encoding = "2"
+ego-tree = "0.10"
+encoding_rs = "0.8"
+kageha-core = { path = "../kageha-core" }
+kageha-execution = { path = "../kageha-execution" }
+kageha-workspace = { path = "../kageha-workspace" }
+reqwest = { workspace = true, features = ["blocking"] }
+rusqlite.workspace = true
+scraper = { version = "0.24", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"

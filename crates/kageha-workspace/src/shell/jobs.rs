@@ -5,7 +5,7 @@
 //! kinds:
 //!
 //! - **Background jobs** ([`ShellManager::start_job`]) start in a new session (`setsid`),
-//!   under the same [`ProcessSandbox`](kageha_sandbox::ProcessSandbox) and environment as the
+//!   under the same [`ProcessSandbox`](kageha_core::sandbox::ProcessSandbox) and environment as the
 //!   chat's shell, in the shell's current directory. A wrapper runs the command in a
 //!   subshell (so `exit` in the command still records a status) and writes its exit status
 //!   to `.kageha/jobs/<id>.exit`. stdout and stderr both go to `.kageha/jobs/<id>.log`.
@@ -44,13 +44,12 @@
 //! - Processes that leave the job's process group (for example by calling `setsid`) are not
 //!   tracked or stopped.
 //! - On Linux, `bwrap --die-with-parent` ends jobs when the process hosting the
-//!   [`ShellManager`] exits. They survive a main-server restart only when the manager runs in
-//!   the separate shell service.
+//!   [`ShellManager`] exits. Saved session state is restored when the host restarts.
 //! - When a job is re-adopted, its 24-hour limit counts from the leader's process start. For
 //!   a timed-out foreground command that is when its session started, which can be earlier
 //!   than the command.
 use super::{
-    host_environment, new_nonce, shell_environment, shell_program, single_quoted, valid_chat,
+    host_environment, new_nonce, shell_environment, shell_program, single_quoted, spawn_shell, valid_chat,
     CommandOutput, RunStep, ShellPaths, ShellSession, EXCERPT_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -64,7 +63,7 @@ use std::{
         unix::{fs::OpenOptionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard, TryLockError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -582,7 +581,6 @@ struct SessionEntry {
 pub struct ShellManager {
     toolchain_cache: PathBuf,
     limits: JobLimits,
-    container: bool,
     sessions: Mutex<HashMap<String, SessionEntry>>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
 }
@@ -600,28 +598,9 @@ impl ShellManager {
         Self {
             toolchain_cache,
             limits,
-            container: false,
             sessions: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub(super) fn in_container(toolchain_cache: PathBuf) -> Self {
-        Self { container: true, ..Self::new(toolchain_cache) }
-    }
-
-    fn command(container: bool, sandbox: &kageha_sandbox::ProcessSandbox, program: &str, args: &[String]) -> io::Result<Command> {
-        if container {
-            let mut command = Command::new(program);
-            command.args(args);
-            return Ok(command);
-        }
-        sandbox.command(program, args)
-    }
-
-    fn open_shell(&self, paths: ShellPaths) -> io::Result<ShellSession> {
-        let container = self.container;
-        ShellSession::open_with(paths, &move |sandbox, program, args| Self::command(container, sandbox, program, args))
     }
 
     pub fn toolchain_cache(&self) -> &Path {
@@ -686,11 +665,11 @@ impl ShellManager {
                 });
             }
         }
-        let mut session = self.open_shell(paths.clone()).map_err(|e| {
+        let mut session = ShellSession::open(paths.clone()).map_err(|e| {
             io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
         })?;
         // A chat that had a session before (it broke, became a job, or this process is a
-        // restarted shell service or server) continues in its saved directory and variables.
+        // restarted server) continues in its saved directory and variables.
         let restored = match session.restore_state() {
             Ok(restored) => restored,
             Err(error) => {
@@ -701,7 +680,7 @@ impl ShellManager {
         let restored = if session.broken().is_some() {
             // The restore itself ended the session: start clean in the workspace root.
             eprintln!("kageha-workspace: shell state for chat {chat} ended its session; starting without it");
-            session = self.open_shell(paths.clone()).map_err(|e| {
+            session = ShellSession::open(paths.clone()).map_err(|e| {
                 io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
             })?;
             false
@@ -808,7 +787,7 @@ impl ShellManager {
             return Err(invalid("The working directory must be inside the workspace"));
         }
         paths.extra_write_roots = write_roots;
-        let mut session = self.open_shell(paths).map_err(|e| {
+        let mut session = ShellSession::open(paths).map_err(|e| {
             io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
         })?;
         if cwd != session.paths().workspace {
@@ -917,7 +896,7 @@ impl ShellManager {
             exit_path.to_string_lossy().into_owned(),
         ]);
         let spawned = (|| {
-            let mut child = Self::command(self.container, &paths.sandbox(), program, &args)?;
+            let mut child = paths.sandbox().command(program, &args)?;
             child
                 .env_clear()
                 .envs(shell_environment(&host_environment(), &paths))
@@ -935,7 +914,7 @@ impl ShellManager {
                     Ok(())
                 });
             }
-            child.spawn()
+            spawn_shell(child)
         })();
         let started_ns = now_ns();
         let child = match spawned {
@@ -1131,7 +1110,7 @@ mod tests {
     use std::fs;
 
     fn sandboxed() -> bool {
-        let available = kageha_sandbox::available();
+        let available = kageha_core::sandbox::available();
         if !available {
             eprintln!("skipping: OS process sandbox unavailable");
         }
@@ -1269,7 +1248,7 @@ mod tests {
         assert!(!reopened.reused && reopened.restored, "{reopened:?}");
         let out = finished(manager.run("c1", check, "c", t, &never).unwrap());
         assert!(out.stdout.starts_with(&expected_dir), "{}", out.stdout);
-        // A restarted shell service (a new manager) restores it too, and its jobs start
+        // A restarted host (a new manager) restores it too, and its jobs start
         // in the restored directory.
         let restarted = ShellManager::new(_dir.path().join("tc"));
         assert!(restarted.open_session("c1", &workspace, vec![]).unwrap().restored);
@@ -1412,6 +1391,53 @@ mod tests {
         let cancelled = manager.run("c1", "sleep 30", "c", Duration::from_secs(60), &cancel).unwrap();
         let Foreground::Detached { job, cancelled: true } = cancelled else { panic!("{cancelled:?}") };
         assert_eq!(manager.stop_job("c1", &job.record.job_id).unwrap().state, JobState::Killed);
+    }
+
+    #[test]
+    fn long_foreground_allows_other_chats_and_turn_cancel() {
+        if !sandboxed() { return; }
+        let Setup { workspace, manager, _dir } = setup(JobLimits::default());
+        let other = TaskWorkspace::open(&_dir.path().join("other")).unwrap();
+        manager.open_session("c2", other.root(), vec![]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let ran = thread::scope(|threads| {
+            let running = threads.spawn(|| manager.run("c1", "touch running; sleep 30", "long",
+                super::super::MAX_TIMEOUT, &cancel));
+            assert!(wait_until(Duration::from_secs(5), || workspace.join("running").exists()));
+            let quick = manager.run("c2", "echo quick", "quick", Duration::from_secs(1), &AtomicBool::new(false)).unwrap();
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            assert!(matches!(quick, Foreground::Finished(ref out) if out.stdout == "quick\n"));
+            running.join().unwrap().unwrap()
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let Foreground::Detached { job, cancelled: true } = ran else { panic!("{ran:?}") };
+        manager.stop_job("c1", &job.record.job_id).unwrap();
+        manager.open_session("c1", &workspace, vec![]).unwrap();
+        assert!(matches!(manager.run("c1", "true", "next", Duration::from_secs(1), &AtomicBool::new(false)).unwrap(), Foreground::Finished(_)));
+    }
+
+    #[test]
+    fn long_foreground_stops_waiting_at_request_budget_expiry() {
+        use kageha_core::contracts::request_budget::{self, BudgetExceeded, BudgetPort};
+        struct Budget(Instant);
+        impl BudgetPort for Budget {
+            fn before_model_invocation(&self) -> io::Result<()> { self.check() }
+            fn check(&self) -> io::Result<()> {
+                if Instant::now() >= self.0 {
+                    Err(io::Error::other(BudgetExceeded::new("test request expired")))
+                } else { Ok(()) }
+            }
+        }
+        if !sandboxed() { return; }
+        let Setup { manager, _dir, .. } = setup(JobLimits::default());
+        let started = Instant::now();
+        let ran = request_budget::scoped(Arc::new(Budget(started + Duration::from_millis(300))), || {
+            manager.run("c1", "sleep 30", "budget", super::super::MAX_TIMEOUT, &AtomicBool::new(false)).unwrap()
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let Foreground::Detached { job, cancelled: false } = ran else { panic!("{ran:?}") };
+        manager.stop_job("c1", &job.record.job_id).unwrap();
     }
 
     #[test]

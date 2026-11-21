@@ -1,0 +1,90 @@
+[package]
+name = "kageha-loop"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+default = ["computer"]
+computer = []
+zvec = ["kageha-workspace/zvec"]
+
+[dependencies]
+regex = "1"
+kageha-auth = { path = "../kageha-auth" }
+kageha-channels = { path = "../kageha-channels" }
+kageha-core = { path = "../kageha-core" }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+rusqlite.workspace = true
+sha2 = "0.10"
+axum = { workspace = true }
+bytes = "1"
+http-body = "1"
+reqwest = { workspace = true, features = ["blocking"] }
+fs2 = "0.4"
+libc = "0.2"
+data-encoding = "2"
+ego-tree = "0.10"
+encoding_rs = "0.8"
+scraper = { version = "0.24", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+tokio = { workspace = true }
+kageha-runtime = { path = "../kageha-runtime" }
+
+# The Linux desktop uses the portable action translator in every build.
+kageha-computer = { path = "../kageha-computer", default-features = false }
+
+uuid = { workspace = true }
+zeroize = "1"
+
+kageha-models = { path = "../kageha-models" }
+kageha-credentials = { path = "../kageha-credentials" }
+async-trait.workspace = true
+
+
+
+
+kageha-workspace = { path = "../kageha-workspace" }
+
+
+kageha-execution = { path = "../kageha-execution" }
+# Fresh temporary Task_Workspaces for learned skills' tests (ui_skill_promotion.rs).
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+fontdue = "0.9.3"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"
+# ScriptedModel for the audited-session regression test (src/audited_session_tests.rs).
+kageha-runtime = { path = "../kageha-runtime", features = ["test-support"] }
+
+[dependencies.url]
+version = "2"
+[dependencies.serde_yaml]
+version = "0.9"
+
+[[bin]]
+name = "kageha-loop"
+path = "src/main.rs"
+
+[[bin]]
+name = "kageha"
+path = "src/bin/kageha.rs"
+
+[[bin]]
+name = "kageha-chat"
+path = "src/bin/kageha-chat.rs"
+
+[[bin]]
+name = "kageha-ui"
+path = "src/bin/kageha-ui.rs"
