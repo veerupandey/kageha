@@ -294,10 +294,12 @@ try {
   assert.equal(mail.length,0);
 
   await api("/api/teams/briefers", {agents:["main","research"]}, {method:"PUT"});
+  // Admission is retried on the scheduler's 15-second backoff before the team
+  // runs and a separate delivery worker obtains the Gmail receipt.
   const recovered = await until(async () => {
     const result = await run(team.id);
     return result?.state === "completed" && result.delivery_state === "sent" && result;
-  }, "team email receipt after coordinator recovery");
+  }, "team email receipt after coordinator recovery", 60_000);
   assert.equal(recovered.scheduled_for,blocked.scheduled_for);
   assert.equal(recovered.reason,null);
   assert.equal((await schedule("status",{id:team.id})).runs.length,1);
