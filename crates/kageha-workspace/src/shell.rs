@@ -2090,9 +2090,15 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
         };
         assert_eq!(run("osascript -e 'return 1'", 60).stdout, "1\n");
         run("sips --help > /dev/null", 60);
-        if Path::new("/usr/bin/swift").exists() && Command::new("/usr/bin/xcrun").args(["--find", "swift"]).output().is_ok_and(|o| o.status.success()) {
+        // Resolve the compiler and SDK before confinement so xcrun's host cache
+        // remains outside the chat. The compiler and executable run inside it.
+        let swiftc = Command::new("/usr/bin/xcrun").args(["--find", "swiftc"]).output().unwrap();
+        let sdk = Command::new("/usr/bin/xcrun").args(["--sdk", "macosx", "--show-sdk-path"]).output().unwrap();
+        if swiftc.status.success() && sdk.status.success() {
+            let swiftc = single_quoted(String::from_utf8_lossy(&swiftc.stdout).trim());
+            let sdk = single_quoted(String::from_utf8_lossy(&sdk.stdout).trim());
             fs::write(paths.workspace.join("ocr.swift"), VISION_SCRIPT).unwrap();
-            let out = run("swiftc -O ocr.swift -o ocr 2>&1 && ./ocr", 600);
+            let out = run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr 2>&1 && ./ocr"), 600);
             assert!(out.stdout.contains("KAGEHA"), "{out:?}");
             // Framework caches land in the per-chat HOME.
             assert!(paths.home.join("Library/Caches").is_dir());
