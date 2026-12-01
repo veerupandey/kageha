@@ -12,8 +12,18 @@ use std::{
 pub struct Journal {
     db: Mutex<Connection>,
     lanes: Mutex<HashMap<String, Weak<Mutex<()>>>>,
-    _lock: std::fs::File,
+    _lock: WriterLease,
 }
+struct WriterLease(std::fs::File);
+
+impl Drop for WriterLease {
+    fn drop(&mut self) {
+        // A fork can retain a copy until exec. Unlock after SQLite has closed
+        // so a restarting writer needn't wait for that unrelated process.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("Execution journal: {e}"))
 }
@@ -39,6 +49,7 @@ impl Journal {
             .open(path.with_extension("lock"))?;
         lock.try_lock_exclusive()
             .map_err(|_| err("Another execution writer is active"))?;
+        let lock = WriterLease(lock);
         drop(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -292,5 +303,26 @@ impl Journal {
         )
         .map_err(err)?;
         tx.commit().map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_the_writer_releases_the_lease_with_an_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.sqlite");
+        let journal = Journal::open(&path).unwrap();
+        let inherited = journal._lock.0.try_clone().unwrap();
+        assert!(Journal::open(&path).is_err());
+        drop(journal);
+
+        let next = Journal::open(&path).unwrap();
+        drop(inherited);
+        assert!(Journal::open(&path).is_err());
+        drop(next);
+        assert!(Journal::open(&path).is_ok());
     }
 }
