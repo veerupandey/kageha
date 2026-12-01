@@ -25,9 +25,6 @@ jobs:
           cargo run --locked -p xtask -- cutover-audit > cutover.json
           node -e 'if (!require("./cutover.json").python_free_backend_ready) process.exit(1)'
       - run: scripts/check_rust_components.sh
-      - name: Scripted browser regressions
-        if: runner.os == 'macOS'
-        run: scripts/check_browser_regressions.sh
       - name: Install dependencies for Personal tests
         shell: bash
         run: |
@@ -69,6 +66,16 @@ jobs:
           node crates/kageha-loop/tests/scheduled_capture_e2e.mjs
           node crates/kageha-loop/tests/scheduled_email_e2e.mjs
           node crates/kageha-loop/tests/email_commands_e2e.mjs
+
+  browser:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: scripts/check_browser_regressions.sh
 
   frontend:
     runs-on: ubuntu-latest
