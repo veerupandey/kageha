@@ -49,8 +49,8 @@ const MACHINE_PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reading the selected tab. The attached limit stays inside `PROFILE_PROBE_TIMEOUT`.
 const TAB_READ_OWNED: Duration = Duration::from_secs(2);
 const TAB_READ_ATTACHED: Duration = Duration::from_millis(600);
-/// A newly selected owned tab may still be launching its renderer process.
-const TAB_READ_OWNED_STARTUP: Duration = Duration::from_secs(8);
+/// A newly selected tab may still be launching its renderer process.
+const TAB_READ_STARTUP: Duration = Duration::from_secs(8);
 /// How long a tab that failed to read is skipped before it is tried again.
 const UNREADABLE_TAB_MEMORY: Duration = Duration::from_secs(10);
 
@@ -2286,6 +2286,7 @@ impl Browsers {
         } else {
             PROFILE_PROBE_TIMEOUT
         };
+        let timeout = if browser.tab_starting() { timeout + TAB_READ_STARTUP } else { timeout };
         let read_selection = async {
             match browser.read_selection().await {
                 Err("cdp_disconnected") => browser.read_selection().await,
@@ -4050,6 +4051,10 @@ impl Browser {
         (tabs, String::new(), String::new(), None)
     }
 
+    fn tab_starting(&self) -> bool {
+        !self.selected.is_empty() && self.selected_document.is_empty()
+    }
+
     async fn read_selection(&mut self) -> Result<(Value, String, String, Option<panel::Size>)> {
         let mut cdp = self.connect().await?;
         let result = self.operation(&mut cdp, "list_tabs", "", false).await?;
@@ -4068,8 +4073,8 @@ impl Browser {
         if self.unreadable.contains_key(&self.selected) {
             return Ok(self.drop_selected_tab(result));
         }
-        let limit = if self.owned() && self.selected_document.is_empty() {
-            TAB_READ_OWNED_STARTUP
+        let limit = if self.tab_starting() {
+            TAB_READ_STARTUP
         } else if self.owned() || self.machine {
             TAB_READ_OWNED
         } else {

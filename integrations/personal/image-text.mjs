@@ -29,8 +29,9 @@ JSON.stringify(lines);
 
 function recognizeWithVision(bytes) {
   return new Promise((resolve, reject) => {
+    // Vision and its scripting host can take a few seconds to initialize on a busy Mac.
     const child = execFile("/usr/bin/osascript", ["-l", "JavaScript", "-e", recognize],
-      {timeout: 2_000, killSignal: "SIGKILL", maxBuffer: 48 * 1024}, (error, output) => {
+      {timeout: 6_000, killSignal: "SIGKILL", maxBuffer: 48 * 1024}, (error, output) => {
         if (error) reject(error);
         else resolve(output);
       });
