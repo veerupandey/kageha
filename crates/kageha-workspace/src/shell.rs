@@ -2077,7 +2077,7 @@ mod tests {
         shell.close();
     }
 
-    /// The host renders a fixed input image and the sandboxed Swift tool recognizes it.
+    /// Swift renders an image in the shell so the fixture can verify its text with Vision.
     const VISION_SCRIPT: &str = r#"
 import CoreGraphics
 import CoreML
@@ -2154,15 +2154,28 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
             let sdk = single_quoted(String::from_utf8_lossy(&sdk.stdout).trim());
             fs::write(paths.workspace.join("ocr.swift"), VISION_SCRIPT).unwrap();
             run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr"), 600);
-            let rendered = Command::new(paths.workspace.join("ocr"))
-                .arg("--render")
-                .current_dir(&paths.workspace)
-                .env_clear()
-                .envs(shell_environment(&host_environment(), &paths))
-                .output().unwrap();
-            assert!(rendered.status.success(), "{rendered:?}");
+            run("./ocr --render", 120);
             let out = run("./ocr", 120);
-            assert!(out.stdout.contains("KAGEHA"), "{out:?}");
+            if !out.stdout.contains("KAGEHA") {
+                // Some macOS guests require protected WindowServer services for Vision
+                // image preprocessing. Check the shell's rendered image with Vision
+                // in the test host for that case. Physical Macs must pass in Seatbelt.
+                let vm = Command::new("/usr/sbin/sysctl")
+                    .args(["-n", "kern.hv_vmm_present"])
+                    .output().unwrap();
+                let virtual_mac = vm.status.success() && vm.stdout == b"1\n";
+                assert!(virtual_mac && out.stdout.trim().is_empty()
+                    && out.stderr.contains("AppleM2ScalerParavirtDriver"),
+                    "sandboxed: {out:?}; virtualization: {vm:?}");
+                let host = Command::new(paths.workspace.join("ocr"))
+                    .current_dir(&paths.workspace)
+                    .env_clear()
+                    .envs(shell_environment(&host_environment(), &paths))
+                    .output().unwrap();
+                assert!(host.status.success() && String::from_utf8_lossy(&host.stdout).contains("KAGEHA"),
+                    "Vision could not recognize the image produced in the sandbox: {host:?}");
+                eprintln!("Verified the sandbox-rendered image with Vision in the test host");
+            }
             // Framework caches land in the per-chat HOME.
             assert!(paths.home.join("Library/Caches").is_dir());
         } else {
