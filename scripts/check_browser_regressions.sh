@@ -2,7 +2,7 @@
 # Deterministic browser and approval checks. The fixture supplies the model.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/migration-acceptance}"
+source "$PWD/scripts/rust_acceptance_env.sh"
 if [[ -z "${KAGEHA_LOOP_BIN:-}" || -z "${KAGEHA_BROWSER_BIN:-}" || -z "${KAGEHA_RUNTIME_BIN:-}" ]]; then
   cargo build --locked -p kageha-loop -p kageha-browser -p kageha-runtime-service --bins
   export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"

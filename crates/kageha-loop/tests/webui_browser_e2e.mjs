@@ -39,7 +39,7 @@ const ashbyPath = "/decagon/7df0a996-5a9f-496f-9f8b-c302983765b2/application";
 const ashbyIntent = "Submit the Decagon fixture application and verify it";
 const ashbyFields = { university:"Example University", office:"yes", source:"LinkedIn" };
 const lateProofResults = new Map();
-const autocompleteValidations = new Map();
+const autocompleteEvidence = new Map();
 const pageTitle = "Maple opening " + root.split("-").at(-1);
 const visits = [];
 const token = "native-browser-fixture-authentication-token";
@@ -550,9 +550,16 @@ const handler = async (req, res) => {
   } else if (searchableSelect && /^Autocomplete fixture (saved|discard|ambiguous|disabled|without-proof|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
     const mode = intent.split(" ").at(-1);
     const shortenedSearch = mode.startsWith("shorter");
-    const count = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool").length;
+    const replies = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool");
+    const count = replies.length;
+    const lastReply = replies.at(-1);
     const tool = (name, args = {}) => ({name, arguments:args});
-    const value = last.role === "tool" && last.content.startsWith("{") ? JSON.parse(last.content) : {};
+    const value = lastReply?.content.startsWith("{") ? JSON.parse(lastReply.content) : {};
+    const evidence = autocompleteEvidence.get(mode) ?? {};
+    evidence.replies = replies.map(reply => reply.content.slice(0, 500));
+    if (value.receipt?.action === "select") evidence.selected = value;
+    if (value.validation) evidence.validation = value;
+    autocompleteEvidence.set(mode, evidence);
     const singleSelection = shortenedSearch || ["ambiguous","disabled","without-proof","observed","decoy","cross-frame"].includes(mode);
     const transport = (id, label, option, search, observation = value) => {
       const control = observation.controls?.find(c => c.id === id || c.name === label);
@@ -562,15 +569,12 @@ const handler = async (req, res) => {
           {commit_assertion:{selector:`#${id}-${mode === "decoy" ? "decoy" : mode === "cross-frame" ? "foreign" : "saved"}`,text:option}}),
       });
     };
-    if ((mode === "saved" || mode === "discard") && value.validation) {
-      autocompleteValidations.set(mode, value);
-    }
     if (count === 0) call = tool("browser_open", {url:fixture + "/searchable-profile?" + mode});
     else if (mode === "refreshed" && count === 2) call = tool("browser_fill", {
       target:value.controls.find(c=>c.id==="skill").ref, observation_id:value.observation_id, text:"Py",
     });
     else if (mode === "refreshed" && count === 3) {
-      assert.equal(value.receipt?.state,"verified",last.content);
+      assert.equal(value.receipt?.state,"verified",lastReply.content);
       await until(() => manualEvents.includes("/manual-event/suggestions-ready"));
       call = tool("browser_snapshot");
     }
@@ -578,25 +582,25 @@ const handler = async (req, res) => {
       assert(value.controls.some(control => control.role === "option" && control.name === "Python"));
       call = transport("skill","Skill","Python","Python");
     }
-    else if (mode === "refreshed" && count === 5) answer = last.content;
-    else if (singleSelection && count === 3) answer = last.content;
+    else if (mode === "refreshed" && count === 5) answer = lastReply.content;
+    else if (singleSelection && count === 3) answer = lastReply.content;
     else if (mode === "saved" && [3,4].includes(count)) {
       const [id,label,search,option] = profileRows[count-2];
-      assert(value.form_observation?.observation_id, last.content);
+      assert(value.form_observation?.observation_id, lastReply.content);
       call = transport(id,label,option,search,value.form_observation);
-      assert(call, last.content);
+      assert(call, lastReply.content);
     } else if (mode === "saved" && count === 5) {
       const form = value.form_observation;
-      assert(form?.observation_id, last.content);
+      assert(form?.observation_id, lastReply.content);
       call = tool("browser_click", {
         target:form.controls.find(c=>c.name==="Save profile").ref, observation_id:form.observation_id,
         expected_selector:"#status",expected_text:"Saved",
       });
     } else if (mode === "saved" && count === 6) call = tool("browser_snapshot");
     else if (mode === "saved" && count === 7) call = tool("browser_reload",{observation_id:value.observation_id});
-    else if (mode === "saved" && count >= 9) answer = last.content;
+    else if (mode === "saved" && count >= 9) answer = lastReply.content;
     else if (mode === "saved" && count === 8) call = tool("browser_validate",{
-      after_reload:last.tool_call_id,
+      after_reload:lastReply.tool_call_id,
       assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
     });
     else if ([1,3,5,7].includes(count)) call = tool("browser_snapshot");
@@ -607,10 +611,10 @@ const handler = async (req, res) => {
       if (!call) answer = JSON.stringify({error:"Fixture did not expose the expected control",id,value});
     } else if (count === 8) call = tool("browser_reload",{observation_id:value.observation_id});
     else if (count === 9) call = tool("browser_validate",{
-      after_reload:last.tool_call_id,
+      after_reload:lastReply.tool_call_id,
       assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
     });
-    else answer = last.content;
+    else answer = lastReply.content;
   } else if (last.role === "tool") {
     let recordedOutcomes = false;
     try { recordedOutcomes = Array.isArray(JSON.parse(last.content).accepted); } catch {}
@@ -1298,17 +1302,19 @@ async function run() {
     for (const mode of modes) {
       const shortenedSearch = mode.startsWith("shorter");
       const result = await turn("Autocomplete fixture " + mode, "autocomplete-" + mode);
+      const evidence = autocompleteEvidence.get(mode);
+      const trace = () => `${mode}: ${JSON.stringify({message:result.message, replies:evidence?.replies})}`;
       if (mode === "saved" || mode === "discard") {
         // Discarded edits trigger recovery guidance in the assistant's reply.
         // The actual browser validation is the evidence for both outcomes.
-        const output = autocompleteValidations.get(mode);
-        assert(output, `Missing validation for ${mode}: ${JSON.stringify(result)}`);
+        const output = evidence?.validation;
+        assert(output, trace());
         assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(output));
         assert.equal(output.validation.checks.length,3);
         assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "saved" ? 3 : 0);
       } else if (mode === "observed" || shortenedSearch) {
-        assert(!result.message.startsWith("Tool failed:"),result.message);
-        const selected = JSON.parse(result.message);
+        const selected = evidence?.selected;
+        assert(selected, trace());
         console.log(JSON.stringify({mode,status:selected.receipt?.state,result:selected}));
         assert.equal(selected.receipt?.state,"verified",JSON.stringify(result));
         assert.equal(selected.search_retried,shortenedSearch);
@@ -1319,7 +1325,8 @@ async function run() {
           event.tool_card.result_preview?.includes(mode === "without-proof" ? '"combobox_commit_evidence_required"' : '"combobox_commit_evidence_unassociated"') &&
           event.tool_card.result_preview.includes('"not_dispatched"')), JSON.stringify(result));
       } else if (mode === "refreshed") {
-        const selected = JSON.parse(result.message);
+        const selected = evidence?.selected;
+        assert(selected, trace());
         assert.equal(selected.receipt?.state,"verified",JSON.stringify(result));
         assert.equal(selected.selection_sent,true);
       } else {
