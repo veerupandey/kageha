@@ -41,9 +41,10 @@ const renderStarted = path.join(root,"render-started");
 let ffmpeg;
 try { ffmpeg = execFileSync("which", ["ffmpeg"], {encoding:"utf8",stdio:["ignore","pipe","ignore"]}).trim(); }
 catch {}
-const portableChrome = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  "/Applications/Chromium.app/Contents/MacOS/Chromium","/usr/bin/chromium","/usr/bin/chromium-browser","/usr/bin/google-chrome"]
-  .find(file => fs.existsSync(file));
+const portableChrome = [process.env.KAGEHA_REPORT_CHROMIUM, process.env.CHROMIUM_BIN,
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+  .find(file => file && path.isAbsolute(file) && fs.existsSync(file));
 const primaryFormat = portableChrome ? "pdf" : "html";
 const report = {name:"Team briefing", instruction:"Write the consolidated scheduled team brief", team_id:"briefers", delivery:"email", inline_report:true, timing};
 const teamBody = `Consolidated briefing from the specialists.
@@ -236,7 +237,7 @@ try {
     api:(...args) => backend(base, token)(...args),
   });
   const gatewayOrigin = await listen(gateway);
-  const mediaEnvironment = {};
+  const mediaEnvironment = portableChrome ? { KAGEHA_REPORT_CHROMIUM: portableChrome } : {};
   if (ffmpeg) {
     const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
     const wrapper = path.join(root,"ffmpeg");

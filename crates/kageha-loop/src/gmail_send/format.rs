@@ -185,9 +185,9 @@ fn chromium() -> Option<PathBuf> {
     [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/usr/bin/google-chrome",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
     ]
     .into_iter()
     .map(PathBuf::from)
@@ -255,12 +255,14 @@ fn pdf(html: &str) -> io::Result<Vec<u8>> {
         }
         thread::sleep(Duration::from_millis(50));
     };
-    if !status.success()
-        || !output.is_file()
-        || fs::metadata(&output)?.len() > super::MAX_ATTACHMENT_BYTES
-    {
+    if !status.success() || !output.is_file() {
         return Err(io::Error::other(
-            "Could not create a PDF within the attachment limit. Use an HTML report for this run.",
+            "Chromium could not render the PDF. Check the configured browser or use an HTML report for this run.",
+        ));
+    }
+    if fs::metadata(&output)?.len() > super::MAX_ATTACHMENT_BYTES {
+        return Err(io::Error::other(
+            "The PDF exceeds the attachment limit. Use an HTML report for this run.",
         ));
     }
     let bytes = fs::read(output)?;

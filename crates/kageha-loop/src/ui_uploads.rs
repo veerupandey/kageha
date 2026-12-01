@@ -1597,10 +1597,15 @@ mod multipart_tests {
                 deadline: Some(deadline), ..control()
             }, None));
             let pending = loop {
-                if let Some(pending) = crate::ui_approvals::pending(&fixture.db.lock().unwrap(), CHAT).unwrap() {
+                // The journal row can become visible before the prompt is published.
+                // Wait for the same prompt a user sees before answering it.
+                if let Some(prompt) = fixture.events("approval_required").first() {
+                    let pending = crate::ui_approvals::pending(&fixture.db.lock().unwrap(), CHAT)
+                        .unwrap().expect("Published file-set approval is pending");
+                    assert_eq!(pending["approval_id"], prompt["payload"]["approval_id"]);
                     break pending;
                 }
-                assert!(!result.is_finished() && Instant::now() < deadline, "Expected one approval for the file set");
+                assert!(!result.is_finished() && Instant::now() < deadline, "Expected one approval prompt for the file set");
                 std::thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(pending["action"], "attach_past_files");

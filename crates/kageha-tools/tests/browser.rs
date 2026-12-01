@@ -20,6 +20,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_partial_reply_cancellation(None)
+    }
+    fn with_partial_reply_cancellation(cancel: Option<Arc<AtomicBool>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -47,10 +50,58 @@ impl Fixture {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let (s, c, d, log) = (s.clone(), c.clone(), d.clone(), log.clone());
-                        workers.push(std::thread::spawn(move||{stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();let mut stream=BufReader::new(stream);while !s.load(Ordering::Acquire){let mut line=String::new();match stream.read_line(&mut line){Ok(0)=>break,Err(e)if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut)=>continue,Err(_)=>break,_=>{}}let r:Value=serde_json::from_str(&line).unwrap();log.lock().unwrap().push(r.clone());let method=r["method"].as_str().unwrap();if method=="fill_observed"&&d.load(Ordering::Acquire){break;} if method=="stall" {let _=stream.get_mut().write_all(b"{");while !s.load(Ordering::Acquire){std::thread::sleep(Duration::from_millis(5));}break;}
-   let result=match method{"handshake"=>json!({"action_backend":"standalone"}),"browser_selection"=>json!({"binding_id":if c.load(Ordering::Acquire){"new"}else{"original"},"browser_id":"browser","target_id":"tab","profile":"private","tabs":[{"target_id":"tab","url":"https://fixture.test/form"}]}),"observe_tab"=>json!({"observation_id":"observed","controls":[{"ref":"e1","role":"textbox"}]}),"claim_control"=>json!({"authority":{"generation":1,"grant_id":"grant"}}),_=>json!({"verified":true})};
-   let mut reply=r.clone();reply["status"]=json!("ok");reply["service_epoch"]=json!("epoch");reply["result"]=result;reply["execution_phase"]=json!("not_dispatched");let mut bytes=serde_json::to_vec(&reply).unwrap();bytes.push(b'\n');if stream.get_mut().write_all(&bytes).is_err(){break;}
-  }}));
+                        let cancel = cancel.clone();
+                        workers.push(std::thread::spawn(move || {
+                            stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                            let mut stream = BufReader::new(stream);
+                            while !s.load(Ordering::Acquire) {
+                                let mut line = String::new();
+                                match stream.read_line(&mut line) {
+                                    Ok(0) => break,
+                                    Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+                                    Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                                let r: Value = serde_json::from_str(&line).unwrap();
+                                log.lock().unwrap().push(r.clone());
+                                let method = r["method"].as_str().unwrap();
+                                if method == "fill_observed" && d.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if method == "stall" {
+                                    if stream.get_mut().write_all(b"{").is_ok() {
+                                        if let Some(cancel) = cancel.as_ref() {
+                                            cancel.store(true, Ordering::Release);
+                                        }
+                                    }
+                                    while !s.load(Ordering::Acquire) {
+                                        std::thread::sleep(Duration::from_millis(5));
+                                    }
+                                    break;
+                                }
+                                let result = match method {
+                                    "handshake" => json!({"action_backend":"standalone"}),
+                                    "browser_selection" => json!({
+                                        "binding_id": if c.load(Ordering::Acquire) { "new" } else { "original" },
+                                        "browser_id": "browser", "target_id": "tab", "profile": "private",
+                                        "tabs": [{"target_id":"tab","url":"https://fixture.test/form"}],
+                                    }),
+                                    "observe_tab" => json!({"observation_id":"observed","controls":[{"ref":"e1","role":"textbox"}]}),
+                                    "claim_control" => json!({"authority":{"generation":1,"grant_id":"grant"}}),
+                                    _ => json!({"verified":true}),
+                                };
+                                let mut reply = r.clone();
+                                reply["status"] = json!("ok");
+                                reply["service_epoch"] = json!("epoch");
+                                reply["result"] = result;
+                                reply["execution_phase"] = json!("not_dispatched");
+                                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                                bytes.push(b'\n');
+                                if stream.get_mut().write_all(&bytes).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(2)),
                 }
@@ -242,22 +293,16 @@ fn model_cannot_inject_transport_authority_or_filesystem_paths() {
 #[test]
 fn controlled_transport_can_cancel_a_partial_reply_and_honor_deadline() {
     for cancel_early in [true, false] {
-        let f = Fixture::new();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let fixture = Fixture::with_partial_reply_cancellation(cancel_early.then(|| cancelled.clone()));
         let mut client = kageha_browser_client::Client::connect_to(
             "cancel-fixture",
             "agent",
-            f.dir.path().into(),
+            fixture.dir.path().into(),
             false,
         )
         .unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let flag = cancelled.clone();
-        let signal = std::thread::spawn(move || {
-            if cancel_early {
-                std::thread::sleep(Duration::from_millis(60));
-                flag.store(true, Ordering::Release);
-            }
-        });
+        let timeout = if cancel_early { Duration::from_secs(5) } else { Duration::from_millis(200) };
         let start = Instant::now();
         let error = client
             .call_controlled(
@@ -267,12 +312,13 @@ fn controlled_transport_can_cancel_a_partial_reply_and_honor_deadline() {
                 "partial-reply",
                 &Control {
                     cancelled: cancelled.as_ref(),
-                    deadline: Some(start + Duration::from_millis(200)),
+                    deadline: Some(start + timeout),
                 },
             )
             .unwrap_err();
-        signal.join().unwrap();
-        assert!(start.elapsed() < Duration::from_secs(1));
+        if !cancel_early {
+            assert!(start.elapsed() >= timeout);
+        }
         assert_eq!(
             error.kind(),
             if cancel_early {
