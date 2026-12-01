@@ -3,6 +3,10 @@ fn main() {
     println!("cargo:rerun-if-changed=native/Platform.swift");
     println!("cargo:rerun-if-changed=native/InputActivity.swift");
     println!("cargo:rerun-if-changed=native/WindowMatching.swift");
+    println!("cargo:rerun-if-changed=native/AccessibilityEnhancements.swift");
+    println!("cargo:rerun-if-changed=native/PrivacyRedaction.swift");
+    println!("cargo:rerun-if-changed=native/MediaPipe.swift");
+    println!("cargo:rerun-if-changed=native/VirtualDisplay.swift");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
         || env::var_os("CARGO_FEATURE_NATIVE_MACOS").is_none()
     {
@@ -15,23 +19,32 @@ fn main() {
     } else {
         "x86_64-apple-macosx14.0"
     };
+    let virtual_display = env::var_os("CARGO_FEATURE_VIRTUAL_DISPLAY").is_some();
+    let mut swift_args = vec![
+        "swiftc",
+        "-swift-version",
+        "5",
+        "-target",
+        swift_target,
+        "-O",
+        "-emit-library",
+        "-static",
+        "-module-name",
+        "KagehaPlatform",
+        "native/Platform.swift",
+        "native/InputActivity.swift",
+        "native/WindowMatching.swift",
+        "native/AccessibilityEnhancements.swift",
+        "native/PrivacyRedaction.swift",
+        "native/MediaPipe.swift",
+    ];
+    if virtual_display {
+        swift_args.push("-DVIRTUAL_DISPLAY");
+        swift_args.push("native/VirtualDisplay.swift");
+    }
+    swift_args.push("-o");
     let status = Command::new("xcrun")
-        .args([
-            "swiftc",
-            "-swift-version",
-            "5",
-            "-target",
-            swift_target,
-            "-O",
-            "-emit-library",
-            "-static",
-            "-module-name",
-            "KagehaPlatform",
-            "native/Platform.swift",
-            "native/InputActivity.swift",
-            "native/WindowMatching.swift",
-            "-o",
-        ])
+        .args(&swift_args)
         .arg(&library)
         .status()
         .expect("Xcode command line tools with Swift are required");
@@ -47,6 +60,10 @@ fn main() {
         "ApplicationServices",
         "ScreenCaptureKit",
         "CoreGraphics",
+        "CoreMedia",
+        "CoreVideo",
+        "VideoToolbox",
+        "QuartzCore",
         "Foundation",
         "ImageIO",
         "UniformTypeIdentifiers",

@@ -195,6 +195,8 @@ impl SqliteLearning {
             CREATE TABLE IF NOT EXISTS learn_lesson_uses(lesson_id INTEGER NOT NULL,request_id TEXT NOT NULL,verified INTEGER,PRIMARY KEY(lesson_id,request_id));
             CREATE INDEX IF NOT EXISTS learn_lesson_uses_request ON learn_lesson_uses(request_id);
             CREATE TABLE IF NOT EXISTS learn_skill_uses(skill TEXT NOT NULL,revision INTEGER NOT NULL,request_id TEXT NOT NULL,success INTEGER,at INTEGER NOT NULL,PRIMARY KEY(skill,request_id));
+            CREATE TABLE IF NOT EXISTS learn_skill_assessments(skill TEXT NOT NULL,request_id TEXT NOT NULL,
+                success INTEGER, verified_outcomes TEXT NOT NULL, PRIMARY KEY(skill,request_id));
             CREATE TABLE IF NOT EXISTS learn_reflection_queue(request_id TEXT PRIMARY KEY,queued_at INTEGER NOT NULL,state TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS learn_reflection_state ON learn_reflection_queue(state,queued_at);
             CREATE TABLE IF NOT EXISTS learn_event_drops(request_id TEXT PRIMARY KEY,dropped INTEGER NOT NULL);

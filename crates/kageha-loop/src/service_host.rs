@@ -146,6 +146,10 @@ impl Host {
     }
 }
 pub fn get(db: &Database) -> io::Result<Arc<Host>> {
+    host_at(db, "memory")
+}
+
+fn host_at(db: &Database, component: &str) -> io::Result<Arc<Host>> {
     let path = {
         let db = db.lock().map_err(err)?;
         Path::new(
@@ -154,7 +158,7 @@ pub fn get(db: &Database) -> io::Result<Arc<Host>> {
         )
         .parent()
         .ok_or_else(|| err("State directory unavailable"))?
-        .join("components/memory")
+        .join("components").join(component)
     };
     let mut hosts = HOSTS.get_or_init(Default::default).lock().map_err(err)?;
     if let Some(host) = hosts.get(&path) {
@@ -167,6 +171,7 @@ pub fn get(db: &Database) -> io::Result<Arc<Host>> {
 pub fn tool(
     db: &Database,
     workspace: &Path,
+    chat: &str,
     actor: &str,
     turn: &str,
     call: &Value,
@@ -180,11 +185,13 @@ pub fn tool(
     if call["name"] == "memory_put" {
         check_memory_note(call, &crate::ui_learning_secrets::VaultSecrets::new(db))?;
     }
+    let mailbox = crate::ui_email::memory_scope(db, chat, turn)?;
+    let host = if mailbox.is_some() { host_at(db, "email-memory")? } else { get(db)? };
     let adapter = kageha_tools::memory::MemoryTools::fixed(
-        get(db)?.registry.clone(),
+        host.registry.clone(),
         MemoryAccess {
-            namespace: kageha_tools::memory::workspace_namespace(workspace),
-            actor: actor.into(),
+            actor: if mailbox.is_some() { "kageha-email".into() } else { actor.into() },
+            namespace: mailbox.unwrap_or_else(|| kageha_tools::memory::workspace_namespace(workspace)),
         },
     )?;
     let call: ToolCall = serde_json::from_value(call.clone())?;
@@ -252,7 +259,7 @@ mod autonomous_memory_tests {
         let cancel = AtomicBool::new(false);
         let call = |turn: &str, actor: &str, folder: &Path, name: &str, args: Value| {
             let request = json!({"id":format!("{turn}-{name}"),"name":name,"arguments":args});
-            tool(&fixture.db, folder, actor, turn, &request, &cancel)
+            tool(&fixture.db, folder, "ordinary-chat", actor, turn, &request, &cancel)
         };
         let saved = call("first", "main", &workspace, "memory_put",
             json!({"id":"build-preference","body":"The project uses cargo nextest for integration checks."})).unwrap();
@@ -275,6 +282,31 @@ mod autonomous_memory_tests {
             let result: Value = serde_json::from_str(&call("after", "main", &workspace, "memory_get", json!({"id":id})).unwrap()).unwrap();
             assert!(result["value"].is_null(), "{id} was stored");
         }
+    }
+
+    #[test]
+    fn corrections_and_forget_are_visible_to_another_turn() {
+        let fixture = crate::audited_session_tests::Fixture::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let call = |turn: &str, name: &str, arguments: Value| {
+            let request = json!({"id":format!("{turn}-{name}"),"name":name,"arguments":arguments});
+            tool(&fixture.db, workspace.path(), "ordinary-chat", "main", turn, &request, &cancel)
+                .map(|result| serde_json::from_str::<Value>(&result).unwrap())
+        };
+        let id = "clinic-visit";
+        let old = call("save", "memory_put", json!({"id":id,"body":"The clinic appointment is at 2:30 p.m.","expected_revision":0})).unwrap();
+        let old_revision = old["value"]["revision"].as_u64().unwrap();
+        let corrected = call("correct", "memory_put", json!({"id":id,"body":"The clinic appointment is at 4:15 p.m.","expected_revision":old_revision})).unwrap();
+        let corrected_revision = corrected["value"]["revision"].as_u64().unwrap();
+        let found = call("new-chat", "memory_search", json!({"query":"clinic appointment"})).unwrap();
+        assert_eq!(found["value"].as_array().unwrap().len(), 1);
+        assert_eq!(found["value"][0]["body"], "The clinic appointment is at 4:15 p.m.");
+        assert!(call("stale-forget", "memory_delete", json!({"id":id,"expected_revision":old_revision})).is_err());
+        assert_eq!(call("current-chat", "memory_get", json!({"id":id})).unwrap()["value"]["revision"], corrected_revision);
+        call("forget", "memory_delete", json!({"id":id,"expected_revision":corrected_revision})).unwrap();
+        assert!(call("after", "memory_get", json!({"id":id})).unwrap()["value"].is_null());
+        assert!(call("after", "memory_search", json!({"query":"clinic appointment"})).unwrap()["value"].as_array().unwrap().is_empty());
     }
 }
 pub fn handle(mut request: Request, db: &Database) -> io::Result<()> {

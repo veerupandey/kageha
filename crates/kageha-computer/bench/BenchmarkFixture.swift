@@ -9,13 +9,17 @@ let menu = NSMenu()
 let editRoot = NSMenuItem(title:"Edit",action:nil,keyEquivalent:"")
 let editMenu = NSMenu(title:"Edit")
 editMenu.addItem(withTitle:"Select All",action:#selector(NSText.selectAll(_:)),keyEquivalent:"a")
+editMenu.addItem(withTitle:"Paste",action:#selector(NSText.paste(_:)),keyEquivalent:"v")
 editRoot.submenu=editMenu
 menu.addItem(editRoot)
 app.mainMenu=menu
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
 let seed = Int(CommandLine.arguments[2])!
 class FixtureWindow: NSWindow {
+  var dragEvents = 0
+
   override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDragged { dragEvents += 1 }
     if [.leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp].contains(event.type) {
       let point=event.locationInWindow
       let record:[String:Any] = ["window":windowNumber,"type":event.type.rawValue,"x":point.x,"y":point.y]
@@ -101,6 +105,19 @@ window.contentView!.addSubview(radioA)
 window.contentView!.addSubview(radioB)
 other.contentView!.addSubview(secondary)
 other.contentView!.addSubview(otherButton)
+var mouseCover: NSWindow?
+func showMouseCover(ignoresMouseEvents: Bool) {
+  mouseCover?.orderOut(nil)
+  let buttonFrame = window.convertToScreen(button.convert(button.bounds, to: nil))
+  let cover = NSWindow(contentRect: buttonFrame.insetBy(dx: -10, dy: -10),
+    styleMask: .borderless, backing: .buffered, defer: false)
+  cover.level = .floating
+  cover.backgroundColor = .systemBlue
+  cover.alphaValue = 0.4
+  cover.ignoresMouseEvents = ignoresMouseEvents
+  cover.orderFront(nil)
+  mouseCover = cover
+}
 var version = 0
 var ready = false
 func persist() {
@@ -115,12 +132,16 @@ func persist() {
     "disabled_clicks":events.disabledClicks,"saves":events.saves,"delayed_clicks":events.delayedClicks,
     "secure":secure.stringValue,"disabled":disabled.stringValue,
     "primary_clicks":events.primaryClicks,"secondary_clicks":events.secondaryClicks,
+    "primary_drags":window.dragEvents,
     "checkbox":checkbox.state.rawValue,"radio_a":radioA.state.rawValue,"radio_b":radioB.state.rawValue]
   if let data = try? JSONSerialization.data(withJSONObject:state,options:[.sortedKeys]) {
     try? data.write(to:output,options:.atomic)
   }
 }
 func reset() {
+  mouseCover?.orderOut(nil)
+  mouseCover = nil
+  window.dragEvents = 0
   window.endEditing(for:nil)
   other.endEditing(for:nil)
   if primary.superview !== window.contentView { primary.removeFromSuperview(); window.contentView!.addSubview(primary) }
@@ -154,6 +175,8 @@ DispatchQueue.global().async {
       case "secure_on": _ = EnableSecureEventInput()
       case "secure_off": _ = DisableSecureEventInput()
       case "reset": reset()
+      case "cover_interactive": showMouseCover(ignoresMouseEvents: false)
+      case "cover_passthrough": showMouseCover(ignoresMouseEvents: true)
       case "reparent": primary.removeFromSuperview(); other.contentView!.addSubview(primary)
       case "reparent_button": button.removeFromSuperview(); other.contentView!.addSubview(button)
       case "secondary": other.makeKeyAndOrderFront(nil); other.makeFirstResponder(otherButton)

@@ -141,7 +141,11 @@ mod tests {
     #[test]
     fn report_logs_one_line_and_redacts_tokens_and_vault_values() {
         let (_directory, db) = database();
-        crate::ui_credentials::save(&db.lock().unwrap(), "provider-a", "vault-held-value-42").unwrap();
+        {
+            let connection = db.lock().unwrap();
+            crate::ui_credentials::use_disposable_key(&connection).unwrap();
+            crate::ui_credentials::save(&connection, "provider-a", "vault-held-value-42").unwrap();
+        }
         let error = std::io::Error::other(
             "provider rejected api_key=sk-abcdefghijklmnop1234567890\nwith vault-held-value-42 inside");
         let report = report(&db, "chat-1", "turn-redact", &error);

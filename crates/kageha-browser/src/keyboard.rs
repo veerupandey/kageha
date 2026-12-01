@@ -10,6 +10,10 @@ pub struct Key {
 }
 
 impl Key {
+    pub(crate) fn activates_control(&self) -> bool {
+        matches!(self.code.as_str(), "Enter" | "Space")
+    }
+
     pub fn parse(value: &str) -> Result<Self> {
         // A literal '+' is itself a key, including in chords such as Control++.
         let (name, prefix) = if let Some(prefix) = value.strip_suffix('+') {

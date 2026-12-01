@@ -1,3 +1,4 @@
+import { memo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Icon } from "../lib/icons";
 import { useAppStore } from "../store";
@@ -9,7 +10,7 @@ import { taskControlLabel } from "../lib/taskStatus";
 import { stopSpokenReply, supportsLiveSpeechRecognition } from "../lib/voiceClient";
 import { ModelRoleControls } from "./ModelRoleControls";
 
-export function ComposerTools() {
+export const ComposerTools = memo(function ComposerTools() {
   const voiceReply = useAppStore((s) => s.prefs.voiceReply);
   const voiceConversation = useAppStore((s) => s.prefs.voiceConversation);
   const setPrefs = useAppStore((s) => s.setPrefs);
@@ -68,4 +69,4 @@ export function ComposerTools() {
       </Dialog.Portal>
     </Dialog.Root>
   );
-}
+});

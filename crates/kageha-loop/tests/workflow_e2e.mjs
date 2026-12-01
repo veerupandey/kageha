@@ -152,8 +152,8 @@ const site=http.createServer(async(req,res)=>{try{
   }
   const system=p.messages[0]?.content;
   const reflection=typeof system==='string'&&system.startsWith('You review the journal of a request');
-  if(!real && (reflection || (typeof system==='string'&&system.startsWith('Write one brief')&&system.includes('acknowledg')))){
-   res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{role:'assistant',content:reflection?'{"lessons":[]}':'I will check the form.'}}]}));return;
+  if(!real && reflection){
+   res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message:{role:'assistant',content:'{"lessons":[]}'}}]}));return;
   }
   modelCalls++;
   if(real){

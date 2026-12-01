@@ -464,7 +464,7 @@ impl Uploads {
             expected: None,
             batch: None,
             plan: None,
-            submission_context: None, confirmation: None, resolution: None, confirmation_source: None,
+            submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
             state: ReceiptState::Dispatching,
         };
         journal.check_new(&receipt).await?;

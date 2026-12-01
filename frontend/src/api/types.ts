@@ -83,7 +83,7 @@ export interface ToolCard {
   browserTarget?: BrowserActivityTarget;
   observedSource?: { url: string; title?: string };
   researchRecovery?: { recovered: true; reason?: string; attemptedBackends: string[] };
-  connectorOutcome?: { connector: "gmail"; state: string; operation: string; recovery?: "manage_access"; showRecovery?: boolean; revision?: number; agents?: string[]; turnId?: string };
+  connectorOutcome?: { connector: "gmail" | "google-drive"; account?: string; state: string; operation: string; recovery?: "manage_access"; showRecovery?: boolean; revision?: number; agents?: string[]; turnId?: string };
   /** spawn_subagents / spawn_task_graph: structured nodes (args_preview is too short to carry them). */
   subagentGraph?: SubagentGraphNode[];
 }
@@ -140,6 +140,7 @@ export type TranscriptBlock =
   | {
       type: "reasoning";
       id: string;
+      summary?: boolean;
       durationMs?: number;
       text?: string;
       streaming?: boolean;
@@ -170,6 +171,25 @@ export type OutcomeCheck = {
   historical?: boolean; evidence?: OutcomeEvidence[];
 };
 
+export interface RequestUsage {
+  id: string;
+  sequence: number;
+  modelCalls: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  freshInputTokens?: number;
+  inputReports: number;
+  outputReports: number;
+  cacheReports: number;
+  freshInputReports?: number;
+}
+
+export type PersonalDelivery = {
+  channel: "imessage" | "whatsapp";
+  state: "waiting" | "pending" | "sent" | "delivered" | "failed" | "partial" | "uncertain";
+};
+
 export interface ChatMessage {
   resume?: { allowed: boolean; reason: string | null };
   /** Persisted author identity; never inferred from the current composer. */
@@ -191,6 +211,8 @@ export interface ChatMessage {
   statusDetail?: string;
   steps?: ActivityStep[];
   modelUsageSteps?: ActivityStep[];
+  requestUsage?: RequestUsage;
+  firstVisibleOutput?: { model: string; elapsedMs: number };
   toolCards?: ToolCard[];
   computerFrames?: ComputerFrame[];
   approval?: PendingApproval | null;
@@ -219,10 +241,12 @@ export interface ChatMessage {
   /** The redacted underlying error of an unrecognized failure (`done.failure_detail`). */
   failureDetail?: string;
   verificationOutcomes?: OutcomeCheck[];
+  completionStop?: { reason: string; blockers: string[] };
   /** Current Escalation_Ladder step, from the turn's latest `escalation` or `completion_check` event. */
   ladderStep?: string;
   /** Raw journal status; kept across stream completion and replay. */
   resultStatus?: string;
+  personalDelivery?: PersonalDelivery;
   /** Durable journal turn id when history was loaded from `_turns`. */
   turnId?: string;
   /** Position in persisted history, before replay inserts assistant rows. */
@@ -383,6 +407,7 @@ export interface BrowserState {
     mode?: "off" | "shadow" | "active"; reason?: string | null; elapsed_ms?: number; verified_actions?: number;
     last_action?: string; execution?: string; score_metric?: string; cutoff?: number; batch_cutoff?: number; minimum_score?: number | null } | null;
   previewAcknowledgment?: boolean;
+  manualHandoff?: { id: string; tabHandle: string; ready: boolean; state: "waiting" | "taken" | "reconnect"; kind?: "form" | null; field?: string | null } | null;
   previewOnly?: boolean;
   stateUnavailable?: boolean;
   selectedProfile?: string;
@@ -447,18 +472,52 @@ export interface BrowserState {
   };
 }
 
+export interface ComputerActionBounds {
+  method?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  window_bounds?: { x: number; y: number; width: number; height: number } | null;
+}
+
+export interface ComputerPointerPoint { x: number; y: number }
+
+export interface ComputerPointerEvent {
+  sequence: number;
+  kind: "move" | "click" | "drag" | "drag_start" | "drag_move" | "drag_end";
+  points: ComputerPointerPoint[];
+  clicks?: number;
+}
+
+export type ComputerPointerTrace = { scope: number; events: ComputerPointerEvent[] } & (
+  { pid: number; windowId: number; desktopEpoch?: never }
+  | { desktopEpoch: string; pid?: never; windowId?: never }
+);
+
+export interface ComputerPermissions {
+  accessibility?: boolean;
+  screen_recording?: boolean;
+  input_monitoring?: boolean;
+  opened_settings?: boolean;
+}
+
 export interface ComputerState {
-  backgroundTargetInUse?: boolean;
   serviceEpoch?: string;
   interruptionReason?: string | null;
+  backgroundTargetInUse?: boolean;
   runtime?: string;
   sessionId: string;
   provider?: "local_mac" | "docker_desktop" | string;
+  localProvider?: "local_mac" | "local_x11";
   available: boolean;
   connected: boolean;
   app?: string;
   bundleId?: string;
   lastAction?: string;
+  lastActionBounds?: ComputerActionBounds | null;
+  agentPointer?: ComputerPointerTrace | null;
+  permissions?: ComputerPermissions | null;
   agentBound?: boolean;
   lockedBy?: "user" | "agent" | null;
   canControl?: boolean;
@@ -638,8 +697,10 @@ export interface ModelInfo {
     vision?: boolean;
   video?: boolean;
   reasoning?: boolean;
-  /** Native/grounded web search on the chat model (Codex, Gemini, OpenAI). */
+  /** Web search advertised by the model catalog. */
   web_search?: boolean;
+  /** Provider search validated for this model and its API route. */
+  native_search?: "gemini" | "openai" | "anthropic";
   capabilities?: string[];
   reasoning_efforts?: string[];
 }
@@ -792,6 +853,9 @@ export interface AgentTeam {
   description?: string;
   /** Ordered agent ids — first is the coordinator for 'coordinate' mode. */
   agents: string[];
+  /** Show specialists under the team in navigation. Exact agent mentions still work. */
+  group_members?: boolean;
+  work_log?: boolean;
   /** coordinate | parallel | sequence — always present from server */
   mode: string;
   created_at?: string;

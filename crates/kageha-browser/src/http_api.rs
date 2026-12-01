@@ -222,7 +222,9 @@ async fn handle(State(api): State<Api>, request: Request<axum::body::Body>) -> R
                 }
             }
             Json(json!({"api_version":1,"protocol_version":protocol::version(),"service_epoch":api.service.state.epoch,
-                "methods":methods,"limits":{"message_bytes":protocol::limit("message_bytes"),"deadline_ms":protocol::limit("deadline_ms"),"concurrent_requests":protocol::limit("connections")}})).into_response()
+                "methods":methods,
+                "private_session_retention":api.service.browsers.as_ref().is_some_and(|browser| browser.private_session_retention()),
+                "limits":{"message_bytes":protocol::limit("message_bytes"),"deadline_ms":protocol::limit("deadline_ms"),"concurrent_requests":protocol::limit("connections")}})).into_response()
         }
         ("GET", "/v1/schema") => (
             [(header::CONTENT_TYPE, "application/json")],
@@ -255,7 +257,9 @@ async fn handle(State(api): State<Api>, request: Request<axum::body::Body>) -> R
             if call.timeout_ms == 0 || call.timeout_ms > protocol::limit("deadline_ms") as u64 {
                 return failure(StatusCode::BAD_REQUEST, "invalid_deadline");
             }
-            if matches!(call.method.as_str(), "handshake" | "shutdown" | "credential_vault_authorize") {
+            if matches!(call.method.as_str(), "handshake" | "shutdown" | "credential_vault_authorize")
+                || crate::private_idle::LOCAL_METHODS.contains(&call.method.as_str())
+            {
                 return failure(StatusCode::FORBIDDEN, "administrative_method_forbidden");
             }
             let request = protocol::Request {

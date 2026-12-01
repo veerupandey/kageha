@@ -247,6 +247,34 @@ pub(crate) fn tool(db: &Database, chat: &str, turn: &str, call: &Value, cancel: 
     }
 }
 
+/// A local-only Personal render cannot reach a shared shell service or its jobs.
+pub(crate) fn local_media_tool(db: &Database, chat: &str, turn: &str, call: &Value, cancel: &AtomicBool) -> io::Result<String> {
+    if call["name"] != "shell" {
+        return Err(invalid("Local rendering allows foreground shell commands only."));
+    }
+    let args = &call["arguments"];
+    let (command,timeout_s) = command_and_timeout(args)?;
+    if flag(args,"background")? || flag(args,"escalate")? {
+        return Err(invalid("Local rendering cannot run in the background or request escalation."));
+    }
+    if !available() {
+        return Err(tool_error(io::ErrorKind::Unsupported,"sandbox_unavailable",false,
+            "The OS process sandbox is required for local rendering."));
+    }
+    let workspace = ui_workspace::open_for_chat(db,chat)?;
+    ensure_disk_space(db,chat,turn,"shell",free_bytes(&workspace)?)?;
+    let private = tempfile::Builder::new().prefix("kageha-local-render-").tempdir()?;
+    let id = file_call_id(call["id"].as_str().unwrap_or(""));
+    let ran = kageha_workspace::shell::run_local_media(&workspace,private.path(),command,&id,Duration::from_secs(timeout_s),cancel);
+    let changes = register_changes(db,chat,turn,&workspace)?;
+    let output = ran?;
+    journal(db,chat,turn,json!({"call_id":id,"command":command,"local_media":true,"background":false,
+        "exit_code":output.exit_code,"duration_ms":output.duration_ms,"files_changed":changes.paths}));
+    let mut result = json!({"exit_code":output.exit_code,"duration_ms":output.duration_ms,"local_media":true});
+    changes.add_to(&mut result);
+    Ok(result.to_string())
+}
+
 pub(crate) fn docker_tool(db: &Database, chat: &str, turn: &str, machine: &str, call: &Value, cancel: &AtomicBool) -> io::Result<String> {
     crate::docker_desktop::validate(db, chat, machine)?;
     let backend = crate::ui_shell_socket::SocketShell::docker(machine);
@@ -284,6 +312,20 @@ fn flag(args: &Value, name: &str) -> io::Result<bool> {
         Value::Bool(value) => Ok(*value),
         _ => Err(invalid(&format!("{name} must be true or false"))),
     }
+}
+
+fn command_and_timeout(args: &Value) -> io::Result<(&str,u64)> {
+    let command = args["command"].as_str().filter(|command| !command.trim().is_empty())
+        .ok_or_else(|| invalid("command must be a non-empty string"))?;
+    if command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
+        return Err(invalid("command must be at most 64 KiB and contain no NUL bytes. Write long scripts to a file and run the file."));
+    }
+    let timeout_s = match &args["timeout_s"] {
+        Value::Null => DEFAULT_TIMEOUT_S,
+        value => value.as_u64().filter(|value| (1..=MAX_TIMEOUT_S).contains(value))
+            .ok_or_else(|| invalid("timeout_s must be an integer from 1 to 3600"))?,
+    };
+    Ok((command,timeout_s))
 }
 
 pub(crate) fn free_bytes(workspace: &TaskWorkspace) -> io::Result<u64> {
@@ -441,16 +483,7 @@ fn observe(db: &Database, chat: &str, turn: &str, workspace: &TaskWorkspace, job
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn shell(backend: &dyn ShellBackend, escalation: &Escalation, db: &Database, chat: &str, turn: &str,
     call_id: &str, args: &Value, cancel: &AtomicBool) -> io::Result<String> {
-    let command = args["command"].as_str().filter(|command| !command.trim().is_empty())
-        .ok_or_else(|| invalid("command must be a non-empty string"))?;
-    if command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
-        return Err(invalid("command must be at most 64 KiB and contain no NUL bytes. Write long scripts to a file and run the file."));
-    }
-    let timeout_s = match &args["timeout_s"] {
-        Value::Null => DEFAULT_TIMEOUT_S,
-        value => value.as_u64().filter(|value| (1..=MAX_TIMEOUT_S).contains(value))
-            .ok_or_else(|| invalid("timeout_s must be an integer from 1 to 3600"))?,
-    };
+    let (command,timeout_s) = command_and_timeout(args)?;
     let background = flag(args, "background")?;
     let escalate = flag(args, "escalate")?;
     let reason = match &args["reason"] {
@@ -909,6 +942,46 @@ mod tests {
     }
 
     #[test]
+    fn local_media_shell_has_no_network_or_online_session_and_registers_ffmpeg_output() {
+        if !available() { return; }
+        let fixture = fixture();
+        let workspace = fixture.workspace();
+        crate::ui_tools::test_free_disk::set(workspace.root(),DISK_LOW_BYTES+1024);
+        workspace.write_host_file(kageha_workspace::task::API_TOKEN,b"synthetic-authority").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let probe = format!("python3 -c 'import socket; socket.create_connection((\"127.0.0.1\", {}), 1).close()'",
+            listener.local_addr().unwrap().port());
+        let online = fixture.shell(json!({"command":format!("export SHELL_NETWORK_MARKER=online; cd notes && {probe}")})).unwrap();
+        assert_eq!(online["exit_code"],0,"{online}");
+        assert!(listener.accept().is_ok(),"The online baseline must reach the synthetic listener");
+
+        let local = |name,args| local_media_tool(&fixture.db,"chat","turn",&json!({"id":"local_1","name":name,"arguments":args}),
+            &AtomicBool::new(false)).map(|result|serde_json::from_str::<Value>(&result).unwrap());
+        for (name,args) in [("shell",json!({"command":"true","background":true})),
+            ("shell",json!({"command":"true","escalate":true})),("shell_job",json!({"action":"status"}))] {
+            assert_eq!(error(local(name,args).unwrap_err())["error_code"],"invalid_arguments");
+        }
+        let check = format!("test -z \"$SHELL_NETWORK_MARKER\" && test -z \"$KAGEHA_API_SOCKET\" && test \"$PWD\" = \"$KAGEHA_WORKSPACE\" || exit 15; \
+            if cat .kageha/api-token >/dev/null 2>&1; then exit 16; fi; if {probe}; then exit 17; fi; \
+            echo private-stdout; echo private-stderr >&2");
+        let denied = local("shell",json!({"command":check})).unwrap();
+        assert_eq!(denied["exit_code"],0,"{denied}");
+        assert!(denied.get("stdout").is_none() && denied.get("stderr").is_none());
+        assert_eq!(listener.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        let still_online = fixture.shell(json!({"command":"printf %s \"$SHELL_NETWORK_MARKER\"; pwd -P"})).unwrap();
+        assert_eq!(still_online["stdout"],format!("online{}\n",workspace.root().join("notes").display()));
+
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_ok() {
+            let render = local("shell",json!({"command":"ffmpeg -nostdin -v error -f lavfi -i color=red:s=32x32:r=12 -frames:v 3 -an -c:v mpeg4 -y outputs/local.mp4"})).unwrap();
+            assert_eq!(render["exit_code"],0,"{render}");
+            assert_eq!(render["files_changed"][0]["artifact_path"],"workspace/outputs/local.mp4");
+            assert!(proof(&fixture.db,"chat","turn",&OutcomeKind::Artifact,"workspace/outputs/local.mp4").unwrap());
+        }
+        assert!(fixture.journal().pending_family("chat").unwrap().is_empty());
+    }
+
+    #[test]
     fn background_jobs_report_status_output_and_stop() {
         if !available() { eprintln!("skipping: OS process sandbox unavailable"); return; }
         let fixture = fixture();
@@ -947,13 +1020,18 @@ mod tests {
     fn a_foreground_timeout_returns_the_job_and_the_command_continues() {
         if !available() { eprintln!("skipping: OS process sandbox unavailable"); return; }
         let fixture = fixture();
-        let timed_out = error(fixture.shell(json!({"command":"sleep 2; echo late > outputs/late.txt; echo finished","timeout_s":1})).unwrap_err());
+        // Keep the background write after the next command's workspace scan,
+        // even when the test runner is busy starting other shell processes.
+        let command = "i=0; while [ ! -f .kageha/release-job ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; [ -f .kageha/release-job ] || exit 1; echo late > outputs/late.txt; echo finished";
+        let timed_out = error(fixture.shell(json!({"command":command,"timeout_s":1})).unwrap_err());
         assert_eq!(timed_out["error_code"], "command_timeout");
         assert_eq!((timed_out["timed_out"].clone(), timed_out["state"].clone()), (json!(true), json!("running")));
         let id = timed_out["job_id"].as_str().unwrap().to_owned();
         assert_eq!(fixture.row(&id).4, "running");
         // The chat gets a new session at once.
         assert_eq!(fixture.shell(json!({"command":"echo next"})).unwrap()["stdout"], "next\n");
+        let workspace = ui_workspace::open_for_chat(&fixture.db, "chat").unwrap();
+        std::fs::write(workspace.root().join(".kageha/release-job"), b"").unwrap();
         let mut ended = Value::Null;
         assert!(wait_for(Duration::from_secs(15), || { ended = fixture.job(json!({"job_id":id,"action":"output"})); ended["complete"] == true }));
         assert_eq!((ended["state"].clone(), ended["exit_code"].clone()), (json!("exited"), json!(0)));
@@ -1020,7 +1098,13 @@ mod tests {
     #[test]
     fn sandbox_denials_fail_with_policy_denied_and_keep_the_output() {
         if !available() { eprintln!("skipping: OS process sandbox unavailable"); return; }
-        let fixture = fixture();
+        let mut fixture = fixture();
+        let elsewhere = tempfile::tempdir().unwrap();
+        if cfg!(target_os = "linux") {
+            // Bubblewrap hides these host directories instead of making them read-only.
+            fixture.escalation.hidden_roots = vec![fixture.directory.path().join("granted"),
+                elsewhere.path().to_path_buf()];
+        }
         let target = fixture.granted("denied.txt");
         let denied = error(fixture.shell(json!({"command":format!("echo before; printf x > {}", target.display())})).unwrap_err());
         assert_eq!(denied["error_code"], "policy_denied");
@@ -1032,14 +1116,20 @@ mod tests {
         assert!(denied["summary"].as_str().unwrap().contains("escalate: true"));
         assert!(!target.exists());
         // Outside the granted scope, escalating would not help: no retry_with.
-        let elsewhere = tempfile::tempdir().unwrap();
         let outside = elsewhere.path().join("x.txt");
         let refused = error(fixture.shell(json!({"command":format!("touch {}", outside.display())})).unwrap_err());
         assert_eq!(refused["error_code"], "policy_denied");
         assert!(refused.get("retry_with").is_none(), "{refused}");
         assert_eq!(refused["denied_paths"], json!([outside.display().to_string()]));
-        let scratch = error(fixture.shell(json!({"command":"touch /tmp/kageha-test-scratch-denied"})).unwrap_err());
-        assert!(scratch["summary"].as_str().unwrap().contains("$TMPDIR"));
+        let scratch_path = Path::new("/tmp").join(format!("kageha-test-scratch-{}",
+            fixture.directory.path().file_name().unwrap().to_string_lossy()));
+        let scratch = fixture.shell(json!({"command":format!("touch {}", scratch_path.display())}));
+        if cfg!(target_os = "linux") {
+            assert_eq!(scratch.unwrap()["exit_code"], 0); // Bubblewrap's private /tmp.
+        } else {
+            assert!(error(scratch.unwrap_err())["summary"].as_str().unwrap().contains("$TMPDIR"));
+        }
+        assert!(!scratch_path.exists());
         assert_eq!(fixture.shell(json!({"command":r#"touch "$TMPDIR/ok.py""#})).unwrap()["exit_code"], 0);
         // An ordinary failure is a normal result.
         assert_eq!(fixture.shell(json!({"command":"ls missing-file"})).unwrap()["exit_code"], if cfg!(target_os = "macos") { 1 } else { 2 });

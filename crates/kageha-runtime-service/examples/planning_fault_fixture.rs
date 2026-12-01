@@ -1,6 +1,7 @@
 //! Fault-injection host for the planning acceptance test, not a production launcher.
 //! It uses an ordinary RunStore adapter to stop immediately before publication.
 use kageha_contracts::{ErrorCode, Result, ServiceError};
+use kageha_contracts::request_budget::BudgetHandle;
 use kageha_runtime::lifecycle::*;
 use kageha_runtime_service::{Components, ExecutionHost, ReadWorkspace};
 use kageha_runtime_store::SqliteRunStore;
@@ -11,6 +12,18 @@ struct Paused {
     state: PathBuf,
 }
 impl RunStore for Paused {
+    fn request_budget_begin(&self, run: &RunRecord) -> Result<Option<BudgetHandle>> {
+        self.inner.request_budget_begin(run)
+    }
+    fn request_budget_snapshot(&self, root: &str) -> Result<Value> {
+        self.inner.request_budget_snapshot(root)
+    }
+    fn recovery_checkpoint(&self, scope: &str) -> Result<Value> {
+        self.inner.recovery_checkpoint(scope)
+    }
+    fn save_recovery_checkpoint(&self, scope: &str, state: &Value) -> Result<()> {
+        self.inner.save_recovery_checkpoint(scope, state)
+    }
     fn events(&self, run: &str, after: u64, limit: usize) -> Result<Vec<RunEvent>> {
         self.inner.events(run, after, limit)
     }

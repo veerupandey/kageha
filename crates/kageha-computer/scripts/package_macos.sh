@@ -97,10 +97,14 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSScreenCaptureUsageDescription</key><string>Show the selected app window in Kageha while you supervise computer actions.</string>
+<key>NSInputMonitoringUsageDescription</key><string>Detect physical mouse and keyboard activity so Kageha pauses immediately when you take over.</string>
+<key>NSAppleEventsUsageDescription</key><string>Automate and inspect authorized desktop applications requested by your workflow.</string>
 </dict></plist>
 PLIST
 chmod 644 "$app/Contents/Info.plist"
 if ((adhoc)); then codesign --force --sign - --timestamp=none "$app";
+elif [[ -n "${KAGEHA_COMPUTER_ENTITLEMENTS:-}" ]]; then
+  codesign --force --sign "$identity" --options runtime --entitlements "$KAGEHA_COMPUTER_ENTITLEMENTS" --timestamp "$app"
 else codesign --force --sign "$identity" --options runtime --timestamp "$app"; fi
 codesign --verify --strict "$app"
 if ((!adhoc)); then

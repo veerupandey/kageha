@@ -30,6 +30,21 @@ not reimplement browser behavior. An optional preview client need not be Kageha'
 right panel. Existing Kageha embedding uses the same portable Rust decision port;
 configure one decision owner per deployment, rather than both host and daemon.
 
+### Retain a private browser through a service restart
+
+Add `--persist-private on` to standalone mode with a Chromium executable.
+Kageha keeps one private Chromium profile per chat in its browser state directory.
+The browser stays open across daemon restarts, so tabs, the selected tab and
+unsent edits in the live pages stay available. The new daemon uses a fresh
+control binding and does not replay input.
+
+If Chromium itself stops or the host reboots, reconnect the private browser to
+use Chromium's native tab and profile restoration. In-memory changes that the
+site or Chromium did not save can disappear when the renderer exits. Closing a
+tab explicitly keeps it closed on restart. An explicit browser close ends the
+live session. The setting applies to the dedicated private browser and leaves
+one-off research profiles disposable.
+
 ### Configure the daemon without Kageha
 
 Put this operator-owned configuration in a private file (0600):

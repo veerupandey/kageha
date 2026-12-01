@@ -9,8 +9,116 @@ pub(crate) fn reasoning_text(value: &Value) -> Option<&str> {
         .find_map(|field| value[*field].as_str().filter(|text| !text.is_empty()))
 }
 
+// Gemini's Chat Completions endpoint can put thoughts in the same content
+// field as the answer. Some chunks have a Google flag, while others use
+// explicit delimiters, including delimiters split across transport frames.
+#[derive(Default)]
+struct GeminiThoughts {
+    inside: bool,
+    saw_answer: bool,
+    pending: String,
+    pending_marked: bool,
+}
+
+impl GeminiThoughts {
+    fn push(&mut self, text: &str, marked: bool, mut emit: impl FnMut(bool, &str)) {
+        if self.saw_answer && !self.inside && !marked && self.pending.is_empty() {
+            emit(false, text);
+            return;
+        }
+        let mut marker = if self.inside { "</thought>" } else { "<thought>" };
+        let mut prefix = std::mem::take(&mut self.pending);
+        let text = if prefix.is_empty() {
+            std::borrow::Cow::Borrowed(text)
+        } else {
+            let prefix_len = prefix.len();
+            prefix.push_str(text);
+            if prefix.starts_with(marker) || marker.starts_with(&prefix) {
+                std::borrow::Cow::Owned(prefix)
+            } else {
+                let thought = self.inside || self.pending_marked;
+                emit(thought, &prefix[..prefix_len]);
+                self.saw_answer |= !thought;
+                std::borrow::Cow::Borrowed(text)
+            }
+        };
+        let mut rest = text.as_ref();
+        let mut marked = marked;
+        while let Some((before, after)) = rest.split_once(marker) {
+            // Unflagged envelopes start before visible answer text. Once the
+            // answer starts, ordinary examples of the tag stay in the answer.
+            if !self.inside && !marked && (self.saw_answer || !before.trim().is_empty()) {
+                self.saw_answer = true;
+                emit(false, rest);
+                return;
+            }
+            emit(self.inside || marked, before);
+            self.inside = !self.inside;
+            if !self.inside {
+                // A closing delimiter explicitly switches back to the answer.
+                marked = false;
+            }
+            marker = if self.inside { "</thought>" } else { "<thought>" };
+            rest = after;
+        }
+        let partial = (1..marker.len()).rev().find(|&len| rest.ends_with(&marker[..len]));
+        let mut end = rest.len() - partial.unwrap_or(0);
+        let thought = self.inside || marked;
+        if !thought && (self.saw_answer || !rest[..end].trim().is_empty()) {
+            self.saw_answer = true;
+            end = rest.len();
+        }
+        emit(thought, &rest[..end]);
+        self.pending.push_str(&rest[end..]);
+        self.pending_marked = marked;
+    }
+
+    fn finish(self, emit: impl FnOnce(bool, &str)) {
+        emit(self.inside || self.pending_marked, &self.pending);
+    }
+}
+
+fn gemini_thought(value: &Value) -> bool {
+    value["extra_content"]["google"]["thought"] == true
+}
+
+pub(crate) fn normalize_gemini_message(message: &mut Value) -> String {
+    let Some(content) = message["content"].as_str() else {
+        return String::new();
+    };
+    let mut parser = GeminiThoughts::default();
+    let (mut reasoning, mut answer) = (String::new(), String::new());
+    let mut emit = |thought: bool, text: &str| {
+        if thought { &mut reasoning } else { &mut answer }.push_str(text);
+    };
+    parser.push(content, gemini_thought(message), &mut emit);
+    parser.finish(emit);
+    if answer != content {
+        message["content"] = json!(answer);
+    }
+    reasoning
+}
+
+pub(crate) fn summary_text(parts: &Value) -> String {
+    parts.as_array().into_iter().flatten()
+        .filter_map(|part| part.as_str().or_else(|| {
+            (part["type"] == "summary_text").then(|| part["text"].as_str()).flatten()
+        }))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>().join("\n\n")
+}
+
+pub(crate) fn responses_summary(response: &Value) -> String {
+    response["output"].as_array().into_iter().flatten()
+        .filter(|item| item["type"] == "reasoning")
+        .map(|item| summary_text(&item["summary"]))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>().join("\n\n")
+}
+
 pub(crate) struct ChatStream<'a> {
     observer: Option<&'a ModelActivityObserver>,
+    visible: Option<&'a crate::VisibleOutput<'a>>,
     id: String,
     pending: Vec<u8>,
     text: String,
@@ -19,9 +127,15 @@ pub(crate) struct ChatStream<'a> {
     reasoning_offset: usize,
     offset: usize,
     calls: BTreeMap<usize, Value>,
+    gemini: Option<GeminiThoughts>,
+    summary: bool,
+    responses_summary_part: Option<(String, u64)>,
     finish: Option<String>,
     anthropic_blocks: Option<BTreeMap<usize, Value>>,
     anthropic_input: BTreeMap<usize, String>,
+    responses: bool,
+    response: Option<Value>,
+    responses_tool_started: bool,
     suppress: bool,
     /// Provider `usage` object, merged across frames; attached to the final response.
     usage: serde_json::Map<String, Value>,
@@ -32,6 +146,7 @@ impl<'a> ChatStream<'a> {
     pub(crate) fn new(observer: Option<&'a ModelActivityObserver>, id: String) -> Self {
         Self {
             observer,
+            visible: None,
             id,
             pending: Vec::new(),
             text: String::new(),
@@ -40,13 +155,24 @@ impl<'a> ChatStream<'a> {
             reasoning_offset: 0,
             offset: 0,
             calls: BTreeMap::new(),
+            gemini: None,
+            summary: false,
+            responses_summary_part: None,
             finish: None,
             anthropic_blocks: None,
             anthropic_input: BTreeMap::new(),
+            responses: false,
+            response: None,
+            responses_tool_started: false,
             suppress: false,
             usage: serde_json::Map::new(),
             ended: false,
         }
+    }
+
+    pub(crate) fn with_visible_output(mut self, visible: Option<&'a crate::VisibleOutput<'a>>) -> Self {
+        self.visible = visible;
+        self
     }
 
     /// Later frames override earlier fields (Anthropic `message_delta` carries
@@ -61,7 +187,97 @@ impl<'a> ChatStream<'a> {
 
     pub(crate) fn anthropic(mut self) -> Self {
         self.anthropic_blocks = Some(BTreeMap::new());
+        self.summary = true;
         self
+    }
+
+    pub(crate) fn gemini(mut self) -> Self {
+        self.gemini = Some(GeminiThoughts::default());
+        self.summary = true;
+        self
+    }
+
+    fn push_gemini_call(&mut self, call: &Value) -> io::Result<()> {
+        // Gemini sends complete function calls with a stable ID and no index.
+        let id = call["id"].as_str().filter(|id| !id.is_empty())
+            .filter(|_| call["function"]["name"].is_string() && call["function"]["arguments"].is_string())
+            .ok_or_else(|| failure(ModelFailureKind::InvalidResponse, "Invalid Gemini tool call"))?;
+        if let Some(existing) = self.calls.values().find(|entry| entry["id"] == id) {
+            if existing == call {
+                return Ok(());
+            }
+            return Err(failure(ModelFailureKind::InvalidResponse, "Conflicting Gemini tool call"));
+        }
+        let index = self.calls.last_key_value().map_or(0, |(index, _)| index + 1);
+        if index >= 16 {
+            return Err(failure(ModelFailureKind::InvalidResponse, "Invalid streamed tool index"));
+        }
+        self.calls.insert(index, call.clone());
+        Ok(())
+    }
+
+    pub(crate) fn responses(mut self) -> Self {
+        self.responses = true;
+        self.summary = true;
+        self
+    }
+
+    pub(crate) fn as_summary(mut self) -> Self {
+        self.summary = true;
+        self
+    }
+
+    fn publish_gemini_content(&mut self, text: &str, marked: bool) {
+        if let Some(mut parser) = self.gemini.take() {
+            parser.push(text, marked, |thought, chunk| self.publish_gemini_chunk(thought, chunk));
+            self.gemini = Some(parser);
+        } else {
+            self.text.push_str(text);
+            self.publish();
+        }
+    }
+
+    fn publish_gemini_chunk(&mut self, thought: bool, chunk: &str) {
+        if thought {
+            self.publish_reasoning(chunk);
+        } else if !chunk.is_empty() {
+            self.text.push_str(chunk);
+            self.publish();
+        }
+    }
+
+    fn push_responses(&mut self, mut frame: Value) {
+        match frame["type"].as_str() {
+            Some("response.output_text.delta") => {
+                if let Some(text) = frame["delta"].as_str() {
+                    self.text.push_str(text);
+                    self.publish();
+                }
+            }
+            Some("response.reasoning_summary_text.delta") => {
+                if let (Some(id), Some(index), Some(text)) =
+                    (frame["item_id"].as_str(), frame["summary_index"].as_u64(), frame["delta"].as_str())
+                {
+                    let part = (id.to_owned(), index);
+                    if self.responses_summary_part.as_ref() != Some(&part) {
+                        if self.responses_summary_part.replace(part).is_some() {
+                            self.publish_reasoning("\n\n");
+                        }
+                    }
+                    self.publish_reasoning(text);
+                }
+            }
+            Some("response.output_item.added") if frame["item"]["type"] == "function_call" => {
+                self.responses_tool_started = true;
+                self.discard();
+                self.suppress = true;
+            }
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                self.response = frame.get_mut("response").map(Value::take);
+                self.ended = true;
+            }
+            _ => {}
+        }
     }
 
     fn push_anthropic(&mut self, frame: &Value) -> io::Result<()> {
@@ -157,6 +373,13 @@ impl<'a> ChatStream<'a> {
             if frame.get("error").is_some() {
                 return Err(crate::provider_failure(400, data, None));
             }
+            if self.responses {
+                self.push_responses(frame);
+                if self.ended {
+                    break;
+                }
+                continue;
+            }
             if self.anthropic_blocks.is_some() {
                 self.push_anthropic(&frame)?;
                 if self.ended {
@@ -168,15 +391,24 @@ impl<'a> ChatStream<'a> {
             self.merge_usage(&frame["usage"]);
             let choice = &frame["choices"][0];
             let delta = &choice["delta"];
-            if let Some(text) = reasoning_text(delta) {
+            let reasoning = reasoning_text(delta);
+            if let Some(text) = reasoning {
                 self.publish_reasoning(text);
             }
             if let Some(text) = delta["content"].as_str() {
-                self.text.push_str(text);
-                self.publish();
+                let marked = self.gemini.is_some() && gemini_thought(delta);
+                // Some bridges supply both the structured field and the same
+                // marked content. Keep a single copy in the reasoning stream.
+                if !(marked && reasoning == Some(text)) {
+                    self.publish_gemini_content(text, marked);
+                }
             }
             if let Some(calls) = delta["tool_calls"].as_array() {
                 for call in calls {
+                    if self.gemini.is_some() && call["index"].is_null() {
+                        self.push_gemini_call(call)?;
+                        continue;
+                    }
                     let index = call["index"]
                         .as_u64()
                         .filter(|index| *index < 16)
@@ -227,6 +459,7 @@ impl<'a> ChatStream<'a> {
         observer(ModelActivity::ReasoningDelta {
             id: format!("{}-reasoning", self.id),
             offset: self.reasoning_offset,
+            summary: self.summary,
             text: chunk.to_owned(),
         });
         self.reasoning.push_str(chunk);
@@ -247,6 +480,9 @@ impl<'a> ChatStream<'a> {
             return;
         }
         let chunk = &self.text[self.shown..end];
+        if let Some(visible) = self.visible {
+            visible.mark(chunk);
+        }
         if let Some(observer) = self.observer {
             observer(ModelActivity::Text {
                 id: self.id.clone(),
@@ -270,16 +506,33 @@ impl<'a> ChatStream<'a> {
     }
 
     pub(crate) fn complete_reasoning(&mut self) {
-        if let Some(observer) = self.observer.filter(|_| !self.reasoning.is_empty()) {
+        self.complete_reasoning_with("");
+    }
+
+    pub(crate) fn complete_reasoning_with(&mut self, authoritative: &str) {
+        let Some(observer) = self.observer else { return };
+        let mut text = std::mem::take(&mut self.reasoning);
+        self.reasoning_offset = 0;
+        if !authoritative.trim().is_empty() {
+            let mut end = authoritative.len().min(64 * 1024);
+            while !authoritative.is_char_boundary(end) {
+                end -= 1;
+            }
+            text = authoritative[..end].to_owned();
+        }
+        if !text.trim().is_empty() {
             observer(ModelActivity::CompleteReasoning {
                 id: format!("{}-reasoning", self.id),
-                text: std::mem::take(&mut self.reasoning),
+                text,
+                summary: self.summary,
             });
+        } else if !text.is_empty() {
+            observer(ModelActivity::DiscardReasoning { id: format!("{}-reasoning", self.id) });
         }
     }
 
     pub(crate) fn has_partial_tool_calls(&self) -> bool {
-        !self.calls.is_empty() || !self.anthropic_input.is_empty()
+        self.responses_tool_started || !self.calls.is_empty() || !self.anthropic_input.is_empty()
             || self.anthropic_blocks.as_ref().is_some_and(|blocks|
                 blocks.values().any(|block| block["type"] == "tool_use"))
     }
@@ -293,6 +546,13 @@ impl<'a> ChatStream<'a> {
     pub(crate) fn finish(mut self) -> io::Result<Value> {
         if !self.pending.is_empty() {
             self.push(b"\n")?;
+        }
+        if self.responses {
+            let response = self.response.take()
+                .ok_or_else(|| self.interrupted("Responses stream ended before completion"))?;
+            crate::protocol::responses_response(&response)?;
+            self.complete_reasoning_with(&responses_summary(&response));
+            return Ok(response);
         }
         let finish = self
             .finish
@@ -320,6 +580,9 @@ impl<'a> ChatStream<'a> {
             self.attach_usage(&mut response);
             self.complete_reasoning();
             return Ok(response);
+        }
+        if let Some(parser) = self.gemini.take() {
+            parser.finish(|thought, chunk| self.publish_gemini_chunk(thought, chunk));
         }
         self.complete_reasoning();
         let mut response = json!({"choices":[{"finish_reason":finish,"message":{
@@ -353,6 +616,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn responses_stream_requires_a_terminal_response_after_tool_activity() {
+        let mut stream = ChatStream::new(None, "answer".into()).responses();
+        let tool = b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\"}}\n\n";
+        stream.push(tool).unwrap();
+        let error = stream.finish().unwrap_err();
+        assert!(kageha_contracts::execution::model_failure(&error).unwrap().partial_tool_calls);
+
+        let mut stream = ChatStream::new(None, "answer".into()).responses();
+        stream.push(tool).unwrap();
+        stream.push(b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_one\",\"name\":\"lookup\",\"arguments\":\"{}\"}]}}\n\n").unwrap();
+        let result = crate::protocol::responses_response(&stream.finish().unwrap()).unwrap();
+        assert_eq!(result["message"]["tool_calls"][0]["id"], "call_one");
+    }
+
+    #[test]
     fn streams_text_and_assembles_split_tool_arguments_privately() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = events.clone();
@@ -383,6 +661,96 @@ mod tests {
     }
 
     #[test]
+    fn gemini_neon_keeps_in_band_thoughts_out_of_streamed_and_final_text() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        let observer: ModelActivityObserver =
+            Arc::new(move |event| output.lock().unwrap().push(event));
+        let mut stream = ChatStream::new(Some(&observer), "neon".into()).gemini();
+        stream.push(br#"data: {"choices":[{"delta":{"content":"<thou","extra_content":{"google":{"thought":true}}}}]}
+data: {"choices":[{"delta":{"content":"ght>First spot "}}]}
+data: {"choices":[{"delta":{"content":"check</th"}}]}
+data: {"choices":[{"delta":{"content":"ought><thought>Second check</thought>"}}]}
+data: {"choices":[{"delta":{"content":"Third check.","extra_content":{"google":{"thought":true}}}}]}
+data: {"choices":[{"delta":{"content":"The answer."},"finish_reason":"stop"}]}
+"#).unwrap();
+        let response = stream.finish().unwrap();
+        assert_eq!(response["choices"][0]["message"]["content"], "The answer.");
+        let events = events.lock().unwrap();
+        let answer = events.iter().filter_map(|event| match event {
+            ModelActivity::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect::<String>();
+        assert_eq!(answer, "The answer.");
+        assert!(events.iter().any(|event| matches!(event,
+            ModelActivity::CompleteReasoning { text, summary: true, .. } if text == "First spot checkSecond checkThird check."
+        )));
+    }
+
+    #[test]
+    fn normalizes_gemini_buffered_answers_without_touching_tool_calls() {
+        let mut message = json!({"content":"<thought>Check.</thought>Answer", "tool_calls":[{"id":"tool"}]});
+        assert_eq!(normalize_gemini_message(&mut message), "Check.");
+        assert_eq!(message["content"], "Answer");
+        assert_eq!(message["tool_calls"][0]["id"], "tool");
+
+        let mut example = json!({"content":"For example: `<thought>text</thought>`"});
+        assert_eq!(normalize_gemini_message(&mut example), "");
+        assert_eq!(example["content"], "For example: `<thought>text</thought>`");
+    }
+
+    #[test]
+    fn responses_stream_reconciles_the_summary_from_the_completed_response() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let output = events.clone();
+        let observer: ModelActivityObserver =
+            Arc::new(move |event| output.lock().unwrap().push(event));
+        let mut stream = ChatStream::new(Some(&observer), "response".into()).responses();
+        stream.push(br#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"Draft"}
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":1,"delta":"Further"}
+data: {"type":"response.output_text.delta","delta":"Answer"}
+data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"Final summary"},{"type":"summary_text","text":"Further"}],"encrypted_content":"opaque"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]}]}}
+"#).unwrap();
+        assert!(stream.finish().is_ok());
+        let events = events.lock().unwrap();
+        assert!(matches!(events.first(), Some(ModelActivity::ReasoningDelta { text, summary: true, .. }) if text == "Draft"));
+        assert!(events.iter().any(|event| matches!(event,
+            ModelActivity::CompleteReasoning { text, summary: true, .. } if text == "Final summary\n\nFurther"
+        )));
+    }
+
+    #[test]
+    fn gemini_accepts_complete_unindexed_calls_and_keeps_thought_signatures() {
+        let frame = br#"data: {"choices":[{"delta":{"tool_calls":[{"id":"one","function":{"name":"web_search","arguments":"{}"},"extra_content":{"google":{"thought_signature":"opaque"}}},{"id":"two","function":{"name":"read_file","arguments":"{}"}}]},"finish_reason":"stop"}]}"#;
+        let mut stream = ChatStream::new(None, "reply".into()).gemini();
+        stream.push(frame).unwrap();
+        let reply = crate::openai_response(&stream.finish().unwrap(), "route").unwrap();
+        assert_eq!(reply["message"]["tool_calls"][0]["id"], "one");
+        assert_eq!(reply["message"]["tool_calls"][1]["id"], "two");
+        assert_eq!(reply["message"]["continuation"]["tool_signatures"]["one"], "opaque");
+        let mut generic = ChatStream::new(None, "reply".into());
+        generic.push(frame).unwrap();
+        assert!(generic.finish().is_err());
+    }
+
+    #[test]
+    fn visible_timing_starts_with_text_and_reports_once() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let observer: ModelActivityObserver = Arc::new(move |event| captured.lock().unwrap().push(event));
+        let timing = crate::VisibleOutput::new(Some(&observer), "fixture");
+        let mut stream = ChatStream::new(Some(&observer), "test".into()).with_visible_output(Some(&timing));
+        timing.start();
+        stream.push(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Private\",\"content\":\" \"}}]}\n").unwrap();
+        assert!(!events.lock().unwrap().iter().any(|event| matches!(event, ModelActivity::FirstVisibleOutput { .. })));
+        stream.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"}}]}\ndata: {\"choices\":[{\"delta\":{\"content\":\" continued\"},\"finish_reason\":\"stop\"}]}\n").unwrap();
+        stream.finish().unwrap();
+        let saved = events.lock().unwrap();
+        let timings: Vec<_> = saved.iter().filter(|event| matches!(event, ModelActivity::FirstVisibleOutput { model, .. } if model == "fixture")).collect();
+        assert_eq!(timings.len(), 1);
+    }
+
+    #[test]
     fn streams_reasoning_separately_from_the_answer() {
         let events = Arc::new(Mutex::new(Vec::new()));
         let output = events.clone();
@@ -391,7 +759,7 @@ mod tests {
         let mut stream = ChatStream::new(Some(&observer), "answer".into());
         stream.push("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"🧩\",\"reasoning\":\"🧩\"}}]}\n".as_bytes()).unwrap();
         assert!(matches!(events.lock().unwrap().as_slice(),
-            [ModelActivity::ReasoningDelta { id, offset: 0, text }] if id == "answer-reasoning" && text == "🧩"));
+            [ModelActivity::ReasoningDelta { id, offset: 0, text, .. }] if id == "answer-reasoning" && text == "🧩"));
         stream.push(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\" Check\",\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n").unwrap();
         let reply = stream.finish().unwrap();
         assert_eq!(reply["choices"][0]["message"]["content"], "Answer");

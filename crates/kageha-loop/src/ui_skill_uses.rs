@@ -6,16 +6,8 @@
 //!   that was read. The worker journals a `skill_used` entry
 //!   `{skill, revision, call_id, tool}` and records an undecided `learn_skill_uses` row.
 //!   The first read of a skill in a request is its use.
-//! - **Deciding** ([`decide`]). When the worker closes a top-level request, each use of
-//!   the request is decided by `kageha_learning::skill_uses::use_succeeded`: it succeeded
-//!   when an outcome whose evidence was produced after the read is verified. Order is
-//!   journal order: the read is its `skill_used` entry, and evidence is placed at the
-//!   last `tool` or `shell_command` entry that produced its reference (the call id, a
-//!   changed file's artifact path, a receipt id). Outcome statuses are the ones the
-//!   request closed with. An answer outcome has no evidence: it counts as verified when
-//!   the request is `verified`, and as produced at the end. A request without outcomes
-//!   counts as a success when its status is `verified` or `not_required`. A request
-//!   closed again (after a resume) is decided again.
+//! - **Deciding.** Record verified outcomes separately. Incomplete requests and
+//!   cases without attributable evidence are inconclusive for skill degradation.
 //! - **Degrading.** After each decision, the skill's newest decided uses of its current
 //!   package (from the registry's `content_revision`) go through
 //!   `kageha_learning::skill_uses::should_degrade`: fewer than 6 successes in the last 10
@@ -26,7 +18,7 @@
 //!   `skill_degraded` event is emitted to the chat.
 use crate::{ui_skills, ui_task_completion, webui::Database};
 use kageha_learning::skill_uses::{
-    evidence_positions, should_degrade, skill_read_positions, use_succeeded, OutcomeEvidence, DEGRADE_WINDOW,
+    evidence_positions, should_degrade, skill_read_positions, DEGRADE_WINDOW,
 };
 use kageha_learning::{RequestSummary, SqliteLearning, StoredEvent};
 use kageha_skills::registry::Record;
@@ -47,7 +39,7 @@ const MAX_EVENTS: usize = 100_000;
 #[derive(Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Decision {
-    pub success: bool,
+    pub success: Option<bool>,
     /// The skill's new record when this decision degraded it.
     pub degraded: Option<Record>,
 }
@@ -62,11 +54,18 @@ pub(crate) fn decide(db: &Database, store: &SqliteLearning, request: &str, summa
     }
     let events = journal(store, request)?;
     let reads = skill_read_positions(&events);
-    let outcomes = outcome_evidence(db, request, summary, &evidence_positions(&events))?;
+    let positions = evidence_positions(&events);
+    let outcomes = outcome_evidence(db, request, summary)?;
     let mut decisions = Vec::new();
     for used in uses {
-        let success = use_succeeded(reads.get(&used.skill).copied(), &outcomes, &summary.status);
-        store.decide_skill_use(&used.skill, request, success)?;
+        let read = reads.get(&used.skill).copied();
+        let verified = verified_after_read(&outcomes, &positions, read);
+        let all_attributable = !outcomes.is_empty() && outcomes.values().all(|references| {
+            !references.is_empty() && references.iter().all(|reference| position(&positions, reference).is_some())
+        });
+        let success = (summary.status == "verified" && all_attributable && read.is_some())
+            .then_some(verified.len() == outcomes.len());
+        store.assess_skill_use(&used.skill, request, success, &verified)?;
         let degraded = match degrade_if_needed(db, store, &used.skill) {
             Ok(degraded) => degraded,
             Err(error) => {
@@ -102,35 +101,43 @@ fn journal(store: &SqliteLearning, request: &str) -> io::Result<Vec<StoredEvent>
     }
 }
 
-/// The journal position of an evidence reference: as given, without its `receipt:` or
-/// `browser_fill:` prefix, or in the shell journal's call id form.
+/// Resolve evidence references to the call that produced them in the journal.
 fn position(positions: &BTreeMap<String, u64>, reference: &str) -> Option<u64> {
-    let bare = reference.strip_prefix("receipt:").or_else(|| reference.strip_prefix("browser_fill:")).unwrap_or(reference);
+    let bare = reference.strip_prefix("receipt:").or_else(|| reference.strip_prefix("tool:"))
+        .or_else(|| reference.strip_prefix("browser_fill:")).unwrap_or(reference);
     [reference.to_owned(), bare.to_owned(), crate::ui_shell::file_call_id(bare)]
         .iter()
         .filter_map(|candidate| positions.get(candidate).copied())
         .max()
 }
 
-/// The request's required outcomes with their closing status and evidence positions.
-fn outcome_evidence(db: &Database, request: &str, summary: &RequestSummary, positions: &BTreeMap<String, u64>)
-    -> io::Result<Vec<OutcomeEvidence>> {
-    let contract = {
-        let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
-        ui_task_completion::load(&connection, &summary.chat_id, request)?
-    };
+/// Verified outcomes keyed by their declared identity, with exact evidence references.
+fn outcome_evidence(db: &Database, request: &str, summary: &RequestSummary)
+    -> io::Result<BTreeMap<String, Vec<String>>> {
+    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let contract = ui_task_completion::load(&connection, &summary.chat_id, request)?;
     let statuses: HashMap<&str, &str> = summary.outcomes.iter()
         .map(|outcome| (outcome.id.as_str(), outcome.status.as_str())).collect();
-    Ok(contract.outcomes.iter().map(|outcome| {
-        let produced: Vec<Option<u64>> = contract.evidence.iter()
-            .filter(|evidence| evidence.outcome_id == outcome.id)
-            .map(|evidence| position(positions, &evidence.reference))
-            .collect();
-        // The final reply proves an answer; the gate accepted it when the request is verified.
-        let verified = statuses.get(outcome.id.as_str()) == Some(&"verified")
-            || (outcome.kind == OutcomeKind::Answer && produced.is_empty() && summary.status == "verified");
-        OutcomeEvidence { verified, produced }
+    Ok(contract.outcomes.iter().filter(|outcome| {
+        statuses.get(outcome.id.as_str()) == Some(&"verified")
+            || (outcome.kind == OutcomeKind::Answer && summary.status == "verified")
+    }).map(|outcome| {
+        let evidence = contract.evidence.iter().filter(|item| item.outcome_id == outcome.id)
+            .map(|item| item.reference.clone()).collect();
+        (outcome.id.clone(), evidence)
     }).collect())
+}
+
+fn verified_after_read(
+    outcomes: &BTreeMap<String, Vec<String>>, positions: &BTreeMap<String,u64>, read: Option<u64>,
+) -> BTreeMap<String, Vec<String>> {
+    outcomes.iter().filter_map(|(id, references)| {
+        let read = read?;
+        let evidence: Vec<_> = references.iter()
+            .filter(|reference| position(positions, reference).is_some_and(|at| at > read))
+            .cloned().collect();
+        (!evidence.is_empty()).then(|| (id.clone(), evidence))
+    }).collect()
 }
 
 /// Degrades `skill` when its last [`DEGRADE_WINDOW`] decided uses of the current package
@@ -141,7 +148,7 @@ fn degrade_if_needed(db: &Database, store: &SqliteLearning, skill: &str) -> io::
     if record.deleted || record.degraded {
         return Ok(None);
     }
-    let recent = store.recent_skill_results(skill, record.content_revision, DEGRADE_WINDOW)?;
+    let recent = store.recent_assessed_skill_results(skill, record.content_revision, DEGRADE_WINDOW)?;
     if !should_degrade(&recent) {
         return Ok(None);
     }

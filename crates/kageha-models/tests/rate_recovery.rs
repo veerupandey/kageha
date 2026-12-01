@@ -89,7 +89,8 @@ fn rate_limit_retries_only_the_model_request_and_honors_retry_after() {
             ModelActivity::Requesting { fallback: false, .. },
             ModelActivity::Failed { status: Some(429), .. },
             ModelActivity::Backoff { seconds: 1 },
-            ModelActivity::Requesting { fallback: false, .. }
+            ModelActivity::Requesting { fallback: false, .. },
+            ModelActivity::FirstVisibleOutput { .. },
         ]
     ));
     server.join().unwrap();

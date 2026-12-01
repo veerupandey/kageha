@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/migration-acceptance}"
-export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
-export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
-export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+source "$PWD/scripts/rust_acceptance_env.sh"
 cargo test --locked -p kageha-knowledge -p kageha-migration -p kageha-harness
 cargo run --locked -p kageha-knowledge --example shared_store
 cargo build --locked -p kageha-loop -p kageha-harness --no-default-features

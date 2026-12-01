@@ -21,17 +21,25 @@ mod ui_web_search;
 mod ui_research;
 mod ui_history;
 mod ui_discovery;
+mod ui_creative_catalog;
 mod ui_plugin_catalog;
 mod ui_plugin_apps;
 mod ui_plugin_components;
 pub(crate) mod ui_plugins;
 pub(crate) mod service_host;
 pub(crate) mod ui_uploads;
+mod ui_reference_approval;
 pub(crate) mod web_browser;
 
 pub(crate) mod ui_agents;
 pub(crate) mod ui_jobs;
+mod schedule_timing;
+pub(crate) mod ui_schedules;
+mod ui_media_queue;
+pub(crate) mod ui_capture_devices;
+pub mod capture_device;
 pub(crate) mod ui_team_dispatch;
+pub(crate) mod ui_team_log;
 pub(crate) mod ui_planning;
 pub(crate) mod ui_goals;
 pub(crate) mod ui_run_changes;
@@ -42,10 +50,12 @@ pub(crate) mod ui_store;
 pub(crate) mod ui_legacy;
 
 pub(crate) mod ui_mcp;
+mod ui_extension_settings;
 mod ui_mcp_oauth;
 mod ui_mcp_mtls;
 
 pub(crate) mod ui_skills;
+mod ui_remote_skills;
 pub(crate) mod ui_projects;
 pub(crate) mod ui_worktrees;
 pub(crate) mod ui_hooks;
@@ -59,9 +69,14 @@ pub(crate) mod native_io;
 pub(crate) mod ui_effects;
 pub(crate) mod ui_remote;
 
-pub(crate) mod native_auth;
+pub(crate) mod commerce_adapter;
+mod gmail_send;
+mod ui_email;
+mod native_auth;
+mod ui_account_labels;
 
 pub(crate) mod native_media;
+mod native_carousel;
 
 pub(crate) mod native_channels;
 
@@ -69,8 +84,11 @@ pub(crate) mod docker_desktop;
 mod machine_io;
 mod linux_session;
 mod machine_workspace;
-pub(crate) mod ui_acknowledgment;
 pub(crate) mod ui_attachments;
+mod ui_public_image;
+mod ui_personal_storefront;
+mod ui_media_input;
+mod appointment_plan;
 pub(crate) mod ui_vision;
 
 #[cfg(feature="computer")]
@@ -107,6 +125,8 @@ pub(crate) mod ui_read_cache;
 mod ui_tool_outcomes;
 pub(crate) mod ui_tool_errors;
 mod ui_prompt;
+mod ui_decide;
+mod ui_prompt_budget;
 mod ui_verification;
 pub(crate) mod ui_browser_decisions;
 
@@ -114,6 +134,7 @@ pub(crate) mod ui_job_controls;
 pub(crate) mod ui_turn_checkpoints;
 pub(crate) mod ui_turn_resume;
 pub(crate) mod ui_turn_failure;
+pub(crate) mod ui_turn_feedback;
 pub(crate) mod ui_credentials;
 pub(crate) mod model_router;
 pub mod model_migration;

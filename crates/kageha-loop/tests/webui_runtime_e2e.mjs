@@ -82,7 +82,6 @@ const fixture = http.createServer(async (req, res) => {
   let body = "";
   for await (const part of req) body += part;
   const request = JSON.parse(body);
-  records.push(request);
   const messages = request.messages;
   const last = messages.at(-1);
   const intent =
@@ -119,6 +118,7 @@ const fixture = http.createServer(async (req, res) => {
       }),
     );
   };
+  records.push(request);
   if (typeof intent === "string" && intent.startsWith("Investigate the user's task as a member of a parallel team.") && intent.includes("team-parallel-fixture")) {
     // Neither response is released until both requests arrive, proving overlap.
     teamParallelReleases.push(() => reply("Parallel worker result"));

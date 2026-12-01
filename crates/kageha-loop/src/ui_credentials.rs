@@ -250,7 +250,7 @@ fn engine_with_key(db: &Connection, authorized_key: Option<SecretBytes>) -> ApiR
     let destinations: BTreeSet<String> = std::iter::once("embedded".to_owned())
         .chain(remotes.iter().map(|b| b.id.clone()))
         .collect();
-    let embedded = Arc::new(run(Vault::open(
+    let embedded = Arc::new(run(Vault::open_for_registry(
         repository,
         keys,
         &key_id,
@@ -938,7 +938,7 @@ pub(crate) fn pending_get(db: &Connection, id: &str) -> ApiResult<Option<serde_j
 pub(crate) fn pending_put(db: &Connection, id: &str, value: serde_json::Value) -> ApiResult<()> {
     let name = format!("oauth:{id}:pending");
     save(db, &name, &value.to_string())?;
-    crate::ui_store::put(db,"oauth-pending",id,serde_json::json!({"credential_ref":name,"kind":value["kind"],"generation":value["generation"],"expires":value["expires"],"claimed":value["claimed"]})).map_err(db_error)?;
+    crate::ui_store::put(db,"oauth-pending",id,serde_json::json!({"credential_ref":name,"kind":value["kind"],"generation":value["generation"],"expires":value["expires"],"claimed":value["claimed"],"authorization_error":value["authorization_error"]})).map_err(db_error)?;
     Ok(())
 }
 pub(crate) fn pending_delete(db: &Connection, id: &str) -> ApiResult<()> {
@@ -2032,7 +2032,7 @@ impl SecretJson {
     pub(crate) fn new(value: serde_json::Value) -> Self {
         Self(value)
     }
-    fn parse(bytes: &[u8]) -> ApiResult<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> ApiResult<Self> {
         serde_json::from_slice(bytes)
             .map(Self)
             .map_err(|_| (503, "Credential payload is invalid".into()))

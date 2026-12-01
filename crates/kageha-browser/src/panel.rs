@@ -22,9 +22,68 @@ pub struct Size {
 pub struct Viewport {
     pub size: Size,
     pub scale: f64,
+    context: u64,
 }
 
+// Use Chromium's native background-link gesture. Leave buttons, downloads and
+// links that load the current tab on their normal click path.
+pub(crate) const BACKGROUND_LINK_MODIFIER: &str = r#"function(node) {
+    const link = node?.closest('a[href]');
+    if (!link || link.hasAttribute('download') || link.isContentEditable
+        || link.target.toLowerCase() !== '_blank'
+        || !/^(https?:|about:blank$)/i.test(link.href)) return 0;
+    return /Mac/i.test(navigator.platform) ? 4 : 2;
+}"#;
+
 impl Viewport {
+    pub fn context(&self) -> u64 {
+        self.context
+    }
+
+    async fn eval_in_context(cdp: &mut Cdp, session: &str, context: u64) -> Result<Self> {
+        // The captured surface includes scrollbars, which cssVisualViewport
+        // excludes. Read CSS window dimensions in a world the page cannot patch.
+        let result = cdp
+            .call(
+                Some(session),
+                "Runtime.evaluate",
+                json!({
+                    "contextId": context,
+                    "returnByValue": true,
+                    "expression": "({width: innerWidth, height: innerHeight, scale: visualViewport?.scale ?? 1, dpr: devicePixelRatio ?? 1})",
+                }),
+            )
+            .await?;
+        let v = &result["result"]["value"];
+        let size = Size {
+            width: v["width"].as_u64().ok_or("preview_geometry_unavailable")?,
+            height: v["height"].as_u64().ok_or("preview_geometry_unavailable")?,
+            dpr: (v["dpr"].as_f64().unwrap_or(1.0) * 10.0).round() / 10.0,
+        };
+        if !(1..=4096).contains(&size.width) || !(1..=4096).contains(&size.height) {
+            return Err("preview_geometry_unavailable");
+        }
+        Ok(Self {
+            size,
+            scale: v["scale"].as_f64().ok_or("preview_geometry_unavailable")?,
+            context,
+        })
+    }
+
+    pub async fn read_with_context(
+        cdp: &mut Cdp,
+        session: &str,
+        frame: &str,
+        cached_context: Option<u64>,
+    ) -> Result<Self> {
+        if let Some(context) = cached_context {
+            if let Ok(vp) = Self::eval_in_context(cdp, session, context).await {
+                return Ok(vp);
+            }
+        }
+        Self::read(cdp, session, frame).await
+    }
+
     pub async fn read(cdp: &mut Cdp, session: &str, frame: &str) -> Result<Self> {
         let world = cdp
             .call(
@@ -38,25 +97,7 @@ impl Viewport {
         let context = world["executionContextId"]
             .as_u64()
             .ok_or("preview_geometry_unavailable")?;
-        // The captured surface includes scrollbars, which cssVisualViewport
-        // excludes. Read CSS window dimensions in a world the page cannot patch.
-        let result = cdp.call(Some(session), "Runtime.evaluate", json!({
-            "contextId": context, "returnByValue": true,
-            "expression": "({width: innerWidth, height: innerHeight, scale: visualViewport?.scale ?? 1, dpr: devicePixelRatio ?? 1})",
-        })).await?;
-        let v = &result["result"]["value"];
-        let size = Size {
-            width: v["width"].as_u64().ok_or("preview_geometry_unavailable")?,
-            height: v["height"].as_u64().ok_or("preview_geometry_unavailable")?,
-            dpr: (v["dpr"].as_f64().unwrap_or(1.0) * 10.0).round() / 10.0,
-        };
-        if !(1..=4096).contains(&size.width) || !(1..=4096).contains(&size.height) {
-            return Err("preview_geometry_unavailable");
-        }
-        Ok(Self {
-            size,
-            scale: v["scale"].as_f64().ok_or("preview_geometry_unavailable")?,
-        })
+        Self::eval_in_context(cdp, session, context).await
     }
 
     pub(crate) fn point(&self, x: f64, y: f64) -> Result<()> {
@@ -102,6 +143,18 @@ pub enum Input {
         y: f64,
         button: Button,
     },
+    #[serde(rename = "mousedown")]
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: Button,
+    },
+    #[serde(rename = "mouseup")]
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: Button,
+    },
     Wheel {
         x: f64,
         y: f64,
@@ -111,6 +164,8 @@ pub enum Input {
     Move {
         x: f64,
         y: f64,
+        #[serde(default)]
+        buttons: u64,
     },
     Drag {
         x: f64,
@@ -146,11 +201,22 @@ impl Input {
         viewport: &Viewport,
         dispatched: &AtomicBool,
         document: Option<&str>,
+        private_target: Option<&str>,
+        bring_to_front: bool,
     ) -> Result<()> {
         let (method, params) = match self {
             Self::Click { x, y, button } => {
                 viewport.point(x, y)?;
-                let event = |kind| json!({"type": kind, "x": x, "y": y, "button": button.name(), "clickCount": 1});
+                let modifiers = if matches!(button, Button::Left) {
+                    let hit = cdp.call(Some(session), "Runtime.evaluate", json!({
+                        "contextId":viewport.context, "returnByValue":true,
+                        "expression":format!("({BACKGROUND_LINK_MODIFIER})(document.elementFromPoint({x},{y}))"),
+                    })).await?;
+                    hit["result"]["value"].as_u64().unwrap_or(0)
+                } else {
+                    0
+                };
+                let event = |kind| mouse_click(kind, x, y, button.name(), 1, modifiers);
                 dispatched.store(true, Ordering::Relaxed);
                 cdp.call(
                     Some(session),
@@ -161,6 +227,31 @@ impl Input {
                 check_document(cdp, session, document).await?;
                 ("Input.dispatchMouseEvent", event("mouseReleased"))
             }
+            Self::MouseDown { x, y, button } => {
+                viewport.point(x, y)?;
+                let modifiers = if matches!(button, Button::Left) {
+                    let hit = cdp.call(Some(session), "Runtime.evaluate", json!({
+                        "contextId":viewport.context, "returnByValue":true,
+                        "expression":format!("({BACKGROUND_LINK_MODIFIER})(document.elementFromPoint({x},{y}))"),
+                    })).await?;
+                    hit["result"]["value"].as_u64().unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut params = mouse_click("mousePressed", x, y, button.name(), 1, modifiers);
+                params["buttons"] = json!(match button {
+                    Button::Left => 1,
+                    Button::Right => 2,
+                    Button::Middle => 4,
+                });
+                ("Input.dispatchMouseEvent", params)
+            }
+            Self::MouseUp { x, y, button } => {
+                viewport.point(x, y)?;
+                let mut params = mouse_click("mouseReleased", x, y, button.name(), 1, 0);
+                params["buttons"] = json!(0);
+                ("Input.dispatchMouseEvent", params)
+            }
             Self::Wheel {
                 x,
                 y,
@@ -168,18 +259,57 @@ impl Input {
                 delta_y,
             } => {
                 viewport.point(x, y)?;
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({"type": "mouseWheel", "x": x, "y": y,
-                    "deltaX": delta_x.clamp(-2000.0, 2000.0), "deltaY": delta_y.clamp(-2000.0, 2000.0)}),
-                )
+                let delta_x = delta_x.clamp(-2000.0, 2000.0);
+                let delta_y = delta_y.clamp(-2000.0, 2000.0);
+                if delta_x == 0.0 && delta_y == 0.0 {
+                    return Ok(());
+                }
+                if let Some(target) = private_target {
+                    // Headless Chromium can stall waiting for a raw wheel event's ACK.
+                    // Gesture distances use the opposite sign to DOM wheel deltas.
+                    // Kageha opens tabs in the background, where a gesture can ACK
+                    // without scrolling. Activate only the selected private tab.
+                    if bring_to_front {
+                        cdp.call(Some(session), "Page.bringToFront", json!({})).await?;
+                    }
+                    check_document(cdp, session, document).await?;
+                    let gesture = json!({
+                        "x":x, "y":y, "xDistance":-delta_x, "yDistance":-delta_y,
+                        "gestureSourceType":"mouse", "preventFling":true, "speed":100000,
+                    });
+                    dispatched.store(true, Ordering::Relaxed);
+                    match cdp.call(Some(session), "Input.synthesizeScrollGesture", gesture.clone()).await {
+                        Ok(_) => return Ok(()),
+                        // Chromium can reject a point in the emulated viewport
+                        // when it falls outside the headless native window.
+                        // This specific rejection happens before any gesture.
+                        Err("cdp_input_position_out_of_bounds") => {
+                            dispatched.store(false, Ordering::Relaxed);
+                            let window = cdp.call(None, "Browser.getWindowForTarget", json!({"targetId":target})).await?;
+                            let window_id = window["windowId"].as_u64().ok_or("cdp_invalid_reply")?;
+                            cdp.call(None, "Browser.setContentsSize", json!({
+                                "windowId":window_id, "width":viewport.size.width, "height":viewport.size.height,
+                            })).await?;
+                            check_document(cdp, session, document).await?;
+                            ("Input.synthesizeScrollGesture", gesture)
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    (
+                        "Input.dispatchMouseEvent",
+                        json!({"type":"mouseWheel", "x":x, "y":y, "deltaX":delta_x, "deltaY":delta_y}),
+                    )
+                }
             }
-            Self::Move { x, y } => {
+            Self::Move { x, y, buttons } => {
                 viewport.point(x, y)?;
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({"type": "mouseMoved", "x": x, "y": y}),
-                )
+                let mut params = json!({"type": "mouseMoved", "x": x, "y": y});
+                if buttons != 0 {
+                    params["buttons"] = json!(buttons);
+                    params["button"] = json!(if buttons & 1 != 0 { "left" } else if buttons & 2 != 0 { "right" } else { "middle" });
+                }
+                ("Input.dispatchMouseEvent", params)
             }
             Self::Drag { x, y, to_x, to_y } => {
                 viewport.point(x, y)?;
@@ -266,6 +396,15 @@ impl Input {
         }
         Ok(())
     }
+}
+
+pub(crate) fn mouse_click(kind: &str, x: f64, y: f64, button: &str, count: u64, modifiers: u64) -> serde_json::Value {
+    let mut params = json!({"type":kind,"x":x,"y":y,"button":button,"clickCount":count});
+    if modifiers != 0 {
+        params["modifiers"] = json!(modifiers);
+        params["buttons"] = json!(if kind == "mousePressed" { 1 } else { 0 });
+    }
+    params
 }
 
 async fn check_document(cdp: &mut Cdp, session: &str, document: Option<&str>) -> Result<()> {

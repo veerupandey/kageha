@@ -26,25 +26,31 @@ const model = http.createServer(async (req, res) => {
   requests.push(request);
   const intent =
     request.messages.filter((m) => m.role === "user").at(-1)?.content || "";
-  const message =
-    request.messages.at(-1)?.role === "tool"
-      ? { role: "assistant", content: "Fixture done" }
-      : {
+  const toolCount = request.messages.filter((m) => m.role === "tool").length;
+  const calls = intent === "creative-catalog-discovery"
+    ? [
+        ["discover_capabilities", { kind: "skill", query: "HyperFrames" }],
+        ["skill_read", { name: "creative-tool-catalog" }],
+        ["read_file", { path: "skills/creative-tool-catalog/references/repositories.md" }],
+      ]
+    : [["read_file", { path: "skills/source_reader/references/source.json" }]];
+  const next = calls[toolCount];
+  const message = next
+      ? {
           role: "assistant",
           content: null,
           tool_calls: [
             {
-              id: "read-" + intent,
+              id: `read-${intent}-${toolCount}`,
               type: "function",
               function: {
-                name: "read_file",
-                arguments: JSON.stringify({
-                  path: "skills/source_reader/references/source.json",
-                }),
+                name: next[0],
+                arguments: JSON.stringify(next[1]),
               },
             },
           ],
-        };
+        }
+      : { role: "assistant", content: "Fixture done" };
   res.end(JSON.stringify({ choices: [{ message }] }));
 });
 await new Promise((r) => model.listen(0, "127.0.0.1", r));
@@ -136,9 +142,10 @@ async function run(intent, persona_id = "main") {
       r.messages.some((m) => m.role === "user" && m.content === intent),
     )
     .at(-1);
+  const toolResults = request.messages.filter((m) => m.role === "tool");
   return {
-    text:
-      request.messages.filter((m) => m.role === "tool").at(-1)?.content || "",
+    text: toolResults.at(-1)?.content || "",
+    toolResults: toolResults.map((m) => m.content),
     prompt: JSON.stringify(request.messages.filter((m) => m.role === "system")),
   };
 }
@@ -223,6 +230,43 @@ try {
     true,
   );
   owned.close();
+
+  await stop();
+  const resources = path.join(root, "resources");
+  const creative = path.join(resources, "skills/creative-tool-catalog");
+  fs.cpSync(
+    new URL("../../../resources/skills/creative-tool-catalog/", import.meta.url),
+    creative,
+    { recursive: true },
+  );
+  env.KAGEHA_RESOURCE_DIR = resources;
+  await start();
+  const creativeRow = async () =>
+    (await rows()).skills.find((s) => s.name === "creative-tool-catalog");
+  const bundled = await creativeRow();
+  assert.equal(bundled.revision, 1);
+  result = await run("creative-catalog-discovery");
+  assert.match(result.toolResults[0], /creative-tool-catalog/);
+  assert.match(result.toolResults[1], /Skill creative-tool-catalog/);
+  assert.match(result.text, /https:\/\/github\.com\/heygen-com\/hyperframes/);
+  const repositories = result.text.match(/https:\/\/github\.com\/[^/\s)]+\/[^/\s)]+\)/g);
+  assert.equal(new Set(repositories).size, 15);
+
+  await action(bundled.name, "pin");
+  await stop();
+  fs.appendFileSync(path.join(creative, "references/repositories.md"), "\nBundled update fixture.\n");
+  await start();
+  const refreshed = await creativeRow();
+  assert.notEqual(refreshed.package_sha256, bundled.package_sha256);
+  assert.equal(refreshed.pinned, true);
+  await action(bundled.name, "save", { content: bundled.content + "\nOwner edit fixture.\n" });
+  await stop();
+  await start();
+  assert.match((await creativeRow()).content, /Owner edit fixture/);
+  await action(bundled.name, "delete");
+  await stop();
+  await start();
+  assert.equal(await creativeRow(), undefined);
   console.log(
     JSON.stringify({
       passed: true,
@@ -234,6 +278,8 @@ try {
       lifecycle_restart: true,
       legacy_adoption: true,
       tombstones: true,
+      creative_catalog_discovery: true,
+      creative_catalog_updates_preserve_user_state: true,
     }),
   );
 } finally {

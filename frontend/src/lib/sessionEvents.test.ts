@@ -71,7 +71,9 @@ it("shares tools and worker lifecycle on one stream and keeps children live afte
           }),
           { headers: { "Content-Type": "application/json" } },
         )
-      : events.response,
+      : url.includes("/events?")
+        ? new Response(JSON.stringify({ events: [], has_more: false }))
+        : events.response,
   );
   vi.stubGlobal("fetch", fetch);
   const receive = vi.fn();
@@ -228,11 +230,11 @@ it("deduplicates reconnect notifications and ignores a late response from an abo
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
-it("uses legacy polling only when the native stream explicitly reports unsupported", async () => {
+it.each([404, 501])("uses legacy polling when the native stream reports %s", async (status) => {
   const fetch = vi.fn(async (url: string) =>
     String(url).includes("/live/stream")
       ? new Response("{}", {
-          status: 404,
+          status,
           headers: { "Content-Type": "application/json" },
         })
       : new Response(JSON.stringify({ jobs: [job()] }), {
@@ -317,7 +319,7 @@ it("replays a completed parent from shared cache without opening a second stream
   cleanups.push(subscribeWorkers("parent", vi.fn(), vi.fn()));
   await flush();
   events.frame("snapshot", {
-    sequence: 8,
+    sequence: 1,
     session_id: "parent",
     workers: [job()],
   });
@@ -389,7 +391,7 @@ it("hydrates a late parent observer from journal pages after its cache was evict
   cleanups.push(subscribeWorkers("parent", vi.fn(), vi.fn()));
   await flush();
   events.frame("snapshot", {
-    sequence: 2010,
+    sequence: 0,
     session_id: "parent",
     workers: [],
   });
@@ -477,4 +479,30 @@ it("backfills every 500-event page for a late subscriber without duplicating liv
   expect(seen.at(-1)).toBe(2001);
   expect(new Set(seen).size).toBe(1501);
   expect(fetch.mock.calls.filter(([url]) => !url.includes("/live/stream"))).toHaveLength(3);
+});
+
+it("starts passive subscribers at the snapshot and backfills a turn that attaches before it arrives", async () => {
+  const stream = wire();
+  let finishBackfill!: (response: Response) => void;
+  const fetch = vi.fn(async (url: string) => url.includes("/live/stream")
+    ? stream.response
+    : new Promise<Response>(resolve => { finishBackfill = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  const passive = vi.fn();
+  const turn = vi.fn();
+  cleanups.push(subscribeSessionEvents("snapshot-start", { onEvent: passive }));
+  cleanups.push(subscribeSessionEvents("snapshot-start", { onEvent: turn }, { afterSequence: 6, turnId: "current" }));
+  await flush();
+  expect(fetch.mock.calls[0][0]).toContain("from_snapshot=1&include_live=0");
+  const recorded = { sequence: 7, turn_id: "current" };
+  const live = { sequence: 11, turn_id: "current" };
+  stream.frame("snapshot", { sequence: 10, session_id: "snapshot-start", workers: [] });
+  stream.frame("update", { events: [recorded, live] });
+  await flush();
+  expect(fetch.mock.calls[1][0]).toContain("turn_id=current&after_sequence=6");
+  expect(passive).toHaveBeenCalledExactlyOnceWith(live);
+  expect(turn).not.toHaveBeenCalled();
+  finishBackfill(new Response(JSON.stringify({ events: [recorded, live], has_more: false })));
+  await flush();
+  expect(turn.mock.calls).toEqual([[recorded], [live]]);
 });

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Deterministic browser and approval checks. The fixture supplies the model.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/migration-acceptance}"
+if [[ -z "${KAGEHA_LOOP_BIN:-}" || -z "${KAGEHA_BROWSER_BIN:-}" || -z "${KAGEHA_RUNTIME_BIN:-}" ]]; then
+  cargo build --locked -p kageha-loop -p kageha-browser -p kageha-runtime-service --bins
+  export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"
+  export KAGEHA_BROWSER_BIN="$CARGO_TARGET_DIR/debug/kageha-browser"
+  export KAGEHA_RUNTIME_BIN="$CARGO_TARGET_DIR/debug/kageha-runtime-service"
+fi
+for suite in searchable-select late-saved-proof form-handoff submission-review ashby-submission; do
+  node crates/kageha-loop/tests/webui_browser_e2e.mjs "--$suite"
+done
+node crates/kageha-loop/tests/webui_browser_e2e.mjs --durable-handoff --restart-handoff-host
+for scenario in independent stall restart; do
+  KAGEHA_DENIAL_CASE="$scenario" node crates/kageha-runtime-service/tests/approvals_e2e.mjs --unchanged-denial
+done

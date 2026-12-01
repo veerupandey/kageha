@@ -1,4 +1,5 @@
 import twilio from "twilio";
+import {vendorTurn,resumeCall} from "./vendor-dialogue.mjs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { receive, atomic, notice } from "./assistant.mjs";
 
@@ -18,7 +19,7 @@ const value = (db, k) =>
   db.prepare("SELECT value FROM meta WHERE id=?").get(k)?.value;
 const put = (db, k, v) =>
   db.prepare("INSERT OR REPLACE INTO meta VALUES(?,?)").run(k, String(v));
-export function carrier(db, cfg, client) {
+export function carrier(db, cfg, client, receivePhone = input => receive(db,input)) {
   const url = (path) => cfg.publicUrl + path;
   const empty = () => new twilio.twiml.MessagingResponse().toString();
   const voice = () => new twilio.twiml.VoiceResponse();
@@ -72,12 +73,13 @@ export function carrier(db, cfg, client) {
         Number(p.NumMedia) > 0 && p.MediaContentType0?.startsWith("audio/")
           ? p.MediaUrl0
           : null;
-      receive(db, {
+      const accepted = receivePhone({
         id: "msg:" + p.MessageSid,
         channel,
         text: p.Body || "",
         media,
       });
+      if (accepted instanceof Promise) return accepted.then(empty);
       return empty();
     }
     if (route !== "/carrier/voice" || !p.CallSid)
@@ -130,8 +132,14 @@ export function carrier(db, cfg, client) {
       throw Object.assign(Error("Unknown call"), { status: 403 });
     db.prepare("UPDATE calls SET sid=? WHERE id=?").run(p.CallSid, key);
     const v = voice();
+    const brief=cfg.hosted && db.prepare("SELECT facts FROM call_briefs WHERE id=?").get(key);
     if (route.endsWith("call-status")) {
+      if(cfg.hosted && /^\d{1,6}$/.test(p.CallDuration||""))db.prepare("INSERT OR REPLACE INTO hosted_call_usage VALUES(?,?)").run(key,Number(p.CallDuration));
       db.prepare("UPDATE calls SET status=? WHERE id=?").run(p.CallStatus, key);
+      if (brief && ["completed","busy","no-answer","canceled","failed"].includes(p.CallStatus)){
+        atomic(db,()=>resumeCall(db,row,row.answer || "No spoken answer."));
+        return v.toString();
+      }
       if (
         ["completed", "busy", "no-answer", "canceled", "failed"].includes(
           p.CallStatus,
@@ -149,6 +157,9 @@ export function carrier(db, cfg, client) {
               ? ". Response: " + row.answer
               : ". No spoken response recorded."),
         );
+    } else if (brief) {
+      return vendorTurn(db,row,Number(u.searchParams.get("step") || 0),p.SpeechResult,JSON.parse(brief.facts),voice,
+        step=>url("/carrier/business?job="+encodeURIComponent(key)+"&step="+step));
     } else if (p.SpeechResult) {
       db.prepare("UPDATE calls SET answer=? WHERE id=?").run(
         p.SpeechResult.slice(0, 4000),

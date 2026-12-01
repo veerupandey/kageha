@@ -29,3 +29,9 @@ func matchingWindow(_ target: WindowIdentity, _ candidates: [WindowIdentity]) ->
   }
   return geometric.count == 1 ? geometric[0] : nil
 }
+
+func focusMayReachWindow(_ window: Int, focused: WindowIdentity, candidates: [WindowIdentity]) -> Bool {
+  guard let index = matchingWindow(focused, candidates) else { return true }
+  guard let focusedNumber = candidates[index].nativeID else { return true }
+  return focusedNumber == window
+}

@@ -15,7 +15,7 @@ import { LadderChip, WorkspaceFiles, WorkspacePlanCard } from "./WorkspaceActivi
 import { cn } from "../lib/cn";
 import { Icon } from "../lib/icons";
 import { useAppStore } from "../store";
-import type { ActivityStep, AgentOperatingState, ToolCard } from "../api/types";
+import type { ActivityStep, AgentOperatingState, RequestUsage, ToolCard } from "../api/types";
 import { initMermaidBlocks } from "../lib/codeEnhancer";
 import { renderMarkdownHtml } from "../lib/markdownHtml";
 import { activityLineText, collectTraceSteps, friendlyPlanStepText } from "../lib/activityUi";
@@ -41,11 +41,16 @@ interface SessionStats {
   toolCalls: number;
   toolSuccesses: number;
   toolFailures: number;
-  totalTokensIn: number;
-  totalTokensOut: number;
-  cachedTokens: number;
+  totalTokensIn?: number;
+  totalTokensOut?: number;
+  cachedTokens?: number;
+  freshInputTokens?: number;
+  modelCalls?: number;
+  inputPartial: boolean;
+  outputPartial: boolean;
+  cachePartial: boolean;
+  freshInputPartial: boolean;
   totalCostUsd: number;
-  elapsedMs: number;
   models: string[];
 }
 
@@ -374,22 +379,6 @@ export function PlanTab() {
   const [stepsExpanded, setStepsExpanded] = useState(true);
   const [planView, setPlanView] = useState<"graph" | "list">("graph");
 
-  // Fetch plan.md content from the session
-  useEffect(() => {
-    if (!sessionId) { setPlanMd(""); return; }
-    let cancelled = false;
-    setPlanLoading(true);
-    void fetch(`/api/sessions/${encodeURIComponent(sessionId)}/files/plan.md`)
-      .then((r) => {
-        if (!r.ok) throw new Error("not found");
-        return r.text();
-      })
-      .then((text) => { if (!cancelled) setPlanMd(text); })
-      .catch(() => { if (!cancelled) setPlanMd(""); })
-      .finally(() => { if (!cancelled) setPlanLoading(false); });
-    return () => { cancelled = true; };
-  }, [sessionId, todoBoard?.version, todoBoard?.total, runStatus]);
-
   // Extract plan summary from activity steps
   const planInfo = useMemo(() => {
     for (const m of [...messages].reverse()) {
@@ -402,6 +391,26 @@ export function PlanTab() {
     }
     return null;
   }, [messages]);
+
+  // Fetch plan.md content only when the session actually has plan state.
+  useEffect(() => {
+    if (!sessionId || (!storedBoard && !planInfo)) {
+      setPlanMd("");
+      setPlanLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPlanLoading(true);
+    void fetch(`/api/sessions/${encodeURIComponent(sessionId)}/files/plan.md`)
+      .then((r) => {
+        if (!r.ok) throw new Error("not found");
+        return r.text();
+      })
+      .then((text) => { if (!cancelled) setPlanMd(text); })
+      .catch(() => { if (!cancelled) setPlanMd(""); })
+      .finally(() => { if (!cancelled) setPlanLoading(false); });
+    return () => { cancelled = true; };
+  }, [sessionId, storedBoard, planInfo, todoBoard?.version, todoBoard?.total, runStatus]);
 
   const hasBoard = todoBoard && todoBoard.items.length > 0;
   const isEmpty = !storedBoard && !planInfo && !planMd && !sessionTitle && !messages.length;
@@ -754,40 +763,46 @@ function StatsTab() {
   const statusLabel = useAppStore((s) => s.statusLabel);
   const messages = useAppStore((s) => s.messages);
   const runStatus = useAppStore((s) => s.runStatus);
+  const firstVisible = messages.findLast((message) => message.role === "assistant")?.firstVisibleOutput;
 
   const stats = useMemo<SessionStats>(() => {
     let toolCalls = 0;
     let toolSuccesses = 0;
     let toolFailures = 0;
-    let totalTokensIn = 0;
-    let totalTokensOut = 0;
-    let cachedTokens = 0;
+    let legacyTokensIn: number | undefined;
+    let legacyTokensOut: number | undefined;
     let totalCostUsd = 0;
     let steps = 0;
     const models = new Set<string>();
+    const budgets = new Map<string, RequestUsage>();
+    const seenTools = new Set<string>();
 
     for (const m of messages) {
       if (m.role !== "assistant") continue;
-      if (m.toolCards) {
-        for (const card of m.toolCards) {
-          toolCalls++;
-          if (completedTool(card.status)) toolSuccesses++;
-          else if (failedTool(card.status)) toolFailures++;
+      for (const card of collectMessageToolCards(m)) {
+        const key = card.id ? `${m.turnId || m.sourceMessageId || m.id}:${card.id}` : undefined;
+        if (key && seenTools.has(key)) continue;
+        if (key) seenTools.add(key);
+        toolCalls++;
+        if (completedTool(card.status)) toolSuccesses++;
+        else if (failedTool(card.status)) toolFailures++;
+      }
+      if (m.requestUsage) {
+        const previous = budgets.get(m.requestUsage.id);
+        if (!previous || previous.sequence <= m.requestUsage.sequence) {
+          budgets.set(m.requestUsage.id, m.requestUsage);
         }
       }
+      if (m.firstVisibleOutput) models.add(m.firstVisibleOutput.model);
       steps += m.steps?.length || 0;
       const usageSteps = m.modelUsageSteps?.length ? m.modelUsageSteps : m.steps;
       if (usageSteps) {
         for (const step of usageSteps) {
           const blob = `${step.label || ""} ${(step.detail || []).join(" ")}`;
-          const tokMatch = blob.match(/tokens?[=:]?\s*(\d+)\+(\d+)/i);
+          const tokMatch = !m.requestUsage && blob.match(/tokens?[=:]?\s*(\d+)\+(\d+)/i);
           if (tokMatch) {
-            totalTokensIn += parseInt(tokMatch[1], 10);
-            totalTokensOut += parseInt(tokMatch[2], 10);
-          }
-          const cacheMatch = blob.match(/cache_read=(\d+)\/(\d+)/i);
-          if (cacheMatch) {
-            cachedTokens += parseInt(cacheMatch[1], 10);
+            legacyTokensIn = (legacyTokensIn ?? 0) + Number(tokMatch[1]);
+            legacyTokensOut = (legacyTokensOut ?? 0) + Number(tokMatch[2]);
           }
           const costMatch = blob.match(/usd~?([\d.]+)/i);
           if (costMatch) {
@@ -799,16 +814,32 @@ function StatsTab() {
       }
     }
 
+    const usage = [...budgets.values()];
+    const sum = (key: Exclude<keyof RequestUsage, "id" | "sequence">) =>
+      usage.reduce((total, row) => total + (row[key] ?? 0), 0);
+    const reported = (key: "cacheReports" | "freshInputReports", tokens: "cachedTokens" | "freshInputTokens") =>
+      usage.reduce((total, row) => total + (row[tokens] === undefined ? 0 : row[key] ?? 0), 0);
+    const modelCalls = budgets.size ? sum("modelCalls") : undefined;
+    const inputReports = sum("inputReports");
+    const outputReports = sum("outputReports");
+    const cacheReports = reported("cacheReports", "cachedTokens");
+    const freshInputReports = reported("freshInputReports", "freshInputTokens");
+    const partial = (reports: number) => reports > 0 && modelCalls !== undefined && reports < modelCalls;
     return {
       steps,
       toolCalls,
       toolSuccesses,
       toolFailures,
-      totalTokensIn,
-      totalTokensOut,
-      cachedTokens,
+      totalTokensIn: inputReports ? sum("inputTokens") : legacyTokensIn,
+      totalTokensOut: outputReports ? sum("outputTokens") : legacyTokensOut,
+      cachedTokens: cacheReports ? sum("cachedTokens") : undefined,
+      freshInputTokens: freshInputReports ? sum("freshInputTokens") : undefined,
+      cachePartial: partial(cacheReports),
+      freshInputPartial: partial(freshInputReports),
+      modelCalls,
+      inputPartial: partial(inputReports),
+      outputPartial: partial(outputReports),
       totalCostUsd,
-      elapsedMs: 0, // Could be calculated from first/last message timestamps
       models: Array.from(models),
     };
   }, [messages]);
@@ -854,16 +885,22 @@ function StatsTab() {
         <div className="space-y-1.5">
             <div className="flex justify-between text-xs">
               <span className="text-muted">Tokens In</span>
-              <span className="font-mono text-ink">{stats.totalTokensIn > 0 ? stats.totalTokensIn.toLocaleString() : "Unavailable"}</span>
+              <span className="font-mono text-ink">{stats.totalTokensIn?.toLocaleString() ?? "Unavailable"}{stats.inputPartial ? " (partial)" : ""}</span>
             </div>
             <div className="flex justify-between text-xs">
               <span className="text-muted">Tokens Out</span>
-              <span className="font-mono text-ink">{stats.totalTokensOut > 0 ? stats.totalTokensOut.toLocaleString() : "Unavailable"}</span>
+              <span className="font-mono text-ink">{stats.totalTokensOut?.toLocaleString() ?? "Unavailable"}{stats.outputPartial ? " (partial)" : ""}</span>
             </div>
             <div className="flex justify-between text-xs">
               <span className="text-muted">Prompt cache</span>
               <span className="font-mono text-ink">
-                {stats.totalTokensIn > 0 ? `${stats.cachedTokens.toLocaleString()} (${Math.round((stats.cachedTokens / stats.totalTokensIn) * 100)}%)` : "Unavailable"}
+                {stats.cachedTokens?.toLocaleString() ?? "Unknown"}{stats.cachePartial ? " (partial)" : ""}
+              </span>
+            </div>
+            <div className="flex justify-between text-xs" title="Input tokens outside the provider's cache reads, including cache writes where applicable">
+              <span className="text-muted">Fresh input</span>
+              <span className="font-mono text-ink">
+                {stats.freshInputTokens?.toLocaleString() ?? "Unknown"}{stats.freshInputPartial ? " (partial)" : ""}
               </span>
             </div>
           {stats.totalCostUsd > 0 && (
@@ -873,8 +910,16 @@ function StatsTab() {
             </div>
           )}
           <div className="flex justify-between text-xs">
+            <span className="text-muted">Model calls</span>
+            <span className="font-mono text-ink">{stats.modelCalls?.toLocaleString() ?? "Unavailable"}</span>
+          </div>
+          <div className="flex justify-between text-xs">
             <span className="text-muted">Steps</span>
             <span className="font-mono text-ink">{stats.steps}</span>
+          </div>
+          <div className="flex justify-between gap-2 text-xs" title={firstVisible && `${firstVisible.model} · From model request to first visible text`}>
+            <span className="text-muted">First visible output (latest turn)</span>
+            <span className="font-mono text-ink">{firstVisible ? formatDuration(firstVisible.elapsedMs) : "Unavailable"}</span>
           </div>
         </div>
       </div>

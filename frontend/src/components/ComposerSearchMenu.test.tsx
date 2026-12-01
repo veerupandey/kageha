@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ComposerSearchMenu } from "./ComposerSearchMenu";
 import { parseSearchSetup, type SearchSetup } from "../lib/searchSetup";
 import { useAppStore } from "../store";
@@ -120,33 +120,29 @@ describe("ComposerSearchMenu", () => {
     );
   });
 
-  it("selects Codex hosted search for a Codex Runtime model and restores the saved provider", () => {
+  it("shows native search in Auto and preserves explicit engine selection", async () => {
     useAppStore.setState({
-      modelOverride: "gpt-codex-terra",
+      modelOverride: "gemini-hydrogen",
       modelCatalog: [
         {
-          id: "gpt-codex-terra",
-          provider: "openai-codex-app",
-          label: "GPT 5.6 Terra",
-          family: "Codex",
-          capabilities: ["web_search"],
+          id: "gemini-hydrogen",
+          provider: "gemini",
+          label: "Gemini 4 Hydrogen",
+          native_search: "gemini",
           ready: true,
         },
       ],
     });
     render(<ComposerSearchMenu />);
     const trigger = screen.getByRole("button", { name: "Web search and vision hop" });
-    expect(trigger).toHaveTextContent("Codex");
+    expect(trigger).toHaveTextContent("Google Search via Gemini");
     openMenu();
     fireEvent.click(screen.getByText("Search"));
-    expect(screen.getByText("Codex hosted search")).toBeInTheDocument();
-    expect(screen.getByText(/Switch models to restore your tool search engine/)).toBeInTheDocument();
+    expect(screen.getByText("Google Search via Gemini", { selector: "span.font-medium" })).toBeInTheDocument();
     expect(useAppStore.getState().searchSetup?.configured).toBe("auto");
 
-    act(() => {
-      useAppStore.setState({ modelOverride: "glm-5.3" });
-    });
-    expect(trigger).toHaveTextContent("Z.AI search");
+    fireEvent.click(screen.getByText("Tavily"));
+    await waitFor(() => expect(trigger).toHaveTextContent("Tavily"));
   });
 
   it("pins Tavily from the search panel", async () => {

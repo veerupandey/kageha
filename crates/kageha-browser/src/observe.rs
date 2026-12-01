@@ -360,16 +360,14 @@ pub fn observed_controls(snapshot: &Value) -> impl Iterator<Item = (&Value, &Val
         .into_iter()
         .flatten()
         .filter_map(|ax| {
-            if !control_role(ax["role"].as_str()) {
-                return None;
-            }
             let backend = ax["backend_node_id"].as_u64()?;
             let dom = snapshot["dom"].as_array()?.iter().find(|dom| {
                 dom["frame_id"] == ax["frame_id"]
                     && (dom["shadow_root_type"].is_null() || dom["shadow_root_type"] == "open")
                     && dom["backend_node_id"].as_u64() == Some(backend)
             })?;
-            Some((ax, dom))
+            (control_role(ax["role"].as_str()) || matches!(dom["contenteditable"].as_str(), Some("" | "true" | "plaintext-only")))
+                .then_some((ax, dom))
         })
 }
 
@@ -409,11 +407,16 @@ fn summary(snapshot: &Value, maximum: usize, budget: usize, text_limit: usize) -
                     control["value_present"] = json!(present);
                 }
             }
-            for key in ["tag", "href", "options"] {
+            for key in ["tag", "href", "options", "contenteditable"] {
                 if !dom[key].is_null() { control[key] = dom[key].clone(); }
             }
             if let Some(kind) = dom["input_type"].as_str() {
                 control["input_type"] = json!(kind);
+            }
+            if ax["role"] == "combobox" && dom["tag"].as_str().is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+                && dom["input_type"].as_str().is_none_or(|kind| ["text", "search"].iter().any(|value| kind.eq_ignore_ascii_case(value)))
+                && control["disabled"] != true && control["readonly"] != true {
+                control["selection_tool"] = json!("browser_select");
             }
             if dom["id"].as_str().is_some_and(|id| !id.is_empty()) {
                 control["id"] = dom["id"].clone();
@@ -635,6 +638,7 @@ fn read_dom(
                 "options": select_options.remove(&index),
                 "href": href,
                 "id": attribute("id"),
+                "contenteditable": attribute("contenteditable").map(|value| value.to_ascii_lowercase()),
                 "input_type": if tag.eq_ignore_ascii_case("input") { attribute("type") } else { None },
                 "value_present": dom_input_presence(nodes, index, &tag, strings),
                 "shadow_root_type": shadows.get(&index),

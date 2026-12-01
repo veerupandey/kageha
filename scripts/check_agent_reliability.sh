@@ -18,6 +18,12 @@ npm --prefix frontend run build
 
 cargo build --locked -p kageha-loop -p kageha-browser -p kageha-runtime-service
 node crates/kageha-runtime-service/tests/bridge_recovery_e2e.mjs
+node crates/kageha-loop/tests/normal_plan_guardrails_e2e.mjs
+node crates/kageha-loop/tests/goal_modes_e2e.mjs
+node crates/kageha-loop/tests/goal_modes_e2e.mjs --standalone
+node crates/kageha-loop/tests/goal_endurance_e2e.mjs
+node crates/kageha-loop/tests/goal_endurance_e2e.mjs --standalone
+node crates/kageha-loop/tests/goal_segments_e2e.mjs
 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 KAGEHA_RESEARCH_BRIDGE=1 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 git diff --check

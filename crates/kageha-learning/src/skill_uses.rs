@@ -201,6 +201,48 @@ impl SqliteLearning {
         Ok(updated > 0)
     }
 
+    /// Store the verified outcomes associated with a read and the prospective
+    /// assessment. Legacy whole-request scores remain readable for old runs.
+    pub fn assess_skill_use(
+        &self, skill: &str, request: &str, success: Option<bool>,
+        verified_outcomes: &BTreeMap<String, Vec<String>>,
+    ) -> io::Result<()> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(sql)?;
+        let success = success.map(i64::from);
+        transaction.execute(
+            "INSERT INTO learn_skill_assessments(skill,request_id,success,verified_outcomes)
+             VALUES (?,?,?,?) ON CONFLICT(skill,request_id) DO UPDATE SET
+             success=excluded.success, verified_outcomes=excluded.verified_outcomes",
+            params![skill, request, success, serde_json::to_string(verified_outcomes)?],
+        ).map_err(sql)?;
+        transaction.execute(
+            "UPDATE learn_skill_uses SET success=? WHERE skill=? AND request_id=?",
+            params![success,skill,request],
+        ).map_err(sql)?;
+        transaction.commit().map_err(sql)
+    }
+
+    /// Results of the newest decided uses of `skill` recorded at `min_revision` or later,
+    /// newest first, at most `limit`. Undecided uses are skipped.
+    pub fn recent_assessed_skill_results(&self, skill: &str, min_revision: u64, limit: usize) -> io::Result<Vec<bool>> {
+        let db = self.lock()?;
+        let mut query = db
+            .prepare(
+                "SELECT a.success FROM learn_skill_assessments a
+                 JOIN learn_skill_uses u USING(skill,request_id)
+                 WHERE u.skill=? AND u.revision>=? AND a.success IS NOT NULL
+                 ORDER BY u.at DESC, u.rowid DESC LIMIT ?",
+            )
+            .map_err(sql)?;
+        let rows = query
+            .query_map(params![skill, to_i64(min_revision)?, limit.min(i64::MAX as usize) as i64], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(sql)?;
+        rows.map(|row| row.map(|success| success != 0).map_err(sql)).collect()
+    }
+
     /// Results of the newest decided uses of `skill` recorded at `min_revision` or later,
     /// newest first, at most `limit`. Undecided uses are skipped.
     pub fn recent_skill_results(&self, skill: &str, min_revision: u64, limit: usize) -> io::Result<Vec<bool>> {

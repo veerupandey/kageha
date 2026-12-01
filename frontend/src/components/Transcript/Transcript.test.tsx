@@ -351,7 +351,12 @@ it("groups related completed actions across thoughts while preserving detail ord
   expect(summaries[0]).toHaveTextContent("2 actions");
   expect(screen.queryByRole("button", { name: /Thought/ })).not.toBeInTheDocument();
   fireEvent.click(summaries[0]);
-  const detail = summaries[0].parentElement!;
+  const detail = summaries[0].parentElement as HTMLElement;
+  const thoughts = within(detail).getAllByRole("button", { name: "Thought" });
+  expect(thoughts).toHaveLength(2);
+  expect(detail).not.toHaveTextContent("Before the first page");
+  expect(detail).not.toHaveTextContent("Before the second page");
+  thoughts.forEach(thought => fireEvent.click(thought));
   expect(detail.textContent!.indexOf("Before the first page")).toBeLessThan(detail.textContent!.indexOf("Before the second page"));
   expect(screen.getByText("Progress update")).toBeInTheDocument();
 });
@@ -373,6 +378,24 @@ it("keeps different actions and failures separate and shows the failure reason",
   expect(screen.getByLabelText("Recorded failure preview")).toHaveTextContent("Page could not be loaded");
   expect(screen.getAllByText("Page could not be loaded")).toHaveLength(1);
   expect(screen.queryByText("Recovered")).not.toBeInTheDocument();
+});
+
+it("shows empty capability searches as neutral rows alongside genuine failures", () => {
+  render(<Transcript messageId="capability-search" blocks={[
+    { type: "tool", id: "legacy", card: { id: "legacy", name: "discover_capabilities", status: "failed",
+      resultPreview: 'Tool failed: {"error_code":"capability_not_found","summary":"Clipped' } },
+    { type: "tool", id: "plugin", card: { id: "plugin", name: "discover_capabilities", status: "done",
+      resultPreview: '{"method":"bm25","results":[],"plugin_catalog_status":"available"}' } },
+    { type: "tool", id: "failure", card: { id: "failure", name: "discover_capabilities", status: "failed",
+      resultPreview: 'Tool failed: {"error_code":"capability_discovery_exhausted"}' } },
+  ]} />);
+  const emptyRows = screen.getAllByRole("button", { name: /No matches/ });
+  expect(emptyRows).toHaveLength(2);
+  for (const row of emptyRows) {
+    expect(row).toBeVisible();
+    expect(row.closest(".ka-tool-call")).toHaveAttribute("data-status", "no-matches");
+  }
+  expect(screen.getByRole("button", { name: /Failed/ }).closest(".ka-tool-call")).toHaveAttribute("data-status", "failed");
 });
 
 it("shows a compact failed browser row with its reason and an expandable browser link", () => {
@@ -500,7 +523,7 @@ it("shows preparation phase before tokens and keeps streamed reasoning in its co
 });
 
 
-it("keeps first reasoning tokens collapsed until opened and collapses on completion", () => {
+it("keeps reasoning collapsed until opened and retains the reader's choice through completion", () => {
   const { rerender } = render(<Transcript blocks={[{type: "reasoning", id: "auto", streaming: true}]} streaming messageId="auto" />);
   expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
   const draw = (text: string, streaming: boolean) => <Transcript blocks={[{ type: "reasoning", id: "auto", text, streaming, durationMs: streaming ? undefined : 2500 }]} streaming={streaming} messageId="auto" />;
@@ -513,7 +536,9 @@ it("keeps first reasoning tokens collapsed until opened and collapses on complet
   expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Thinking…" }));
   rerender(draw("First tokens and more", false));
-  expect(screen.getByRole("button", { name: "Thought for 2.5s" })).toHaveAttribute("aria-expanded", "false");
-  fireEvent.click(screen.getByRole("button", { name: "Thought for 2.5s" }));
+  expect(screen.getByRole("button", { name: "Thought for 2.5s" })).toHaveAttribute("aria-expanded", "true");
   expect(screen.getByTestId("reasoning-body")).toHaveTextContent("First tokens and more");
+  rerender(<Transcript key="reopened" blocks={[{ type: "reasoning", id: "auto", text: "First tokens and more", summary: true }]} messageId="auto" />);
+  expect(screen.getByRole("button", { name: "Reasoning summary" })).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
 });

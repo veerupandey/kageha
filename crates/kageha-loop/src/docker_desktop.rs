@@ -1,14 +1,15 @@
 //! A chat-owned Linux display. Only Docker CLI stdio crosses the container boundary.
-use crate::webui::Database;
+use crate::{computer_host::pointer::PointerHistory, webui::Database};
 use kageha_contracts::execution::Control;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     path::{Path, PathBuf},
     process::Command,
-    sync::{atomic::AtomicBool, Mutex},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex},
     time::{Duration, Instant},
 };
 use tiny_http::{Method, Request};
@@ -31,6 +32,40 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 
 // Serialize captures, input and provider changes within a chat without holding SQLite during Docker I/O.
 static LOCKS: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
+static POINTERS: Mutex<VecDeque<DesktopPointer>> = Mutex::new(VecDeque::new());
+static POINTER_SCOPE: AtomicU64 = AtomicU64::new(1);
+
+struct DesktopPointer {
+    chat: String,
+    epoch: String,
+    width: u32,
+    height: u32,
+    scope: u64,
+    history: PointerHistory,
+}
+
+fn clear_pointer(chat: &str) {
+    POINTERS.lock().unwrap_or_else(|p| p.into_inner()).retain(|pointer| pointer.chat != chat);
+}
+
+fn record_pointer(chat: &str, epoch: &str, width: u32, height: u32, args: &Value, words: &[String]) {
+    if !matches!(args["action"].as_str(), Some("click" | "move" | "drag" | "drag_handle" | "scroll")) {
+        return;
+    }
+    let mut pointers = POINTERS.lock().unwrap_or_else(|p| p.into_inner());
+    let previous = pointers.iter().position(|pointer| pointer.chat == chat)
+        .and_then(|index| pointers.remove(index));
+    let mut pointer = previous.filter(|pointer| pointer.epoch == epoch && pointer.width == width && pointer.height == height)
+        .unwrap_or_else(|| DesktopPointer {
+            chat: chat.into(), epoch: epoch.into(), width, height,
+            scope: POINTER_SCOPE.fetch_add(1, Ordering::Relaxed),
+            history: PointerHistory::default(),
+        });
+    pointer.history.record_desktop(args, words, width, height);
+    pointers.push_back(pointer);
+    if pointers.len() > 32 { pointers.pop_front(); }
+}
+
 pub(crate) fn lock(chat: &str) -> std::sync::MutexGuard<'static, ()> {
     let mut hash = DefaultHasher::new();
     chat.hash(&mut hash);
@@ -76,6 +111,7 @@ pub(crate) fn change_driver(db: &Connection, chat: &str, user: bool) -> io::Resu
         params![user, chat]).map_err(io::Error::other)?;
     db.execute("UPDATE ui_x11_desktops SET user_control=?,user_frame=NULL,agent_frame=NULL WHERE chat=?",
         params![user, chat]).map_err(io::Error::other)?;
+    clear_pointer(chat);
     Ok(())
 }
 
@@ -491,6 +527,7 @@ impl Desktop {
             None => (container_status(&self.name).ok().filter(|state| state == "running").and_then(|_| self.generation(&AtomicBool::new(false)).ok()), None),
         };
         json!({"provider":self.provider(),"runtime":"rust","app":"Linux Desktop","sessionId":chat,
+            "localProvider":crate::computer_host::local_provider(),
             "available":true,"connected":epoch.is_some(),"previewAvailable":epoch.is_some(),"canControl":self.user,
             "serviceEpoch":epoch,"containerName":if self.session.is_none(){Some(self.name.as_str())}else{None},
             "lockedBy":if self.user {"user"} else {"agent"},"inputAuthorized":self.access,"error":error})
@@ -523,7 +560,7 @@ pub(crate) fn remember_display(db: &Connection, chat: &str, key: &str) -> io::Re
 }
 
 fn select(db: &Database, chat: &str, provider: &str) -> io::Result<Value> {
-    if provider == "local_mac" {
+    if provider == "local_mac" || crate::computer_host::native_x11() && provider == "local_x11" {
         if selected(db, chat)? {
             if busy(&database(db), chat).map_err(io::Error::other)? {
                 return Err(io::Error::other("Stop the chat and its workers before changing the execution target"));
@@ -599,9 +636,13 @@ fn capture(
     database(db)
         .execute(&format!("UPDATE {} SET {assignments} WHERE chat=? AND name=?", d.table()), params![frame, chat,d.name])
         .map_err(io::Error::other)?;
-    Ok(
-        json!({"status":"ok","frame_id":frame,"observation_id":frame,"result":{"width":width,"height":height,"image":{"mime_type":"image/jpeg","data":data_encoding::BASE64.encode(&bytes)}}}),
-    )
+    let pointer = if owner == "panel" && !d.user && d.access {
+        POINTERS.lock().unwrap_or_else(|p| p.into_inner()).iter()
+            .find(|pointer| pointer.chat == chat && pointer.epoch == generation && pointer.width == width && pointer.height == height)
+            .map(|pointer| pointer.history.desktop_view(&generation, pointer.scope))
+    } else { None };
+    Ok(json!({"status":"ok","frame_id":frame,"observation_id":frame,"service_epoch":generation,
+        "agent_pointer":pointer,"result":{"width":width,"height":height,"image":{"mime_type":"image/jpeg","data":data_encoding::BASE64.encode(&bytes)}}}))
 }
 
 fn action(
@@ -611,124 +652,46 @@ fn action(
     height: u32,
     epoch: &str,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     let invalid = || io::Error::other("Invalid Linux desktop action or arguments");
-    let coord = |k: &str, limit: u32| {
-        args[k]
-            .as_f64()
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v < f64::from(limit))
-            .map(|v| (v as u32).to_string())
-            .ok_or_else(invalid)
-    };
-    let mut words = vec![];
-    match args["action"].as_str().unwrap_or("") {
+    let act = args["action"].as_str().unwrap_or("");
+    match act {
         "terminal" => {
-            if let Some(session) = &d.session { return session.operation("terminal", epoch, &[], cancel, 4096).map(|_| ()); }
-            return docker(&["exec","-d",&d.name,"xterm","-T","Kageha Terminal"],10,cancel).map(|_| ());
+            if let Some(session) = &d.session {
+                return session.operation("terminal", epoch, &[], cancel, 4096).map(|_| Vec::new());
+            }
+            return docker(&["exec", "-d", &d.name, "xterm", "-T", "Kageha Terminal"], 10, cancel)
+                .map(|_| Vec::new());
         }
         "launch" => {
-            let app = args["app"].as_str().filter(|name| name.len() <= 80
-                && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte,b'_' | b'-' | b'.')))
-                .ok_or_else(invalid)?;
-            if let Some(session) = &d.session { return session.operation("launch", epoch, &[app], cancel, 4096).map(|_| ()); }
-            return docker(&["exec","-d",&d.name,app],10,cancel).map(|_| ());
-        }
-        "click" => words.extend([
-            "mousemove".into(),
-            coord("x", width)?,
-            coord("y", height)?,
-            "click".into(),
-            match args["button"].as_str().unwrap_or("left") {
-                "left" => "1",
-                "right" => "3",
-                "middle" => "2",
-                _ => return Err(invalid()),
-            }
-            .into(),
-        ]),
-        "drag" => words.extend([
-            "mousemove".into(),
-            coord("from_x", width)?,
-            coord("from_y", height)?,
-            "mousedown".into(),
-            "1".into(),
-            "mousemove".into(),
-            coord("to_x", width)?,
-            coord("to_y", height)?,
-            "mouseup".into(),
-            "1".into(),
-        ]),
-        "scroll" => words.extend([
-            "click".into(),
-            "--repeat".into(),
-            args["amount"]
-                .as_u64()
-                .unwrap_or(1)
-                .clamp(1, 12)
-                .to_string(),
-            match args["direction"].as_str() {
-                Some("up") => "4",
-                Some("down") => "5",
-                Some("left") => "6",
-                Some("right") => "7",
-                _ => return Err(invalid()),
-            }
-            .into(),
-        ]),
-        "type" => words.extend([
-            "type".into(),
-            "--clearmodifiers".into(),
-            "--delay".into(),
-            "0".into(),
-            "--".into(),
-            args["text"]
+            let app = args["app"]
                 .as_str()
-                .filter(|s| s.len() <= 20000)
-                .ok_or_else(invalid)?
-                .into(),
-        ]),
-        "key" => {
-            let key = args["key"]
-                .as_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 64
-                        && s.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'_'))
+                .filter(|name| {
+                    name.len() <= 80
+                        && name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                        && name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
                 })
                 .ok_or_else(invalid)?;
-            let keys = key
-                .split('+')
-                .map(|k| match k {
-                    "cmd" => "ctrl",
-                    "return" => "Return",
-                    "escape" => "Escape",
-                    "backspace" => "BackSpace",
-                    "tab" => "Tab",
-                    "left" => "Left",
-                    "right" => "Right",
-                    "up" => "Up",
-                    "down" => "Down",
-                    "delete" => "Delete",
-                    "pageup" => "Prior",
-                    "pagedown" => "Next",
-                    "home" => "Home",
-                    "end" => "End",
-                    other => other,
-                })
-                .collect::<Vec<_>>();
-            words.extend(["key".into(), "--clearmodifiers".into(), keys.join("+")]);
+            if let Some(session) = &d.session {
+                return session.operation("launch", epoch, &[app], cancel, 4096).map(|_| Vec::new());
+            }
+            return docker(&["exec", "-d", &d.name, app], 10, cancel).map(|_| Vec::new());
         }
-        _ => return Err(invalid()),
+        _ => {}
     }
+    let words = kageha_computer::backends::linux::xdotool_args_for_action(act, args, width, height)
+        .map_err(io::Error::other)?;
     if let Some(session) = &d.session {
-        let words: Vec<_> = words.iter().map(String::as_str).collect();
-        return session.operation("input", epoch, &words, cancel, 4096).map(|_| ());
+        let arguments: Vec<_> = words.iter().map(String::as_str).collect();
+        session.operation("input", epoch, &arguments, cancel, 4096)?;
+    } else {
+        let mut cmd = vec!["exec", &d.name, "xdotool"];
+        cmd.extend(words.iter().map(String::as_str));
+        docker(&cmd, 10, cancel)?;
     }
-    let mut cmd = vec!["exec", &d.name, "xdotool"];
-    cmd.extend(words.iter().map(String::as_str));
-    docker(&cmd, 10, cancel).map(|_| ())
+    Ok(words)
 }
 
 fn input(
@@ -767,14 +730,9 @@ fn input(
             "The desktop frame changed or was already used. Observe again.",
         ));
     }
-    action(
-        d,
-        args,
-        parts[2].parse().unwrap_or(0),
-        parts[3].parse().unwrap_or(0),
-        parts[5],
-        cancel,
-    )?;
+    let (width, height) = (parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0));
+    let command = action(d, args, width, height, parts[5], cancel)?;
+    if !panel { record_pointer(chat, parts[5], width, height, args, &command); }
     Ok(json!({"status":"ok","provider":d.provider()}))
 }
 
@@ -853,6 +811,7 @@ pub(crate) fn handle(mut request: Request, db: &Database, chat: &str, op: &str) 
                             params![on,chat,d.name]).map_err(io::Error::other)?;
                     }
                 }
+                clear_pointer(chat);
                 let refreshed = if linux { linux_desktop(db,chat,&remote,false)?.expect("desktop mode") } else { current(db,chat)? };
                 Ok(refreshed.state(chat))
             }
@@ -876,6 +835,7 @@ pub(crate) fn handle(mut request: Request, db: &Database, chat: &str, op: &str) 
                 crate::web_browser::clear_control(&connection,chat)?;
                 connection.execute(&format!("UPDATE {} SET user_frame=NULL,agent_frame=NULL WHERE chat=?",d.table()), [chat]).map_err(io::Error::other)?;
                 drop(connection);
+                clear_pointer(chat);
                 Ok(d.state(chat))
             },
             _ => Err(io::Error::other(
@@ -891,6 +851,7 @@ pub(crate) fn handle(mut request: Request, db: &Database, chat: &str, op: &str) 
 }
 
 pub(crate) fn remove(c: &Connection, chat: &str) -> io::Result<()> {
+    clear_pointer(chat);
     crate::machine_io::unregister(chat)?;
     let name: Option<String> = c
         .query_row(
@@ -1022,5 +983,17 @@ mod tests {
         assert!(!selected(db, chat).unwrap());
         select(db, chat, "docker_desktop").unwrap();
         assert_eq!(current(db, chat).unwrap().name, desk.name);
+    }
+
+    #[test]
+    fn docker_desktop_shares_kageha_computer_linux_action_translator() {
+        let translated = kageha_computer::backends::linux::xdotool_args_for_action(
+            "click",
+            &json!({"x": 420.0, "y": 300.0, "button": "left"}),
+            1440,
+            900,
+        )
+        .unwrap();
+        assert_eq!(translated, ["mousemove", "420", "300", "click", "--repeat", "1", "1"]);
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { api } from "../api/client";
 import { usePluginRuntime } from "../lib/usePluginRuntime";
+import { ExtensionSettings, InstalledExtensionConnections } from "./ExtensionSettings";
 import { McpSettings } from "./McpSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { HooksPanel } from "./Sidebar/HooksPanel";
@@ -9,7 +10,7 @@ import { PluginPanes } from "./Sidebar/PluginPanes";
 
 type View = "plugins" | "skills" | "connections" | "hooks";
 const VIEWS: { id: View; label: string }[] = [
-  { id: "plugins", label: "Plugins" }, { id: "skills", label: "Skills" },
+  { id: "plugins", label: "Installed" }, { id: "skills", label: "Skills" },
   { id: "connections", label: "Connections" }, { id: "hooks", label: "Hooks & Mods" },
 ];
 
@@ -17,7 +18,8 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void }) {
   const id = useId();
   const [view, setView] = useState<View>("plugins");
   const [plugin, setPlugin] = useState<string>();
-  const openPlugin = (name: string) => { setPlugin(name); setView("plugins"); };
+  const [settings, setSettings] = useState<string>();
+  const openPlugin = (name: string) => { setPlugin(name); setSettings(undefined); setView("plugins"); };
   return <div className="flex h-full min-h-0 flex-col bg-surface">
     <header className="flex items-center justify-between border-b border-line px-4 py-3">
       <h2 className="font-semibold text-ink">Extensions</h2>
@@ -34,16 +36,19 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void }) {
             : event.key === "ArrowLeft" ? (index + VIEWS.length - 1) % VIEWS.length
             : event.key === "Home" ? 0 : event.key === "End" ? VIEWS.length - 1 : -1;
           if (next < 0) return;
-          event.preventDefault(); setView(VIEWS[next].id); setPlugin(undefined);
+          event.preventDefault(); setView(VIEWS[next].id); setPlugin(undefined); setSettings(undefined);
           document.getElementById(`${id}-tab-${VIEWS[next].id}`)?.focus();
         }}
-        onClick={() => { setView(row.id); setPlugin(undefined); }}>{row.label}</button>)}
+        onClick={() => { setView(row.id); setPlugin(undefined); setSettings(undefined); }}>{row.label}</button>)}
     </div>
     <div role="tabpanel" id={`${id}-view-${view}`} aria-labelledby={`${id}-tab-${view}`} className="min-h-0 flex-1 overflow-auto">
-      {view === "plugins" && <PluginsPanel initialPlugin={plugin} />}
-      {view === "skills" && <div className="p-4"><SkillsSettings onOpenPlugin={openPlugin} /></div>}
-      {view === "connections" && <div className="p-4"><McpSettings onOpenPlugin={openPlugin} /></div>}
-      {view === "hooks" && <><ModsView onOpenPlugin={openPlugin} /><HooksPanel onOpenPlugin={openPlugin} /></>}
+      {settings ? <ExtensionSettings key={settings} id={settings} onBack={() => setSettings(undefined)} /> : <>
+        {view === "plugins" && <><InstalledExtensionConnections onConfigure={setSettings} />
+          <PluginsPanel initialPlugin={plugin} onConfigure={setSettings} /></>}
+        {view === "skills" && <div className="p-4"><SkillsSettings onOpenPlugin={openPlugin} /></div>}
+        {view === "connections" && <div className="p-4"><McpSettings onOpenPlugin={openPlugin} onConfigure={setSettings} /></div>}
+        {view === "hooks" && <><ModsView onOpenPlugin={openPlugin} /><HooksPanel onOpenPlugin={openPlugin} /></>}
+      </>}
     </div>
   </div>;
 }

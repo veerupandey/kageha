@@ -122,7 +122,7 @@ async function launch(binary, args, label, env = {}) {
   children.push(child);
   const address = await until(() => {
     if (child.exitCode !== null) throw Error(fs.readFileSync(log, "utf8"));
-    return fs.readFileSync(log, "utf8").match(/listening on (\S+)/)?.[1];
+    return fs.readFileSync(log, "utf8").match(/listening on (127\.0\.0\.1:[1-9]\d*)\r?\n/)?.[1];
   });
   return { child, base: "http://" + address };
 }

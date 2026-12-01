@@ -2,6 +2,7 @@
 pub mod config;
 pub use config::{DecisionConfig, DecisionOverrides};
 pub mod routing;
+pub mod submission;
 pub mod typed;
 use kageha_contracts::{
     execution::{model_failure, Control, ModelFailureKind, ModelPort, ModelRequest},

@@ -22,14 +22,17 @@ async function until(fn) {
 }
 let child,
   base,
-  calls = 0;
+  calls = 0,
+  plannerCalls = 0;
 const children = [],
   logs = [];
 const model = http.createServer(async (req, res) => {
   let bytes = "";
   for await (const part of req) bytes += part;
-  JSON.parse(bytes);
+  const request = JSON.parse(bytes);
   calls++;
+  if (request.messages.some(message => message.role === "system" &&
+      message.content.startsWith("Plan this task without executing it."))) plannerCalls++;
   res.end(
     JSON.stringify({
       choices: [
@@ -147,7 +150,8 @@ try {
   );
   assert.equal(approval.action, "approve_plan");
   assert.equal(approval.profile_scoped, true);
-  assert.equal(calls, 1);
+  assert.equal(plannerCalls, 1);
+  const callsBeforeRestart = calls;
   await stop(child);
   await pending;
   await start();
@@ -159,7 +163,7 @@ try {
   const restored = await api(`/api/sessions/${chat}`);
   assert.equal(restored.pending_approval, null);
   assert.equal(restored.status, "interrupted");
-  assert.equal(calls, 1, "Restart cannot replay the planner or a held action");
+  assert.equal(calls, callsBeforeRestart, "Restart cannot replay the planner or a held action");
   const late = await api("/api/approvals", {
     approval_id: approval.approval_id,
     approved: true,
@@ -197,7 +201,7 @@ try {
     approved: false,
   });
   await pending;
-  assert.equal(calls, 2);
+  assert.equal(plannerCalls, 2);
   assert.equal((await api(`/api/sessions/${chat}`)).pending_approval, null);
   console.log(
     JSON.stringify({

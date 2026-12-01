@@ -241,13 +241,11 @@ export function reattachToActiveTurn(
     const kind = String(frame.kind || "");
     const sourceKind = String(frame.payload?.source_kind || kind);
     if (opts.backgroundPeerMonitor && !sourceKind.startsWith("peer_")) return;
-    if (kind === "request_budget" || sourceKind === "request_budget") {
-      // Budget updates are telemetry, but their sequence still belongs to the
-      // transcript so reconnect and replay continue after the latest event.
+    if ([kind, sourceKind].some((name) => name === "request_budget" || name === "model_first_visible_output")) {
       updateRun(sessionId, (run) => ({
         ...run,
         messages: run.messages.map((message) => message.id === assistantId
-          ? applyStreamFrameToMessage(message, { sequence: frame.sequence, turn_id: frame.turn_id || turnId, kind: "request_budget" })
+          ? applyStreamFrameToMessage(message, { sequence: frame.sequence, turn_id: frame.turn_id || turnId, kind, payload: frame.payload })
           : message),
       }));
       return;

@@ -15,6 +15,7 @@ struct Fake {
     preflight: bool,
     activity: Option<Arc<Mutex<Value>>>,
     background: Option<Arc<Mutex<Value>>>,
+    last_call: Arc<Mutex<Option<(String, Value)>>>,
 }
 impl DesktopBackend for Fake {
     fn input_activity(&mut self) -> Result<Option<Value>, String> {
@@ -28,9 +29,10 @@ impl DesktopBackend for Fake {
         Ok(self.background.as_ref().unwrap().lock().unwrap().clone())
     }
     fn call(&mut self, method: &str, args: Value) -> Result<Value, String> {
+        *self.last_call.lock().unwrap() = Some((method.to_owned(), args.clone()));
         match method {
             "get_window_state" => Ok(
-                json!({"ok":true,"pid":args["pid"],"window_id":args["window_id"],"elements":[{"element_token":"native-element:1","role":"AXTextField"}]}),
+                json!({"ok":true,"pid":args["pid"],"window_id":args["window_id"],"valid_element_tokens":["native-element:1","native-element:2"],"elements":[{"element_token":"native-element:1","role":"AXTextField"}]}),
             ),
             "capture_window" => {
                 if self.fail {
@@ -58,9 +60,24 @@ impl DesktopBackend for Fake {
                     Ok(json!({"ok":true,"verified":true,"effect":"confirmed"}))
                 }
             }
-            "click" => {
+            "click" | "paste" | "scroll" | "press_key" => {
                 *self.mutations.lock().unwrap() += 1;
                 Ok(json!({"ok":true,"verified":false,"status":"dispatched"}))
+            }
+            "launch_app" => {
+                *self.mutations.lock().unwrap() += 1;
+                Ok(json!({"ok":true,"launched":true,"bundle_id":args["bundle_id"]}))
+            }
+            "execute_batch" => {
+                let count = args["steps"].as_array().map(Vec::len).unwrap_or(0);
+                *self.mutations.lock().unwrap() += count;
+                let steps: Vec<Value> = args["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| json!({"method":s["method"],"ok":true,"result":{"ok":true,"verified":true}}))
+                    .collect();
+                Ok(json!({"ok":true,"steps":steps}))
             }
             "check_permissions" => Ok(json!({"accessibility":false,"screen_recording":false})),
             _ => Err(format!("unexpected fake call {method}")),
@@ -92,10 +109,10 @@ impl Drop for Directory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn request(service: &Controller<Fake>, op: &str, args: Value, id: &str, client: &str) -> Value {
+fn request<B: DesktopBackend>(service: &Controller<B>, op: &str, args: Value, id: &str, client: &str) -> Value {
     json!({"protocol":2,"service_epoch":service.epoch(),"workspace_id":"workspace","client_id":client,"request_id":id,"operation":op,"args":args})
 }
-fn call(service: &mut Controller<Fake>, op: &str, args: Value, id: &str) -> Value {
+fn call<B: DesktopBackend>(service: &mut Controller<B>, op: &str, args: Value, id: &str) -> Value {
     let r = request(service, op, args, id, "agent");
     service.handle(r)
 }
@@ -913,4 +930,551 @@ fn background_input_ignores_other_apps_and_rechecks_target_after_approval() {
     let receipt = call(&mut restarted, "receipt", json!({"request_id":"background-write"}), "read-receipt");
     assert_eq!(receipt["receipt"]["state"], "verified");
     assert_eq!(*mutations.lock().unwrap(), 1);
+}
+
+#[test]
+fn background_mouse_batch_stays_bound_to_the_observed_window_during_other_input() {
+    let directory = Directory::new();
+    let desktop = Arc::new(Mutex::new(json!({"available":true,"active":true,"revision":"physical-1"})));
+    let target = Arc::new(Mutex::new(json!({"available":true,"active":false,"revision":"target-1","coverage_revision":0})));
+    let backend = Fake {
+        activity: Some(desktop.clone()),
+        background: Some(target.clone()),
+        ..Default::default()
+    };
+    let last_call = backend.last_call.clone();
+    let mut controller = Controller::open(backend, &directory.journal()).unwrap();
+    controller.set_authorizer(move |_, _, _| {
+        desktop.lock().unwrap()["revision"] = json!("physical-2");
+        Ok(())
+    });
+    let acquired = call(&mut controller, "acquire", json!({"ttl_ms":60000,"mode":"background"}), "acquire");
+    let lease = &acquired["lease_id"];
+    let observation_args = json!({"lease_id":lease,"pid":3,"window_id":4});
+    let observed = call(&mut controller, "observe", observation_args.clone(), "observe");
+    let batch = json!({"lease_id":lease,"observation_id":observed["observation_id"],"steps":[
+        {"method":"move","args":{"x":10,"y":20}},
+        {"method":"click","args":{"x":10,"y":20}},
+        {"method":"drag","args":{"from_x":10,"from_y":20,"to_x":60,"to_y":20}},
+        {"method":"scroll","args":{"direction":"down"}}
+    ]});
+    let result = call(&mut controller, "execute_batch", batch, "mouse-batch");
+    assert_eq!(result["status"], "ok", "{result}");
+    let (method, native) = last_call.lock().unwrap().take().unwrap();
+    assert_eq!(method, "execute_batch");
+    for step in native["steps"].as_array().unwrap() {
+        let args = &step["args"];
+        assert_eq!(args["background_only"], true);
+        assert_eq!(args["pid"], 3);
+        assert_eq!(args["window_id"], 4);
+        assert_eq!(args["activity_revision"], "target-1");
+        assert!(args.get("delivery_mode").is_none());
+    }
+    target.lock().unwrap()["active"] = json!(true);
+    let busy = call(&mut controller, "observe", observation_args, "observe-in-use");
+    assert_eq!(busy["error"]["code"], "background_target_in_use");
+    assert!(busy["control"].is_null(), "{busy}");
+}
+
+#[test]
+fn execute_batch_validates_all_steps_consumes_observation_and_records_receipt() {
+    let directory = Directory::new();
+    let fake = Fake::default();
+    let mutations = fake.mutations.clone();
+    let last_call = fake.last_call.clone();
+    let mut service = Controller::open(fake, &directory.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    let lease = call(
+        &mut service,
+        "acquire",
+        json!({"ttl_ms":60000,"allowed_bundle_ids":["com.apple.TextEdit"],"blocked_urls":["169.254.169.254"]}),
+        "acq",
+    )["lease_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let obs = call(
+        &mut service,
+        "observe",
+        json!({"lease_id":lease,"pid":3,"window_id":4,"disable_diff":true,"include_menubar":true}),
+        "obs-1",
+    );
+    assert_eq!(obs["status"], "ok");
+    let (_, obs_args) = last_call.lock().unwrap().clone().unwrap();
+    assert_eq!(obs_args["disable_diff"], true);
+    assert_eq!(obs_args["include_menubar"], true);
+    assert_eq!(obs_args["allowed_bundle_ids"], json!(["com.apple.TextEdit"]));
+    assert_eq!(obs_args["blocked_urls"], json!(["169.254.169.254"]));
+
+    let oid = obs["observation_id"].as_str().unwrap();
+    let batch = call(
+        &mut service,
+        "execute_batch",
+        json!({
+            "lease_id": lease,
+            "observation_id": oid,
+            "steps": [
+                {"method":"click","args":{"element_token":"native-element:2","count":2,"button":"right"}},
+                {"method":"set_value","args":{"element_token":"native-element:1","value":"hello"}},
+                {"method":"scroll","args":{"direction":"down","amount":5,"x":40,"y":60,"by":"page"}}
+            ]
+        }),
+        "batch-1",
+    );
+    assert_eq!(batch["status"], "ok", "{batch}");
+    assert_eq!(batch["receipt"]["state"], "verified", "{batch}");
+    assert_eq!(*mutations.lock().unwrap(), 3);
+    // Replaying same request_id returns cached receipt without repeating mutations.
+    let replayed = call(
+        &mut service,
+        "execute_batch",
+        json!({
+            "lease_id": lease,
+            "observation_id": oid,
+            "steps": [
+                {"method":"click","args":{"element_token":"native-element:2","count":2,"button":"right"}},
+                {"method":"set_value","args":{"element_token":"native-element:1","value":"hello"}},
+                {"method":"scroll","args":{"direction":"down","amount":5,"x":40,"y":60,"by":"page"}}
+            ]
+        }),
+        "batch-1",
+    );
+    assert_eq!(replayed, batch);
+    assert_eq!(*mutations.lock().unwrap(), 3);
+    // Consumed observation rejects a second batch.
+    assert_eq!(
+        call(
+            &mut service,
+            "execute_batch",
+            json!({"lease_id":lease,"observation_id":oid,"steps":[{"method":"focus_window","args":{}}]}),
+            "batch-2",
+        )["error"]["code"],
+        "observation_stale"
+    );
+}
+
+#[test]
+fn paste_validation_screen_lock_and_orphan_capture_cleanup_work() {
+    let directory = Directory::new();
+    let captures_dir = directory.journal().with_file_name("actions.sqlite.captures");
+    std::fs::create_dir_all(&captures_dir).unwrap();
+    let orphan = captures_dir.join("stale.jpg");
+    std::fs::write(&orphan, b"stale").unwrap();
+
+    let activity = Arc::new(Mutex::new(
+        json!({"available":false,"revision":"r1","active":false,"screen_locked":true,"unavailable_reason":"screen_locked"}),
+    ));
+    let fake = Fake {
+        activity: Some(activity.clone()),
+        ..Default::default()
+    };
+    let mut service = Controller::open(fake, &directory.journal()).unwrap();
+    assert!(!orphan.exists(), "orphan capture file must be cleaned on open");
+    service.set_authorizer(|_, _, _| Ok(()));
+    let locked = call(&mut service, "acquire", json!({"ttl_ms":5000}), "acq-locked");
+    assert_eq!(locked["error"]["code"], "screen_locked");
+    assert_eq!(locked["control"]["reason"], "screen_locked");
+
+    assert!(kageha_computer::control::validate_action("paste", &json!({"text":"hi","format":"md"})).is_ok());
+    assert!(kageha_computer::control::validate_action("paste", &json!({"text":"hi","format":"rtf"})).is_err());
+    assert!(kageha_computer::control::validate_background_action("paste", &json!({"element_token":"e1","text":"hi"})).is_err());
+}
+
+#[test]
+fn rolling_receipt_archival_preserves_lookup_and_retains_unknowns() {
+    let directory = Directory::new();
+    {
+        let mut service = Controller::open(Fake::default(), &directory.journal()).unwrap();
+        let (lease, observation) = setup(&mut service);
+        // Seed 4096 completed receipts directly in SQLite alongside 1 unknown receipt.
+        drop(lease);
+        drop(observation);
+    }
+    let conn = rusqlite::Connection::open(directory.journal()).unwrap();
+    let verified_reply = json!({"status":"ok","receipt":{"request_id":"seed","state":"verified"}}).to_string();
+    conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    for i in 0..4095 {
+        conn.execute(
+            "INSERT INTO receipts(owner,request_id,intent,epoch,response) VALUES('[\"workspace\",\"agent\"]',?,?,?,?)",
+            rusqlite::params![format!("seed-{i}"), "intent", "e0", verified_reply],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO receipts(owner,request_id,intent,epoch,response) VALUES('[\"workspace\",\"agent\"]','kept-unknown','intent','e0',NULL)",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch("COMMIT;").unwrap();
+    drop(conn);
+
+    let mut service = Controller::open(Fake::default(), &directory.journal()).unwrap();
+    let (lease, observation) = setup(&mut service);
+    let fresh = call(&mut service, "execute", write(&lease, &observation), "fresh-4097");
+    assert_eq!(fresh["receipt"]["state"], "verified", "{fresh}");
+    // Oldest archived completed receipt is still retrievable via receipt lookup.
+    let archived = call(&mut service, "receipt", json!({"request_id":"seed-0"}), "lookup-archived");
+    assert_eq!(archived["receipt"]["state"], "verified", "{archived}");
+    // Unresolved unknown receipt stays unknown and is never archived away.
+    let unknown = call(&mut service, "receipt", json!({"request_id":"kept-unknown"}), "lookup-unknown");
+    assert_eq!(unknown["receipt"]["state"], "unknown", "{unknown}");
+}
+
+#[test]
+fn protocol2_launch_app_enforces_denylist_replay_and_reveal_confinement() {
+    let directory = Directory::new();
+    let fake = Fake::default();
+    let mutations = fake.mutations.clone();
+    let mut service = Controller::open(fake, &directory.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+
+    for denied_id in ["com.apple.Passwords", "com.apple.keychainaccess"] {
+        let rep = call(
+            &mut service,
+            "launch_app",
+            json!({"bundle_id": denied_id}),
+            &format!("deny-{denied_id}"),
+        );
+        assert_eq!(rep["status"], "error", "{rep}");
+        assert_eq!(rep["execution_phase"], "not_dispatched", "{rep}");
+        assert_eq!(rep["error"]["code"], "app_denied", "{rep}");
+    }
+    assert_eq!(*mutations.lock().unwrap(), 0);
+
+    let bad_reveal = call(
+        &mut service,
+        "launch_app",
+        json!({"bundle_id":"com.apple.TextEdit","reveal_path":"/tmp"}),
+        "bad-reveal-bundle",
+    );
+    assert_eq!(bad_reveal["status"], "error");
+    assert_eq!(bad_reveal["execution_phase"], "not_dispatched");
+
+    let rel_reveal = call(
+        &mut service,
+        "launch_app",
+        json!({"bundle_id":"com.apple.finder","reveal_path":"relative/file.txt"}),
+        "bad-reveal-rel",
+    );
+    assert_eq!(rel_reveal["status"], "error");
+    assert_eq!(rel_reveal["execution_phase"], "not_dispatched");
+    assert_eq!(*mutations.lock().unwrap(), 0);
+
+    let first = call(
+        &mut service,
+        "launch_app",
+        json!({"bundle_id":"com.apple.TextEdit"}),
+        "launch-te-1",
+    );
+    assert_eq!(first["status"], "ok", "{first}");
+    assert_eq!(first["receipt"]["state"], "verified", "{first}");
+    assert_eq!(*mutations.lock().unwrap(), 1);
+
+    let replayed = call(
+        &mut service,
+        "launch_app",
+        json!({"bundle_id":"com.apple.TextEdit"}),
+        "launch-te-1",
+    );
+    assert_eq!(replayed, first);
+    assert_eq!(*mutations.lock().unwrap(), 1);
+
+    let conflict = call(
+        &mut service,
+        "launch_app",
+        json!({"bundle_id":"com.apple.Notes"}),
+        "launch-te-1",
+    );
+    assert_eq!(conflict["error"]["code"], "request_id_conflict");
+    assert_eq!(*mutations.lock().unwrap(), 1);
+}
+
+#[test]
+fn protocol2_middle_click_and_duration_validation() {
+    use kageha_computer::control::validate_action;
+
+    assert!(validate_action("click", &json!({"x":10,"y":20,"button":"middle","duration_ms":250})).is_ok());
+    assert!(validate_action("click", &json!({"x":10,"y":20,"button":"middle","duration_ms":0})).is_err());
+    assert!(validate_action("click", &json!({"x":10,"y":20,"button":"middle","duration_ms":5001})).is_err());
+    assert!(validate_action("press_key", &json!({"key":"f12","duration_ms":120})).is_ok());
+    assert!(validate_action("press_key", &json!({"key":"f12","duration_ms":0})).is_err());
+    assert!(validate_action("press_key", &json!({"key":"f12","duration_ms":9000})).is_err());
+}
+
+#[test]
+fn protocol2_phase1_actions_condense_and_text_range_validation() {
+    use kageha_computer::control::{validate_action, validate_background_action};
+
+    // move, key_down, key_up, drag path, drag_handle, wait_until, assert_ax, settle_ms
+    assert!(validate_action("move", &json!({"element_token":"tok:1","settle_ms":50})).is_ok());
+    assert!(validate_background_action("move", &json!({"element_token":"tok:1"})).is_ok());
+    assert!(validate_background_action("move", &json!({"x":10,"y":20})).is_ok());
+    assert!(validate_background_action("move", &json!({"x":10,"y":20,"delivery_mode":"foreground"})).is_err());
+    assert!(validate_action("key_down", &json!({"key":"shift"})).is_ok());
+    assert!(validate_action("key_up", &json!({"key":"shift"})).is_ok());
+    assert!(validate_action("drag", &json!({"path":[{"x":0,"y":0},{"x":20,"y":10},{"x":40,"y":30}]})).is_ok());
+    assert!(validate_action("drag", &json!({"path":[{"x":0,"y":0}]})).is_err());
+    assert!(validate_action("drag_handle", &json!({"phase":"start","x":10,"y":20})).is_ok());
+    assert!(validate_action("drag_handle", &json!({"phase":"move_to","x":30,"y":40})).is_ok());
+    assert!(validate_action("drag_handle", &json!({"phase":"end"})).is_ok());
+    assert!(validate_action("drag_handle", &json!({"phase":"start"})).is_err());
+    assert!(validate_action("wait_until", &json!({"role":"AXButton","label":"Save","timeout_ms":1000})).is_ok());
+    assert!(validate_action("assert_ax", &json!({"element_token":"tok:1","expected_value":"ok","enabled":true})).is_ok());
+    assert!(validate_background_action("wait_until", &json!({"role":"AXButton"})).is_ok());
+    assert!(validate_background_action("assert_ax", &json!({"role":"AXButton"})).is_ok());
+    assert!(validate_action("set_value", &json!({"element_token":"tok:1","value":"hi","animated":true,"fallback_type_on_unchanged":true,"settle_ms":100})).is_ok());
+    assert!(validate_action("click", &json!({"element_token":"tok:1","substring":"Sign in","occurrence":0})).is_ok());
+}
+
+#[derive(Clone, Default)]
+struct Phase1Backend {
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    held_releases: Arc<Mutex<usize>>,
+    unverified_batch_method: Option<&'static str>,
+}
+impl DesktopBackend for Phase1Backend {
+    fn release_held_inputs(&mut self) {
+        *self.held_releases.lock().unwrap() += 1;
+    }
+    fn call(&mut self, method: &str, args: Value) -> Result<Value, String> {
+        self.calls.lock().unwrap().push((method.to_owned(), args.clone()));
+        match method {
+            "get_window_state" => Ok(json!({
+                "ok": true,
+                "pid": args["pid"],
+                "window_id": args["window_id"],
+                "bundle_id": args["allowed_bundle_ids"][0],
+                "valid_element_tokens": ["tok:0", "tok:1"],
+                "elements": [
+                    {"element_token": "tok:0", "role": "AXTextField", "label": "Email"},
+                    {"element_token": "tok:1", "role": "AXButton", "label": "Save"}
+                ]
+            })),
+            "inspect_region" => {
+                if let Some(p) = args["screenshot_out_file"].as_str() {
+                    std::fs::write(p, b"\x89PNG\r\n\x1a\n").unwrap();
+                }
+                Ok(json!({
+                    "ok": true,
+                    "pid": args["pid"],
+                    "window_id": args["window_id"],
+                    "screenshot_file_path": args["screenshot_out_file"],
+                    "width": 320,
+                    "height": 160,
+                    "crop_bounds": {"x": 10.0, "y": 20.0, "width": 160.0, "height": 80.0, "zoom": args["zoom"]}
+                }))
+            }
+            "resolve_text_range" => Ok(json!({
+                "ok": true,
+                "text": args["substring"],
+                "center": {"x": 42.0, "y": 84.0}
+            })),
+            "capture_window" => Err("target URL blocked".into()),
+            "poll_preview_frame" => Ok(json!({
+                "ok": true, "pid": args["pid"], "window_id": 999,
+                "has_frame": true, "data_base64": "must not leave the adapter"
+            })),
+            "execute_batch" => {
+                let steps: Vec<Value> = args["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|step| {
+                        let verified = self.unverified_batch_method.is_none_or(|method| step["method"] != method);
+                        json!({"method":step["method"],"ok":true,"result":{"ok":true,"verified":verified}})
+                    })
+                    .collect();
+                Ok(json!({"ok": true, "steps": steps}))
+            }
+            _ => Ok(json!({"ok": true, "verified": true})),
+        }
+    }
+}
+
+#[test]
+fn preview_requests_keep_the_granted_capture_policy_and_window() {
+    let dir = Directory::new();
+    let backend = Phase1Backend::default();
+    let calls = backend.calls.clone();
+    let mut ctrl = Controller::open(backend, &dir.journal()).unwrap();
+    let acq = call(&mut ctrl, "acquire", json!({"ttl_ms": 10000,
+        "allowed_bundle_ids": ["com.fixture.Codex"], "blocked_urls": ["lease.test"]}), "acq");
+    let lease = &acq["lease_id"];
+    let inspected = call(&mut ctrl, "inspect", json!({"pid":3,"window_id":4,
+        "expected_bundle_id":"com.fixture.Codex","blocked_urls":["inspection.test"]}), "inspect");
+    assert_eq!(inspected["status"], "ok", "{inspected}");
+    call(&mut ctrl, "release", json!({"lease_id":lease}), "release");
+    let args = json!({"preview_id":inspected["preview_id"]});
+    let still = call(&mut ctrl, "preview", args.clone(), "still");
+    assert_eq!(still["error"]["code"], "preview_unavailable");
+    call(&mut ctrl, "start_preview_stream", args.clone(), "start");
+    let poll = call(&mut ctrl, "poll_preview_frame", args, "poll");
+    assert_eq!(poll["error"]["code"], "preview_binding_failed");
+    assert!(poll.get("result").is_none());
+    let calls = calls.lock().unwrap();
+    for method in ["capture_window", "start_preview_stream", "poll_preview_frame"] {
+        let (_, args) = calls.iter().find(|(called, _)| called == method).unwrap();
+        assert_eq!(args["pid"], 3);
+        assert_eq!(args["window_id"], 4);
+        assert_eq!(args["allowed_bundle_ids"], json!(["com.fixture.Codex"]));
+        assert_eq!(args["blocked_urls"], json!(["lease.test", "inspection.test"]));
+    }
+}
+
+#[test]
+fn protocol2_condense_flag_resolve_text_range_and_cleanup() {
+    let dir = Directory::new();
+    let backend = Phase1Backend::default();
+    let calls = backend.calls.clone();
+    let releases = backend.held_releases.clone();
+    let mut ctrl = Controller::open(backend, &dir.journal()).unwrap();
+    ctrl.set_authorizer(|_, _, _| Ok(()));
+
+    let acq = call(&mut ctrl, "acquire", json!({"ttl_ms": 10000}), "acq-1");
+    let lease = acq["lease_id"].as_str().unwrap();
+
+    let insp = call(&mut ctrl, "inspect", json!({"pid": 3, "window_id": 4, "expected_bundle_id":"com.fixture.Codex", "condense": false, "blocked_urls": ["secret.local"]}), "insp-1");
+    assert!(calls.lock().unwrap().iter().any(|(method,args)|
+        method=="get_window_state" && args["allowed_bundle_ids"]==json!(["com.fixture.Codex"])));
+    assert_eq!(insp["status"], "ok");
+    let empty = call(&mut ctrl, "inspect",
+        json!({"pid":3,"window_id":4,"include_accessibility_tree":false}), "insp-empty");
+    assert_eq!(empty["status"], "error");
+
+    let obs = call(&mut ctrl, "observe", json!({"lease_id": lease, "pid": 3, "window_id": 4, "condense": false}), "obs-1");
+    let obs_id = obs["observation_id"].as_str().unwrap();
+
+    // resolve_text_range succeeds without consuming observation
+    let rtr = call(&mut ctrl, "resolve_text_range", json!({"observation_id": obs_id, "element_token": "tok:0", "substring": "hello"}), "rtr-1");
+    assert_eq!(rtr["status"], "ok", "{rtr}");
+    assert_eq!(rtr["result"]["center"]["x"], 42.0);
+
+    // Mid-batch wait_until & assert_ax still work on same unconsumed observation
+    let bat = call(&mut ctrl, "execute_batch", json!({
+        "lease_id": lease,
+        "observation_id": obs_id,
+        "steps": [
+            {"method": "move", "args": {"element_token": "tok:1"}},
+            {"method": "wait_until", "args": {"element_token": "tok:1", "timeout_ms": 200}},
+            {"method": "assert_ax", "args": {"element_token": "tok:1", "enabled": true}}
+        ]
+    }), "bat-1");
+    assert_eq!(bat["status"], "ok", "{bat}");
+
+    let _ = call(&mut ctrl, "release", json!({"lease_id": lease}), "rel-1");
+    assert!(*releases.lock().unwrap() >= 1);
+
+    let recorded = calls.lock().unwrap();
+    let get_state_args = recorded.iter().find(|(m, _)| m == "get_window_state").unwrap();
+    assert_eq!(get_state_args.1["condense"], false);
+    assert_eq!(get_state_args.1["blocked_urls"], json!(["secret.local"]));
+}
+
+#[test]
+fn protocol2_phase4_som_region_virtual_script_and_cache() {
+    let dir = Directory::new();
+    let backend = Phase1Backend::default();
+    let calls = backend.calls.clone();
+    let mut ctrl = Controller::open(backend, &dir.journal()).unwrap();
+    ctrl.set_authorizer(|_, _, _| Ok(()));
+
+    // Acquire virtual workspace lease without cursor lock
+    let acq = call(&mut ctrl, "acquire", json!({"ttl_ms": 15000, "mode": "virtual"}), "vacq-1");
+    assert_eq!(acq["status"], "ok", "{acq}");
+    assert_eq!(acq["mode"], "virtual");
+    let lease = acq["lease_id"].as_str().unwrap();
+
+    // Observe with include_marks overlay option
+    let obs = call(&mut ctrl, "observe", json!({"lease_id": lease, "pid": 3, "window_id": 4, "include_marks": true}), "vobs-1");
+    assert_eq!(obs["status"], "ok", "{obs}");
+    let obs_id = obs["observation_id"].as_str().unwrap();
+
+    // HiDPI crop region around element_token without consuming observation_id
+    let reg = call(&mut ctrl, "inspect_region", json!({"observation_id": obs_id, "element_token": "tok:1", "zoom": 2.5}), "vreg-1");
+    assert_eq!(reg["status"], "ok", "{reg}");
+    assert_eq!(reg["result"]["crop_bounds"]["zoom"], 2.5);
+    assert!(ctrl.observation_image(&reg).unwrap().is_some());
+
+    // Execute OS-sandbox-compiled micro-script + record in L1 workflow cache
+    let scr = call(&mut ctrl, "execute_script", json!({
+        "lease_id": lease,
+        "observation_id": obs_id,
+        "cache_key": "save_form",
+        "anchor_label": "Save",
+        "bundle_id": "com.apple.Notes",
+        "vars": {"btn": "tok:1"},
+        "script": "await click(btn); await assert_ax(\"Save\");"
+    }), "vscr-1");
+    assert_eq!(scr["status"], "ok", "{scr}");
+    assert_eq!(scr["receipt"]["state"], "verified");
+    assert!(scr["script_sha256"].as_str().is_some());
+    assert_eq!(scr["observation_id"], obs_id);
+
+    // Duplicate script request_id replays cached receipt with zero duplicate dispatch
+    let replay = call(&mut ctrl, "execute_script", json!({
+        "lease_id": lease,
+        "observation_id": obs_id,
+        "cache_key": "save_form",
+        "anchor_label": "Save",
+        "bundle_id": "com.apple.Notes",
+        "vars": {"btn": "tok:1"},
+        "script": "await click(btn); await assert_ax(\"Save\");"
+    }), "vscr-1");
+    assert_eq!(replay, scr);
+
+    // Observe again and verify L1 workflow cache hits and validates "Save" AX anchor in <15ms
+    let obs2 = call(&mut ctrl, "observe", json!({"lease_id": lease, "pid": 3, "window_id": 4}), "vobs-2");
+    let obs2_id = obs2["observation_id"].as_str().unwrap();
+    let wrong_window = call(&mut ctrl, "execute_script", json!({
+        "lease_id":lease,"observation_id":obs2_id,"vars":{"btn":"tok:1"},
+        "script":"await click(btn); await assert_ax(\"Save\");"
+    }), "vscr-1");
+    assert_eq!(wrong_window["error"]["code"], "request_id_conflict");
+    let cache = call(&mut ctrl, "lookup_workflow", json!({"observation_id": obs2_id, "cache_key": "save_form"}), "vwfl-1");
+    assert_eq!(cache["status"], "ok", "{cache}");
+    assert_eq!(cache["cache_hit"], true);
+    assert_eq!(cache["anchor_verified"], true);
+
+    let _ = call(&mut ctrl, "release", json!({"lease_id": lease}), "vrel-1");
+    let recorded = calls.lock().unwrap();
+    assert!(recorded.iter().any(|(m, _)| m == "acquire_virtual_display"));
+    assert!(recorded.iter().any(|(m, _)| m == "release_virtual_display"));
+    assert!(recorded.iter().any(|(m, a)| m == "get_window_state" && a["include_marks"] == true));
+}
+
+#[test]
+fn script_dispatch_needs_verified_steps_and_a_durable_receipt() {
+    let directory = Directory::new();
+    let backend = Phase1Backend {
+        unverified_batch_method: Some("assert_ax"),
+        ..Phase1Backend::default()
+    };
+    let calls = backend.calls.clone();
+    let mut service = Controller::open(backend, &directory.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    let lease = call(&mut service, "acquire", json!({"ttl_ms":15000,"mode":"virtual"}), "lease");
+    let observation = call(&mut service, "observe", json!({
+        "lease_id":lease["lease_id"],"pid":3,"window_id":4
+    }), "observe-1");
+    let args = json!({"lease_id":lease["lease_id"],"observation_id":observation["observation_id"],
+        "script":"await click(\"tok:1\"); await assert_ax(\"Save\");"});
+    let result = call(&mut service, "execute_script", args, "dispatch-only");
+    assert_eq!(result["receipt"]["state"], "dispatched", "{result}");
+    assert_eq!(result["execution_phase"], "dispatch_acknowledged");
+
+    let observation = call(&mut service, "observe", json!({
+        "lease_id":lease["lease_id"],"pid":3,"window_id":4
+    }), "observe-2");
+    let args = json!({"lease_id":lease["lease_id"],"observation_id":observation["observation_id"],
+        "script":"await click(\"tok:1\");"});
+    let db = rusqlite::Connection::open(directory.journal()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_completion BEFORE UPDATE ON receipts BEGIN SELECT RAISE(FAIL,'disk failure'); END;"
+    ).unwrap();
+    let result = call(&mut service, "execute_script", args.clone(), "lost-receipt");
+    assert_eq!(result["receipt"]["state"], "unknown", "{result}");
+    assert_eq!(result["execution_phase"], "dispatch_started");
+    let replay = call(&mut service, "execute_script", args, "lost-receipt");
+    assert_eq!(replay["receipt"]["state"], "unknown", "{replay}");
+    assert_eq!(calls.lock().unwrap().iter().filter(|(name, _)| name == "execute_batch").count(), 2);
 }

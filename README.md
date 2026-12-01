@@ -6,7 +6,27 @@ The original grew into an assistant I use to control my TV, projector, coffee ma
 
 I’ve ported most of the core features to this public repo, including browser automation, computer use, remote execution over SSH, Linux and Docker workspaces, and specialist agent discovery and delegation. There’s still more to bring over. You can run Kageha on your own machine or server and add your own home integrations through [skills and MCP tools](https://github.com/veerupandey/kageha/blob/main/docs/PLUGIN_CONNECTIONS.md).
 
-[Watch the 48-second demo](#demo) · [Kageha Personal on iPhone](#kageha-personal-on-iphone) · [Quick start](#quick-start) · [Features](#features) · [Build from source](#build-from-source)
+[Email Kageha](#work-from-your-inbox) · [Architecture](#architecture) · [Watch the 48-second demo](#demo) · [Kageha Personal on iPhone](#kageha-personal-on-iphone) · [Quick start](#quick-start) · [Features](#features) · [Build from source](#build-from-source)
+
+## Work from your inbox
+
+Send Kageha an email the way you’d ask an assistant. Give it a task, attach the files it needs, and get the finished work back in the same Gmail thread.
+
+> Every day at 8 a.m., find a new AI engineering role and email me a system design study pack with a summary and five PDFs: a company and interview packet, worked solutions, a concepts guide, an architecture atlas, and diagrams.
+
+Kageha saves the schedule, starts the research when each run is due, and replies with a readable summary and the PDFs. Reply in the thread to ask for a deeper explanation, revise a report, or change the schedule.
+
+Pair your Gmail with a dedicated Kageha mailbox in **Settings → Integrations → Gmail**. Kageha verifies requests against your Sent folder. Email addressed to someone else goes to you for review before it is sent. [Set up email commands](https://github.com/veerupandey/kageha/blob/main/integrations/personal/README.md#email-commands)
+
+## Architecture
+
+[![Excalidraw architecture diagram tracing workspace and Personal requests through the Rust agent stack, action backends, and result delivery](docs/assets/kageha-system-map.svg)](docs/assets/kageha-system-map.svg?raw=1)
+
+[Open full-size diagram](docs/assets/kageha-system-map.svg?raw=1) · [Editable Excalidraw source](docs/assets/kageha-system-map.excalidraw)
+
+**Kageha** gives you a workspace for hands-on work. Inspect a live browser, take control to sign in, run commands, steer a turn, and open the files it produces. The browser can use a separate model for bounded decisions while the Rust tools handle actions and receipts. [Rust architecture](https://github.com/veerupandey/kageha/blob/main/docs/ARCHITECTURE.md) · [Browser architecture](https://github.com/veerupandey/kageha/blob/main/docs/BROWSER.md)
+
+**Kageha Personal** runs the same agent stack in a dedicated owner instance. Its gateway keeps requests, replies, reminders, and deliveries tied to the work. You can answer a pending question, follow up on a file, or ask for a saved result from your phone. [Personal architecture](https://github.com/veerupandey/kageha/blob/main/docs/PERSONAL_AGENT_ARCHITECTURE.md)
 
 ## Demo
 
@@ -24,7 +44,7 @@ Use Kageha Personal from iPhone Messages to pick up an earlier conversation, set
 
 In this 14-second demo, Kageha returns to a picnic plan after a topic change, delivers a reminder, and sends an illustration in the same iMessage thread.
 
-[Watch the 14-second demo (MP4)](https://github.com/veerupandey/kageha/releases/download/personal-mobile-preview/kageha-personal-demo.mp4) · [Set up Kageha Personal](integrations/personal/README.md)
+[Watch the 14-second demo (MP4)](https://github.com/veerupandey/kageha/releases/download/personal-mobile-preview/kageha-personal-demo.mp4) · [Set up Kageha Personal](https://github.com/veerupandey/kageha/blob/main/integrations/personal/README.md)
 
 ## Features
 
@@ -36,6 +56,7 @@ In this 14-second demo, Kageha returns to a picnic plan after a topic change, de
 | **Decision models** | Choose a separate model for bounded browser decisions. Kageha supports Clef, Jev, Luna Decisions, and Gemini Decision 1, and can fall back to the regular agent model when a decision route is unavailable or uncertain. |
 | **Terminal and computer control** | Run commands in a workspace, attach an SSH-connected Linux machine, start a Docker workstation with a live desktop, or use the optional native macOS desktop helper. |
 | **Planning and specialist agents** | Review a plan before execution, run goal-oriented workflows, and delegate work to agents and teams with their own instructions, skills, and tool policies. |
+| **Gmail** | Email Kageha a task or recurring request and receive a summary and finished files in the same thread. |
 | **Scheduled work and recovery** | Schedule follow-ups and recurring checks. Review persisted job state, action receipts, and recovery progress when interrupted work resumes. |
 | **Permissions and connectors** | Review sensitive actions before they run. Connect services such as GitHub, Gmail, and Google Calendar, and add capabilities through MCP, plugins, skills, and hooks. |
 | **Models and media** | Bring your own provider credentials or a compatible local endpoint. The catalog includes OpenAI, Anthropic, Gemini, Cloudflare Workers AI, and Command Code. Configure image generation, including Gemini Nano Banana, and speech transcription or synthesis separately. |

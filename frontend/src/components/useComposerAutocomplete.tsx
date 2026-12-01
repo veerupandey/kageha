@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, RefObject } from "react";
 import { useAppStore } from "../store";
 import { filterSlashByCapabilities } from "../api/slashCatalog";
 import { applySlashCommand, filterSlashCommands, getAtContext, getSlashContext } from "../lib/slash";
 import type { SlashCommand } from "../api/types";
+import { groupedTeamMemberIds } from "../lib/agentTeams";
 import { SlashCommandPicker } from "./SlashCommandPicker";
 
 /** Autocomplete for the home and conversation composers. */
@@ -24,24 +25,51 @@ export function useComposerAutocomplete(
   const [caret, setCaret] = useState(draft.length);
   const [index, setIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
+  const [isTightAbove, setIsTightAbove] = useState(false);
   const activeRef = useRef<HTMLButtonElement>(null);
   const commands = useMemo(() => filterSlashByCapabilities(catalog, capabilities), [catalog, capabilities]);
-  const slash = getSlashContext(draft, caret, commands);
-  const at = getAtContext(draft, caret);
+  const slash = useMemo(() => getSlashContext(draft, caret, commands), [draft, caret, commands]);
+  const at = useMemo(() => (slash ? null : getAtContext(draft, caret)), [draft, caret, slash]);
   // Teams use &team on the wire; also let users discover them with @.
-  const team = getAtContext(draft, caret, "&");
+  const team = useMemo(() => (slash || at ? null : getAtContext(draft, caret, "&")), [draft, caret, slash, at]);
   const mention = slash ? null : at || team;
   const sigil = mention ? draft[mention.start] : null;
   const query = (mention?.query || "").toLowerCase();
-  const slashItems = slash ? filterSlashCommands(commands, slash.query) : [];
-  const mentionItems = [
-    ...(sigil === "@" ? personas.filter(p => [p.id, p.name, p.description || ""].some(v => v.toLowerCase().includes(query))).map(p => ({ ...p, kind: "agent" as const })) : []),
-    ...teams.filter(t => [t.id, t.name, t.description || ""].some(v => v.toLowerCase().includes(query))).map(t => ({ ...t, kind: "team" as const })),
-  ];
+  const slashItems = useMemo(() => (slash ? filterSlashCommands(commands, slash.query) : []), [slash, commands]);
+  const groupedMembers = useMemo(() => groupedTeamMemberIds(teams), [teams]);
+  const mentionItems = useMemo(
+    () =>
+      mention
+        ? [
+            ...(sigil === "@"
+              ? personas
+                  .filter((p) => {
+                    const id = p.id.toLowerCase();
+                    const name = p.name.toLowerCase();
+                    if (!p.builtin && groupedMembers.has(p.id)) return query === id || query === name;
+                    return [id, name, p.description?.toLowerCase() || ""].some((value) => value.includes(query));
+                  })
+                  .map((p) => ({ ...p, kind: "agent" as const }))
+              : []),
+            ...teams
+              .filter((t) => [t.id, t.name, t.description || ""].some((v) => v.toLowerCase().includes(query)))
+              .map((t) => ({ ...t, kind: "team" as const })),
+          ]
+        : [],
+    [mention, sigil, personas, teams, query, groupedMembers],
+  );
   const count = slash ? slashItems.length : mentionItems.length;
   const activeIndex = Math.min(index, Math.max(0, count - 1));
   const open = !disabled && !dismissed && Boolean(slash || mention);
   const contextKey = `${slash?.start ?? mention?.start}:${slash?.token ?? mention?.token}`;
+
+  useLayoutEffect(() => {
+    if (!open || !inputRef.current) {
+      setIsTightAbove(false);
+      return;
+    }
+    setIsTightAbove(inputRef.current.getBoundingClientRect().top < 260);
+  }, [open, inputRef]);
 
   useEffect(() => { setIndex(0); setDismissed(false); }, [contextKey]);
   useEffect(() => { activeRef.current?.scrollIntoView({ block: "nearest" }); }, [activeIndex]);
@@ -106,7 +134,6 @@ export function useComposerAutocomplete(
 
   const selection = activeTeamId ? teams.find(t => t.id === activeTeamId) : personas.find(p => p.id === activePersonaId && !p.builtin);
   const badge = chip.kind === "mode" && chip.value ? `/${chip.value}` : chip.kind === "multitask" ? "/new" : selection?.name;
-  const isTightAbove = Boolean(inputRef.current && inputRef.current.getBoundingClientRect().top < 260);
   const picker = open && slash ? (
     <SlashCommandPicker items={slashItems} query={slash.query} activeIndex={activeIndex} onHover={setIndex} onPick={pickSlash} />
   ) : open && mention ? (

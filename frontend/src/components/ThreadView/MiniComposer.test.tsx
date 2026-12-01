@@ -417,6 +417,22 @@ describe("MiniComposer autocomplete", () => {
     expect(screen.getByTestId("composer-selection")).toHaveTextContent("Founders");
   });
 
+  it("offers the grouped team for a broad mention and the specialist for an exact handle", () => {
+    resetStore();
+    useAppStore.setState({
+      personas: [{ schema_version: 1, id: "investment-researcher", name: "Investment Researcher" }],
+      teams: [{ id: "investment-desk", name: "Investment Desk", agents: ["investment-researcher"], mode: "coordinate", group_members: true }],
+    });
+    renderMiniComposer();
+    type("@investment");
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option")).toHaveTextContent("Investment Desk");
+    const input = type("@investment-researcher");
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(useAppStore.getState().draft).toBe("@investment-researcher ");
+    expect(useAppStore.getState().activeTeamId).toBeNull();
+  });
+
   it("navigates suggestions and dismisses them without deleting the draft", () => {
     resetStore();
     useAppStore.setState({ personas: [{ schema_version: 1, id: "writer", name: "Writer" }, { schema_version: 1, id: "researcher", name: "Researcher" }] });

@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
 };
-const KIND: &str = "config:mcp:servers";
+pub(crate) const KIND: &str = "config:mcp:servers";
 static POOLS: OnceLock<Mutex<HashMap<PathBuf, Arc<kageha_mcp::Pool>>>> = OnceLock::new();
 fn pool_owned(db: &Connection) -> io::Result<Arc<kageha_mcp::Pool>> {
     let path = if let Some(path) = db.path().filter(|p| !p.is_empty()) {
@@ -62,7 +62,11 @@ pub(crate) fn receipts(db: &Database, session: &str) -> io::Result<Value> {
     Ok(json!(pool(db)?.receipts(session)?))
 }
 fn runtime_config(db:&Database, value:&Value) -> ApiResult<kageha_mcp::Config> {
-    let config=kageha_mcp::Config::from_legacy(value).map_err(|_|(400,"Invalid MCP configuration".into()))?;
+    let mut config=kageha_mcp::Config::from_legacy(value).map_err(|_|(400,"Invalid MCP configuration".into()))?;
+    config.env.remove(crate::ui_extension_settings::ZOHO_ACCOUNT_LABEL);
+    if crate::ui_extension_settings::extra_zoho_account(&config.id) {
+        config.inherit_env = false;
+    }
     if matches!(value["oauth"]["client_auth_method"].as_str(),Some("tls_client_auth"|"self_signed_tls_client_auth")) {
         let name=value["name"].as_str().ok_or((400,"MCP server identity is unavailable".into()))?;
         let pem=crate::ui_mcp_mtls::identity(db,name,value)?;
@@ -116,7 +120,7 @@ pub(crate) fn verification_mail_read(db: &Database, session: &str, turn: &str, c
         args, &Control { cancelled: cancel, deadline: None })
 }
 fn discover(db: &Database, config: &Value) -> ApiResult<Value> {
-    let oauth = !config["oauth"].is_null();
+    let oauth = !config["oauth"].is_null() || config["extension_fields"].is_array();
     let config = runtime_config(db,config)?;
     let context = ToolContext {
         session: format!("catalog:{}", config.id),
@@ -167,12 +171,32 @@ pub(crate) fn catalog(db: &Database) -> ApiResult<Vec<Value>> {
     }
     Ok(rows)
 }
+pub(crate) fn stored(connection: &Connection, name: &str) -> ApiResult<Value> {
+    store::get(connection, KIND, name).map_err(db_error)?.ok_or((404,"MCP server not found".into()))
+}
+
 pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Value> {
+    save_impl(db, payload, test, false)
+}
+
+pub(crate) fn save_extension(db: &Database, payload: &Value) -> ApiResult<()> {
+    save_impl(db, payload, false, true).map(|_| ())
+}
+
+fn save_impl(db: &Database, payload: &Value, test: bool, extension: bool) -> ApiResult<Value> {
     if !payload["identity_pem"].is_null() || !payload["mutual_tls_identity"].is_null()
         || !payload["oauth"]["identity_pem"].is_null() || !payload["oauth"]["mutual_tls_identity"].is_null() {
         return Err((400,"Provision mutual TLS identities through the dedicated credential endpoint".into()));
     }
     let name = store::text(payload, "name", 64)?.to_owned();
+    let zoho_account = crate::ui_extension_settings::extra_zoho_account(&name);
+    let zoho = zoho_account || name == "zoho-mail";
+    if zoho_account && !extension {
+        return Err((409, "Manage this Zoho Mail account in Integrations.".into()));
+    }
+    if zoho && payload.get("label").is_some() {
+        return Err((400, "Save Zoho account labels in Integrations.".into()));
+    }
     let expected = match payload.get("expected_revision") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or((400,"Expected revision must be a nonnegative integer".into()))?),
@@ -183,6 +207,13 @@ pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Valu
             .map_err(db_error)?
             .unwrap_or(json!({}))
     };
+    if payload.get("extension_fields").is_some() {
+        return Err((400,"Extension settings fields come from the installed manifest".into()));
+    }
+    if config["extension_fields"].is_array() && !extension
+        && (!test || payload.as_object().is_none_or(|fields| fields.keys().any(|k| k != "name"))) {
+        return Err((409,"Configure this plugin in Extensions".into()));
+    }
     let plugin_owner = (config["origin"] == "plugin").then(|| config["plugin"].as_str().map(str::to_owned)).flatten();
     if expected.is_some_and(|revision| config["revision"].as_u64()!=Some(revision)) {
         return Err((409,"MCP configuration changed; review it again".into()));
@@ -213,7 +244,7 @@ pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Valu
     if config.get("enabled").is_none() {
         config["enabled"] = json!(true)
     }
-    let tools = if config["enabled"] == true || test {
+    let mut tools = if config["enabled"] == true || test {
         let mut authenticated = config.clone();
         crate::ui_mcp_oauth::authorize(db, &name, &mut authenticated)?;
         if let Some(revision)=expected {
@@ -229,6 +260,17 @@ pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Valu
     } else {
         Vec::new()
     };
+    if zoho_account {
+        tools.retain(|tool| tool["name"].as_str().is_some_and(|tool| read_only(&config, tool)));
+    }
+    if let Some(fields) = config["extension_fields"].as_array() {
+        for field in fields.iter().filter(|f| f["type"] == "password") {
+            let Some(value) = field["env"].as_str().and_then(|key| config["env"][key].as_str()).filter(|v| !v.is_empty()) else { continue };
+            if tools.iter().any(|tool| exposes_credential(tool,value)) {
+                return Err((502,"The extension included a saved credential in its tool definitions".into()));
+            }
+        }
+    }
     if tools.len() > 128 {
         return Err((400, "MCP server exposes too many tools".into()));
     }
@@ -256,10 +298,17 @@ pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Valu
     if !test {
         let mut connection = db.lock().map_err(db_error)?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+        let current = store::get(&tx, KIND, &name).map_err(db_error)?;
+        if !extension && current.as_ref().is_some_and(|v| v["extension_fields"].is_array()) {
+            return Err((409,"Configure this plugin in Extensions".into()));
+        }
         if let Some(revision)=expected {
-            if store::get(&tx,KIND,&name).map_err(db_error)?.and_then(|row|row["revision"].as_u64())!=Some(revision) {
+            if current.as_ref().and_then(|row|row["revision"].as_u64())!=Some(revision) {
                 return Err((409,"MCP configuration changed during connection".into()));
             }
+        }
+        if zoho {
+            config["label"] = current.map_or(Value::Null, |row| row["label"].clone());
         }
         for field in ["env", "headers"] {
             if config[field].is_object() {
@@ -278,6 +327,102 @@ pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Valu
         json!({"ok":true,"tools":config["tools"],"servers":catalog(db)?,"message":"Native MCP connection verified"}),
     )
 }
+fn exposes_credential(value: &Value, secret: &str) -> bool {
+    match value {
+        Value::String(value) => value == secret || (secret.len() >= 8 && value.contains(secret)),
+        Value::Array(values) => values.iter().any(|value| exposes_credential(value,secret)),
+        Value::Object(values) => values.iter().any(|(key,value)| key == secret
+            || (secret.len() >= 8 && key.contains(secret)) || exposes_credential(value,secret)),
+        _ => false,
+    }
+}
+
+/// Match the Extensions test contract for saved connections and unsaved forms.
+pub(crate) fn test_connection(db: &Database, payload: &Value) -> ApiResult<Value> {
+    let result = if payload.get("saved_name").is_some() {
+        let name = store::text(payload, "saved_name", 64)?;
+        if !crate::server::identifier(name) {
+            return Err((400, "Invalid MCP server name".into()));
+        }
+        let exists = {
+            let connection = db.lock().map_err(db_error)?;
+            store::get(&connection, KIND, name).map_err(db_error)?.is_some()
+        };
+        if !exists {
+            return Err((404, "Saved MCP server not found".into()));
+        }
+        save(db, &json!({"name": name}), true)
+    } else {
+        save(db, payload, true)
+    };
+    let result = result?;
+    let mut row = json!({"ok":true,"tools":result["tools"].as_array().map_or(0, Vec::len)});
+    if payload["saved_name"] == "zoho-mail" {
+        row["mailbox"] = zoho_mailbox_status(db)?;
+    }
+    Ok(json!({"ok":true,"tools":result["tools"],"servers":[row]}))
+}
+
+fn zoho_mailbox_status(db: &Database) -> ApiResult<Value> {
+    let (config, _) = resolve(db, &tool_id("zoho-mail", "zoho_status"))?;
+    check_zoho(db,&config,false)
+}
+
+pub(crate) fn check_zoho(db: &Database, config: &Value, include_mailboxes: bool) -> ApiResult<Value> {
+    let config = runtime_config(db, config)?;
+    let control = Control { cancelled: &AtomicBool::new(false), deadline: None };
+    let session = format!("settings:zoho-mail:{}", uuid::Uuid::new_v4());
+    let result = pool(db).map_err(db_error)?.exchange(
+        &config,
+        &ToolContext { session: session.clone(), turn: "status".into() },
+        "tools/call",
+        json!({"name":"zoho_status","arguments":{"summaryOnly":true,"includeMailboxes":include_mailboxes}}),
+        Some("check"),
+        &control,
+    ).map_err(|_| (502, "Could not check the Zoho mailbox".into()));
+    let _ = pool(db).and_then(|pool| pool.erase(&session));
+    let result = result?;
+    let structured = result.get("structuredContent").cloned().or_else(|| {
+        result["content"].as_array()?.first()?.get("text")?.as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+    }).unwrap_or_default();
+    if structured["ok"] != true {
+        let error = match structured["error"]["verificationCode"].as_str() {
+            Some("client") => "Zoho rejected the client credentials for this data center.",
+            Some("token") => "Zoho rejected the refresh token. Supply a valid token or generate a new authorization code.",
+            Some("scope") => "Zoho denied mailbox access. Check the requested read permissions.",
+            _ => "Zoho could not verify the mailbox. Check the data center and try again.",
+        };
+        return Ok(json!({"connected":false,"error":error}));
+    }
+    let info = &structured["data"];
+    let missing: Vec<_> = ["ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN"]
+        .into_iter()
+        .filter(|key| info["missingSettings"].as_array().is_some_and(|items| items.iter().any(|item| item == key)))
+        .collect();
+    let mut response = json!({"connected":info["connected"] == true && info["accountCount"].as_u64().unwrap_or(0) > 0,
+        "configured":info["configured"] == true,"missing_settings":missing});
+    if include_mailboxes {
+        let mailboxes: Vec<_> = info["mailboxes"].as_array().into_iter().flatten().take(100).filter_map(|row| {
+            let id = row["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_digit()))?;
+            let label = row["label"].as_str().unwrap_or(id).chars().filter(|c| !c.is_control()).take(160).collect::<String>();
+            Some(json!({"id":id,"label":label}))
+        }).collect();
+        response["mailboxes"] = json!(mailboxes);
+    }
+    if let Some(issue) = info["verificationError"].as_str() {
+        response["error"] = json!(match issue {
+            "no_mailbox" => "The Zoho account has no accessible mailbox.",
+            "mailbox_unavailable" => "The selected default mailbox is unavailable in Zoho.",
+            "folder_access" => "Zoho denied access to mailbox folders. Check ZohoMail.folders.READ.",
+            "message_access" => "Zoho denied access to mailbox messages. Check ZohoMail.messages.READ.",
+            "messages_unavailable" => "Zoho could not list mailbox messages. Try again.",
+            _ => "Zoho could not read the mailbox folders. Try again.",
+        });
+    }
+    Ok(response)
+}
+
 /// Activate only the precise configuration that was inspected before a handoff.
 pub(crate) fn activate(db:&Database,name:&str,expected_revision:u64)->ApiResult<Value> {
     let current={let connection=db.lock().map_err(db_error)?;store::get(&connection,KIND,name).map_err(db_error)?.ok_or((404,"MCP server not found".into()))?};

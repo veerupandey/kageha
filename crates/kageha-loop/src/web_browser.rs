@@ -4,18 +4,266 @@ use crate::{
     server,
     webui::Database,
 };
+use kageha_runtime::lifecycle::RunStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::hash::{Hash, Hasher};
-use std::io::{self, Read};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use tiny_http::{Header, Method, Request, Response, StatusCode};
+use tiny_http::{Header, Method, Request, Response};
+
+static PANEL_CLIENTS: OnceLock<Mutex<HashMap<(String, String, String), Client>>> = OnceLock::new();
+static SELECTION_CACHE: OnceLock<Mutex<HashMap<(String, String), Value>>> = OnceLock::new();
+
+fn state_dir_key() -> String {
+    std::env::var("KAGEHA_BROWSER_STATE_DIR").unwrap_or_default()
+}
+
+fn cache_selection(chat: &str, selection: &Value) {
+    let key = (state_dir_key(), chat.to_owned());
+    if let Ok(mut cache) = SELECTION_CACHE.get_or_init(Default::default).lock() {
+        if cache.len() > 128 {
+            cache.clear();
+        }
+        cache.insert(key, selection.clone());
+    }
+}
+
+fn cached_selection(chat: &str, binding_id: Option<&str>) -> Option<Value> {
+    let binding = binding_id?;
+    let key = (state_dir_key(), chat.to_owned());
+    let cache = SELECTION_CACHE.get_or_init(Default::default).lock().ok()?;
+    cache
+        .get(&key)
+        .filter(|value| value["binding_id"].as_str() == Some(binding))
+        .cloned()
+}
+
+pub(crate) fn invalidate_selection_cache(chat: &str) {
+    let key = (state_dir_key(), chat.to_owned());
+    if let Ok(mut cache) = SELECTION_CACHE.get_or_init(Default::default).lock() {
+        cache.remove(&key);
+    }
+}
+
+fn take_pooled_client(chat: &str, actor: &str) -> Option<Client> {
+    let key = (state_dir_key(), chat.to_owned(), actor.to_owned());
+    PANEL_CLIENTS
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?
+        .remove(&key)
+}
+
+fn return_pooled_client(chat: &str, actor: &str, client: Client) {
+    let key = (state_dir_key(), chat.to_owned(), actor.to_owned());
+    if let Ok(mut pool) = PANEL_CLIENTS.get_or_init(Default::default).lock() {
+        if pool.len() > 32 {
+            pool.clear();
+        }
+        pool.insert(key, client);
+    }
+}
+
+fn is_binding_changed(error: &io::Error) -> bool {
+    let raw = error.to_string();
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|detail| detail["error_code"].as_str().map(str::to_owned))
+        .is_some_and(|code| {
+            matches!(
+                code.as_str(),
+                "browser_binding_changed"
+                    | "browser_not_launched"
+                    | "target_not_owned"
+                    | "cdp_unavailable"
+            )
+        })
+}
+
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS ui_browser_control(chat_id TEXT PRIMARY KEY,
         epoch TEXT NOT NULL,owner TEXT NOT NULL,authority TEXT NOT NULL,expires_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ui_browser_preview(chat_id TEXT PRIMARY KEY,
-        binding_id TEXT NOT NULL,painted_ms INTEGER NOT NULL);")
+        binding_id TEXT NOT NULL,painted_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS ui_browser_handoffs(
+            chat TEXT NOT NULL, turn TEXT NOT NULL, call_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
+            target TEXT NOT NULL, state TEXT NOT NULL, generation TEXT,
+            PRIMARY KEY(chat,turn,call_id));")
+}
+
+// Browser and tab identity survive a daemon reconnect to the same private
+// renderer. The browser-control lease separately fences service epochs.
+pub(crate) fn handoff_target(selection: &Value) -> Value {
+    json!({"browser":selection["browser_id"],"profile":selection["profile"],
+        "tab":selection["target_id"]})
+}
+
+pub(crate) fn pending_handoff(db: &Database, chat: &str) -> io::Result<Option<Value>> {
+    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let rows = connection.prepare(
+        "SELECT turn,id,target,state FROM ui_browser_handoffs
+         WHERE chat=? AND state IN ('waiting','taken')
+         ORDER BY COALESCE(json_extract(target,'$.kind'),'')='form',rowid DESC"
+    ).map_err(io::Error::other)?.query_map([chat], |row| {
+        Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
+            row.get::<_,String>(2)?, row.get::<_,String>(3)?))
+    }).map_err(io::Error::other)?.collect::<Result<Vec<_>,_>>().map_err(io::Error::other)?;
+    for (turn,id,target,state) in rows {
+        let target: Value = serde_json::from_str(&target)?;
+        if target["kind"] == "form" || crate::ui_questions::active(&connection, chat, &turn).map_err(io::Error::other)? {
+            return Ok(Some(json!({"id":id,"target":target["identity"],"state":state,
+                "kind":target["kind"],"field":target["field"]})));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn handoff_pending(db: &Database, chat: &str) -> io::Result<bool> {
+    Ok(pending_handoff(db, chat)?.is_some_and(|handoff| handoff["kind"] != "form"))
+}
+
+pub(crate) fn form_handoff_pending(db: &Database, chat: &str, selection: &Value) -> io::Result<bool> {
+    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let identity = handoff_target(selection).to_string();
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=? AND state IN ('waiting','taken')
+         AND json_extract(target,'$.kind')='form' AND json_extract(target,'$.identity')=?)",
+        params![chat, identity], |row| row.get(0),
+    ).map_err(io::Error::other)
+}
+
+pub(crate) fn offer_form_handoff(db: &Database, chat: &str, turn: &str, selection: &Value, field: &str) -> io::Result<Value> {
+    let root = crate::ui_task_completion::scope(db, turn)?;
+    let identity = handoff_target(selection);
+    let key = format!("form:{}", identity);
+    let record = json!({"kind":"form","identity":identity,"field":field});
+    let mut connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let transaction = connection.transaction().map_err(io::Error::other)?;
+    let inserted = transaction.execute(
+        "INSERT OR IGNORE INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES (?,?,?,?,?,'waiting')",
+        params![chat, root, key, uuid::Uuid::new_v4().simple().to_string(), record.to_string()],
+    ).map_err(io::Error::other)?;
+    let (id, state): (String, String) = transaction.query_row(
+        "SELECT id,state FROM ui_browser_handoffs WHERE chat=? AND turn=? AND call_id=?",
+        params![chat, root, key], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(io::Error::other)?;
+    if inserted != 0 {
+        crate::webui::insert_event(&transaction, chat, turn, "event", json!({
+            "kind":"browser_manual_handoff","label":format!("Manual selection needed for {field}"),
+            "payload":{"handoff_id":id,"field":field,"tab_handle":identity["tab"]},
+        })).map_err(io::Error::other)?;
+    }
+    transaction.commit().map_err(io::Error::other)?;
+    if inserted != 0 { crate::ui_session_events::notify(); }
+    Ok(json!({"id":id,"state":state,"offered":inserted != 0,"tab_handle":identity["tab"]}))
+}
+
+fn mark_handoff_taken(db: &Database, chat: &str, handoff: &Value, authority: &Value) -> io::Result<()> {
+    let updated = db.lock().map_err(|_| io::Error::other("database unavailable"))?.execute(
+        "UPDATE ui_browser_handoffs SET state='taken',generation=?
+         WHERE chat=? AND id=? AND state IN ('waiting','taken')",
+        params![authority["generation"].to_string(),chat,handoff["id"].as_str()],
+    ).map_err(io::Error::other)?;
+    if updated != 1 {
+        return Err(io::Error::other("Browser handoff changed"));
+    }
+    Ok(())
+}
+
+fn check_handoff_generation(db: &Database, chat: &str, handoff: &Value, generation: &Value) -> io::Result<()> {
+    let taken = db.lock().map_err(|_| io::Error::other("database unavailable"))?.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_browser_handoffs
+         WHERE chat=? AND id=? AND state='taken' AND generation=?)",
+        params![chat,handoff["id"].as_str(),generation.to_string()], |row| row.get::<_,bool>(0),
+    ).map_err(io::Error::other)?;
+    if !taken {
+        return Err(io::Error::other("Take over the original tab before returning it"));
+    }
+    Ok(())
+}
+
+fn mark_handoff_returned(db: &Database, chat: &str, handoff: &Value, generation: &Value) -> io::Result<()> {
+    db.lock().map_err(|_| io::Error::other("database unavailable"))?.execute(
+        "UPDATE ui_browser_handoffs SET state='returned'
+         WHERE chat=? AND id=? AND state='taken' AND generation=?",
+        params![chat,handoff["id"].as_str(),generation.to_string()],
+    ).map_err(io::Error::other)?;
+    crate::ui_session_events::notify();
+    Ok(())
+}
+
+pub(crate) fn handoff_record(db: &Database, chat: &str, turn: &str, call: &str) -> io::Result<Option<Value>> {
+    let target: Option<String> = db.lock().map_err(|_| io::Error::other("database unavailable"))?
+        .query_row(
+            "SELECT target FROM ui_browser_handoffs WHERE chat=? AND turn=? AND call_id=?",
+            params![chat,turn,call], |row| row.get(0),
+        ).optional().map_err(io::Error::other)?;
+    target.map(|value| serde_json::from_str(&value).map_err(io::Error::from)).transpose()
+}
+
+pub(crate) fn wait_for_handoff(
+    db: &Database, chat: &str, turn: &str, call: &str, record: &Value,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<Vec<String>> {
+    use std::sync::atomic::Ordering;
+    let identity = &record["identity"];
+    let target = record.to_string();
+    let inserted = {
+        let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        connection.execute(
+            "INSERT OR IGNORE INTO ui_browser_handoffs(chat,turn,call_id,id,target,state)
+             VALUES (?,?,?,?,?,'waiting')",
+            params![chat,turn,call,uuid::Uuid::new_v4().simple().to_string(),target],
+        ).map_err(io::Error::other)?
+    };
+    if inserted > 0 {
+        crate::webui::emit(db, chat, turn, "event", json!({
+            "kind":"browser_manual_handoff",
+            "label":"Browser verification needs your input",
+            "payload":{"tool_name":"browser_sign_in_handoff"}
+        }))?;
+    }
+    kageha_contracts::request_budget::waiting(|| kageha_runtime::lifecycle::while_waiting(|| {
+        let mut next_keepalive = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            {
+                let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+                if cancel.load(Ordering::Relaxed)
+                    || !crate::ui_questions::active(&connection, chat, turn).map_err(io::Error::other)? {
+                    connection.execute(
+                        "UPDATE ui_browser_handoffs SET state='deferred' WHERE chat=? AND turn=? AND call_id=?",
+                        params![chat,turn,call],
+                    ).map_err(io::Error::other)?;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Browser handoff cancelled"));
+                }
+                let (original,state): (String,String) = connection.query_row(
+                    "SELECT target,state FROM ui_browser_handoffs WHERE chat=? AND turn=? AND call_id=?",
+                    params![chat,turn,call], |row| Ok((row.get(0)?,row.get(1)?)),
+                ).map_err(io::Error::other)?;
+                let original: Value = serde_json::from_str(&original)?;
+                if &original["identity"] != identity || state == "deferred" {
+                    return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock,
+                        "browser_sign_in_pending", false,
+                        "The browser handoff was deferred or the original tab changed. Preserve the draft and review any pending action."));
+                }
+                if state == "returned" {
+                    return Ok(serde_json::from_value(original["receipts"].clone())?);
+                }
+            }
+            if std::time::Instant::now() >= next_keepalive {
+                // Read-only RPCs keep a managed private profile active while
+                // the pane is closed. They never create an input lease.
+                if let Ok(mut client) = connect(db, chat, "user") {
+                    let _ = client.selection();
+                }
+                next_keepalive = std::time::Instant::now() + Duration::from_secs(30);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }))
 }
 
 /// Binding recovery for a chat whose selected profile has no running browser (first use,
@@ -321,6 +569,14 @@ pub(crate) fn view(
     };
     let decision_route = crate::ui_browser_decisions::current_route(
         &*db.lock().map_err(|_| io::Error::other("database unavailable"))?, chat).unwrap_or(Value::Null);
+    let handoff = pending_handoff(db, chat)?.map(|handoff| {
+        let matches = handoff["target"] == handoff_target(&selection);
+        let ready = matches && preview_status(db, chat, &selection)
+            .is_ok_and(|status| status["displayed"] == true);
+        json!({"id":handoff["id"],"tabHandle":handoff["target"]["tab"],"ready":ready,
+            "kind":handoff["kind"],"field":handoff["field"],
+            "state":if matches {handoff["state"].as_str().unwrap_or("waiting")} else {"reconnect"}})
+    });
     let connected = selection["browser_id"]
         .as_str()
         .is_some_and(|id| !id.is_empty());
@@ -336,7 +592,9 @@ pub(crate) fn view(
         "agentLocked":owner.is_some_and(|owner|owner!="user"),"canControl":owner.is_none() || owner==Some("user"),
         "controlGeneration":generation,"viewport":selection["viewport"],"layout":layout,
         "screencast":{"available":!frame.is_null() && !selection["viewport"].is_null()},
-        "previewAcknowledgment":true,
+        "previewAcknowledgment":true,"manualHandoff":handoff,
+        "runtimeRecovery":(selection["private_restore_pending"]==true)
+            .then_some("Some tabs from the previous browser session have yet to be verified."),
         "targetIdentity":format!("rust:{}:{}",selection["browser_id"].as_str().unwrap_or(""),selection["target_id"].as_str().unwrap_or("")),
         "frameVersion":browser_client::milliseconds(),"frame":frame,"browserSessions":browser_sessions}),
     )
@@ -372,9 +630,43 @@ fn personal_endpoint(profile: &str) -> Option<String> {
         .or_else(|| browser_client::profiles::discover().remove(profile))
 }
 
+fn personal_profile_unavailable(profile: &str) -> String {
+    let (name, setting) = if profile == "chrome" {
+        ("Chrome", "KAGEHA_CHROME_CDP_ENDPOINT")
+    } else {
+        ("Comet", "KAGEHA_COMET_CDP_ENDPOINT")
+    };
+    format!("Kageha could not find a local browser connection for {name}. Start a dedicated {name} profile with a loopback remote debugging port, or set {setting} in the Kageha host. Then choose {name} profile in the Browser panel. You can also take control of Private browser and sign in there.")
+}
+
+fn personal_profile_blocked(summary: &str) -> io::Error {
+    crate::ui_tools::tool_error(io::ErrorKind::NotConnected, "browser_profile_disconnected", false, summary)
+}
+
+// Check whether the explicitly configured loopback port can accept connections
+// before offering it. The daemon still validates CDP after profile-sharing consent.
+fn personal_port_listening(endpoint: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    let Ok(url) = url::Url::parse(endpoint) else { return false; };
+    if !matches!(url.scheme(), "http" | "ws") || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else { return false; };
+    let hosts: &[IpAddr] = match url.host_str() {
+        Some("localhost") => &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        Some("127.0.0.1") => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        Some("[::1]") => &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        _ => return false,
+    };
+    hosts.iter().any(|host| TcpStream::connect_timeout(&SocketAddr::new(*host, port),
+        std::time::Duration::from_millis(100)).is_ok())
+}
+
 /// Names only. Cookies and unmanaged tabs stay inside each browser.
 pub(crate) fn eligible_personal_profiles() -> Vec<&'static str> {
-    ["chrome", "comet"].into_iter().filter(|profile| personal_endpoint(profile).is_some()).collect()
+    ["chrome", "comet"].into_iter()
+        .filter(|profile| personal_endpoint(profile).is_some_and(|endpoint| personal_port_listening(&endpoint)))
+        .collect()
 }
 
 fn requested_profile<'a>(intent: &'a str, selected: &'a str, available: &[&'a str]) -> io::Result<&'a str> {
@@ -385,11 +677,150 @@ fn requested_profile<'a>(intent: &'a str, selected: &'a str, available: &[&'a st
         "personal" if matches!(selected, "chrome" | "comet") => Ok(selected),
         "personal" => match available {
             [only] => Ok(only),
-            [] => Err(io::Error::other("Select or connect the desired signed-in profile in the Browser panel, then return control.")),
+            [] => Err(personal_profile_blocked("Kageha could not find a local Chrome or Comet browser connection. Ask the user to connect a debug-enabled profile in the Browser panel or take control of Private browser and sign in there. Wait for them before opening the page again.")),
             _ => Err(io::Error::other("Multiple personal browsers are available. Use the one named in chat or ask the user to select one in the Browser panel.")),
         },
         _ => Err(io::Error::other("Unknown browser profile choice")),
     }
+}
+
+fn personal_connection_lost(error: &io::Error) -> bool {
+    let raw = error.to_string();
+    let detail = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    matches!(detail["error_code"].as_str(),
+        Some("browser_profile_disconnected" | "cdp_unavailable" | "cdp_disconnected"
+            | "cdp_invalid_endpoint" | "cdp_invalid_reply" | "browser_profile_endpoint_conflict"))
+}
+
+fn recover_private_capacity(
+    host: &crate::ui_tools::Tools<'_>,
+    client: &mut Client,
+    binding: &Value,
+) -> io::Result<Value> {
+    let discovered = client.call("private_idle_candidates", json!({}), None)?;
+    let runtime = crate::runtime_host::store(host.db).map_err(|(_, error)| io::Error::other(error))?;
+    let mut connection = host.db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    // Admissions, handoffs and host-side control grants are written here.
+    // Keep the check valid through the bounded daemon transaction.
+    let gate = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let active = runtime.active().map_err(io::Error::other)?;
+    let now = browser_client::milliseconds();
+    let mut candidates = Vec::new();
+    for candidate in discovered["candidates"].as_array().into_iter().flatten() {
+        let Some(chat) = candidate["workspace_id"].as_str() else { continue };
+        if chat == host.chat || active.iter().any(|run| run.spec.session == chat) {
+            continue;
+        }
+        let eligible: bool = gate.query_row(&format!(
+            "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?1)
+             AND NOT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=?1 AND status IN {})
+             AND NOT EXISTS(SELECT 1 FROM ui_pending_admissions WHERE chat_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM ui_jobs WHERE (parent_chat=?1 OR child_chat=?1)
+                AND state IN ('queued','running','cancelling','waiting_input'))
+             AND NOT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=?1
+                AND state IN ('waiting','taken','deferred'))
+             AND NOT EXISTS(SELECT 1 FROM ui_browser_control WHERE chat_id=?1 AND expires_ms>?2)",
+            crate::ui_turn_resume::LIVE_STATUSES),
+            params![chat, now], |row| row.get(0),
+        ).map_err(io::Error::other)?;
+        if eligible {
+            candidates.push(candidate.clone());
+        }
+    }
+    if host.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "Browser open cancelled"));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    // Once sent, finish the bounded operation even if the requesting turn
+    // stops. Otherwise new work could be admitted while Chromium is closing.
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let control = kageha_contracts::execution::Control { cancelled: &cancelled, deadline: Some(deadline) };
+    let recovered = client.call_controlled("recover_private_capacity",
+        json!({"binding_id":binding,"candidates":candidates}), None,
+        &browser_client::unique_id(), &control);
+    if recovered.as_ref().is_err_and(|error| serde_json::from_str::<Value>(&error.to_string())
+        .ok().is_none_or(|detail| !detail["error_code"].is_string()))
+    {
+        // A broken connection does not cancel an already dispatched request.
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        return Err(cleanup_unconfirmed());
+    }
+    drop(gate);
+    recovered
+}
+
+fn cleanup_unconfirmed() -> io::Error {
+    crate::ui_tools::tool_error(io::ErrorKind::Other, "browser_cleanup_unconfirmed", false,
+        "Kageha could not verify that the idle private browser exited. The browser open is still blocked.")
+}
+
+fn switch_for_agent(
+    host: &crate::ui_tools::Tools<'_>,
+    client: &mut Client,
+    params: Value,
+    url: &str,
+) -> io::Result<Value> {
+    let first = client.call("switch_profile", params.clone(), None);
+    let Err(error) = first else { return first };
+    let detail = serde_json::from_str::<Value>(&error.to_string()).unwrap_or(Value::Null);
+    if params["profile"] != "private" || detail["error_code"] != "browser_capacity_exceeded"
+        || !(url == "about:blank" || url.len() <= 2048 && url::Url::parse(url).is_ok_and(|url|
+            matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            && url.username().is_empty() && url.password().is_none()))
+    {
+        return Err(error);
+    }
+    match recover_private_capacity(host, client, &params["binding_id"]) {
+        Ok(result) if result["launch_error"].is_string() => Err(crate::ui_tools::tool_error(
+            io::ErrorKind::Other, "browser_capacity_recovery_launch_failed", false,
+            "Kageha closed one idle private browser, but the requested browser could not start.",
+        )),
+        Ok(result) => Ok(result),
+        Err(recovery) => {
+            let detail = serde_json::from_str::<Value>(&recovery.to_string()).unwrap_or(Value::Null);
+            match detail["error_code"].as_str() {
+                Some("action_outcome_uncertain") => Err(cleanup_unconfirmed()),
+                Some("browser_capacity_exceeded") => Err(crate::ui_tools::tool_error(
+                    io::ErrorKind::Other, "browser_capacity_exceeded", false,
+                    "The private browser pool is full. Kageha found no eligible idle session to close.",
+                )),
+                Some("private_browser_cleanup_unavailable" | "unsupported_method") => Err(error),
+                _ => Err(recovery),
+            }
+        }
+    }
+}
+
+fn selection_after_agent_switch(client: &mut Client, result: &Value) -> io::Result<Value> {
+    let mut selected = client.selection()?;
+    if result["capacity_recovery"].is_object() {
+        selected["capacity_recovery"] = result["capacity_recovery"].clone();
+    }
+    Ok(selected)
+}
+
+fn private_for_sign_in(
+    host: &crate::ui_tools::Tools<'_>, client: &mut Client, selection: &Value, url: &str,
+) -> io::Result<Value> {
+    url::Url::parse(url).ok()
+        .filter(|url| url.scheme() == "https" && url.host_str().is_some()
+            && url.username().is_empty() && url.password().is_none())
+        .ok_or_else(|| personal_profile_blocked("Use an HTTPS website for sign-in in the Private browser."))?;
+    let profile = selection["profile"].as_str().filter(|profile| matches!(*profile, "private" | "alternate"))
+        .unwrap_or("private");
+    let mut selected = if selection["profile"] == profile && selection["browser_id"].as_str().is_some_and(|id| !id.is_empty()) {
+        selection.clone()
+    } else {
+        let switched = switch_for_agent(host, client, json!({"profile":profile,"binding_id":selection["binding_id"]}), url)?;
+        selection_after_agent_switch(client, &switched)?
+    };
+    if !matches!(selected["profile"].as_str(), Some("private" | "alternate")) {
+        return Err(io::Error::other("The browser profile changed during recovery. Inspect browser_tabs."));
+    }
+    require_connected(&selected)?;
+    selected["private_sign_in_fallback"] = json!(true);
+    Ok(selected)
 }
 
 pub(crate) fn select_for_open(
@@ -409,8 +840,9 @@ pub(crate) fn select_for_open(
     }
 
     let personal = |profile: &str| matches!(profile, "chrome" | "comet");
+    let epoch = client.epoch.clone();
     let check_control = || -> io::Result<()> {
-        if control(host.db, host.chat, &client.epoch)?.is_some_and(|(owner, _)| owner == "user") {
+        if control(host.db, host.chat, &epoch)?.is_some_and(|(owner, _)| owner == "user") {
             return Err(io::Error::other("The user has browser control. Continue after they return it."));
         }
         Ok(())
@@ -421,15 +853,29 @@ pub(crate) fn select_for_open(
     } else {
         Vec::new()
     };
-    let profile = requested_profile(intent, current, &choices)?;
+    let fallback = intent == "personal";
+    let profile = match requested_profile(intent, current, &choices) {
+        Ok(profile) => profile,
+        Err(error) if fallback && personal_connection_lost(&error) => {
+            return private_for_sign_in(host, client, selection, url);
+        }
+        Err(error) => return Err(error),
+    };
     if profile == current && (!personal(profile) || selection["browser_id"].as_str().is_some_and(|id| !id.is_empty())) {
-        return Ok(reopen_profile(client, selection)?.unwrap_or_else(|| selection.clone()));
+        if profile != "private" || selection["browser_id"].as_str().is_some_and(|id| !id.is_empty()) {
+            return Ok(reopen_profile(client, selection)?.unwrap_or_else(|| selection.clone()));
+        }
+        let switched = switch_for_agent(host, client, json!({"profile":profile,"binding_id":selection["binding_id"]}), url)?;
+        return selection_after_agent_switch(client, &switched);
     }
 
     let mut params = json!({"profile":profile,"binding_id":selection["binding_id"]});
     if personal(profile) {
-        let endpoint = personal_endpoint(profile).ok_or_else(|| io::Error::other(
-            format!("Connect {profile} for browser control in the Browser panel, then return control.")))?;
+        let endpoint = match personal_endpoint(profile).filter(|endpoint| personal_port_listening(endpoint)) {
+            Some(endpoint) => endpoint,
+            None if fallback => return private_for_sign_in(host, client, selection, url),
+            None => return Err(personal_profile_blocked(&personal_profile_unavailable(profile))),
+        };
         let destination = url::Url::parse(url).ok()
             .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
             .ok_or_else(|| io::Error::other("Use an HTTP or HTTPS site for a personal profile"))?;
@@ -444,8 +890,15 @@ pub(crate) fn select_for_open(
         params["endpoint"] = json!(endpoint);
         params["consent"] = json!(true);
     }
-    client.call("switch_profile", params, None)?;
-    let updated = client.selection()?;
+    let switched = match switch_for_agent(host, client, params, url) {
+        Ok(result) => result,
+        Err(error) if fallback && personal_connection_lost(&error) => {
+            check_control()?;
+            return private_for_sign_in(host, client, selection, url);
+        }
+        Err(error) => return Err(error),
+    };
+    let updated = selection_after_agent_switch(client, &switched)?;
     if updated["profile"] != profile {
         return Err(io::Error::other("Browser selection changed. Inspect browser_tabs before continuing."));
     }
@@ -459,22 +912,65 @@ pub(crate) fn access_hint(page: &Value, selection: &Value) -> Option<Value> {
         .find(|tab| tab["target_id"] == page["target_id"] && tab["url"] == page["url"]));
     let title = page["title"].as_str().or_else(|| tab.and_then(|tab| tab["title"].as_str()))
         .unwrap_or("").trim().to_ascii_lowercase();
+    let challenge_frame = page["frames"].as_array().into_iter().flatten().any(|frame| {
+        let Some(url) = frame["url"].as_str().and_then(|url| url::Url::parse(url).ok()) else {
+            return false;
+        };
+        url.scheme() == "https" && match url.host_str() {
+            Some("www.google.com" | "www.recaptcha.net") => url.path().ends_with("/bframe")
+                && url.path().starts_with("/recaptcha/"),
+            Some("newassets.hcaptcha.com" | "assets.hcaptcha.com") =>
+                url.fragment().is_some_and(|fragment| fragment.split('&').any(|item| item == "frame=challenge")),
+            _ => false,
+        }
+    });
     let challenge = page["text"].as_array().into_iter().flatten().filter_map(Value::as_str)
         .take(64).any(|line| matches!(line.trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
             "performing security verification" | "verify you are human" | "checking your browser"));
-    if challenge && (title.starts_with("just a moment") || title.contains("security verification") || title.is_empty()) {
+    let challenge_prompt = page["text"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .take(128).any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            line.starts_with("select all images") || line.starts_with("select all squares")
+                || line.starts_with("please click each image")
+        });
+    if challenge_frame && (challenge_prompt || challenge) || challenge && (title.starts_with("just a moment") || title.contains("security verification") || title.is_empty()) {
         return Some(json!({"kind":"security_check","next":"Hand the interactive check to the user and resume after they return control."}));
     }
     let url = url::Url::parse(page["url"].as_str()?).ok()?;
-    let last = url.path_segments()?.rfind(|part| !part.is_empty())?;
-    if !matches!(last.to_ascii_lowercase().as_str(), "login" | "signin" | "sign-in" | "authwall") {
+    let account_host = matches!(url.host_str(), Some("accounts.google.com" | "login.microsoftonline.com" | "login.live.com" | "appleid.apple.com"));
+    let login_path = url.path_segments().into_iter().flatten()
+        .any(|part| matches!(part.to_ascii_lowercase().as_str(), "login" | "log-in" | "signin" | "sign-in" | "authwall"));
+    let controls = page["controls"].as_array().into_iter().flatten();
+    let password_field = controls.clone().any(|control| control["input_type"] == "password");
+    let sign_in_control = controls.clone().any(|control| control["role"] == "button" &&
+        control["name"].as_str().is_some_and(|name|
+            matches!(name.trim().to_ascii_lowercase().as_str(), "sign in" | "log in" | "login")));
+    if !(account_host || login_path || (password_field && sign_in_control)) {
         return None;
     }
     if matches!(selection["profile"].as_str(), Some("chrome" | "comet" | "cdp")) {
-        return Some(json!({"kind":"sign_in","next":"The selected profile reached sign-in. Request a user handoff if authentication is needed."}));
+        return Some(json!({"kind":"sign_in","next":"The selected profile reached sign-in. Request a user handoff on this tab."}));
     }
-    Some(json!({"kind":"sign_in","eligible_personal_profiles":eligible_personal_profiles(),
-        "next":"For requested account data, call browser_open with profile=personal and the original task URL, or use an integration that provides the data. If the user chose private, keep that choice and offer handoff. This page contains no account result."}))
+    let eligible = if selection["private_sign_in_fallback"] == true || selection["profile"] == "machine" {
+        Vec::new()
+    } else {
+        eligible_personal_profiles()
+    };
+    Some(json!({"kind":"sign_in","eligible_personal_profiles":eligible,
+        "next":if eligible.is_empty() {
+            "Keep this tab open. Ask the user to take control in the Browser panel, sign in on this tab, and return control to resume on the same tab."
+        } else {
+            "For requested account data, use a capable integration or open the original URL with profile=personal. If the user chose private, keep this tab and request a user handoff."
+        }}))
+}
+
+pub(crate) fn sign_in_fallback(snapshot: &mut Value, selection: &Value) {
+    snapshot["profile_resolution"] = json!({"requested":"personal","used":selection["profile"],
+        "reason":"personal_profile_unavailable","tab_handle":snapshot["target_id"],
+        "next":"Inspect this tab for the requested account data. If sign-in is required, ask the user to take control in the Browser panel, sign in here, return control, and confirm in chat. Resume with browser_snapshot on this tab."});
+    if matches!(snapshot["browser_access"]["kind"].as_str(), Some("sign_in" | "security_check")) {
+        snapshot["browser_access"]["eligible_personal_profiles"] = json!([]);
+    }
 }
 
 fn notify_panel_choice(db: &Database, chat: &str, profile: &Value, action: &str) -> io::Result<()> {
@@ -502,19 +998,138 @@ fn notify_panel_choice(db: &Database, chat: &str, profile: &Value, action: &str)
 }
 
 pub(crate) fn state(db: &Database, chat: &str) -> io::Result<Value> {
-    let mut client = connect(db, chat, "user")?;
-    let selection = client.selection()?;
+    let selected = connect(db, chat, "user")
+        .and_then(|mut client| client.selection().map(|selection| (client, selection)));
+    let (mut client, selection) = match selected {
+        Ok(selected) => selected,
+        Err(error) => {
+            if let Some(handoff) = pending_handoff(db, chat)? {
+                return Ok(json!({"sessionId":chat,"backend":"rust","connected":false,
+                    "url":"","title":"","tabs":[],"lockedBy":null,"canControl":false,"targetIdentity":"",
+                    "manualHandoff":{"id":handoff["id"],"tabHandle":handoff["target"]["tab"],
+                        "kind":handoff["kind"],"field":handoff["field"],
+                        "ready":false,"state":"reconnect"}}));
+            }
+            return Err(error);
+        }
+    };
     if selection["profile"] == "machine" && machine_user(db, chat)? == Some(true)
         && control(db, chat, &client.epoch)?.is_none() {
         let _guard = crate::docker_desktop::lock(chat);
         (client, _) = claim_client(db, chat, "user", true, client)?;
     }
+    cache_selection(chat, &selection);
     view(db, chat, &mut client, selection)
 }
 
+fn build_panel_command(action: &str, payload: &Value, selected: &Value) -> io::Result<Value> {
+    let mut command = json!({"action": action});
+    let keys: &[&str] = match action {
+        "click" | "mousedown" | "mouseup" => &["x", "y", "button"],
+        "move" => &["x", "y", "buttons"],
+        "wheel" => &["x", "y", "deltaX", "deltaY"],
+        "type" => &["text"],
+        "press" => &["key"],
+        "navigate" => &["url"],
+        "back" | "forward" | "reload" | "focus" | "tab_new" | "tab_close" => &[],
+        _ => return Err(io::Error::other("Unsupported browser action")),
+    };
+    if action == "tab_close" && payload["tabHandle"] != selected["target_id"] {
+        return Err(io::Error::other("browser_binding_changed"));
+    }
+    for key in keys {
+        if payload[*key].is_null() {
+            continue;
+        }
+        command[match *key {
+            "deltaX" => "delta_x",
+            "deltaY" => "delta_y",
+            key => key,
+        }] = payload[*key].clone();
+    }
+    if action == "navigate" {
+        if let Some(raw_url) = payload["url"].as_str() {
+            let trimmed = raw_url.trim();
+            let normalized = if !trimmed.is_empty()
+                && !trimmed.contains("://")
+                && !trimmed.starts_with("about:")
+                && !trimmed.starts_with("data:")
+                && !trimmed.starts_with("javascript:")
+            {
+                if trimmed.starts_with("localhost")
+                    || trimmed.starts_with("127.0.0.1")
+                    || trimmed.starts_with("[::1]")
+                {
+                    format!("http://{trimmed}")
+                } else {
+                    format!("https://{trimmed}")
+                }
+            } else {
+                trimmed.to_string()
+            };
+            command["url"] = Value::String(normalized);
+        }
+    }
+    Ok(command)
+}
+
 fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Result<Value> {
-    let mut client = connect_with_start(db, chat, "user", name == "connect")?;
-    let mut selected = client.selection()?;
+    if name == "lease" && payload["action"] == "defer-handoff" {
+        let pending = pending_handoff(db, chat)?
+            .filter(|handoff| handoff["id"] == payload["handoffId"])
+            .ok_or_else(|| io::Error::other("Browser handoff changed"))?;
+        db.lock().map_err(|_| io::Error::other("database unavailable"))?.execute(
+            "UPDATE ui_browser_handoffs SET state='deferred'
+             WHERE chat=? AND id=? AND state IN ('waiting','taken')",
+            params![chat,pending["id"].as_str()],
+        ).map_err(io::Error::other)?;
+        return Ok(json!({"deferred":true}));
+    }
+    let action = payload["action"].as_str().unwrap_or("");
+    let fast_input = name == "action"
+        && matches!(
+            action,
+            "click" | "mousedown" | "mouseup" | "wheel" | "type" | "press" | "move"
+        );
+    let pooled = if fast_input {
+        take_pooled_client(chat, "user")
+    } else {
+        None
+    };
+    let (mut client, can_pool) = match pooled {
+        Some(client) => (client, true),
+        None => (connect_with_start(db, chat, "user", name == "connect")?, fast_input),
+    };
+    let cached = if fast_input {
+        cached_selection(chat, payload["bindingId"].as_str())
+    } else {
+        None
+    };
+    let mut selected = match cached {
+        Some(selection) => selection,
+        None => match client.selection() {
+            Ok(selection) => {
+                cache_selection(chat, &selection);
+                selection
+            }
+            Err(_) if fast_input && can_pool => {
+                client = connect_with_start(db, chat, "user", false)?;
+                let selection = client.selection()?;
+                cache_selection(chat, &selection);
+                selection
+            }
+            Err(error) => return Err(error),
+        },
+    };
+    // Preview input must reach the exact document and viewport the user saw.
+    // A newer revision may represent a different tab in the same browser.
+    if fast_input && selected["binding_id"] != payload["bindingId"] {
+        invalidate_selection_cache(chat);
+        return Err(io::Error::other("The browser view changed. Wait for the live preview and try again."));
+    }
+    if !fast_input {
+        invalidate_selection_cache(chat);
+    }
     // Returning/renewing an existing lease is fenced by owner, epoch and
     // generation below. A navigation may change the page binding meanwhile;
     // it must not prevent its owner from relinquishing control.
@@ -553,8 +1168,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if payload["consent"] != true {
                     return Err(io::Error::other("browser_profile_consent_required"));
                 }
-                let endpoint = personal_endpoint(profile).ok_or_else(||io::Error::other(
-                    format!("{profile} is not enabled for browser control. Connect a CDP-enabled profile or configure its endpoint.")))?;
+                let endpoint = personal_endpoint(profile).ok_or_else(|| personal_profile_blocked(&personal_profile_unavailable(profile)))?;
                 params["consent"] = json!(true);
                 params["endpoint"] = json!(endpoint);
             }
@@ -569,6 +1183,27 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         }
         "lease" => {
             let action = payload["action"].as_str().unwrap_or("take");
+            let handoff = if matches!(action, "take" | "return") {
+                pending_handoff(db, chat)?
+            } else {
+                None
+            };
+            if let Some(handoff) = &handoff {
+                if handoff["id"] != payload["handoffId"]
+                    || handoff["target"] != handoff_target(&selected) {
+                    return Err(io::Error::other("Return to the original browser handoff tab"));
+                }
+                if action == "take" && preview_status(db, chat, &selected)?["displayed"] != true {
+                    return Err(io::Error::other("Wait for the live preview of this tab"));
+                }
+                if action == "return" && handoff["kind"] == "form" {
+                    // Check the original tab with a fresh observation before handback.
+                    client.call("observe_tab", json!({"browser_id":selected["browser_id"],
+                        "target_id":selected["target_id"],"compact":true}), None)?;
+                }
+            } else if payload["handoffId"].is_string() {
+                return Err(io::Error::other("Browser handoff changed"));
+            }
             if selected["profile"] == "machine" && machine_user(db,chat)?.is_some() && matches!(action, "take" | "return") {
                 let _guard = crate::docker_desktop::lock(chat);
                 if action == "return" {
@@ -576,6 +1211,9 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         .ok_or_else(|| io::Error::other("Browser control expired"))?;
                     if active.0 != "user" || payload["controlGeneration"] != active.1["generation"] {
                         return Err(io::Error::other("Browser control changed"));
+                    }
+                    if let Some(handoff) = &handoff {
+                        check_handoff_generation(db, chat, handoff, &payload["controlGeneration"])?;
                     }
                 }
                 {
@@ -586,7 +1224,13 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     crate::docker_desktop::change_driver(&connection, chat, action == "take")?;
                 }
                 if action == "take" {
-                    (client, _) = claim_client(db, chat, "user", true, client)?;
+                    let (claimed, authority) = claim_client(db, chat, "user", true, client)?;
+                    client = claimed;
+                    if let Some(handoff) = &handoff {
+                        mark_handoff_taken(db, chat, handoff, &authority)?;
+                    }
+                } else if let Some(handoff) = &handoff {
+                    mark_handoff_returned(db, chat, handoff, &payload["controlGeneration"])?;
                 }
                 return view(db, chat, &mut client, selected);
             }
@@ -598,20 +1242,33 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         return Err(io::Error::other("Browser control changed"));
                     }
                 }
-                claim(db, chat, "user", action == "take")?;
+                let (mut claimed, authority) = claim(db, chat, "user", action == "take")?;
+                if let Some(handoff) = &handoff {
+                    let latest = claimed.selection()?;
+                    if handoff["target"] != handoff_target(&latest) {
+                        release(db, chat, "user", &authority)?;
+                        return Err(io::Error::other("The browser tab changed during takeover"));
+                    }
+                    mark_handoff_taken(db, chat, handoff, &authority)?;
+                }
             } else if action == "return" {
                 let prior = control(db, chat, &client.epoch)?
                     .ok_or_else(|| io::Error::other("Browser control expired"))?;
                 if prior.0 != "user" || payload["controlGeneration"] != prior.1["generation"] {
                     return Err(io::Error::other("Browser control changed"));
                 }
+                if let Some(handoff) = &handoff {
+                    check_handoff_generation(db, chat, handoff, &prior.1["generation"])?;
+                }
                 release(db, chat, "user", &prior.1)?;
+                if let Some(handoff) = &handoff {
+                    mark_handoff_returned(db, chat, handoff, &prior.1["generation"])?;
+                }
             } else {
                 return Err(io::Error::other("Unsupported browser lease operation"));
             }
         }
         "action" | "layout" => {
-            let action = payload["action"].as_str().unwrap_or("");
             if name == "action" && action == "tab_select" {
                 client.call(
                     "select_tab",
@@ -631,6 +1288,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     None
                 };
                 let current = client.selection()?;
+                cache_selection(chat, &current);
                 if action == "claim_user_tab" { notify_panel_choice(db, chat, &current["profile"], "the user shared an open tab")?; }
                 let mut result = view(db, chat, &mut client, current)?;
                 if let Some(candidates) = candidates {
@@ -663,50 +1321,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     let dpr = payload["dpr"].as_f64().unwrap_or(1.0).clamp(1.0, 3.0);
                     json!({"action":"layout","size":if payload["mode"]=="panel" {json!({"width":payload["width"],"height":payload["height"],"dpr":dpr})}else{Value::Null}})
                 } else {
-                    let mut command = json!({"action":action});
-                    let keys: &[&str] = match action {
-                        "click" => &["x", "y", "button"],
-                        "wheel" => &["x", "y", "deltaX", "deltaY"],
-                        "type" => &["text"],
-                        "press" => &["key"],
-                        "navigate" => &["url"],
-                        "back" | "forward" | "reload" | "focus" | "tab_new" | "tab_close" => &[],
-                        _ => return Err(io::Error::other("Unsupported browser action")),
-                    };
-                    if action == "tab_close" && payload["tabHandle"] != selected["target_id"] {
-                        return Err(io::Error::other("browser_binding_changed"));
-                    }
-                    for key in keys {
-                        command[match *key {
-                            "deltaX" => "delta_x",
-                            "deltaY" => "delta_y",
-                            key => key,
-                        }] = payload[*key].clone();
-                    }
-                    if action == "navigate" {
-                        if let Some(raw_url) = payload["url"].as_str() {
-                            let trimmed = raw_url.trim();
-                            let normalized = if !trimmed.is_empty()
-                                && !trimmed.contains("://")
-                                && !trimmed.starts_with("about:")
-                                && !trimmed.starts_with("data:")
-                                && !trimmed.starts_with("javascript:")
-                            {
-                                if trimmed.starts_with("localhost")
-                                    || trimmed.starts_with("127.0.0.1")
-                                    || trimmed.starts_with("[::1]")
-                                {
-                                    format!("http://{trimmed}")
-                                } else {
-                                    format!("https://{trimmed}")
-                                }
-                            } else {
-                                trimmed.to_string()
-                            };
-                            command["url"] = serde_json::Value::String(normalized);
-                        }
-                    }
-                    command
+                    build_panel_command(action, payload, &selected)?
                 };
                 let result = client.call(
                     "panel_action",
@@ -717,12 +1332,32 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if temporary {
                     let _ = release(db, chat, "user", &authority);
                 }
-                result?;
+                if let Err(error) = result {
+                    invalidate_selection_cache(chat);
+                    return Err(error);
+                }
+                if fast_input && payload["fast"] == true {
+                    let owner = control(db, chat, &client.epoch)?.map(|(owner, _)| owner);
+                    let agent_locked = owner.as_deref().is_some_and(|o| o != "user");
+                    let locked_by = owner;
+                    let control_generation = authority.get("generation").cloned();
+                    return_pooled_client(chat, "user", client);
+                    return Ok(json!({
+                        "sessionId": chat,
+                        "backend": "rust",
+                        "bindingId": selected["binding_id"],
+                        "lockedBy": locked_by,
+                        "canControl": !agent_locked,
+                        "agentLocked": agent_locked,
+                        "controlGeneration": control_generation,
+                    }));
+                }
             }
         }
         _ => return Err(io::Error::other("Unsupported browser operation")),
     }
     selected = client.selection()?;
+    cache_selection(chat, &selected);
     let change = match (name, payload["action"].as_str()) {
         ("promote", _) => Some("the user chose a browser profile"),
         ("revoke-login", _) => Some("the user detached the personal browser"),
@@ -731,66 +1366,267 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         _ => None,
     };
     if let Some(change) = change { notify_panel_choice(db, chat, &selected["profile"], change)?; }
-    view(db, chat, &mut client, selected)
+    let view = view(db, chat, &mut client, selected);
+    if fast_input {
+        return_pooled_client(chat, "user", client);
+    }
+    view
 }
 
 struct Frames {
     client: Client,
-    binding: String,
+    selected: Value,
     viewport: String,
-    buffer: std::io::Cursor<Vec<u8>>,
     first: bool,
-    last_frame_hash: u64,
-    unchanged_polls: u32,
+    sequence: u64,
 }
-impl Read for Frames {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
+impl Frames {
+    fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
-            let count = self.buffer.read(out)?;
-            if count > 0 {
-                return Ok(count);
+            let wait_ms = if self.first { 4000 } else { 1500 };
+            match self.client.stream_frame(&self.selected, self.sequence, wait_ms) {
+                Ok((Some(bytes), seq, width, height)) => {
+                    self.first = false;
+                    self.sequence = seq;
+                    if !self.viewport.is_empty() && width > 0 && height > 0 {
+                        let geometry = format!("{width}x{height}");
+                        if geometry != self.viewport {
+                            return Ok(None);
+                        }
+                    }
+                    let mut frame = format!(
+                        "--kageha-frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                        bytes.len()
+                    )
+                    .into_bytes();
+                    frame.extend_from_slice(&bytes);
+                    frame.extend_from_slice(b"\r\n");
+                    return Ok(Some(frame));
+                }
+                Ok((None, seq, _, _)) => {
+                    self.first = false;
+                    self.sequence = seq;
+                    continue;
+                }
+                Err(error) if is_binding_changed(&error) => return Ok(None),
+                Err(error) => return Err(error),
             }
-            if !self.first {
-                let sleep_ms = if self.unchanged_polls > 0 { 180 } else { 90 };
-                std::thread::sleep(Duration::from_millis(sleep_ms));
-            }
-            self.first = false;
-            let selection = self.client.selection()?;
-            if !matches_base(&selection, &self.binding) {
-                return Ok(0);
-            }
-            let geometry = format!(
-                "{}x{}",
-                selection["viewport"]["width"], selection["viewport"]["height"]
-            );
-            if !self.viewport.is_empty() && geometry != self.viewport {
-                return Ok(0);
-            }
-            let bytes = self.client.frame(&selection)?;
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hasher);
-            let frame_hash = hasher.finish();
-
-            if frame_hash == self.last_frame_hash && self.unchanged_polls < 25 {
-                self.unchanged_polls += 1;
-                continue;
-            }
-            self.last_frame_hash = frame_hash;
-            self.unchanged_polls = 0;
-
-            let mut frame = format!(
-                "--kageha-frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                bytes.len()
-            )
-            .into_bytes();
-            frame.extend_from_slice(&bytes);
-            frame.extend_from_slice(b"\r\n");
-            self.buffer = std::io::Cursor::new(frame);
         }
     }
+
+    fn write_stream(&mut self, writer: &mut dyn Write) -> io::Result<()> {
+        // tiny_http buffers the tail of a chunked body until another read.
+        // An unchanged page may go several seconds without another JPEG.
+        writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=kageha-frame\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        writer.flush()?;
+        while let Some(frame) = self.next_frame()? {
+            write!(writer, "{:x}\r\n", frame.len())?;
+            writer.write_all(&frame)?;
+            writer.write_all(b"\r\n")?;
+            writer.flush()?;
+        }
+        writer.write_all(b"0\r\n\r\n")?;
+        writer.flush()
+    }
+}
+
+pub(crate) fn ws_accept_key(key: &str) -> String {
+    let mut input = Vec::with_capacity(key.len() + 36);
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
+    data_encoding::BASE64.encode(digest.as_ref())
+}
+
+pub(crate) fn read_ws_frame<R: Read + ?Sized>(stream: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
+    const MAX_WS_PAYLOAD: usize = 65536;
+    let mut assembled = Vec::new();
+    let mut first_opcode = None;
+    loop {
+        let mut head = [0u8; 2];
+        match stream.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && first_opcode.is_none() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let fin = (head[0] & 0x80) != 0;
+        let opcode = head[0] & 0x0f;
+        let masked = (head[1] & 0x80) != 0;
+        if !masked {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unmasked WebSocket frame"));
+        }
+        let len = match head[1] & 0x7f {
+            n @ 0..=125 => n as usize,
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext)?;
+                u16::from_be_bytes(ext) as usize
+            }
+            _ => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame too large"));
+            }
+        };
+        if assembled.len() + len > MAX_WS_PAYLOAD {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket message too large"));
+        }
+        let mut mask = [0u8; 4];
+        stream.read_exact(&mut mask)?;
+        let start = assembled.len();
+        assembled.resize(start + len, 0);
+        stream.read_exact(&mut assembled[start..])?;
+        for (i, byte) in assembled[start..].iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+        if matches!(opcode, 0x8..=0xA) {
+            return Ok(Some((opcode, assembled)));
+        }
+        if first_opcode.is_none() {
+            if opcode == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected continuation frame"));
+            }
+            first_opcode = Some(opcode);
+        } else if opcode != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Expected continuation frame"));
+        }
+        if fin {
+            return Ok(Some((first_opcode.unwrap_or(0x1), assembled)));
+        }
+    }
+}
+
+pub(crate) fn write_ws_frame<W: Write + ?Sized>(
+    stream: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut header = Vec::with_capacity(10);
+    header.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len <= 125 {
+        header.push(len as u8);
+    } else if len <= 65535 {
+        header.push(126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn dispatch_ws_input(
+    db: &Database,
+    chat: &str,
+    client_slot: &mut Option<Client>,
+    payload: &Value,
+) -> io::Result<Value> {
+    let action = payload["action"].as_str().unwrap_or("");
+    if !matches!(
+        action,
+        "click" | "mousedown" | "mouseup" | "move" | "wheel" | "type" | "press"
+    ) {
+        return Err(io::Error::other("Unsupported browser action"));
+    }
+    let client = match client_slot.as_mut() {
+        Some(client) => client,
+        None => {
+            let fresh = connect_with_start(db, chat, "user", false)?;
+            *client_slot = Some(fresh);
+            client_slot.as_mut().unwrap()
+        }
+    };
+    let selected = match cached_selection(chat, payload["bindingId"].as_str()) {
+        Some(selection) => selection,
+        None => {
+            let s = match client.selection() {
+                Ok(s) => s,
+                Err(_) => {
+                    let fresh = connect_with_start(db, chat, "user", false)?;
+                    *client = fresh;
+                    client.selection()?
+                }
+            };
+            cache_selection(chat, &s);
+            s
+        }
+    };
+    if selected["binding_id"] != payload["bindingId"] {
+        invalidate_selection_cache(chat);
+        return Err(io::Error::other(
+            "The browser view changed. Wait for the live preview and try again.",
+        ));
+    }
+    let (owner, authority) = control(db, chat, &client.epoch)?
+        .ok_or_else(|| io::Error::other("Take control before sending input"))?;
+    if owner != "user" || payload["controlGeneration"] != authority["generation"] {
+        return Err(io::Error::other("Browser control changed"));
+    }
+    let command = build_panel_command(action, payload, &selected)?;
+    let call_result = client.call(
+        "panel_action",
+        json!({
+            "selection": browser_client::target(&selected),
+            "viewport": selected["viewport"],
+            "input": command
+        }),
+        Some(&authority),
+    );
+    if let Err(error) = call_result {
+        invalidate_selection_cache(chat);
+        return Err(error);
+    }
+    Ok(json!({"ok": true, "bindingId": selected["binding_id"]}))
+}
+
+fn handle_ws<S: Read + Write + ?Sized>(stream: &mut S, db: &Database, chat: &str) -> io::Result<()> {
+    let mut client = take_pooled_client(chat, "user");
+    loop {
+        let Some((opcode, data)) = read_ws_frame(stream)? else {
+            break;
+        };
+        match opcode {
+            0x8 => {
+                let _ = write_ws_frame(stream, 0x8, &[]);
+                break;
+            }
+            0x9 => {
+                write_ws_frame(stream, 0xA, &data)?;
+            }
+            0xA => {}
+            0x1 => {
+                let text = String::from_utf8(data)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8"))?;
+                let payload: Value = serde_json::from_str(&text)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid JSON"))?;
+                let id = payload.get("id").cloned();
+                let reply = match dispatch_ws_input(db, chat, &mut client, &payload) {
+                    Ok(mut value) => {
+                        if let Some(id) = id {
+                            value["id"] = id;
+                        }
+                        value
+                    }
+                    Err(error) => {
+                        let mut value = json!({"ok": false, "error": error.to_string()});
+                        if let Some(id) = id {
+                            value["id"] = id;
+                        }
+                        value
+                    }
+                };
+                write_ws_frame(stream, 0x1, reply.to_string().as_bytes())?;
+            }
+            _ => {}
+        }
+    }
+    if let Some(client) = client {
+        return_pooled_client(chat, "user", client);
+    }
+    Ok(())
 }
 
 pub(crate) fn handle(
@@ -803,14 +1639,54 @@ pub(crate) fn handle(
         server::response(request, 404, json!({"error":error.to_string()}));
         return Ok(());
     }
+    if request.method() == &Method::Get && name == "drafts" {
+        return match Client::connect(chat, "user").and_then(|mut client| client.call("recover_private_drafts", json!({}), None)) {
+            Ok(value) => { server::response(request, 200, value); Ok(()) }
+            Err(_) => { server::response(request, 503, json!({"error":"Private browser draft recovery is unavailable."})); Ok(()) }
+        };
+    }
     let url = request.url().to_owned();
+    if request.method() == &Method::Get && name == "ws" {
+        let key = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Sec-WebSocket-Key"))
+            .map(|h| h.value.as_str().trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let Some(key) = key else {
+            server::response(request, 400, json!({"error": "Missing Sec-WebSocket-Key"}));
+            return Ok(());
+        };
+        let accept = ws_accept_key(&key);
+        let response = Response::empty(101)
+            .with_header(Header::from_bytes("Sec-WebSocket-Accept", accept.as_bytes()).unwrap());
+        let mut stream = request.upgrade("websocket", response);
+        return match handle_ws(&mut *stream, db, chat) {
+            Err(error) if server::client_disconnected(&error) => Ok(()),
+            result => result,
+        };
+    }
     let binding =
         super::webui::form_decode(&super::webui::query(&url, "binding")).unwrap_or_default();
     if request.method() == &Method::Post && name == "paint" {
         let payload = super::webui::body(&mut request)?;
         let result = (|| -> io::Result<Value> {
-            let mut client = connect(db, chat, "user")?;
-            let selection = client.selection()?;
+            let selection = if let Some(cached) = cached_selection(chat, payload["bindingId"].as_str()) {
+                cached
+            } else {
+                let mut client = take_pooled_client(chat, "user")
+                    .map_or_else(|| connect(db, chat, "user"), Ok)?;
+                let selection = match client.selection() {
+                    Ok(selection) => selection,
+                    Err(_) => {
+                        client = connect(db, chat, "user")?;
+                        client.selection()?
+                    }
+                };
+                cache_selection(chat, &selection);
+                return_pooled_client(chat, "user", client);
+                selection
+            };
             matches(&selection, &payload["bindingId"])?;
             if payload["displayed"] == false {
                 db.lock().map_err(|_| io::Error::other("database unavailable"))?
@@ -868,34 +1744,30 @@ pub(crate) fn handle(
             );
         } else {
             let viewport = super::webui::query(&url, "viewport");
-            let frames = Frames {
+            let mut frames = Frames {
                 client,
-                binding,
+                selected,
                 viewport,
-                buffer: std::io::Cursor::new(Vec::new()),
                 first: true,
-                last_frame_hash: 0,
-                unchanged_polls: 0,
+                sequence: 0,
             };
-            let _ = request.respond(Response::new(
-                StatusCode(200),
-                vec![
-                    Header::from_bytes(
-                        "Content-Type",
-                        "multipart/x-mixed-replace; boundary=kageha-frame",
-                    )
-                    .unwrap(),
-                    Header::from_bytes("Cache-Control", "no-store").unwrap(),
-                ],
-                frames,
-                None,
-                None,
-            ));
+            let mut writer = request.into_writer();
+            return match frames.write_stream(&mut *writer) {
+                Err(error) if server::client_disconnected(&error) => Ok(()),
+                result => result,
+            };
         }
         return Ok(());
     }
     let result = if request.method() == &Method::Get && name == "state" {
         state(db, chat)
+    } else if request.method() == &Method::Post && name == "visible" {
+        let payload = super::webui::body(&mut request)?;
+        let binding = payload["bindingId"].as_str()
+            .ok_or_else(|| io::Error::other("browser_binding_changed"))?;
+        connect(db, chat, "user").and_then(|mut client| client.call(
+            "note_private_browser_view", json!({"binding_id":binding}), None,
+        ))
     } else if request.method() == &Method::Post {
         let payload = super::webui::body(&mut request)?;
         operation(db, chat, name, &payload)
@@ -904,7 +1776,15 @@ pub(crate) fn handle(
     };
     match result {
         Ok(value) => server::response(request, 200, value),
-        Err(error) => server::response(request, 409, json!({"error":error.to_string()})),
+        Err(error) => {
+            let message = error.to_string();
+            let detail = serde_json::from_str::<Value>(&message).unwrap_or(Value::Null);
+            if detail["error_code"] == "comet_restart_required" {
+                server::response(request, 409, json!({"error":detail["summary"],"code":detail["error_code"]}));
+            } else {
+                server::response(request, 409, json!({"error":message}));
+            }
+        }
     }
     Ok(())
 }
@@ -940,7 +1820,10 @@ mod preview_tests {
         assert_eq!(requested_profile("personal", "comet", &["chrome"]).unwrap(), "comet");
         assert_eq!(requested_profile("personal", "private", &["chrome"]).unwrap(), "chrome");
         assert!(requested_profile("personal", "private", &["chrome", "comet"]).is_err());
-        assert!(requested_profile("personal", "private", &[]).is_err());
+        let unavailable = requested_profile("personal", "private", &[]).unwrap_err();
+        let outcome: Value = serde_json::from_str(&unavailable.to_string()).unwrap();
+        assert_eq!(outcome["error_code"], "browser_profile_disconnected");
+        assert_eq!(outcome["retryable"], false);
         assert_eq!(requested_profile("private", "chrome", &[]).unwrap(), "private");
         assert_eq!(requested_profile("comet", "chrome", &[]).unwrap(), "comet");
     }
@@ -1002,5 +1885,38 @@ mod preview_tests {
         assert!(detail(json!({"profile":"private"}))["summary"].as_str().unwrap().contains("browser_tabs"));
         // A connected browser passes.
         assert!(require_connected(&json!({"profile":"comet","browser_id":"d0d6"})).is_ok());
+    }
+
+    #[test]
+    fn websocket_handshake_frame_codec_and_panel_commands_work() {
+        assert_eq!(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+        let msg = br#"{"id":7,"action":"mousedown","x":12,"y":34,"button":"left"}"#;
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut wire = Vec::new();
+        wire.push(0x81);
+        wire.push(0x80 | (msg.len() as u8));
+        wire.extend_from_slice(&mask);
+        for (i, b) in msg.iter().enumerate() {
+            wire.push(b ^ mask[i & 3]);
+        }
+        let mut cursor = io::Cursor::new(wire);
+        let (opcode, decoded) = read_ws_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(decoded, msg);
+
+        let mut out = Vec::new();
+        write_ws_frame(&mut out, 0x1, br#"{"ok":true}"#).unwrap();
+        assert_eq!(out[0], 0x81);
+        assert_eq!(out[1], 11);
+        assert_eq!(&out[2..], br#"{"ok":true}"#);
+
+        let selected = json!({"target_id": "tab-1"});
+        let mv = build_panel_command("move", &json!({"x": 10, "y": 20, "buttons": 1}), &selected).unwrap();
+        assert_eq!(mv, json!({"action": "move", "x": 10, "y": 20, "buttons": 1}));
+        let down = build_panel_command("mousedown", &json!({"x": 5, "y": 6, "button": "left"}), &selected).unwrap();
+        assert_eq!(down, json!({"action": "mousedown", "x": 5, "y": 6, "button": "left"}));
+        let up = build_panel_command("mouseup", &json!({"x": 5, "y": 6, "button": "left"}), &selected).unwrap();
+        assert_eq!(up, json!({"action": "mouseup", "x": 5, "y": 6, "button": "left"}));
     }
 }

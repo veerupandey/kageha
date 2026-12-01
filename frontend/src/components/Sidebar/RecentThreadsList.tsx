@@ -32,6 +32,7 @@ interface RecentThreadsListProps {
   sessions: SessionSummary[];
   activeSessionId: string | null;
   onOpen: (sessionId: string) => void;
+  onNewThread?: () => void;
   onForked?: () => void;
 }
 
@@ -380,6 +381,10 @@ const ThreadItem = memo(function ThreadItem({
   menuOpen,
 }: ThreadItemProps) {
   const prefetchSession = useAppStore((s) => s.prefetchSession);
+  const prefetchTimer = useRef<number>(0);
+  useEffect(() => () => {
+    if (prefetchTimer.current) window.clearTimeout(prefetchTimer.current);
+  }, []);
   const personaMeta = useAppStore(
     useCallback((s) => {
       if (!session.persona_id) return null;
@@ -428,7 +433,19 @@ const ThreadItem = memo(function ThreadItem({
             : "hover:bg-line/40 text-muted hover:text-ink",
         )}
         onClick={onOpen}
-        onMouseEnter={() => prefetchSession(session.session_id)}
+        onMouseEnter={() => {
+          if (prefetchTimer.current) window.clearTimeout(prefetchTimer.current);
+          prefetchTimer.current = window.setTimeout(() => {
+            prefetchTimer.current = 0;
+            prefetchSession(session.session_id);
+          }, 150);
+        }}
+        onMouseLeave={() => {
+          if (prefetchTimer.current) {
+            window.clearTimeout(prefetchTimer.current);
+            prefetchTimer.current = 0;
+          }
+        }}
         onContextMenu={onContextMenu}
       >
         {/* Status dot */}
@@ -526,6 +543,7 @@ export function RecentThreadsList({
   sessions,
   activeSessionId,
   onOpen,
+  onNewThread,
   onForked,
 }: RecentThreadsListProps) {
   const [collapsed, setCollapsed] = useState(() => {
@@ -591,14 +609,41 @@ export function RecentThreadsList({
 
   return (
     <div className="px-3 py-2">
-      <SidebarSection label={showArchived ? "Archived threads" : "Threads"} count={all.length} collapsed={collapsed} onToggle={toggle}
-        action={<button type="button" className="ka-icon-btn h-7 w-7" aria-label="Show archived threads"
-          title={showArchived ? "Show active threads" : "Show archived threads"} aria-pressed={showArchived}
-          onClick={() => {
-            setShowArchived(!showArchived);
-            setVisibleCount(THREAD_PAGE);
-            if (collapsed) toggle();
-          }}><Icon.Archive size={14} /></button>}>
+      <SidebarSection
+        label={showArchived ? "Archived threads" : "Threads"}
+        count={all.length}
+        collapsed={collapsed}
+        onToggle={toggle}
+        action={
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className="ka-icon-btn h-7 w-7"
+              aria-label="Show archived threads"
+              title={showArchived ? "Show active threads" : "Show archived threads"}
+              aria-pressed={showArchived}
+              onClick={() => {
+                setShowArchived(!showArchived);
+                setVisibleCount(THREAD_PAGE);
+                if (collapsed) toggle();
+              }}
+            >
+              <Icon.Archive size={14} />
+            </button>
+            {!showArchived && onNewThread && (
+              <button
+                type="button"
+                className="ka-icon-btn h-7 w-7"
+                aria-label="New thread"
+                title="New thread"
+                onClick={onNewThread}
+              >
+                <Icon.Plus size={14} />
+              </button>
+            )}
+          </div>
+        }
+      >
         <ul className="space-y-0.5">
           {recent.map((session) => (
             <ThreadItem

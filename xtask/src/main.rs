@@ -127,6 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 | "serde_yaml"
                                 | "dotenvy"
                                 | "zeroize"
+                                | "data-encoding"
                                 | "sha2"
                                 | "tempfile"
                                 | "tokio"

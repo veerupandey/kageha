@@ -14,14 +14,23 @@ const OPERATIONS: &[&str] = &[
     "permissions",
     "list_apps",
     "list_windows",
+    "launch_app",
     "observe",
     "inspect",
+    "inspect_region",
+    "resolve_text_range",
     "activity",
     "preview",
+    "start_preview_stream",
+    "poll_preview_frame",
+    "stop_preview_stream",
     "acquire",
     "renew",
     "release",
     "execute",
+    "execute_batch",
+    "execute_script",
+    "lookup_workflow",
     "receipt",
 ];
 
@@ -47,16 +56,34 @@ fn tool_result(reply: Value) -> Value {
     json!({"content":[{"type":"text","text":reply.to_string()}],"isError":reply["status"] != "ok"})
 }
 fn catalog() -> Value {
+    let req_id_schema = json!({"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]+$"});
+    let epoch_schema = json!({"type":"string","minLength":1,"maxLength":128});
     json!({"tools":[
         {"name":"computer_info","description":"Discover protocol, pinned service epoch and native computer capabilities. Observation screenshots include validated native JPEG/PNG image content.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"computer_call","description":"Call native computer protocol 2. Acquire, observe the exact window, then execute with lease and observation. Never replay uncertain input; use receipt lookup. Scope is fixed by the host process.","inputSchema":{
             "type":"object","properties":{
-                "request_id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9._:-]+$"},
-                "service_epoch":{"type":"string","minLength":1,"maxLength":128},
+                "request_id": req_id_schema,
+                "service_epoch": epoch_schema,
                 "operation":{"type":"string","enum":OPERATIONS},
                 "args":{"type":"object"}
             },"required":["request_id","service_epoch","operation","args"],"additionalProperties":false
-        }}
+        }},
+        {"name":"computer_permissions","description":"Check macOS Accessibility, Screen Recording, and Input Monitoring permission states.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema},"additionalProperties":false}},
+        {"name":"computer_list_apps","description":"List running and installed macOS applications with bundle identifiers and window summaries.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema},"additionalProperties":false}},
+        {"name":"computer_list_windows","description":"List open windows for a target application PID.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema,"pid":{"type":"integer","minimum":1}},"required":["service_epoch","pid"],"additionalProperties":false}},
+        {"name":"computer_activity","description":"Read metadata-only physical input monitor and screen-lock status.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema},"required":["service_epoch"],"additionalProperties":false}},
+        {"name":"computer_inspect","description":"Read-only inspection of one window (condensed incremental AX diff + optional redacted screenshot & Set-of-Marks overlay) without taking an input lease.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema,"pid":{"type":"integer","minimum":1},"window_id":{"type":"integer","minimum":1},"include_screenshot":{"type":"boolean"},"include_marks":{"type":"boolean"},"disable_diff":{"type":"boolean"},"include_menubar":{"type":"boolean"},"condense":{"type":"boolean"},"max_elements":{"type":"integer","minimum":1,"maximum":2000},"max_image_dimension":{"type":"integer","minimum":1,"maximum":4096},"blocked_urls":{"type":"array","items":{"type":"string"}}},"required":["service_epoch","pid","window_id"],"additionalProperties":false}},
+        {"name":"computer_inspect_region","description":"Capture a high-resolution zoomed crop around explicit coordinates or an observed element_token without consuming observation_id.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema,"observation_id":{"type":"string"},"pid":{"type":"integer","minimum":1},"window_id":{"type":"integer","minimum":1},"element_token":{"type":"string"},"x":{"type":"number","minimum":0},"y":{"type":"number","minimum":0},"width":{"type":"number","minimum":8},"height":{"type":"number","minimum":8},"zoom":{"type":"number","minimum":1,"maximum":4},"padding":{"type":"number","minimum":0},"image_format":{"type":"string","enum":["jpeg","png"]}},"required":["service_epoch"],"additionalProperties":false}},
+        {"name":"computer_resolve_text_range","description":"Resolve screen and capture pixel bounds for a substring or range inside an observed Accessibility text element without consuming observation_id.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema,"observation_id":{"type":"string"},"element_token":{"type":"string"},"substring":{"type":"string"},"occurrence":{"type":"integer","minimum":0},"location":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1}},"required":["service_epoch","observation_id","element_token"],"additionalProperties":false}},
+        {"name":"computer_launch_app","description":"Launch an installed macOS application by bundle_id or name, enforcing credential-app deny lists and allowlists.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"bundle_id":{"type":"string"},"name":{"type":"string"},"reveal_path":{"type":"string"},"activate":{"type":"boolean"},"allowed_bundle_ids":{"type":"array","items":{"type":"string"}}},"required":["request_id","service_epoch"],"additionalProperties":false}},
+        {"name":"computer_acquire","description":"Acquire an exclusive lease for computer control (foreground, background, or virtual workspace), optionally confined to allowed_bundle_ids or blocked_urls.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"ttl_ms":{"type":"integer","minimum":1,"maximum":60000},"background":{"type":"boolean"},"mode":{"type":"string","enum":["foreground","background","virtual"]},"allowed_bundle_ids":{"type":"array","items":{"type":"string"}},"blocked_urls":{"type":"array","items":{"type":"string"}}},"required":["request_id","service_epoch","ttl_ms"],"additionalProperties":false}},
+        {"name":"computer_observe","description":"Capture an actionable Accessibility observation (condensed incremental AX diff by default) and optional redacted Set-of-Marks screenshot for one window.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"lease_id":{"type":"string"},"pid":{"type":"integer","minimum":1},"window_id":{"type":"integer","minimum":1},"include_screenshot":{"type":"boolean"},"include_marks":{"type":"boolean"},"disable_diff":{"type":"boolean"},"include_menubar":{"type":"boolean"},"condense":{"type":"boolean"},"max_elements":{"type":"integer","minimum":1,"maximum":2000},"image_format":{"type":"string","enum":["jpeg","png"]},"max_image_dimension":{"type":"integer","minimum":1,"maximum":4096}},"required":["request_id","service_epoch","lease_id","pid","window_id"],"additionalProperties":false}},
+        {"name":"computer_execute","description":"Execute one input action (click, move, type_text, press_key, key_down, key_up, paste, set_value, scroll, drag, drag_handle, perform_secondary_action, select_text, focus_window, focus_element, wait_until, assert_ax) with a pre-dispatch receipt.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"lease_id":{"type":"string"},"observation_id":{"type":"string"},"action":{"type":"object","properties":{"method":{"type":"string"},"args":{"type":"object"}},"required":["method","args"],"additionalProperties":false}},"required":["request_id","service_epoch","lease_id","observation_id","action"],"additionalProperties":false}},
+        {"name":"computer_execute_batch","description":"Execute up to 20 pre-validated actions/assertions (including wait_until, assert_ax, move, key_down/up, drag_handle) sequentially in one observation frame with pre-dispatch receipt protection.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"lease_id":{"type":"string"},"observation_id":{"type":"string"},"steps":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"method":{"type":"string"},"args":{"type":"object"}},"required":["method","args"],"additionalProperties":false}}},"required":["request_id","service_epoch","lease_id","observation_id","steps"],"additionalProperties":false}},
+        {"name":"computer_execute_script","description":"Compile and run a deterministic OS-sandboxed desktop micro-script (with optional L1 workflow caching) in one observation frame with SHA-256 pre-dispatch receipts.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"lease_id":{"type":"string"},"observation_id":{"type":"string"},"script":{"type":"string"},"vars":{"type":"object"},"cache_key":{"type":"string"},"anchor_label":{"type":"string"},"bundle_id":{"type":"string"}},"required":["request_id","service_epoch","lease_id","observation_id","script"],"additionalProperties":false}},
+        {"name":"computer_lookup_workflow","description":"Look up and verify an L1 cached semantic desktop workflow in <15ms against live AX anchors.","inputSchema":{"type":"object","properties":{"service_epoch":epoch_schema,"observation_id":{"type":"string"},"cache_key":{"type":"string"}},"required":["service_epoch","observation_id","cache_key"],"additionalProperties":false}},
+        {"name":"computer_receipt","description":"Look up an exact pre-dispatch action receipt by request_id across active and archived history.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema},"required":["request_id"],"additionalProperties":false}},
+        {"name":"computer_release","description":"Release an active computer control lease.","inputSchema":{"type":"object","properties":{"request_id":req_id_schema,"service_epoch":epoch_schema,"lease_id":{"type":"string"}},"required":["request_id","service_epoch","lease_id"],"additionalProperties":false}}
     ]})
 }
 
@@ -207,6 +234,8 @@ fn handle<B: DesktopBackend>(
                 return Some(rpc_error(id, -32602, "invalid tool call"));
             }
             let arguments = &params["arguments"];
+            let owned_req: String;
+            let op_args: Value;
             let (request_id, call_epoch, operation, args) = match params["name"].as_str() {
                 Some("computer_info")
                     if params.get("arguments").is_none() || only_fields(arguments, &[]) =>
@@ -240,11 +269,198 @@ fn handle<B: DesktopBackend>(
                         _ => return Some(rpc_error(id, -32602, "invalid computer_call arguments")),
                     }
                 }
+                Some("computer_permissions")
+                    if only_fields(arguments, &["service_epoch"])
+                        && arguments["service_epoch"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-perm-{}", id);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "permissions",
+                        json!({}),
+                    )
+                }
+                Some("computer_list_apps")
+                    if only_fields(arguments, &["service_epoch"])
+                        && arguments["service_epoch"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-apps-{}", id);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "list_apps",
+                        json!({}),
+                    )
+                }
+                Some("computer_list_windows")
+                    if only_fields(arguments, &["service_epoch", "pid"])
+                        && arguments["service_epoch"].as_str().is_some_and(identifier)
+                        && arguments["pid"].is_u64() =>
+                {
+                    owned_req = format!("mcp-win-{}", id);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "list_windows",
+                        json!({"pid": arguments["pid"]}),
+                    )
+                }
+                Some("computer_activity")
+                    if only_fields(arguments, &["service_epoch"])
+                        && arguments["service_epoch"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-act-{}", id);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "activity",
+                        json!({}),
+                    )
+                }
+                Some("computer_inspect")
+                    if only_fields(
+                        arguments,
+                        &[
+                            "service_epoch",
+                            "pid",
+                            "window_id",
+                            "include_screenshot",
+                            "include_marks",
+                            "disable_diff",
+                            "include_menubar",
+                            "condense",
+                            "max_elements",
+                            "max_image_dimension",
+                            "blocked_urls",
+                        ],
+                    ) && arguments["service_epoch"].as_str().is_some_and(identifier)
+                        && arguments["pid"].is_u64()
+                        && arguments["window_id"].is_u64() =>
+                {
+                    owned_req = format!("mcp-insp-{}", id);
+                    let mut clean = arguments.as_object().cloned().unwrap_or_default();
+                    clean.remove("service_epoch");
+                    op_args = Value::Object(clean);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "inspect",
+                        op_args,
+                    )
+                }
+                Some("computer_inspect_region")
+                    if only_fields(
+                        arguments,
+                        &[
+                            "service_epoch",
+                            "observation_id",
+                            "pid",
+                            "window_id",
+                            "element_token",
+                            "x",
+                            "y",
+                            "width",
+                            "height",
+                            "zoom",
+                            "padding",
+                            "image_format",
+                        ],
+                    ) && arguments["service_epoch"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-reg-{}", id);
+                    let mut clean = arguments.as_object().cloned().unwrap_or_default();
+                    clean.remove("service_epoch");
+                    op_args = Value::Object(clean);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "inspect_region",
+                        op_args,
+                    )
+                }
+                Some("computer_lookup_workflow")
+                    if only_fields(arguments, &["service_epoch", "observation_id", "cache_key"])
+                        && arguments["service_epoch"].as_str().is_some_and(identifier)
+                        && arguments["observation_id"].as_str().is_some_and(identifier)
+                        && arguments["cache_key"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-wfl-{}", id);
+                    let mut clean = arguments.as_object().cloned().unwrap_or_default();
+                    clean.remove("service_epoch");
+                    op_args = Value::Object(clean);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "lookup_workflow",
+                        op_args,
+                    )
+                }
+                Some("computer_resolve_text_range")
+                    if only_fields(
+                        arguments,
+                        &[
+                            "service_epoch",
+                            "observation_id",
+                            "element_token",
+                            "substring",
+                            "occurrence",
+                            "location",
+                            "length",
+                        ],
+                    ) && arguments["service_epoch"].as_str().is_some_and(identifier)
+                        && arguments["observation_id"].as_str().is_some_and(identifier)
+                        && arguments["element_token"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-rtr-{}", id);
+                    let mut clean = arguments.as_object().cloned().unwrap_or_default();
+                    clean.remove("service_epoch");
+                    op_args = Value::Object(clean);
+                    (
+                        owned_req.as_str(),
+                        arguments["service_epoch"].as_str().unwrap(),
+                        "resolve_text_range",
+                        op_args,
+                    )
+                }
+                Some(name @ ("computer_launch_app" | "computer_acquire" | "computer_observe" | "computer_execute" | "computer_execute_batch" | "computer_execute_script" | "computer_release")) => {
+                    let request_id = arguments["request_id"].as_str().filter(|v| identifier(v));
+                    let call_epoch = arguments["service_epoch"].as_str().filter(|v| identifier(v));
+                    let (Some(request_id), Some(call_epoch)) = (request_id, call_epoch) else {
+                        return Some(rpc_error(id, -32602, "request_id and service_epoch required"));
+                    };
+                    let mut clean = arguments.as_object().cloned().unwrap_or_default();
+                    clean.remove("request_id");
+                    clean.remove("service_epoch");
+                    op_args = Value::Object(clean);
+                    let op = match name {
+                        "computer_launch_app" => "launch_app",
+                        "computer_acquire" => "acquire",
+                        "computer_observe" => "observe",
+                        "computer_execute" => "execute",
+                        "computer_execute_batch" => "execute_batch",
+                        "computer_execute_script" => "execute_script",
+                        _ => "release",
+                    };
+                    (request_id, call_epoch, op, op_args)
+                }
+                Some("computer_receipt")
+                    if only_fields(arguments, &["request_id"])
+                        && arguments["request_id"].as_str().is_some_and(identifier) =>
+                {
+                    owned_req = format!("mcp-rcpt-{}", id);
+                    (
+                        owned_req.as_str(),
+                        epoch,
+                        "receipt",
+                        json!({"request_id": arguments["request_id"]}),
+                    )
+                }
                 _ => return Some(rpc_error(id, -32602, "unknown tool or invalid arguments")),
             };
             let reply = controller.handle(json!({"protocol":2,"workspace_id":workspace,"client_id":client,
                 "request_id":request_id,"service_epoch":call_epoch,"operation":operation,"args":args}));
-            let image = if operation == "observe" || operation == "inspect" {
+            let image = if matches!(operation, "observe" | "inspect" | "inspect_region") {
                 controller.observation_image(&reply)
             } else {
                 Ok(None)
@@ -297,7 +513,7 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-    fn controller() -> (Controller<Fake>, TestDirectory) {
+    fn controller<B: DesktopBackend>(backend: B) -> (Controller<B>, TestDirectory) {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!(
@@ -312,7 +528,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         (
-            Controller::open(Fake, &path.join("journal.sqlite")).unwrap(),
+            Controller::open(backend, &path.join("journal.sqlite")).unwrap(),
             TestDirectory(path),
         )
     }
@@ -346,7 +562,7 @@ mod tests {
     }
     #[test]
     fn lifecycle_scope_and_native_errors() {
-        let (mut controller, path) = controller();
+        let (mut controller, path) = controller(Fake);
         let replies = run(
             &mut controller,
             vec![
@@ -363,7 +579,13 @@ mod tests {
         );
         assert_eq!(replies[0]["error"]["code"], -32002);
         assert_eq!(replies[1]["result"]["protocolVersion"], VERSION);
-        assert_eq!(replies[2]["result"]["tools"].as_array().unwrap().len(), 2);
+        let listed = replies[2]["result"]["tools"].as_array().unwrap();
+        assert!(listed.iter().any(|t| t["name"] == "computer_info"));
+        assert!(listed.iter().any(|t| t["name"] == "computer_call"));
+        assert!(listed.iter().any(|t| t["name"] == "computer_activity"));
+        assert!(listed.iter().any(|t| t["name"] == "computer_inspect"));
+        assert!(listed.iter().any(|t| t["name"] == "computer_launch_app"));
+        assert!(listed.len() >= 14);
         let info: Value =
             serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
@@ -383,7 +605,7 @@ mod tests {
     }
     #[test]
     fn fixed_scope_real_query_and_unknown_receipt_preservation() {
-        let (mut controller, path) = controller();
+        let (mut controller, path) = controller(Fake);
         let epoch = controller.epoch().to_owned();
         let replies = run(
             &mut controller,
@@ -406,7 +628,7 @@ mod tests {
     }
     #[test]
     fn bounded_frames_and_invalid_scope() {
-        let (mut controller, path) = controller();
+        let (mut controller, path) = controller(Fake);
         let mut output = Vec::new();
         let error = serve(
             &mut controller,
@@ -478,13 +700,7 @@ mod tests {
             ("png", true, false),
             ("png", false, true),
         ] {
-            let (temporary, path) = controller();
-            drop(temporary);
-            let mut controller = Controller::open(
-                ImageBackend { misbind, missing },
-                &path.join("journal.sqlite"),
-            )
-            .unwrap();
+            let (mut controller, path) = controller(ImageBackend { misbind, missing });
             let epoch = controller.epoch().to_owned();
             let lease=controller.handle(json!({"protocol":2,"workspace_id":"workspace","client_id":"agent","request_id":"acquire","service_epoch":epoch,"operation":"acquire","args":{"ttl_ms":60000}}));
             assert_eq!(lease["status"], "ok");
@@ -530,5 +746,30 @@ mod tests {
             drop(controller);
             fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[test]
+    fn typed_mcp_tools_expose_individual_operations_and_dispatch() {
+        let (mut controller, path) = controller(Fake);
+        let epoch = controller.epoch().to_owned();
+        let replies = run(
+            &mut controller,
+            vec![
+                initialize(),
+                ready(),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_permissions","arguments":{"service_epoch":epoch}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"computer_acquire","arguments":{"request_id":"mcp-acq","service_epoch":epoch,"ttl_ms":5000,"allowed_bundle_ids":["com.apple.Notes"]}}}),
+            ],
+        );
+        let tools = replies[1]["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "computer_execute_batch"));
+        assert!(tools.iter().any(|t| t["name"] == "computer_observe"));
+        assert_eq!(replies[2]["result"]["isError"], false);
+        let acq: Value = serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(acq["status"], "ok");
+        assert!(acq["lease_id"].is_string());
+        drop(controller);
+        fs::remove_dir_all(path).unwrap();
     }
 }

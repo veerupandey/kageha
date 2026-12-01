@@ -9,12 +9,14 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import twilio from "twilio";
 import { initActions, action } from "./actions.mjs";
-import { journal, receive, runDue, flushDigest, notice } from "./assistant.mjs";
+import { approvalQuestion, journal, receive, runDue, flushDigest, markOffered, messagePreview, notice } from "./assistant.mjs";
 import { attachment,pageServer,queueResults } from "./results.mjs";
 import { whatsappMedia } from "../channels/whatsapp.mjs";
 import { carrier } from "./carrier.mjs";
 import { createService } from "./server.mjs";
 import { advance, backend, worker } from "./runtime.mjs";
+import { configureContinuity } from "./continuity.mjs";
+import { bindTopicSession } from "./topic-routing.mjs";
 import { credentialFixture } from "../../crates/kageha-loop/tests/credential_fixture.mjs";
 import { isolatedModelFixture } from "../../crates/kageha-loop/tests/isolated_model_fixture.mjs";
 const cfg = {
@@ -140,14 +142,7 @@ test("WhatsApp conversations use one bubble for a greeting, a check-in, or a qui
     await until(() =>
       db.prepare("SELECT 1 FROM outbox WHERE id='result:2'").get(),
     );
-    assert.equal(
-      db
-        .prepare(
-          "SELECT text FROM outbox WHERE id='task-ack:2' AND state='pending'",
-        )
-        .get().text,
-      "I’m on it.",
-    );
+    assert.equal(db.prepare("SELECT id FROM outbox WHERE id='task-ack:2'").get(), undefined);
     assert.equal(
       db.prepare("SELECT text FROM outbox WHERE id='result:2'").get().text,
       "For *two* cups, use `**literal**`.",
@@ -161,6 +156,162 @@ test("WhatsApp conversations use one bubble for a greeting, a check-in, or a qui
       db.prepare("SELECT kind FROM commands WHERE id='f'").get().kind,
       "answer",
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("a slow phone turn keeps its offered acknowledgement and delivers one readable result", async () => {
+  for (const channel of ["imessage", "whatsapp"]) {
+    const db = journal(":memory:");
+    initActions(db);
+    try {
+      const incoming = { id: "linq:first", channel, text: "Start with IAM" };
+      receive(db, incoming);
+      receive(db, incoming);
+      const ack = db.prepare("SELECT * FROM outbox WHERE id='task-ack:1'").get();
+      assert.equal(ack.retry - ack.created, 2000);
+      db.exec("UPDATE outbox SET state='pending'; UPDATE tasks SET session='lesson',turn='first'");
+      markOffered(db, ack.id);
+      const task = db.prepare("SELECT * FROM tasks").get();
+      const done = async () => ({events: [{kind: "done", payload: {status: "failed",
+        message: "Inspect its recorded activity.", failure_code: "execution_failed",
+        failure_detail: "Model output limit reached before the response completed"}}]});
+      await advance(db, task, done);
+      await advance(db, task, done);
+      const rows = db.prepare("SELECT * FROM outbox ORDER BY rowid").all();
+      assert.equal(rows.length, 2);
+      assert.match(rows[1].text, /shorter reply/);
+      db.prepare("UPDATE outbox SET state='delivered' WHERE id=?").run(rows[1].id);
+      const times = db.prepare("SELECT * FROM phone_delivery_times WHERE id=?").get(rows[1].id);
+      assert.ok(times.accepted && times.delivered >= times.accepted);
+      receive(db, {id: "linq:again", channel, text: "try again"});
+      assert.equal(db.prepare("SELECT session FROM tasks WHERE id=2").get().session, "lesson");
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("phone answers render Mermaid as a frozen native PNG and preserve explicit requests for source", async () => {
+  const db = journal(":memory:");
+  initActions(db);
+  const message = "Permissions 🔐\n\n```mermaid\nflowchart TD\nA[Engineer] -->|assumes| B[Role]\n```\n\nRead only.";
+  const done = async () => ({ events: [{kind: "done", payload: {status: "success", message}}] });
+  try {
+    for (const [i, channel] of ["imessage", "whatsapp"].entries()) {
+      const id = i + 1;
+      receive(db, {id: "linq:diagram-" + id, text: "Draw the diagram", channel});
+      db.prepare("UPDATE tasks SET session='diagram',turn='test' WHERE id=?").run(id);
+      const task = db.prepare("SELECT * FROM tasks WHERE id=?").get(id);
+      for (let retry = 0; retry < 2; retry++) await advance(db, task, done, null, {whatsappSelfChat: true});
+      const text = db.prepare("SELECT text FROM outbox WHERE id=?").get("result:" + id).text;
+      assert.equal(text, "Permissions 🔐\n\nRead only.");
+      const rows = db.prepare("SELECT f.mime,b.bytes FROM result_delivery d JOIN result_files f ON f.id=d.file JOIN result_bytes b USING(hash) WHERE f.task=?").all(id);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].mime, "image/png");
+      assert.equal(Buffer.from(rows[0].bytes).subarray(0,8).toString("hex"), "89504e470d0a1a0a");
+    }
+    const {phoneDiagrams} = await import("./phone-diagrams.mjs");
+    assert.deepEqual(await phoneDiagrams(message, "Show the Mermaid source"), {text: message, files: []});
+    const invalid = await phoneDiagrams("```mermaid\ninvalid format\n```");
+    assert.equal(invalid.files.length, 0);
+    assert.match(invalid.text, /couldn’t preview/);
+  } finally { db.close(); }
+});
+
+test("iMessage formats headings, nested lists, captions and links and attaches box sketches", async () => {
+  const db = journal(":memory:");
+  const message = [
+    "## **Campaign** 🍵",
+    "1. *Gift guide*\n   - _Slide one_",
+    "> **Caption**\n> One small holiday ritual.",
+    "[Collection][tea]",
+    "**Sketch:**\n\n```text\n┌─────┐\n│ tea │\n└─────┘\n```",
+    "~~~\n┌──────┐\n│ gift │\n└──────┘\n~~~",
+    "| Post | Format |\n| --- | --- |\n| **Tea** | _Reel_ |",
+    "Copy `brand**name` exactly.",
+    "[tea]: <https://example.test/tea_(green)>",
+  ].join("\n\n");
+  const api = async () => ({events:[{kind:"done",payload:{status:"success",message}}]});
+  try {
+    for (const [index, request] of ["Give me campaign concepts", "Show the raw markdown"].entries()) {
+      const id = index + 1;
+      receive(db, {id:"linq:markdown-" + id, text:request, channel:"imessage"});
+      db.prepare("UPDATE tasks SET session='test',turn='markdown',state='working' WHERE id=?").run(id);
+      const task = db.prepare("SELECT * FROM tasks WHERE id=?").get(id);
+      await advance(db, task, api, null, {hosted:{origin:"https://example.test",token:"fixture"}});
+    }
+    const text = db.prepare("SELECT text FROM outbox WHERE id='result:1'").get().text;
+    assert.equal(text, [
+      "Campaign 🍵", "1. Gift guide\n  • Slide one", "“Caption\nOne small holiday ritual.”",
+      "Collection — https://example.test/tea_(green)",
+      "Sketch 1 is in the attached image.", "Sketch 2 is in the attached image.",
+      "Post · Format\nTea · Reel", "Copy brand**name exactly.",
+    ].join("\n\n"));
+    assert.equal(db.prepare("SELECT text FROM outbox WHERE id='result:2'").get().text, message);
+    const images = db.prepare(`SELECT f.name,b.bytes FROM result_delivery d JOIN result_files f ON f.id=d.file
+      JOIN result_bytes b USING(hash) WHERE f.mime='image/png'`).all();
+    assert.equal(images.length,1);
+    assert.equal(images[0].name,"sketches.png");
+    assert.equal(Buffer.from(images[0].bytes).subarray(0,8).toString("hex"),"89504e470d0a1a0a");
+  } finally { db.close(); }
+});
+
+test("a phone progress question reads recorded status and avoids raw completion notes", async () => {
+  const db = journal(":memory:");
+  initActions(db);
+  try {
+    const latest = "I found the real packaging, but haven’t added it to the slide yet.";
+    const note = latest + "\n\nStill unmet:\n- updated_slide: Add the actual photo. (blocked): The two images have not been combined.";
+    receive(db, {id:"linq:edit",channel:"imessage",text:"Add the real product photo"});
+    db.exec("UPDATE tasks SET session='image',turn='preview',state='working'");
+    await advance(db,db.prepare("SELECT * FROM tasks").get(),async()=>({
+      events:[{kind:"done",payload:{status:"unverified",message:note}}],
+    }),null);
+    assert.equal(db.prepare("SELECT text FROM outbox WHERE id='result:1'").get().text,latest);
+    assert.equal(receive(db, {id:"linq:progress",channel:"imessage",text:"So are you working on that?"}),latest);
+    assert.equal(db.prepare("SELECT count(*) n FROM tasks").get().n,1);
+  } finally { db.close(); }
+});
+
+test("messaging preserves emoji sequences and keeps emoji reactions outside approvals", () => {
+  const db = journal(":memory:");
+  initActions(db);
+  try {
+    const say = (id, text, quotedReceipt) =>
+      receive(db, { id: "linq:" + id, channel: "imessage", text, quotedReceipt });
+    const complex = ["👩🏽‍🚀", "🫱🏽‍🫲🏻", "👨🏾‍👩🏻‍👧🏿‍👦🏼", "🇨🇦", "🏳️‍🌈", "#️⃣", "❤️‍🔥"];
+    assert.equal(say("hello", "👋🏽 hi " + complex.join("")), "Hey 👋 What’s on your mind?");
+    assert.equal(say("thanks", "Thanks!" + complex.join("")), "Anytime 😊");
+    assert.equal(say("ack", "👍🏿"), "Got it.");
+    assert.equal(db.prepare("SELECT count(*) AS n FROM tasks").get().n, 0);
+
+    const request = "Keep these exact characters " + complex.join(" ") + " in the reply.";
+    say("request", request);
+    assert.equal(db.prepare("SELECT text FROM tasks").get().text, request);
+    const decision = { action: "browser_click", approval_id: "abc" };
+    db.prepare("UPDATE tasks SET state='waiting',decision=? WHERE id=1").run(JSON.stringify(decision));
+    notice(db, "decision:1:abc", "imessage", "May I submit this form?");
+    db.prepare("UPDATE outbox SET state='sent',receipt='prompt' WHERE id='decision:1:abc'").run();
+    assert.match(say("emoji", "✅", "prompt"), /wait for your approval/i);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM commands").get().n, 0);
+    say("explicit", "yes", "prompt");
+    assert.equal(db.prepare("SELECT kind FROM commands").get().kind, "approval");
+    assert.equal(messagePreview("a".repeat(89) + complex[0], 90), "a".repeat(89));
+
+    for (const sequence of complex) {
+      const id = "result:emoji-" + sequence;
+      const message = "x".repeat(1199) + sequence + "y".repeat(1210);
+      notice(db, id, "imessage", message);
+      const chunks = () => db.prepare("SELECT text FROM outbox WHERE id=? OR id LIKE ? ORDER BY rowid")
+        .all(id, id + ":%").map((r) => r.text);
+      assert.equal(chunks().join(""), message);
+      assert.ok(chunks().some((chunk) => chunk.includes(sequence)));
+      const original = chunks();
+      notice(db, id, "imessage", "different ".repeat(700));
+      assert.deepEqual(chunks(), original);
+    }
   } finally {
     db.close();
   }
@@ -195,6 +346,158 @@ test("phone chats use the actual update, ask one question and deliver the answer
       await advance(db,task(),async () => ({events:[{kind:"done",payload:{status:"success",message:"Your **draft** is ready."}}]}));
       assert.equal(bubble("result:1"),channel === "whatsapp" ? "Your *draft* is ready." : "Your draft is ready.");
     } finally { db.close(); }
+  }
+});
+
+test("iMessage uses the exact official product photo for a continuing turn or asks once", async t => {
+  const entry = {
+    brand: "Kageha", product: "Signature Ceremonial Matcha", aliases: ["Signature Ceremonial"],
+    productUrl: "https://store.example/products/signature-ceremonial",
+    imageUrl: "https://store.example/images/signature-ceremonial.png",
+  };
+  const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1YAAAAASUVORK5CYII=", "base64");
+  const question = {
+    action: "ask_human", approval_id: "photo",
+    question: "Can you send the original Signature Ceremonial product photo or a link to it for the final slides?",
+  };
+  for (const available of [true, false]) {
+    await t.test(available ? "official photo found" : "official photo unavailable", async t => {
+      const db = journal(":memory:");
+      try {
+        configureContinuity(db, "imessage");
+        const task = () => db.prepare("SELECT * FROM tasks WHERE id=1").get();
+        const prompt = () => db.prepare("SELECT text FROM outbox WHERE id='decision:1:photo'").get();
+        db.exec(`INSERT INTO tasks(id,request,text,channel,session,turn,state)
+          VALUES (1,'req','Go','imessage','matcha','slides','working');
+          INSERT INTO personal_work(id,objective,revision,current_task,updated)
+          VALUES (1,'Create the holiday slides with the Kageha Signature Ceremonial tin',1,1,0);
+          INSERT INTO personal_work_runs VALUES (1,1,1,NULL,'execution');`);
+        const fetchMock = t.mock.method(globalThis, "fetch", async url => {
+          assert.equal(String(url), entry.imageUrl);
+          return available
+            ? new Response(image, { headers: { "Content-Type": "image/png" } })
+            : new Response(null, { status: 404 });
+        });
+        const uploads = [];
+        const answers = [];
+        const api = async (route, data) => {
+          if (route.startsWith("/api/sessions/matcha/upload?sha256=")) {
+            uploads.push(Buffer.from(await data.get("file").arrayBuffer()));
+            return { path: "inputs/verified-signature-ceremonial.png" };
+          }
+          if (route === "/api/sessions/matcha/questions/photo") {
+            answers.push(data.answer);
+            return { ok: true };
+          }
+          assert.match(route, /sessions\/matcha\/events\?turn_id=slides/);
+          return { events: [], live: answers.length ? {} : { pending_approval: question } };
+        };
+        for (let poll = 0; poll < 2; poll++) {
+          await advance(db, task(), api, undefined, { officialProductPhotos: [entry] });
+        }
+        assert.equal(fetchMock.mock.callCount(), 1);
+        assert.equal(task().state, available ? "working" : "waiting");
+        assert.deepEqual(uploads, available ? [image] : []);
+        if (available) {
+          assert.equal(answers.length, 1);
+          assert.ok(answers[0].includes(entry.imageUrl));
+          assert.ok(answers[0].includes("inputs/verified-signature-ceremonial.png"));
+          assert.equal(prompt(), undefined);
+        } else {
+          assert.deepEqual(answers, []);
+          assert.equal(prompt()?.text, question.question);
+        }
+      } finally { db.close(); }
+    });
+  }
+});
+
+test("iMessage attaches the linked preview for visual edits and execution only", async t => {
+  const activeBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWNgiPIEIQgFABC+Ao3N9HKNAAAAAElFTkSuQmCC","base64");
+  const unrelatedBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEklEQVQImWNYN8N63QxrBggFACv2BgWihxZmAAAAAElFTkSuQmCC","base64");
+  const cases = [
+    ["Use that preview and put the official tin beside the bowl.", true],
+    ["Actually, a white tin.", true],
+    ["Change the background to silver.", true],
+    ["The person in the photo looks A.I. generated, use natural lighting and a realistic expression.", true],
+    ["Change only the text on the preview to navy.", true],
+    ["Go", true],
+    ["Give me the final slides", true],
+    ["Use subagents to research", false],
+    ["Actually, use two real subagents to investigate the original product.", false],
+    ["Review the preview and tell me which colors it uses.", false],
+    ["Actually, just the caption in plain text.", false],
+  ];
+  for (const [instruction, shouldAttach] of cases) {
+    await t.test(instruction, async () => {
+      const db = journal(":memory:");
+      try {
+        configureContinuity(db, "imessage");
+        const say = (id,text,extra = {}) => receive(db,{id,channel:"imessage",text,...extra});
+        async function savePreview(id, label, bytes) {
+          say("preview:" + id, "Prepare a preview for the " + label + " slides.", {
+            topicChoice:{work:null,label,reason:"new-topic"},
+          });
+          db.prepare("UPDATE tasks SET session=?,turn='preview',state='working' WHERE id=?").run(label,id);
+          bindTopicSession(db,id,label);
+          const task = db.prepare("SELECT * FROM tasks WHERE id=?").get(id);
+          const ref = "artifacts/" + label + ".png";
+          const api = async route => {
+            assert.match(route, /\/events\?/);
+            return { events:[{kind:"done",payload:{
+              status:"success",message:"Here’s the preview. [Preview](" + ref + ")",
+              artifacts:[ref],
+            }}] };
+          };
+          api.file = async () => bytes;
+          await advance(db,task,api);
+          db.prepare("UPDATE outbox SET state='delivered',receipt=? WHERE id=?")
+            .run(label + "-preview","result:" + id);
+        }
+        await savePreview(1,"holiday",activeBytes);
+        await savePreview(2,"spring",unrelatedBytes);
+        // Quote the plan for terse execution when another topic was seen more recently.
+        const execution = instruction === "Go" || instruction === "Give me the final slides";
+        if (execution) {
+          say("plan","Make the final slides with the preview and add the official product tin.",{
+            topicChoice:{work:1,label:"holiday",reason:"classified"},
+          });
+          db.exec("UPDATE tasks SET state='success',progress='Plan: use the holiday preview and official tin',turn='plan' WHERE id=3");
+          notice(db,"result:3","imessage","Plan: use the holiday preview and official tin.");
+          db.exec("UPDATE outbox SET state='delivered',receipt='holiday-plan' WHERE id='result:3'");
+        }
+        say("followup",instruction,execution ? {quotedReceipt:"holiday-plan"} : {
+          topicChoice:{work:1,label:"holiday",reason:"classified"},
+          ...(instruction === "Use subagents to research" && {quotedReceipt:"holiday-preview"}),
+        });
+        const task = db.prepare("SELECT * FROM tasks ORDER BY id DESC LIMIT 1").get();
+        assert.equal(task.id,execution ? 4 : 3);
+        assert.equal(task.session,"holiday");
+        const uploads = [];
+        let admitted;
+        const api = async (route,data) => {
+          if (route.includes("/requests/")) throw Object.assign(Error("Unknown request"),{status:404});
+          if (route === "/api/permissions") return {};
+          if (route === "/api/chat/stream") {
+            admitted = data;
+            return {turn_id:"followup"};
+          }
+          if (route === "/api/sessions/holiday/upload?sha256=" + createHash("sha256").update(activeBytes).digest("hex")) {
+            uploads.push(Buffer.from(await data.get("file").arrayBuffer()));
+            return {path:"inputs/pinned-holiday-preview.png"};
+          }
+          assert.match(route,/\/events\?turn_id=followup/);
+          return {events:[]};
+        };
+        await advance(db,task,api);
+        assert.equal(admitted.session_id,"holiday");
+        assert.deepEqual(uploads,shouldAttach ? [activeBytes] : []);
+        assert.deepEqual(admitted.attachments ?? [],shouldAttach ? ["inputs/pinned-holiday-preview.png"] : []);
+        if (shouldAttach) assert.match(admitted.message,/Saved editing references:\n- inputs\/pinned-holiday-preview\.png/);
+      } finally {
+        db.close();
+      }
+    });
   }
 });
 
@@ -487,7 +790,7 @@ test(
       fs.mkdirSync(path.join(temp, "legacy"));
       let api;
       server = createService(
-        { ...cfg, sid: "", toolToken: token, backendToken: token },
+        { ...cfg, sid: "", toolToken: token, backendToken: token, personalContinuity: true },
         db,
         { api: (...args) => api(...args) },
       );
@@ -676,6 +979,7 @@ test("a quoted WhatsApp decision is bound to the exact delivered approval", asyn
     worker(db,api,null,cfg)();
     await until(() => db.prepare("SELECT 1 FROM commands WHERE state='done'").get());
     assert.deepEqual(decisions,[{approval_id:"original",approved:true,scope:"once"}]);
+    assert.equal(db.prepare("SELECT count(*) n FROM outbox WHERE id LIKE 'applied:%'").get().n, 0);
     pending.approval_id = "later";
     await advance(db,db.prepare("SELECT * FROM tasks").get(),api,null,cfg);
     assert.match(reply("late-reply","No"), /expired/);
@@ -785,6 +1089,38 @@ test("a completed turn delivers named files, a readable Markdown preview, an inl
     pages.close();
     db.close();
   }
+});
+
+test("a rejected phone admission resumes once after the model becomes ready, even if acceptance was lost", async () => {
+  const db = journal(":memory:");
+  initActions(db);
+  try {
+    receive(db, {id: "linq:model-start", channel: "imessage", text: "Draw the diagram"});
+    db.exec("UPDATE tasks SET session='lesson'");
+    const task = db.prepare("SELECT * FROM tasks").get();
+    let acceptedId;
+    let starts = 0;
+    const api = async (route, data) => {
+      if (route.endsWith("/requests/" + task.request)) return {receipt: {
+        state: "rejected", turn_id: "", message: "This model is unavailable in the local Codex account",
+      }};
+      if (route.endsWith("/requests/" + acceptedId)) return {receipt: {state: "accepted", turn_id: "turn"}};
+      if (route.includes("/requests/")) throw Object.assign(Error("Unknown admission"), {status: 404});
+      if (route === "/api/permissions") return {};
+      if (route === "/api/chat/stream") {
+        acceptedId = data.client_request_id;
+        starts++;
+        throw Error("Lost response");
+      }
+      if (route.includes("/events?")) return {events: [{kind: "done", payload: {status: "success", message: "Draft → Review → Done"}}]};
+      throw Error("Unexpected request " + route);
+    };
+    await assert.rejects(() => advance(db, task, api), /Lost response/);
+    await advance(db, task, api);
+    assert.notEqual(acceptedId, task.request);
+    assert.equal(starts, 1);
+    assert.equal(db.prepare("SELECT state FROM tasks").get().state, "success");
+  } finally { db.close(); }
 });
 
 test("personal channel turns use the configured Rust executor chain", async () => {
@@ -976,5 +1312,153 @@ test("a WhatsApp attachment arriving as a turn ends continues in the same chat",
     assert.equal(next.session,"review");
     assert.equal(next.text,"Use this version");
     assert.equal(db.prepare("SELECT task FROM incoming_files").get().task,next.id);
+  } finally { db.close(); }
+});
+
+test("explicit phone workspace commands start fresh, bind the native target and choose the image provider", async () => {
+  const db = journal(":memory:");
+  try {
+    db.prepare("INSERT INTO tasks(request,text,channel,session,state) VALUES('other','Earlier task','imessage','earlier','working')").run();
+    for (const [command, mode] of [["/vm inspect issue #42", "machine"], ["Use the VM to inspect issue #42", "machine"], ["/image gemini a leaf","gemini"], ["/image openai a leaf","openai-images"]]) {
+      const id = "linq:" + command;
+      receive(db, { id, channel: "imessage", text: command });
+      const task = db.prepare("SELECT * FROM tasks WHERE text=?").get(command);
+      assert.equal(task.session, null);
+      let admitted;
+      const api = async (route, data) => {
+        if (route === "/api/sessions") return {session_id:mode};
+        if (route.includes("/requests/")) throw Object.assign(Error(),{status:404});
+        if (route === "/api/media-providers") return {providers:{image:[{id:mode,ready:true}]}};
+        if (route === "/api/chat/stream") { admitted=data; return {turn_id:"turn"}; }
+        if (route.includes("/events?")) return {events:[],next_after:0};
+        return {};
+      };
+      await advance(db,task,api);
+      if (mode === "machine") {
+        assert.equal(admitted.execution_target,mode);
+        assert.equal(admitted.machine_active,true);
+        assert.equal(admitted.message,"inspect issue #42");
+      } else {
+        assert.equal(admitted.capability_preferences.image_generation, mode);
+        assert.ok(admitted.message.includes(mode));
+      }
+    }
+  } finally { db.close(); }
+});
+
+test("a standalone iMessage movie starts one turn with the owner's original bytes",()=>{
+  const db=journal(":memory:");
+  try {
+    const clip={name:"camera.MOV",mime:"video/quicktime",bytes:Buffer.from("pinned media fixture")};
+    const message={id:"linq:movie-1",channel:"imessage",text:"",document:clip,documents:[clip]};
+    receive(db,message);receive(db,message);
+    const [task]=db.prepare("SELECT id,text FROM tasks").all();
+    assert.match(task.text,/attached media/);
+    const files=db.prepare("SELECT task,bytes FROM incoming_files").all();
+    assert.equal(files.length,1);assert.equal(files[0].task,task.id);
+    assert.deepEqual(Buffer.from(files[0].bytes),clip.bytes);
+  }finally{db.close();}
+});
+
+test("a linked WhatsApp video and its follow-up use the same workspace as the web UI", async () => {
+  const db = journal(":memory:");
+  try {
+    const cfg = {channelModels:["old-model"], messagingWorkspace:{mediaModel:"vision"}};
+    const requests = [];
+    const workspace = async (route, data) => {
+      if (route === "/api/sessions") return {session_id:"workspace-chat"};
+      if (route.includes("/requests/")) throw Object.assign(Error(), {status:404});
+      if (route.endsWith("/upload")) return {path:"inputs/clip.mp4"};
+      if (route === "/api/chat/stream") {
+        requests.push(data);
+        return {turn_id:"workspace-turn-" + requests.length};
+      }
+      if (route.includes("/events?")) return {events:[{kind:"done",payload:{status:"success",message:"Ready."}}]};
+      return {};
+    };
+    const oldBackend = async () => { throw Error("Unexpected old backend"); };
+    const start = () => worker(db,oldBackend,null,cfg,undefined,workspace)();
+    receive(db,{id:"wa-self:video",channel:"whatsapp",text:"",document:{
+      name:"clip.mp4",mime:"video/mp4",bytes:Buffer.from("video fixture"),
+    }});
+    start();
+    await until(() => db.prepare("SELECT 1 FROM outbox WHERE id='result:1'").get());
+    assert.equal(requests[0].model,"vision");
+    assert.match(requests[0].message,/attached media/);
+    assert.deepEqual(requests[0].attachments,["inputs/clip.mp4"]);
+    receive(db,{id:"wa-self:next",channel:"whatsapp",text:"What color was it?"});
+    start();
+    await until(() => db.prepare("SELECT 1 FROM outbox WHERE id='result:2'").get());
+    assert.equal(requests[1].session_id,requests[0].session_id);
+    assert.equal(requests[1].model,undefined);
+    assert.deepEqual(db.prepare("SELECT host FROM task_routes ORDER BY task").all().map(r=>r.host),["workspace","workspace"]);
+  } finally { db.close(); }
+});
+
+test("an old approval stays pending during follow-ups and image requests in a newer conversation", () => {
+  const db = journal(":memory:");
+  try {
+    const insert = db.prepare("INSERT INTO tasks(request,text,channel,session,state,decision) VALUES(?,?,'whatsapp',?,?,?)");
+    insert.run("older","Open a website","old-chat","waiting",JSON.stringify({action:"browser_fill",approval_id:"old"}));
+    insert.run("clip","Describe this clip","video-chat","success",null);
+    for (const [id,text] of [["next","What color was the drink?"],["image","/image openai illustrate what we discussed"]]) {
+      receive(db,{id:"wa-self:"+id,channel:"whatsapp",text});
+      const task=db.prepare("SELECT id,session FROM tasks ORDER BY id DESC LIMIT 1").get();
+      assert.equal(task.session,"video-chat");
+      db.prepare("UPDATE tasks SET state='success' WHERE id=?").run(task.id);
+    }
+    assert.equal(db.prepare("SELECT state FROM tasks WHERE request='older'").get().state,"waiting");
+    assert.equal(db.prepare("SELECT count(*) n FROM commands").get().n,0);
+  } finally { db.close(); }
+});
+
+test("iMessage keeps a reservation approval, numeric choice, and quoted answer on the same task", () => {
+  assert.equal(approvalQuestion("browser_click", "browser_click on https://www.tbdine.com/book/restaurant/orto using observed control 7:30 PM \ue900"), "Shall I select 7:30 PM for your table?");
+  const db = journal(":memory:");
+  initActions(db);
+  try {
+    const say = (id, text, quotedReceipt) => receive(db, {id: "linq:" + id, channel: "imessage", text, quotedReceipt});
+    const detail = "Navigate the selected tab from https://www.google.com/sorry/index to https://example.test? Unsaved entries may be lost.";
+    for (const [id, action, description] of [[47,"browser_click","browser_click on https://example.test/ using observed control Reservations"],[52,"browser_navigate",detail]]) {
+      db.prepare("INSERT INTO tasks(id,request,text,channel,state,session,turn,decision) VALUES(?,?,?,'imessage','waiting','session',?,?)")
+        .run(id, "request-" + id, "Book the reservation", "turn-" + id, JSON.stringify({action, detail:description, approval_id:"private-" + id}));
+    }
+    assert.match(say("first", "Approve"), /Which step.*\nFirst — Can I open/s);
+    assert.match(say("choose", "the first one"), /discard anything typed/);
+    const prompt = db.prepare("SELECT id,text FROM outbox WHERE id LIKE 'decision:52:private-52:confirm-%'").get();
+    assert.doesNotMatch(prompt.text, /private-52|sorry\/index|#52/);
+    assert.equal(db.prepare("SELECT count(*) n FROM commands").get().n, 0);
+    db.prepare("UPDATE outbox SET receipt='receipt-52',state='delivered' WHERE id=?").run(prompt.id);
+    say("approve", "Yes", "receipt-52");
+    say("approve", "Yes", "receipt-52");
+    assert.deepEqual({...db.prepare("SELECT task,kind FROM commands").get()}, {task:52,kind:"approval"});
+    assert.equal(db.prepare("SELECT count(*) n FROM commands").get().n, 1);
+    assert.match(say("repeat", "Book the reservation man"), /Which step/);
+    assert.equal(db.prepare("SELECT count(*) n FROM tasks").get().n, 2);
+    db.exec("UPDATE tasks SET decision=NULL,state='success' WHERE id=52");
+    assert.match(say("stale-choice","52"), /step has changed/);
+    assert.match(say("stale-quote","approve","receipt-52"), /expired/);
+    assert.equal(db.prepare("SELECT count(*) n FROM commands").get().n, 1);
+  } finally { db.close(); }
+});
+
+for (const channel of ["imessage","whatsapp"]) test(channel+" keeps the table, menu, budget and time in one booking", () => {
+  const db = journal(":memory:");
+  initActions(db);
+  const prefix = channel === "imessage" ? "linq:" : "wa-self:";
+  const say = (id,text) => receive(db,{id:prefix+id,channel,text});
+  try {
+    say("start","Can you make a reservation for four tonight?");
+    const pending = {action:"browser_click",approval_id:"slot",detail:"browser_click on https://www.tbdine.com/book/restaurant/orto using observed control 7:30 PM"};
+    db.prepare("UPDATE tasks SET session='original',turn='booking',state='waiting',decision=? WHERE id=1").run(JSON.stringify(pending));
+    for (const [i,q] of ["Do they have veg options?","What are the prices like, is it under budget?","120","What’s the rating for the restaurant?"].entries()) {
+      say("side"+i,q);
+      db.prepare("UPDATE tasks SET state='success',session='research' WHERE text=?").run(q);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM reservation_questions WHERE reservation=1").get().n,4);
+    assert.equal(db.prepare("SELECT task FROM commands WHERE kind='steer'").get().task,1);
+    for (const [i,q] of ["Book it","Just book at 7:30 and confirm"].entries()) assert.match(say("book"+i,q), /7:30 PM/);
+    assert.equal(db.prepare("SELECT count(*) n FROM tasks").get().n,5);
+    assert.equal(db.prepare("SELECT count(*) n FROM commands WHERE kind='approval'").get().n,0);
   } finally { db.close(); }
 });

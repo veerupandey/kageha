@@ -540,6 +540,16 @@ export const useAppStore = create<AppState>((set, get) => {
     // The two-second UI timer must not stack full-session reads behind a
     // slow response and consume every browser HTTP connection.
     if (liveRecoveryInFlight.has(sessionId) && !opts.snapshot) return;
+    if (
+      opts.lightweight &&
+      !opts.snapshot &&
+      run?.sending &&
+      run.transport?.mode === "sse" &&
+      run.transport.lastFrameAt > 0 &&
+      Date.now() - run.transport.lastFrameAt < 5000
+    ) {
+      return;
+    }
     if (!opts.snapshot) liveRecoveryInFlight.add(sessionId);
     try {
       let expectedTurn = run?.transport?.turnId || "";
@@ -563,7 +573,9 @@ export const useAppStore = create<AppState>((set, get) => {
         const lastId = last?.turn_id || last?.id;
         const saved = run?.messages.findLast(m => m.role === "assistant" && m.turnId === lastId);
         const knownTurn = run?.messages.some(m => m.turnId === lastId);
-        const changed = lastId && (!knownTurn || (!data.active_turn && (!saved || saved.resultStatus !== last?.status)));
+        const changed = lastId && (!knownTurn || (!data.active_turn && (!saved ||
+          saved.resultStatus !== last?.status || saved.personalDelivery?.channel !== last?.personal_delivery?.channel ||
+          saved.personalDelivery?.state !== last?.personal_delivery?.state)));
         if (changed || (run?.sending && !data.active_turn)) {
           data = await readSession<SessionDetail>(sessionId, opts.signal);
           if (opts.signal?.aborted) return;
@@ -1377,15 +1389,17 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
-    continueWithGmail: async (sessionId, sourceTurn) => {
+    continueWithGmail: async (sessionId, sourceTurn, account) => {
       const before = get();
       if (before.sessionId !== sessionId) return;
       const base = "/api/sessions/" + encodeURIComponent(sessionId);
-      const access = await api<{ status: string; next_step?: string }>(base + "/gmail-access");
+      const query = account ? `?account=${encodeURIComponent(account)}` : "";
+      const access = await api<{ status: string; next_step?: string }>(base + "/gmail-access" + query);
       if (access.status !== "ready") throw new Error(access.next_step || "Gmail access is still needed.");
       const current = get();
       if (current.sessionId !== sessionId) return;
-      const instruction = "Gmail access is now available. Continue the original task using the Gmail connector and keep any work already completed.";
+      const instruction = "Gmail access is now available. Continue the original task using the Gmail connector and keep any work already completed."
+        + (account ? ` Use Gmail account ID ${account}.` : "");
       if (current.sending) {
         const pending = current.pendingApproval;
         if (pending && isQuestionApproval(pending) && current.runs[sessionId]?.transport?.turnId === sourceTurn) {
@@ -1599,29 +1613,34 @@ export const useAppStore = create<AppState>((set, get) => {
       sessionsRefreshController = controller;
       const observedAt = Date.now();
       try {
-        await loadSessionPages(opts?.limit ?? 50, (page, complete) => {
-          if (controller.signal.aborted) return;
-          noteServerTurns(page.map(session => [session.session_id, serverTurnFromSession(session, observedAt)]));
-          // Keep already-known older chats while the remaining pages load.
-          const collected = new Map(page.map(session => [session.session_id, session]));
-          if (!complete) for (const session of get().sessions) {
-            if (!collected.has(session.session_id)) collected.set(session.session_id, session);
-          }
-          const sessions = sortSessionsPinnedFirst([...collected.values()]);
-          saveCachedSessions(sessions);
-          const sid = get().sessionId;
-          const active = sid
-            ? sessions.find((s) => s.session_id === sid)
-            : undefined;
-          set({
-            sessions,
-            sessionsError: null,
-            bootError: null,
-            ...(active && active.title != null
-              ? { sessionTitle: String(active.title || "") || null }
-              : {}),
-          });
-        }, controller.signal);
+        await loadSessionPages(
+          opts?.limit ?? 50,
+          (page, complete) => {
+            if (controller.signal.aborted) return;
+            noteServerTurns(page.map(session => [session.session_id, serverTurnFromSession(session, observedAt)]));
+            // Keep already-known older chats while the remaining pages load (or in single-page background mode).
+            const collected = new Map(page.map(session => [session.session_id, session]));
+            if (!complete) for (const session of get().sessions) {
+              if (!collected.has(session.session_id)) collected.set(session.session_id, session);
+            }
+            const sessions = sortSessionsPinnedFirst([...collected.values()]);
+            if (complete || opts?.background) saveCachedSessions(sessions);
+            const sid = get().sessionId;
+            const active = sid
+              ? sessions.find((s) => s.session_id === sid)
+              : undefined;
+            set({
+              sessions,
+              sessionsError: null,
+              bootError: null,
+              ...(active && active.title != null
+                ? { sessionTitle: String(active.title || "") || null }
+                : {}),
+            });
+          },
+          controller.signal,
+          opts?.background ? { maxPages: 1 } : undefined,
+        );
       } catch (err) {
         if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
@@ -2051,12 +2070,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       const openingAbort = new AbortController();
       sessionLoadController = openingAbort;
-      const openingTimeout = setTimeout(() => openingAbort.abort(), 20_000);
       try {
         const openedAt = Date.now();
         if (prefetchId && prefetchId !== sessionId) prefetchController?.abort();
         const data = await readSession<SessionDetail>(sessionId, openingAbort.signal);
-        clearTimeout(openingTimeout);
         if (openSeq !== openSessionSeq) return;
         recordServerTurn(data.session_id, serverTurnFromSession(data, openedAt));
         cacheSessionDetail(data.session_id, data as unknown as Record<string, unknown>);
@@ -2211,7 +2228,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 ...(state.sessionId === data.session_id ? { messages } : {}),
               };
             });
-        }).catch(() => { /* Keep plain-text history when replay is unavailable. */ });
+        }, { maxTurns: 12, batch: true }).catch(() => { /* Keep plain-text history when replay is unavailable. */ });
         if (sessionModel) {
           get().setPrefs({ mainModel: sessionModel });
         }
@@ -2325,9 +2342,7 @@ export const useAppStore = create<AppState>((set, get) => {
         })();
       } catch (err) {
         if (openSeq !== openSessionSeq) return;
-        const message = openingAbort.signal.aborted
-          ? "Thread loading timed out. Please try opening it again."
-          : err instanceof Error ? err.message : String(err);
+        const message = err instanceof Error ? err.message : String(err);
         set({
           // A failed read does not change the background task's status.
           runStatus: get().runs[get().sessionId || ""]?.status || "idle",
@@ -2339,7 +2354,6 @@ export const useAppStore = create<AppState>((set, get) => {
         get().showToast(message);
         throw err;
       } finally {
-        clearTimeout(openingTimeout);
         if (sessionLoadController === openingAbort) sessionLoadController = null;
       }
     },
@@ -3649,8 +3663,30 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 });
 
-// Persist immediately: mobile browsers can discard a background tab without
-// delivering beforeunload. Also catches draft clears after send/new chat.
+// Persist clears immediately and debounce active typing so keystrokes stay off storage I/O.
+let draftSaveTimer = 0;
 useAppStore.subscribe((state, previous) => {
-  if (state.draft !== previous.draft) saveComposerDraft(state.draft);
+  if (state.draft === previous.draft) return;
+  if (!state.draft) {
+    if (draftSaveTimer) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = 0;
+    }
+    saveComposerDraft("");
+    return;
+  }
+  if (draftSaveTimer) window.clearTimeout(draftSaveTimer);
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = 0;
+    saveComposerDraft(useAppStore.getState().draft);
+  }, 250);
 });
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && draftSaveTimer) {
+      window.clearTimeout(draftSaveTimer);
+      draftSaveTimer = 0;
+      saveComposerDraft(useAppStore.getState().draft);
+    }
+  });
+}

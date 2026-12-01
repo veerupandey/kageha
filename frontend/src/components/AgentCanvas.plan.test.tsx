@@ -2,12 +2,51 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useAppStore } from "../store";
-import { PlanTab } from "./AgentCanvas";
-import type { TodoBoard } from "../api/types";
+import { AgentCanvas, PlanTab } from "./AgentCanvas";
+import type { ChatMessage, TodoBoard } from "../api/types";
 import * as sessionTruth from "../lib/sessionTruth";
 
 const original = useAppStore.getState();
 afterEach(() => { cleanup(); vi.restoreAllMocks(); useAppStore.setState(original); });
+
+it("uses cumulative Stats telemetry, with separate steps and explicit cache zero", () => {
+  const initial: ChatMessage = {
+    id: "answer", role: "assistant", text: "Answer", turnId: "turn",
+    steps: [{ label: "Working", kind: "status" }],
+    requestUsage: {
+      id: "turn", sequence: 8, modelCalls: 2, inputTokens: 80, outputTokens: 10,
+      cachedTokens: 0, inputReports: 2, outputReports: 2, cacheReports: 1,
+      freshInputTokens: 30, freshInputReports: 1,
+    },
+    firstVisibleOutput: { model: "gemini-4-neon", elapsedMs: 1200 },
+  };
+  const prior: ChatMessage = {
+    ...initial, id: "older-answer", steps: [],
+    requestUsage: { ...initial.requestUsage!, sequence: 3, modelCalls: 1, inputTokens: 25 },
+  };
+  useAppStore.setState({ sessionId: null, messages: [prior, initial], runStatus: "success" });
+  render(<AgentCanvas alwaysShow />);
+  fireEvent.click(screen.getByRole("tab", { name: "Stats" }));
+  const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+  expect(metric("Tokens In")).toBe("80");
+  expect(metric("Tokens Out")).toBe("10");
+  expect(metric("Model calls")).toBe("2");
+  expect(metric("Steps")).toBe("1");
+  expect(metric("Prompt cache")).toBe("0 (partial)");
+  expect(metric("Fresh input")).toBe("30 (partial)");
+  expect(metric("First visible output (latest turn)")).toBe("1.2s");
+  act(() => useAppStore.setState({ messages: [{
+    ...initial, requestUsage: { ...initial.requestUsage!, sequence: 9, cacheReports: 2,
+      freshInputTokens: 80, freshInputReports: 2 },
+  }] }));
+  expect(metric("Prompt cache")).toBe("0");
+  expect(metric("Fresh input")).toBe("80");
+  act(() => useAppStore.setState({ messages: [{
+    ...initial, requestUsage: { ...initial.requestUsage!, cacheReports: 0, freshInputReports: 0 },
+  }] }));
+  expect(metric("Prompt cache")).toBe("Unknown");
+  expect(metric("Fresh input")).toBe("Unknown");
+});
 
 const board: TodoBoard = {
   done: 1, total: 2, revision: 4, version: 2, turn_id: "turn", complete: false,

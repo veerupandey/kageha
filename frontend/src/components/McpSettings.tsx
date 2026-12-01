@@ -19,7 +19,15 @@ type Server = {
   plugin_enabled?: boolean;
   editable: boolean;
   revision?: number;
+  extension_fields?: unknown[];
   oauth?: { client_id?: string; callback_url?: string } | null;
+};
+
+type McpTest = {
+  ok: boolean;
+  error?: string;
+  tools?: number;
+  mailbox?: { connected: boolean; configured?: boolean; error?: string };
 };
 
 const TRANSPORTS: { id: Transport; label: string; hint: string }[] = [
@@ -52,9 +60,10 @@ function transportLabel(transport: string): string {
   return transport;
 }
 
-export function McpSettings({ onOpenPlugin }: { onOpenPlugin?: (name: string) => void }) {
+export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (name: string) => void; onConfigure?: (name: string) => void }) {
   const { runtime, runtimeError } = usePluginRuntime();
   const [servers, setServers] = useState<Server[]>([]);
+  const configuredServers = servers.filter(server => !/^zoho-mail-[a-f0-9]{32}$/.test(server.name));
   const [name, setName] = useState("");
   const [transport, setTransport] = useState<Transport>("stdio");
   const [command, setCommand] = useState("");
@@ -178,12 +187,17 @@ export function McpSettings({ onOpenPlugin }: { onOpenPlugin?: (name: string) =>
     setBusy("test");
     setNote("");
     try {
-      const data = await api<{ servers: Array<{ ok: boolean; error?: string; tools?: number }> }>(
+      const data = await api<{ servers: McpTest[] }>(
         "/api/mcp/test",
         { method: "POST", body: JSON.stringify(server ? { saved_name: server.name } : payload()) },
       );
       const result = data.servers?.[0];
-      if (result?.ok) {
+      if (result?.mailbox && !result.mailbox.connected) {
+        setTone("warn");
+        setNote(result.mailbox.error || (result.mailbox.configured
+          ? "The Zoho connector responded, but no mailbox was verified."
+          : "The Zoho connector works. Open Configure Zoho Mail to add mailbox credentials."));
+      } else if (result?.ok) {
         setTone("ok");
         setNote(`Connection works${result.tools ? ` · ${result.tools} tools` : ""}.`);
       } else {
@@ -349,13 +363,13 @@ export function McpSettings({ onOpenPlugin }: { onOpenPlugin?: (name: string) =>
           <h3 className="text-sm font-semibold text-ink">Configured servers</h3>
           <p className="mt-0.5 text-[0.7rem] text-muted">Standalone and plugin-provided servers. Configuration does not imply a live connection.</p>
         </div>
-        {servers.length === 0 ? (
+        {configuredServers.length === 0 ? (
           <p className="rounded-2xl border border-dashed border-line bg-canvas/30 px-4 py-3.5 text-sm text-muted">
             No saved connections yet.
           </p>
         ) : (
           <div className="grid gap-2.5 sm:grid-cols-2">
-            {servers.map((server) => {
+            {configuredServers.map((server) => {
               const connection = runtime?.mcp.find((row) => row.name === server.name);
               return (
               <div key={server.name} className="rounded-2xl border border-line bg-canvas/40 p-3.5">
@@ -377,15 +391,17 @@ export function McpSettings({ onOpenPlugin }: { onOpenPlugin?: (name: string) =>
                 </div>
                 <p className="mt-2 text-xs text-muted">{server.enabled ? "Enabled" : "Disabled"} · {server.origin === "plugin" ? "Provided by plugin" : "Standalone"}</p>
                 {!server.enabled && <div className="flex flex-wrap gap-2">
-                  {!server.oauth && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => void enable(server)}>Enable {server.name}</button>}
+                  {!server.oauth && !server.extension_fields?.length && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => void enable(server)}>Enable {server.name}</button>}
                   {(server.oauth || (server.origin === "plugin" && (server.transport === "http" || server.transport === "streamable_http"))) && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => connectOAuth(server)}>Connect {server.name}</button>}
                 </div>}
                 {oauthPending?.name === server.name && <div role="status" className="mt-2 space-y-2 text-xs"><p>Finish authorization in your browser.</p><a href={oauthPending.url} target="_blank" rel="noreferrer" className="text-accent underline">Open authorization</a><button type="button" className="ml-2 underline" onClick={() => { const name = oauthPending.name; ++oauthEpoch.current; setOauthPending(null); void api("/api/mcp/oauth/cancel", { method: "POST", body: JSON.stringify({ name }) }).catch(error => { setTone("warn"); setNote(error instanceof Error ? error.message : "Could not cancel authorization"); }); }}>Cancel authorization</button></div>}
                 {(server.transport === "http" || server.transport === "streamable_http") && <><McpAssertionCredential server={server} onSaved={load} /><McpMtlsCredential server={server} onSaved={load} /></>}
                 {connection && <p className="mt-1 text-xs text-muted">Last recorded in selected session: {connection.ok ? "Connected" : connection.enabled ? "Not connected" : "Disabled"}{connection.error ? ` · ${connection.error}` : ""}</p>}
                 <button type="button" className={`${btnClass} mt-2 bg-line/70 text-ink`} disabled={!server.enabled || busy !== ""} onClick={() => void testServer(server)}>Test connection</button>
+                {onConfigure && (server.name === "zoho-mail" || !!server.extension_fields?.length) &&
+                  <button type="button" className={`${btnClass} mt-2 text-accent`} onClick={() => onConfigure(server.name)}>Configure {server.name === "zoho-mail" ? "Zoho Mail" : server.name}</button>}
                 {server.plugin && <button type="button" className="mt-2 text-xs text-accent underline" onClick={() => onOpenPlugin?.(server.plugin)}>Plugin: {server.plugin}</button>}
-                {server.editable && <button
+                {server.editable && !server.extension_fields?.length && <button
                   type="button"
                   className={`${btnClass} mt-3 w-full bg-danger-soft text-danger hover:brightness-95`}
                   disabled={busy !== ""}

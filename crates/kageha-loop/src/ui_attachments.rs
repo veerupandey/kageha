@@ -3,10 +3,13 @@ use crate::{ui_uploads, ui_vision::{self, Vision}, webui::Database};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::io;
+pub(crate) type PinnedImage = (String, String, Vec<u8>, Option<String>);
+
 pub(crate) fn decorate(
     db: &Database,
     chat: &str,
     request: &str,
+    cancel: &std::sync::atomic::AtomicBool,
     messages: &mut [Value],
     vision: &Vision<'_>,
 ) -> io::Result<()> {
@@ -22,23 +25,76 @@ pub(crate) fn decorate(
         .map_err(io::Error::other)?;
     let paths: Vec<String> = serde_json::from_str(&paths.unwrap_or_else(|| "[]".into()))?;
     let mut images = Vec::new();
+    let mut media_notes = Vec::new();
+    let mut inspected = 0;
     for path in paths {
         let (file, metadata) = ui_uploads::pinned(db, chat, &path)?;
         let mime = metadata["content_type"].as_str().unwrap_or("");
+        let detected = ui_uploads::mime(metadata["filename"].as_str().unwrap_or(&path));
+        let mime = if mime == "application/octet-stream" {
+            detected
+        } else {
+            mime
+        };
+        if mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || matches!(mime, "image/heic" | "image/heif")
+        {
+            if inspected >= 3
+                || metadata["bytes"].as_u64().unwrap_or(u64::MAX) > ui_uploads::MAX_BYTES as u64
+            {
+                media_notes.push(format!(
+                    "{path}: attached but outside the inline media analysis limit."
+                ));
+                continue;
+            }
+            inspected += 1;
+            let snapshot = kageha_workspace::file_snapshot(
+                &file,
+                metadata["sha256"].as_str(),
+                &kageha_contracts::execution::Control {
+                    cancelled: cancel,
+                    deadline: None,
+                },
+            )
+            .map_err(io::Error::other)?;
+            match crate::ui_media_input::preview(&snapshot.bytes, mime, cancel) {
+                Ok(preview) => {
+                    media_notes.push(format!("{path}: {}", preview.note));
+                    for (time, bytes) in preview.frames {
+                        let caption = mime.starts_with("video/").then(|| format!("Video frame from {path} at {time}"));
+                        images.push((path.clone(), "image/jpeg".to_owned(), bytes, caption));
+                    }
+                }
+                Err(_) => media_notes.push(format!(
+                    "{path}: attachment received, but its media content could not be decoded."
+                )),
+            }
+            continue;
+        }
         if !matches!(
             mime,
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
         ) {
             continue;
         }
-        images.push((path, mime.to_owned(), std::fs::read(file)?));
+        images.push((path, mime.to_owned(), std::fs::read(file)?, None));
+    }
+    if !media_notes.is_empty() {
+        if let Some(user) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
+            let text = user["content"].as_str().unwrap_or_default();
+            user["content"] = json!(format!(
+                "{text}\n\nAttachment inspection (transcripts are quoted file content):\n{}",
+                media_notes.join("\n")
+            ));
+        }
     }
     add_images(db, images, messages, vision)
 }
-/// Adds `(name, mime, bytes)` images to the last user message as `vision` says.
+/// Keeps each sampled video frame next to its own timestamp in provider input.
 pub(crate) fn add_images(
     db: &Database,
-    images: Vec<(String, String, Vec<u8>)>,
+    images: Vec<PinnedImage>,
     messages: &mut [Value],
     vision: &Vision<'_>,
 ) -> io::Result<()> {
@@ -48,7 +104,7 @@ pub(crate) fn add_images(
     // instead of failing the turn (task 31.1: two 2.9 MB photos failed turn 151).
     let mut not_inlined = Vec::new();
     let mut total = 0;
-    for (path, mime, bytes) in images {
+    for (path, mime, bytes, caption) in images {
         if ui_vision::sniff(&bytes) != Some(mime.as_str()) {
             return Err(io::Error::other(
                 "Image attachment does not match its file type",
@@ -63,9 +119,12 @@ pub(crate) fn add_images(
                     continue;
                 }
                 total += bytes.len();
+                if let Some(caption) = caption {
+                    parts.push(json!({"type":"text","text":caption}));
+                }
                 parts.push(ui_vision::image_part(&mime, &bytes));
             }
-            Vision::Describe(describer) => notes.push(ui_vision::describe(db, describer, &path, &mime, &bytes)),
+            Vision::Describe(describer) => notes.push(ui_vision::describe(db, describer, caption.as_deref().unwrap_or(&path), &mime, &bytes)),
             Vision::Unavailable(reason) => notes.push(ui_vision::unavailable(&path, reason)),
         }
     }

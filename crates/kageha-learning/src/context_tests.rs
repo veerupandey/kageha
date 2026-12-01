@@ -133,6 +133,10 @@ fn skills_that_succeed_more_rank_higher() {
                 params![skill, format!("r{index}"), success, NOW as i64],
             )
             .unwrap();
+            db.execute(
+                "INSERT INTO learn_skill_assessments(skill,request_id,success,verified_outcomes) VALUES(?,?,?,'{}')",
+                params![skill, format!("r{index}"), success],
+            ).unwrap();
         }
     }
     let skills = [skill("csv-bad", 1, "Clean a CSV export"), skill("csv-good", 1, "Clean a CSV export")];

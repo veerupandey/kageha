@@ -19,6 +19,123 @@ const WINDOW_CHARS: usize = 8000;
 const SOURCE_COUNT: usize = 32;
 const SOURCE_TTL: Duration = Duration::from_secs(3600);
 
+const CIRO_NOTICE: &str = "https://www.ciro.ca/newsroom/publications/joint-canadian-securities-administrators-and-canadian-investment-regulatory-organization-staff";
+const CSA_NOTICE_PDF: &str = "https://www.securities-administrators.ca/wp-content/uploads/2025/12/CSA-Finfluencer-Staff-Notice_ENG.pdf";
+
+#[derive(Clone, Copy)]
+enum FilingSource {
+    EdgarData,
+    JointNotice,
+}
+
+impl FilingSource {
+    fn route(url: &str) -> Option<(Self, &str)> {
+        if url == CIRO_NOTICE || url == CSA_NOTICE_PDF {
+            return Some((Self::JointNotice, CSA_NOTICE_PDF));
+        }
+        let parsed = kageha_integrations::public_https_url(url).ok()?;
+        match parsed.domain()? {
+            "data.sec.gov"
+                if ["/submissions/", "/api/xbrl/"]
+                    .iter()
+                    .any(|prefix| parsed.path().starts_with(prefix)) =>
+            {
+                Some((Self::EdgarData, url))
+            }
+            _ => None,
+        }
+    }
+
+    fn decode(self, kind: &str, bytes: &[u8]) -> io::Result<String> {
+        match (self, kind) {
+            (Self::EdgarData, "application/json") => {
+                let mut value: Value = serde_json::from_slice(bytes)?;
+                if !value.is_object() && !value.is_array() {
+                    return Err(io::Error::other("EDGAR returned no structured records"));
+                }
+                // Company Concept histories can exceed the retained window. Put
+                // the newest filings first without dropping or changing facts.
+                if let Some(units) = value.get_mut("units").and_then(Value::as_object_mut) {
+                    for facts in units.values_mut().filter_map(Value::as_array_mut) {
+                        facts.sort_by(|a, b| b["filed"].as_str().cmp(&a["filed"].as_str()));
+                    }
+                }
+                Ok(serde_json::to_string_pretty(&value)?)
+            }
+            (Self::JointNotice, "application/pdf") if bytes.starts_with(b"%PDF-") => {
+                let text = kageha_workspace::documents::extract_bytes(bytes, "pdf")?;
+                let heading = text
+                    .chars()
+                    .take(2200)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if !heading.contains("31-369") || !heading.contains("finfluencer") {
+                    return Err(io::Error::other(
+                        "The CSA PDF does not identify itself as Joint Staff Notice 31-369",
+                    ));
+                }
+                Ok(text)
+            }
+            _ => Err(io::Error::other(
+                "Unexpected content type for the official source",
+            )),
+        }
+    }
+}
+
+pub(crate) fn edgar_alternatives(url: &str) -> Option<Value> {
+    let parsed = kageha_integrations::public_https_url(url).ok()?;
+    if parsed.domain() != Some("www.sec.gov") {
+        return None;
+    }
+    let cik = parsed
+        .path()
+        .strip_prefix("/Archives/edgar/data/")?
+        .split('/')
+        .next()?;
+    if cik.is_empty() || cik.len() > 10 || !cik.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(json!({
+        "submissions":format!("https://data.sec.gov/submissions/CIK{cik:0>10}.json"),
+        "company_facts":format!("https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:0>10}.json"),
+        "company_concept_template":format!("https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:0>10}/{{taxonomy}}/{{tag}}.json")
+    }))
+}
+
+/// EDGAR data use the bounded anonymous HTTPS reader. The CIRO listing
+/// sometimes opens an interstitial, so use the equivalent co-publisher PDF.
+pub(crate) fn official_source(requested: &str, control: &Control<'_>) -> Option<io::Result<Value>> {
+    let (source, url) = FilingSource::route(requested)?;
+    Some((|| {
+        let (accept, limit) = match source {
+            FilingSource::EdgarData => ("application/json", 12 * 1024 * 1024),
+            FilingSource::JointNotice => ("application/pdf", 2 * 1024 * 1024),
+        };
+        let response = kageha_integrations::get_public_https(url, accept, limit, control)?;
+        control.check()?;
+        let publisher = kageha_integrations::public_https_url(url)?;
+        if response.url.domain() != publisher.domain() {
+            return Err(io::Error::other(
+                "Official source redirected outside its publishing domain",
+            ));
+        }
+        let text = source.decode(&response.content_type, &response.bytes)?;
+        control.check()?;
+        let format = match source {
+            FilingSource::JointNotice => "pdf",
+            FilingSource::EdgarData => "json",
+        };
+        let mut page = json!({"ok":true,"status":200,"backend":"official_https","url":response.url.as_str(),
+            "requested_url":requested,"content_type":response.content_type,"format":format,
+            "text":text.chars().take(WINDOW_CHARS).collect::<String>(),"source_text":text});
+        if requested != url {
+            page["source_route"] = json!({"type":"official_co_publisher","document":"CSA and CIRO Joint Staff Notice 31-369"});
+        }
+        Ok(page)
+    })())
+}
+
 struct Source {
     id: String,
     scope: String,
@@ -270,7 +387,8 @@ impl Source {
         let text: String = if phrase.is_some() && found.is_none() {
             String::new()
         } else {
-            self.text.chars().skip(offset).take(WINDOW_CHARS).collect()
+            let window = args["window_chars"].as_u64().unwrap_or(WINDOW_CHARS as u64) as usize;
+            self.text.chars().skip(offset).take(window).collect()
         };
         let end = offset + text.chars().count();
         page["text"] = json!(text);
@@ -311,6 +429,11 @@ fn progressive(
 }
 
 fn validate_window(args: &Value) -> io::Result<()> {
+    if args.get("window_chars").is_some_and(|value|
+        !value.as_u64().is_some_and(|size| (1..=WINDOW_CHARS as u64).contains(&size)))
+    {
+        return Err(source_error("invalid_params", "window_chars must be between 1 and 8000."));
+    }
     if args.get("offset").is_some_and(|value| !value.is_u64())
         || args.get("source_id").is_some_and(|value| {
             !value
@@ -457,6 +580,73 @@ mod tests {
     }
 
     #[test]
+    fn official_documents_use_publisher_routes() {
+        use FilingSource::*;
+        assert!(matches!(
+            FilingSource::route(CIRO_NOTICE),
+            Some((JointNotice, CSA_NOTICE_PDF))
+        ));
+        let archive = "https://www.sec.gov/Archives/edgar/data/789019/filing.htm";
+        assert_eq!(
+            edgar_alternatives(archive).unwrap()["submissions"],
+            "https://data.sec.gov/submissions/CIK0000789019.json"
+        );
+        assert!(edgar_alternatives(
+            "https://www.sec.gov.example.net/Archives/edgar/data/789019/filing.htm"
+        )
+        .is_none());
+        assert!(matches!(
+            FilingSource::route("https://data.sec.gov/submissions/CIK0000789019.json"),
+            Some((EdgarData, _))
+        ));
+        assert!(FilingSource::route(
+            "https://www.sec.gov.example.net/Archives/edgar/data/789019/filing.htm"
+        )
+        .is_none());
+        assert!(EdgarData
+            .decode("text/html", b"<!doctype html>Access denied")
+            .is_err());
+        assert!(JointNotice
+            .decode("application/pdf", b"<!doctype html>Access denied")
+            .is_err());
+    }
+
+    #[test]
+    #[ignore = "reads official public sources over HTTPS"]
+    fn live_edgar_and_joint_staff_notice() {
+        let cancelled = AtomicBool::new(false);
+        let control = Control {
+            cancelled: &cancelled,
+            deadline: None,
+        };
+        let filings = "https://data.sec.gov/submissions/CIK0000789019.json";
+        let operating_cash = "https://data.sec.gov/api/xbrl/companyconcept/CIK0000789019/us-gaap/NetCashProvidedByUsedInOperatingActivities.json";
+        for (url, phrase) in [
+            (filings, "0001193125-26-323660"),
+            (operating_cash, "58000000000"),
+            (CIRO_NOTICE, "31-369"),
+        ] {
+            let page = official_source(url, &control)
+                .unwrap()
+                .unwrap_or_else(|error| panic!("{url}: {error}"));
+            assert!(readable(&page));
+            assert_eq!(page["requested_url"], url);
+            assert!(
+                page["source_text"]
+                    .as_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains(&phrase.to_ascii_lowercase()),
+                "{url}"
+            );
+            if url == CIRO_NOTICE {
+                assert_eq!(page["url"], CSA_NOTICE_PDF);
+                assert_eq!(page["source_route"]["type"], "official_co_publisher");
+            }
+        }
+    }
+
+    #[test]
     fn retained_extraction_survives_reopen_without_network_and_deletes_with_chat() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("sources.sqlite");
@@ -480,6 +670,12 @@ mod tests {
             WINDOW_CHARS
         );
         let id = first["source_id"].clone();
+        let compact = progressive_stored(
+            &db, "chat-one", &scope, &json!({"source_id":id,"window_chars":2400}),
+            &cancelled, || panic!("smaller windows must use retained text"),
+        ).unwrap();
+        assert_eq!(compact["text"].as_str().unwrap().chars().count(), 2400);
+        assert_eq!(compact["next_offset"], 2400);
         drop(db);
         let db = open();
         let result = progressive_stored(

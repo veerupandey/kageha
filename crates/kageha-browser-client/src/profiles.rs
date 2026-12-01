@@ -56,6 +56,7 @@ pub fn discover() -> BTreeMap<String, String> {
     }
     let endpoints = Command::new("/bin/ps")
         .args([
+            "-ww",
             "-u",
             &unsafe { libc::geteuid() }.to_string(),
             "-o",

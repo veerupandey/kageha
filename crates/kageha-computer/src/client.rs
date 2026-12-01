@@ -353,7 +353,14 @@ impl ComputerClient {
             if !matches!(child.try_wait(), Ok(Some(_))) {
                 let _ = child.kill();
             }
-            let _ = child.wait();
+            let deadline = Instant::now() + Duration::from_millis(250);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         }
     }
 }

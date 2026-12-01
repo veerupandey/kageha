@@ -18,11 +18,20 @@ use std::{
 /// Answers one connection per scripted response, in order, and returns the `model`
 /// field of each request it received.
 fn serve(responses: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
+    let count = responses.len();
+    let mut responses = responses.into_iter();
+    serve_requests(count, move |_| responses.next().unwrap())
+}
+
+fn serve_requests(
+    count: usize,
+    mut respond: impl FnMut(&Value) -> String + Send + 'static,
+) -> (String, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut models = Vec::new();
-        for response in responses {
+        for _ in 0..count {
             let (mut socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut reader = BufReader::new(socket.try_clone().unwrap());
@@ -43,7 +52,7 @@ fn serve(responses: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
             reader.read_exact(&mut body).unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
             models.push(body["model"].as_str().unwrap_or_default().to_owned());
-            socket.write_all(response.as_bytes()).unwrap();
+            socket.write_all(respond(&body).as_bytes()).unwrap();
         }
         models
     });
@@ -109,6 +118,65 @@ fn fallbacks(events: &Mutex<Vec<ModelActivity>>) -> Vec<(Role, String, String, &
 fn within(delay: Duration, base: u64) -> bool {
     let base = Duration::from_secs(base);
     delay >= base && delay <= base + base / 4
+}
+
+#[test]
+fn matcha_subagent_research_works_with_a_strict_chat_template() {
+    let request_text = "Use subagents to research";
+    let goal = "Find source-backed product details for the matcha launch.";
+    let (url, server) = serve_requests(2, move |body| {
+        let messages = body["messages"].as_array().unwrap();
+        if messages.windows(2).any(|pair| pair[0]["role"] == "system" && pair[1]["role"] == "system") {
+            return reply("400 Bad Request", "", "application/json",
+                r#"{"error":{"message":"Consecutive system messages are unsupported by this chat template"}}"#);
+        }
+        if messages.last().unwrap()["content"] == request_text {
+            let proposal = json!({"choices":[{"finish_reason":"tool_calls","message":{
+                "role":"assistant","tool_calls":[{"id":"worker-1","type":"function","function":{
+                    "name":"agent_spawn","arguments":json!({"agent_id":"main","objective":goal}).to_string()
+                }}]
+            }}]}).to_string();
+            return reply("200 OK", "", "application/json", &proposal);
+        }
+        assert_eq!(messages[0]["content"], "Complete your assigned research.\n\nRead only the supplied sources.");
+        assert_eq!(messages.last().unwrap()["content"], goal);
+        ok("The source describes the Signature Ceremonial tin.")
+    });
+    let model = HttpModel::new(vec![Provider {
+        url, key:String::new(), model:"strict-fixture".into(), protocol:"openai_compat".into(),
+    }]).unwrap().with_timeout(Duration::from_secs(3)).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let control = Control {cancelled:&cancelled,deadline:None};
+    let master = model.complete(ModelRequest {
+        messages: vec![
+            json!({"role":"system","content":"Keep working on the current topic."}),
+            json!({"role":"system","content":"Use an independent worker for delegated research."}),
+            json!({"role":"user","content":"Research assets and product facts for my matcha launch."}),
+            json!({"role":"assistant","content":"I can check the product and visual sources."}),
+            json!({"role":"user","content":request_text}),
+        ],
+        tools: vec![json!({"type":"function","function":{"name":"agent_spawn","parameters":{
+            "type":"object","properties":{"agent_id":{"type":"string"},"objective":{"type":"string"}},
+            "required":["agent_id","objective"]
+        }}})],
+        role: Role::Executor,
+    },&control).unwrap();
+    assert_eq!(master.tool_calls.len(),1);
+    let call = &master.tool_calls[0];
+    assert_eq!(call.name,"agent_spawn");
+    assert_eq!(call.arguments["objective"],goal);
+
+    let worker = model.complete(ModelRequest {
+        messages: vec![
+            json!({"role":"system","content":"Complete your assigned research."}),
+            json!({"role":"system","content":"Read only the supplied sources."}),
+            json!({"role":"user","content":call.arguments["objective"]}),
+        ],
+        tools:vec![],
+        role:Role::Executor,
+    },&control).unwrap();
+    assert_eq!(worker.content,"The source describes the Signature Ceremonial tin.");
+    assert_eq!(server.join().unwrap(),["strict-fixture";2]);
 }
 
 #[test]

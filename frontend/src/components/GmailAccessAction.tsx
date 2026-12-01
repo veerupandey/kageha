@@ -6,7 +6,7 @@ import { useAppStore } from "../store";
 export const gmailAccessChanged = "kageha-gmail-access-changed";
 
 export function gmailToolLabel(outcome: ToolCard["connectorOutcome"]) {
-  if (!outcome) return "";
+  if (outcome?.connector !== "gmail") return "";
   if (outcome.recovery) return "Gmail access needed";
   if (outcome.operation === "status") return "Access checked";
   if (outcome.state !== "ok") return "";
@@ -26,14 +26,15 @@ export function GmailAccessAction({ outcome }: { outcome: NonNullable<ToolCard["
   useEffect(() => {
     if (!sessionId || !current || !outcome.turnId) return;
     const abort = new AbortController();
-    const refresh = () => void api<{status: string}>(`/api/sessions/${encodeURIComponent(sessionId)}/gmail-access`, {signal: abort.signal})
+    const query = outcome.account ? `?account=${encodeURIComponent(outcome.account)}` : "";
+    const refresh = () => void api<{status: string}>(`/api/sessions/${encodeURIComponent(sessionId)}/gmail-access${query}`, {signal: abort.signal})
       .then(result => { if (!abort.signal.aborted) setReady(result.status === "ready"); })
       .catch(() => { if (!abort.signal.aborted) setReady(false); });
     refresh();
     const timer = setInterval(refresh, 8000);
     window.addEventListener(gmailAccessChanged, refresh);
     return () => { abort.abort(); clearInterval(timer); window.removeEventListener(gmailAccessChanged, refresh); };
-  }, [sessionId, current, outcome.turnId]);
+  }, [sessionId, current, outcome.turnId, outcome.account]);
   return <div className="ka-connector-recovery flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-muted">
     <span>{ready && current ? "Gmail access is ready." : outcome.state === "agent_not_assigned"
       ? "Assign this agent to the connected mailbox." : outcome.state === "disconnected"
@@ -42,7 +43,7 @@ export function GmailAccessAction({ outcome }: { outcome: NonNullable<ToolCard["
     {ready && current && sessionId && outcome.turnId && <button type="button" className="ka-icon-btn px-2" disabled={busy}
       onClick={async () => {
         setBusy(true); setError("");
-        try { await continueWithGmail(sessionId, outcome.turnId!); }
+        try { await continueWithGmail(sessionId, outcome.turnId!, outcome.account); }
         catch (error) { setError(error instanceof Error ? error.message : "Could not continue."); }
         finally { setBusy(false); }
       }}>Continue with Gmail</button>}

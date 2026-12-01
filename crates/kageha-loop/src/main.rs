@@ -36,6 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if std::env::args().nth(1).as_deref()==Some("capture-device") {
+        return kageha_loop::capture_device::command(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     if std::env::args().nth(1).as_deref()==Some("migrate-models") {
         let args:Vec<_>=std::env::args().skip(2).collect();
         if args.len()!=5 && !(args.len()==6&&matches!(args[5].as_str(),"--apply"|"--repair-config")) {return Err("usage: kageha-loop migrate-models WORKSPACE STATE_DIR ENV_FILE LOCAL_API_ENDPOINT TOKEN_FILE [--apply|--repair-config]".into());}

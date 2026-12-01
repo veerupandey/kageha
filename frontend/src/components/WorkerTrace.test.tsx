@@ -28,8 +28,7 @@ it("observes attributed child reasoning live, ignores other jobs and aborts only
   fireEvent.click(screen.getByRole("button", { name: "Thinking…" }));
   expect(screen.getByTestId("reasoning-body")).toHaveTextContent("Reading evidence");
   await act(async () => { receive({ events: [frame(1, "Reading evidence"), frame(3, "Reading evidence", "job", "completed")], live: {} }); });
-  expect(screen.queryByTestId("reasoning-body")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Thought" }));
+  expect(screen.getByRole("button", { name: "Thought" })).toHaveAttribute("aria-expanded", "true");
   expect(screen.getByTestId("reasoning-body")).toHaveTextContent("Reading evidence");
   fireEvent.click(screen.getByRole("button", { name: "Hide worker activity" }));
   expect(signal?.aborted).toBe(true);

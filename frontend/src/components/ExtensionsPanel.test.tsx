@@ -15,6 +15,7 @@ function setup() {
       skills: [{ name: "demo:review", description: "Review guidance" }],
       mcp: [{ name: "demo:docs", transport: "stdio", enabled: false }], hooks: [],
     }] };
+    if (path === "/api/extensions/settings") return { extensions: [] };
     if (path === "/api/extensions/skills") return { enabled: true, skills: [
       { name: "demo:review", origin: "plugin", plugin: "demo", plugin_enabled: false, can_pin: false, editable: false },
       { name: "personal", origin: "standalone", plugin: "", can_pin: true, editable: true },
@@ -39,7 +40,7 @@ it("shows skill ownership and opens the owning package", async () => {
   expect(screen.getAllByRole("button", { name: "Pin for this workspace" })).toHaveLength(1);
   fireEvent.click(owner);
   expect(await screen.findByRole("textbox", { name: "Plugin name" })).toHaveValue("demo");
-  expect(screen.getByRole("tab", { name: "Plugins" })).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("tab", { name: "Installed" })).toHaveAttribute("aria-selected", "true");
   const detail = await screen.findByRole("region", { name: "Plugin details: demo" });
   expect(within(detail).getByText(/demo:review/)).toBeInTheDocument();
   expect(within(detail).getByText(/demo:docs/)).toBeInTheDocument();
@@ -70,7 +71,7 @@ it("shows disabled mods and links to their package", async () => {
 
 it("supports keyboard navigation between extension views", async () => {
   setup(); render(<ExtensionsPanel />);
-  const plugins = screen.getByRole("tab", { name: "Plugins" });
+  const plugins = screen.getByRole("tab", { name: "Installed" });
   plugins.focus();
   fireEvent.keyDown(plugins, { key: "ArrowRight" });
   const skills = screen.getByRole("tab", { name: "Skills" });
@@ -80,4 +81,26 @@ it("supports keyboard navigation between extension views", async () => {
   fireEvent.keyDown(skills, { key: "End" });
   expect(screen.getByRole("tab", { name: "Hooks & Mods" })).toHaveFocus();
   await screen.findByText("demo:mod.py · Disabled");
+});
+
+
+it("opens Zoho configuration from the first Extensions tab", async () => {
+  setup();
+  const fallback = mocks.api.getMockImplementation();
+  mocks.api.mockImplementation(async (path: string) => {
+    if (path === "/api/extensions/settings") return { extensions: [{
+      id: "zoho-mail", title: "Zoho Mail", kind: "standalone", enabled: true,
+    }] };
+    if (path === "/api/extensions/settings/zoho-mail") return {
+      title: "Zoho Mail", enabled: true, revision: 1, status: "needs_setup", fields: [], values: {},
+    };
+    if (path === "/api/extensions/settings/zoho-mail/test") return { configured: false, connected: false };
+    return fallback?.(path);
+  });
+  render(<ExtensionsPanel />);
+  expect(screen.getByRole("tab", { name: "Installed" })).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(await screen.findByRole("button", { name: "Configure Zoho Mail" }));
+  expect(await screen.findByLabelText("Zoho Client Secret")).toBeInTheDocument();
+  expect(screen.getByLabelText("Authorization method")).toBeInTheDocument();
+  expect(screen.queryByText("Add a server")).not.toBeInTheDocument();
 });

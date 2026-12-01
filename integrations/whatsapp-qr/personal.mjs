@@ -16,8 +16,9 @@ import makeWASocket, {
   useMultiFileAuthState,
 } from "baileys-personal";
 import { whatsappMedia } from "../channels/whatsapp.mjs";
+import { markOffered } from "../personal/assistant.mjs";
 import { attachment } from "../personal/results.mjs";
-import { ReliableSender } from "./delivery.mjs";
+import { deliveryMessageId, relayWithAcknowledgement, ReliableSender } from "./delivery.mjs";
 import { RetryMessageStore } from "./retry-store.mjs";
 
 const legacyReplyPrefix = "Kageha Personal · ";
@@ -161,7 +162,7 @@ export function replyPresence(db, socket, jid) {
   };
 }
 
-export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
+export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, canSendGmail = () => false) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = logger({ level: "silent" }),
     store = new RetryMessageStore(dir, BufferJSON);
@@ -171,21 +172,24 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
     "SELECT 1 FROM outbox WHERE channel='whatsapp' AND receipt=? LIMIT 1",
   );
   const sent = { hasId: (id) => store.hasId(id) || !!sentReceipt.get(id) };
-  const sender = new ReliableSender(store, (sock, jid, payload, messageId) =>
+  const generate = (sock, jid, payload, messageId) =>
     generateWAMessage(jid, payload, {
       userJid: sock.user.id,
       upload: sock.waUploadToServer,
       logger: log,
       messageId,
-    }),
-  );
+    });
+  const sender = new ReliableSender(store, generate);
+  const gmailSender = new ReliableSender(store, generate, relayWithAcknowledgement);
+  // Companion devices may report a newly sent self-message as an append.
+  // Ignore historical syncs and retain deduplication across reconnects.
+  const linkedSince = Date.now() - 1000;
   let receiving = Promise.resolve();
   let socket,
     presence,
     owner,
     retry,
     closed = false,
-    busy = false,
     failures = 0;
   const setState = (status) =>
     db
@@ -282,8 +286,10 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
     // Process inbound notifications in order: a text sent immediately after a
     // PDF must see that attachment even if its download is still in flight.
     sock.ev.on("messages.upsert", ({ messages, type }) => {
-      if (!owner || socket !== sock || type !== "notify") return;
+      if (!owner || socket !== sock || !["notify", "append"].includes(type)) return;
       for (const m of messages) {
+        const sentAt = Number(m.messageTimestamp) * 1000;
+        if (type === "append" && !(sentAt >= Math.max(linkedSince, Date.now() - 300000) && sentAt <= Date.now() + 60000)) continue;
         const input = selfInput(m,[owner,sock.user?.lid,state.creds.me?.lid],sent);
         if (!input || input.text.length > 16000) continue;
         const id = "wa-self:" + m.key.id;
@@ -300,7 +306,7 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
               return;
             }
           }
-          receive(db,{id,channel:"whatsapp",text:input.text,document,quotedReceipt:input.quotedReceipt,messageTime:Number(m.messageTimestamp)*1000});
+          await receive(db,{id,channel:"whatsapp",text:input.text,document,quotedReceipt:input.quotedReceipt,messageTime:sentAt});
           presence?.();
         }).catch(() => log.error("Could not record incoming WhatsApp message"));
       }
@@ -315,18 +321,40 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
     });
   }
   start();
-  const timer = setInterval(async () => {
-    if (!owner || closed) return;
-    presence?.();
-    if (busy) return;
+  const sending = new Set();
+  async function dispatch(acknowledgement) {
+    if (!owner || closed || sending.has(acknowledgement)) return;
     const row = db
       .prepare(
-        "SELECT id,text,state,receipt FROM outbox WHERE channel='whatsapp' AND state IN ('pending','redeliver') AND retry<=? ORDER BY rowid LIMIT 1",
+        "SELECT id,text,state,receipt FROM outbox WHERE channel='whatsapp' AND state IN ('pending','redeliver') AND (id LIKE 'task-ack:%')=? AND retry<=? ORDER BY rowid LIMIT 1",
       )
-      .get(Date.now());
+      .get(Number(acknowledgement), Date.now());
     if (!row) return;
-    busy = true;
+    sending.add(acknowledgement);
     try {
+      if (/^(?:result|file|result:preview:file):gmail-[a-f0-9]{32}(?::|$)/.test(row.id)) {
+        if (row.state !== "pending" || !canSendGmail(row.id, owner)) {
+          db.prepare("UPDATE outbox SET state='cancelled' WHERE id=? AND state IN ('pending','redeliver')").run(row.id);
+          return;
+        }
+        const file = attachment(db, row.id);
+        const part = file ? "attachment" : "text";
+        const receipt = deliveryMessageId(row.id, part);
+        if (!db.prepare("UPDATE outbox SET state='sending',receipt=? WHERE id=? AND state='pending'").run(receipt, row.id).changes) return;
+        markOffered(db, row.id);
+        let state = "sent";
+        try {
+          const payload = file ? whatsappMedia(Buffer.from(file.bytes),file.name,file.mime) : {text:row.text};
+          await gmailSender.send(socket, owner, payload, row.id, part);
+        } catch (error) {
+          state = error?.rejected ? "failed" : "uncertain";
+          const status = error?.cause?.output?.statusCode;
+          console.warn("Gmail WhatsApp send", error?.stage || "prepare", Number.isInteger(status) ? status : "");
+        }
+        db.prepare("UPDATE outbox SET state=? WHERE id=? AND state='sending'").run(state, row.id);
+        return;
+      }
+      markOffered(db, row.id);
       db.prepare("DELETE FROM meta WHERE id='wa-reply-prompt'").run();
       if (row.state === "redeliver") {
         const message = savedSelfMessage(
@@ -366,10 +394,16 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket) {
         row.id,
       );
     } finally {
-      busy = false;
+      sending.delete(acknowledgement);
       if (!closed) presence?.();
     }
-  }, 500);
+  }
+  const timer = setInterval(() => {
+    if (closed || !owner) return;
+    presence?.();
+    void dispatch(true);
+    void dispatch(false);
+  }, 250);
   return () => {
     closed = true;
     clearTimeout(retry);

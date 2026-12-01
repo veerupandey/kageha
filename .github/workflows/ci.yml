@@ -25,6 +25,50 @@ jobs:
           cargo run --locked -p xtask -- cutover-audit > cutover.json
           node -e 'if (!require("./cutover.json").python_free_backend_ready) process.exit(1)'
       - run: scripts/check_rust_components.sh
+      - name: Scripted browser regressions
+        if: runner.os == 'macOS'
+        run: scripts/check_browser_regressions.sh
+      - name: Install dependencies for Personal tests
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew list postgresql@16 >/dev/null 2>&1 || brew install postgresql@16
+            command -v ffmpeg >/dev/null || brew install ffmpeg
+            echo "$(brew --prefix postgresql@16)/bin" >> "$GITHUB_PATH"
+          else
+            pg_bin="$(pg_config --bindir 2>/dev/null || true)"
+            packages=()
+            if [ ! -x "$pg_bin/initdb" ]; then
+              packages+=(postgresql libpq-dev)
+            fi
+            command -v ffmpeg >/dev/null || packages+=(ffmpeg)
+            if [ "${#packages[@]}" -gt 0 ]; then
+              sudo apt-get update
+              sudo apt-get install -y "${packages[@]}"
+            fi
+            pg_bin="$(pg_config --bindir)"
+            echo "$pg_bin" >> "$GITHUB_PATH"
+          fi
+      - name: Test Personal delivery and routing
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target/migration-acceptance"
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+          cargo build --locked -p kageha-personal -p kageha-browser
+          export KAGEHA_PERSONAL_BIN="$CARGO_TARGET_DIR/debug/kageha-personal"
+          export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"
+          export KAGEHA_BROWSER_BIN="$CARGO_TARGET_DIR/debug/kageha-browser"
+          npm --prefix integrations/personal ci
+          npm --prefix integrations/whatsapp-qr ci
+          if [ "$RUNNER_OS" = Linux ]; then
+            export CHROMIUM_BIN="$(command -v google-chrome || command -v chromium)"
+          fi
+          npm --prefix integrations/personal run test:all
+          node --test integrations/whatsapp-qr/*.test.mjs
+          node crates/kageha-loop/tests/scheduled_jobs_e2e.mjs
+          node crates/kageha-loop/tests/scheduled_capture_e2e.mjs
+          node crates/kageha-loop/tests/scheduled_email_e2e.mjs
+          node crates/kageha-loop/tests/email_commands_e2e.mjs
 
   frontend:
     runs-on: ubuntu-latest
@@ -42,6 +86,7 @@ jobs:
       - run: npx tsc --noEmit
       - run: npm run lint
       - run: npm run test
+      - run: npm run build:personal
       - run: npm run build
       - uses: actions/upload-artifact@v4
         with:

@@ -246,6 +246,43 @@ fn interrupted_model_recovery_retries_twice_and_never_uses_partial_tool_calls() 
 }
 
 #[test]
+fn phone_output_limit_retries_once_with_short_answer_and_never_replays_partial_actions() {
+    struct Phone;
+    impl ToolPort for Phone {
+        fn discover(&self) -> io::Result<Vec<Value>> {
+            Ok(vec![json!({"function":{"name":"personal_follow_up"}})])
+        }
+        fn execute(&self, _: &ToolCall, _: &Control<'_>) -> io::Result<ToolReply> {
+            panic!("incomplete responses must not dispatch tools")
+        }
+    }
+    struct Truncated {
+        requests: RefCell<Vec<ModelRequest>>,
+        partial: bool,
+    }
+    impl ModelPort for Truncated {
+        fn complete(&self, request: ModelRequest, _: &Control<'_>) -> io::Result<AssistantMessage> {
+            self.requests.borrow_mut().push(request);
+            let mut failure = ModelFailure::new(ModelFailureKind::OutputLimit, "length");
+            failure.partial_tool_calls = self.partial;
+            Err(io::Error::other(failure))
+        }
+    }
+    for partial in [false, true] {
+        let model = Truncated { requests: RefCell::default(), partial };
+        let cancelled = AtomicBool::new(false);
+        let control = Control { cancelled: &cancelled, deadline: None };
+        let error = execute_turn(start(), &model, &Phone, &control, |_| Ok(())).unwrap_err();
+        assert_eq!(model_failure(&error).unwrap().kind, ModelFailureKind::OutputLimit);
+        let calls = model.requests.borrow();
+        assert_eq!(calls.len(), if partial { 1 } else { 2 });
+        if !partial {
+            assert!(calls[1].messages.last().unwrap()["content"].as_str().unwrap().contains("one short phone message"));
+        }
+    }
+}
+
+#[test]
 fn only_adapter_authorized_reads_retry_with_a_distinct_attempt_receipt() {
     struct Read {
         calls: RefCell<Vec<String>>,
@@ -733,7 +770,7 @@ fn storage_failure_suppression_concludes_despite_snapshot_churn_and_ignored_wrap
     struct BrowserTools { calls:RefCell<Vec<String>>,state:RefCell<Value> }
     impl ToolPort for BrowserTools {
         fn discover(&self)->io::Result<Vec<Value>> {Ok(["browser_fill","browser_click","browser_snapshot"].map(|name|json!({"function":{"name":name}})).to_vec())}
-        fn recovery_context(&self,call:&ToolCall)->io::Result<Option<RecoveryContext>> {Ok(Some(RecoveryContext{resource_key:call.arguments["tab"].as_str().unwrap_or("tab").into(),journal_key:"one-global-journal".into(),journal_revision:"full".into(),observation_revision:call.id.clone(),element_revision:"same".into(),uses_journal:call.name!="browser_snapshot",..Default::default()}))}
+        fn recovery_context(&self,call:&ToolCall)->io::Result<Option<RecoveryContext>> {Ok(Some(RecoveryContext{resource_key:call.arguments["tab"].as_str().unwrap_or("tab").into(),observation_scope:"current-browser-document".into(),journal_key:"one-global-journal".into(),journal_revision:"full".into(),observation_revision:call.id.clone(),element_revision:"same".into(),uses_journal:call.name!="browser_snapshot",..Default::default()}))}
         fn execute(&self,call:&ToolCall,_:&Control<'_>)->io::Result<ToolReply> {
             self.calls.borrow_mut().push(call.name.clone());
             Ok(if call.name=="browser_snapshot" {ToolReply::success(json!({"observation_id":call.id}).to_string())}else{ToolReply::failure(json!({"error_code":"journal_storage_full"}))})

@@ -12,6 +12,7 @@ const config = JSON.parse(
   fs.readFileSync(path.join(dir, "personal.json"), "utf8"),
 );
 const names = ["browser", "backend", "gateway"];
+if (config.hosted) names.push("desk");
 if (config.quickShareTunnel) names.push("share");
 const port = new URL(config.backend).port;
 const origin = "http://127.0.0.1:" + config.port;
@@ -22,6 +23,7 @@ const chromium =
     : "/usr/bin/chromium");
 const bins = path.join(dir, "bin");
 const program = {
+  desk: [path.join(bins, "kageha-personal"), "instance"],
   browser: [
     path.join(bins, "kageha-browser"),
     "--state-dir",
@@ -77,6 +79,11 @@ if (names.includes(mode)) {
     KAGEHA_PERSONAL_TOKEN: config.toolToken,
     KAGEHA_PERSONAL_GATEWAY: origin,
   };
+  if (mode === "backend" && config.defaultImageProvider)
+    env.KAGEHA_DEFAULT_IMAGE_PROVIDER = config.defaultImageProvider;
+  if (mode === "backend" && config.allowLocalCodex === false)
+    env.KAGEHA_DISABLE_LOCAL_CODEX = "1";
+  if (config.hosted && mode === "backend") env.KAGEHA_PERSONAL_ERRANDS = "1";
   if (config.model && config.modelUrl)
     Object.assign(env, {
       KAGEHA_MODEL: config.model,
@@ -126,7 +133,14 @@ if (names.includes(mode)) {
   const [bin, ...args] = program[mode];
   const child = spawn(bin, args, {
     cwd: dir,
-    env: mode === "backend" ? env : { ...process.env, PATH: env.PATH },
+    env: mode === "backend" ? env : {
+      ...process.env, PATH: env.PATH,
+      ...(mode === "desk" && {
+        PERSONAL_INSTANCE_TOKEN: config.hosted.token,
+        PERSONAL_INSTANCE_PORT: new URL(config.hosted.instance).port,
+        PERSONAL_ERRANDS_DB: path.join(dir, "errands.sqlite"),
+      }),
+    },
     stdio: "inherit",
   });
   for (const sig of ["SIGTERM", "SIGINT"])
@@ -142,6 +156,7 @@ if (names.includes(mode)) {
     "kageha-loop",
     "kageha-browser",
     "kageha-shell-service",
+    ...(config.hosted ? ["kageha-personal"] : []),
   ]) {
     const source = path.join(
       process.env.KAGEHA_RELEASE_DIR || path.join(repo, "target/release"),

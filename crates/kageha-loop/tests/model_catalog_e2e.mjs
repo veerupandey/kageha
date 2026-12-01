@@ -10,6 +10,8 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "kageha-model-catalog-"));
 const binary =
   process.env.KAGEHA_LOOP_BIN || path.resolve("target/debug/kageha-loop");
 const token = "model-catalog-fixture-token-123456789";
+const cheapllmModel = "deepseek-v4.1-flash-1017";
+const cheapllmId = `cheapllm/${cheapllmModel}`;
 const resources = path.join(root, "resources");
 fs.mkdirSync(resources);
 fs.copyFileSync(
@@ -33,7 +35,7 @@ const fixture = http.createServer(async (req, res) => {
   const body = JSON.parse(bytes);
   records.push({ url: req.url, body, headers: req.headers });
   assert(
-    ["fixture-openai", "fixture-anthropic", "ui-override"].includes(body.model),
+    ["fixture-openai", "fixture-anthropic", "ui-override", cheapllmModel].includes(body.model),
   );
   const anthropic = req.url === "/gateway/v1/messages";
   assert(anthropic || req.url === "/v1/chat/completions");
@@ -46,6 +48,27 @@ const fixture = http.createServer(async (req, res) => {
       )
     : body.messages.some((m) => m.role === "tool");
   res.setHeader("Content-Type", "application/json");
+  const latestUser = body.messages.findLast((message) => message.role === "user")?.content;
+  if (body.model === cheapllmModel) {
+    assert.equal(req.headers.authorization, "Bearer cheapllm-fixture-key");
+    assert.equal(latestUser, "Reply with OK.");
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+    return;
+  }
+  if (!anthropic && ["What is 7+5?", "Search the web for the fixture."].includes(latestUser)) {
+    const discover = latestUser !== "What is 7+5?" && !result;
+    const message = discover
+      ? { role: "assistant", content: null, tool_calls: [{
+          id: "discover-one", type: "function",
+          function: { name: "discover_capabilities", arguments: '{"query":"write_file","kind":"tool"}' },
+        }] }
+      : { role: "assistant", content: result ? "Fixture research finished." : "12" };
+    res.end(JSON.stringify({
+      choices: [{ message }],
+      usage: { prompt_tokens: 40, completion_tokens: 6, prompt_tokens_details: { cached_tokens: 0 } },
+    }));
+    return;
+  }
   res.end(
     JSON.stringify(
       anthropic
@@ -63,6 +86,11 @@ const fixture = http.createServer(async (req, res) => {
                 ],
           }
         : {
+            usage: {
+              prompt_tokens: 40,
+              completion_tokens: 6,
+              prompt_tokens_details: { cached_tokens: 0 },
+            },
             choices: [
               {
                 message: result
@@ -162,7 +190,7 @@ async function until(fn) {
       JSON.stringify(lastCatalogState),
   );
 }
-async function start(defaultCatalog = false) {
+async function start(defaultCatalog = false, contextAssembly = "") {
   const log = path.join(root, "server.log");
   fs.writeFileSync(log, "");
   child = spawn(
@@ -182,6 +210,7 @@ async function start(defaultCatalog = false) {
         KAGEHA_MODEL_ENV_FILE: path.join(root, "model.env"),
         KAGEHA_HOME: path.join(root, "home"),
         KAGEHA_RESOURCE_ROOT: resources,
+        KAGEHA_CONTEXT_ASSEMBLY: contextAssembly,
       },
       stdio: ["ignore", fs.openSync(log, "a"), fs.openSync(log, "a")],
     },
@@ -282,6 +311,21 @@ try {
       );
     });
     assert(state.messages.some((m) => m.text.includes("Read notes.txt")));
+    const events = (await api("/api/sessions/" + chat + "/events")).events;
+    const timings = events.filter((event) => event.kind === "model_first_visible_output");
+    assert.equal(timings.length, 1);
+    assert.equal(timings[0].payload.model, model_id === "oa/model" ? "fixture-openai" : "fixture-anthropic");
+    assert(Number.isSafeInteger(timings[0].payload.elapsed_ms) && timings[0].payload.elapsed_ms >= 0);
+    if (model_id === "oa/model") {
+      const usage = events.findLast((event) => event.kind === "request_budget").payload;
+      assert.equal(usage.used_model_calls, 2);
+      assert.equal(usage.reported_input_tokens, 80);
+      assert.equal(usage.reported_output_tokens, 12);
+      assert.equal(usage.cached_tokens, 0);
+      assert.equal(usage.cache_usage_calls, 2);
+      assert.equal(usage.reported_fresh_input_tokens, 80);
+      assert.equal(usage.fresh_input_usage_calls, 2);
+    }
   }
   assert(
     records.some(
@@ -328,6 +372,7 @@ try {
   fs.writeFileSync(
     path.join(root, "workspace/.kageha/models.yaml"),
     JSON.stringify({
+      providers: { cheapllm: { base_url: endpoint + "/v1" } },
       models: [
         {
           id: "layered-fixture",
@@ -338,9 +383,25 @@ try {
       ],
     }),
   );
+  fs.appendFileSync(
+    path.join(root, "model.env"),
+    "GEMINI_API_KEY=gemini-fixture-key\nEXA_API_KEY=exa-fixture-key\n",
+  );
   await start(true);
   const shipped = (await api("/api/models")).all;
   assert(shipped.length > 50);
+  const cheapllm = shipped.find((model) => model.id === cheapllmId);
+  assert(cheapllm, "Missing CheapLLM DeepSeek from the shipped catalog");
+  assert.equal(cheapllm.provider, "cheapllm");
+  assert.equal(cheapllm.label, "DeepSeek V4.1 Flash 1017");
+  assert.equal(cheapllm.context_window, 131072);
+  assert.equal(cheapllm.ready, false);
+  fs.appendFileSync(path.join(root, "model.env"), "CHEAPLLM_API_KEY=cheapllm-env-fixture-key\n");
+  const cheapllmSetup = await api("/api/provider-setup");
+  assert.equal(cheapllmSetup.connections.find((connection) => connection.id === "cheapllm").ready, true);
+  assert(!JSON.stringify(cheapllmSetup).includes("cheapllm-env-fixture-key"));
+  await api("/api/provider-setup/key", { provider: "cheapllm", api_key: "cheapllm-fixture-key" });
+  assert.equal((await api("/api/provider-setup/test", { model_id: cheapllmId })).message, "OK");
   for (const provider of [
     "openai",
     "anthropic",
@@ -349,10 +410,50 @@ try {
     "kiro",
   ])
     assert(shipped.some((v) => v.provider === provider));
+  for (const name of ["Hydrogen", "Neon", "Argon", "Carbon"]) {
+    const suffix = name.toLowerCase();
+    const model = shipped.find((v) => v.id === `gemini-${suffix}`);
+    assert(model, `Missing Gemini 4 ${name} from the shipped catalog`);
+    assert.equal(model.provider, "gemini");
+    assert.equal(model.model, `gemini-4-${suffix}`);
+    assert.equal(model.label, `Gemini 4 ${name}`);
+    assert.equal(model.protocol, "openai_compat");
+    assert.equal(model.supported, true);
+    assert.equal(model.ready, true);
+    assert.equal(model.native_search, "gemini");
+    assert.equal(model.context_window, 1048576);
+    assert(model.capabilities.includes("tool_calling"));
+  }
+  const search = (await api("/api/provider-setup/search")).search;
+  assert.equal(search.options.find((option) => option.id === "exa").ready, true);
+  assert.equal(search.options.find((option) => option.id === "brave").ready, false);
+  assert.equal((await api("/api/provider-setup/search", {backend: "ddg"})).search.configured, "ddg");
+  assert.equal((await api("/api/provider-setup/search")).search.configured, "ddg");
   assert.equal(
     shipped.find((v) => v.id === "layered-fixture").model,
     "workspace-model",
   );
+  await stop();
+  await start(false, "stable");
+  const runCompact = async (id, message) => {
+    const chat = (await api("/api/sessions", {})).session_id;
+    return api("/api/chat/send", {
+      session_id: chat, client_request_id: id, message,
+      model: "oa/model", capability_preferences: { web_search: "auto" },
+    });
+  };
+  const firstCompact = records.length;
+  assert.equal((await runCompact("direct-math", "What is 7+5?")).message, "12");
+  assert.equal(records.length - firstCompact, 1);
+  assert.equal(records[firstCompact].body.tools, undefined);
+  assert.equal((await runCompact("compact-research", "Search the web for the fixture.")).message, "Fixture research finished.");
+  const researchCalls = records.slice(firstCompact + 1);
+  const toolNames = (record) => record.body.tools.map((tool) => tool.function.name);
+  assert.equal(researchCalls.length, 2);
+  assert(toolNames(researchCalls[0]).includes("web_search"));
+  assert(!toolNames(researchCalls[0]).includes("write_file"));
+  assert(toolNames(researchCalls[1]).includes("write_file"));
+  assert(!toolNames(researchCalls[1]).includes("shell"));
   console.log(
     JSON.stringify({
       ok: true,

@@ -52,7 +52,7 @@ const NAV: {
     group: "Connect",
     title: "Search",
     description:
-      "Pick a tool search engine and paste keys. Live-web models keep built-in search — the picker still drives research and citations.",
+      "Choose a search engine or use Auto to prefer the model provider’s search.",
   },
   {
     id: "media",

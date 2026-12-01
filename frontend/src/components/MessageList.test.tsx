@@ -106,6 +106,25 @@ describe("MessageList mobile scroll behavior", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows saved Gemini thoughts in a closed disclosure before journal replay", () => {
+    const conversation = mountConversationDom();
+    const saved = baseMessage({ text: "<thought>Checked the details.</thought> Here is the answer." });
+    const opened = render(<MessageList messages={[saved]} />, { container: conversation });
+    const view = within(conversation);
+    const thought = view.getByRole("button", { name: "Reasoning summary" });
+    expect(thought).toHaveAttribute("aria-expanded", "false");
+    expect(view.getByText("Here is the answer.")).toBeInTheDocument();
+    expect(view.queryByText("Checked the details.")).not.toBeInTheDocument();
+    fireEvent.click(thought);
+    expect(view.getByText("Checked the details.")).toBeInTheDocument();
+    opened.unmount();
+
+    render(<MessageList messages={[saved]} />, { container: mountConversationDom() });
+    const reopened = within(document.getElementById("conversation")!);
+    expect(reopened.getByRole("button", { name: "Reasoning summary" })).toHaveAttribute("aria-expanded", "false");
+    expect(reopened.queryByText("Checked the details.")).not.toBeInTheDocument();
+  });
+
   it("mounts recent history first, expands earlier rows, and resets for another thread", () => {
     const rows: ChatMessage[] = Array.from({ length: 60 }, (_, index) => ({ id: `row-${index}`, role: "user", text: `History row ${index}` }));
     const conversation = mountConversationDom();
@@ -235,7 +254,7 @@ describe("MessageList mobile scroll behavior", () => {
         statusLabel: "Verification unresolved", failureCause: "Additional verification could not finish: provider timeout." }),
     ]} />, { container: conversation });
     expect(container).toHaveTextContent("The requested answer is saved.");
-    expect(container).toHaveTextContent("Some results need checking");
+    expect(container).toHaveTextContent("Task incomplete");
     expect(container).toHaveTextContent("provider timeout");
     expect(container).not.toHaveTextContent("Run failed");
     expect(container.querySelector('[role="alert"]')).toBeNull();
@@ -248,9 +267,22 @@ describe("MessageList mobile scroll behavior", () => {
       baseMessage({ text: answer, resultStatus: "unverified", failureCause: answer }),
     ]} />, { container: conversation });
     const warning = container.querySelector('[role="status"]');
-    expect(warning).toHaveTextContent("some outcomes remain unverified");
+    expect(warning).toHaveTextContent("Some outcomes remain unverified");
     expect(warning).not.toHaveTextContent(answer);
     expect(container).toHaveTextContent(answer);
+  });
+
+  it("surfaces a specific blocker in the single incomplete notice", () => {
+    const conversation = mountConversationDom();
+    const reason = "Confirm who can accept the company's program terms.";
+    const { container } = render(<MessageList messages={[
+      baseMessage({ text: "The form is filled.", resultStatus: "unverified",
+        failureCause: "The form is filled.", completionStop: { reason: "partial", blockers: [reason] } }),
+    ]} />, { container: conversation });
+    const notice = within(container).getByTestId("unverified-status");
+    expect(notice).toHaveTextContent("Task blocked");
+    expect(notice).toHaveTextContent(reason);
+    expect(within(container).getAllByRole("status")).toHaveLength(1);
   });
 
   it("shows confirmed and unresolved checks with an explicit continuation action", () => {

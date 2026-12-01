@@ -165,6 +165,7 @@ export async function hydrateMessageTranscripts(
   activeTurnId: string,
   signal?: AbortSignal,
   onTurnHydrated?: (rows: ChatMessage[]) => void,
+  opts?: { maxTurns?: number; batch?: boolean },
 ): Promise<ChatMessage[]> {
   messages = restoreMissingAssistantRows(messages, turns, activeTurnId);
   const completed = turns
@@ -178,7 +179,10 @@ export async function hydrateMessageTranscripts(
   const next = [...messages];
   // The reader opens at the latest turn. Keep a single history request in flight.
   pairs.sort((a, b) => b.messageIndex - a.messageIndex);
-  for (const { turnId, messageIndex } of pairs) {
+  const targetPairs = opts?.maxTurns && opts.maxTurns > 0 ? pairs.slice(0, opts.maxTurns) : pairs;
+  const batchedUpdates: ChatMessage[] = [];
+  for (let pairIdx = 0; pairIdx < targetPairs.length; pairIdx++) {
+    const { turnId, messageIndex } = targetPairs[pairIdx];
     if (signal?.aborted) break;
     try {
       const frames = (await fetchTurnEvents(sessionId, threadId, turnId, signal)).map((frame) => ({
@@ -226,10 +230,17 @@ export async function hydrateMessageTranscripts(
         ...replayStreamFrames(next[messageIndex], frames, next[messageIndex].text),
         turnId,
       };
-      onTurnHydrated?.([...changed, next[messageIndex]]);
+      if (opts?.batch && pairIdx > 0) {
+        batchedUpdates.push(...changed, next[messageIndex]);
+      } else {
+        onTurnHydrated?.([...changed, next[messageIndex]]);
+      }
     } catch {
       /* keep plain-text history if the journal is unavailable */
     }
+  }
+  if (opts?.batch && batchedUpdates.length && !signal?.aborted) {
+    onTurnHydrated?.(batchedUpdates);
   }
 
   return next;

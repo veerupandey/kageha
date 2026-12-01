@@ -1,4 +1,7 @@
 //! Independent integration transport. Domain adapters and their owned stores are separate ports.
+mod public_https;
+pub use public_https::{get_public_https, public_https_url, PublicHttpsRateLimit, PublicHttpsResponse};
+
 use kageha_contracts::execution::Control;
 use std::{
     io,

@@ -7,11 +7,24 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test.mjs",
+    "test": "node --test test.mjs continuity.test.mjs connections.test.mjs",
+    "test:all": "node --test --test-concurrency=4 test.mjs *.test.mjs",
+    "test:hosted": "node --test hosted.test.mjs event-follows.test.mjs monitors.test.mjs reservation-followup.test.mjs tapbacks.test.mjs",
+    "test:mac-hub": "node --test mac-hub-bridge.test.mjs",
+    "test:replay": "node --test replay.test.mjs topic-routing.test.mjs",
+    "test:recovery": "node --test instagram.test.mjs harness-repair.test.mjs",
     "test:browser": "node ../../crates/kageha-loop/tests/webui_browser_e2e.mjs --personal-channels"
   },
   "dependencies": {
+    "@resvg/resvg-js": "2.6.2",
+    "beautiful-mermaid": "1.1.3",
+    "cheerio": "1.1.2",
+    "ical.js": "2.2.1",
+    "marked": "18.0.7",
     "mime-types": "^2.1.35",
+    "moment-timezone": "0.6.6",
+    "playwright-core": "1.56.1",
+    "sharp": "0.35.5",
     "twilio": "^5.10.0"
   }
 }

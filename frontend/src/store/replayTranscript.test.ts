@@ -41,6 +41,32 @@ it("restores a progress update and its tool activity without changing the final 
   } finally { fetcher.mockRestore(); }
 });
 
+it("restores the finalized reasoning summary from the journal on reopen", async () => {
+  const events = [
+    { sequence: 1, kind: "stream_item", payload: { item_id: "neon-reasoning", channel: "reasoning",
+      state: "delta", offset: 0, text: "Draft", summary: true } },
+    { sequence: 2, kind: "stream_item", payload: { item_id: "neon-reasoning", channel: "reasoning",
+      state: "completed", text: "Provider summary.", summary: true } },
+    { sequence: 3, kind: "stream_item", payload: { item_id: "aborted-reasoning", channel: "reasoning",
+      state: "delta", offset: 0, text: "Discarded attempt" } },
+    { sequence: 4, kind: "stream_item", payload: { item_id: "aborted-reasoning", channel: "reasoning",
+      state: "discarded" } },
+  ];
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    new Response(JSON.stringify({ events }), { headers: { "Content-Type": "application/json" } }));
+  try {
+    const messages = [{ id: "u", role: "user" as const, text: "Check", turnId: "t" }, assistant("a", "Final answer.", "t")];
+    const reopened = await hydrateMessageTranscripts("s", "thread", messages, [{ id: "t", objective: "Check", status: "success" }], "");
+    expect(reopened[1].text).toBe("Final answer.");
+    expect(reopened[1].blocks).toEqual([
+      { type: "reasoning", id: "stream-neon-reasoning", text: "Provider summary.", summary: true, streaming: false },
+      expect.objectContaining({ type: "narrative", text: "Final answer." }),
+    ]);
+  } finally {
+    fetcher.mockRestore();
+  }
+});
+
 it("restores a correction at its sent position despite transient block counts", async () => {
   const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(JSON.stringify({ events: [
     { sequence: 1, kind: "progress", payload: { source_kind: "assistant_narrative", text: "Before", offset: 0 } },

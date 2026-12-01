@@ -20,6 +20,9 @@ mod keyboard;
 mod mcp;
 mod observe;
 mod panel;
+mod private_idle;
+mod private_profile;
+mod draft_checkpoint;
 mod protocol;
 mod research;
 mod script;
@@ -195,6 +198,8 @@ impl Service {
                 | "cancel"
                 | "shutdown"
                 | "browser_selection"
+                | private_idle::CANDIDATES
+                | private_idle::VIEW
                 | "browser_adapters"
                 | "list_tabs"
                 | "list_user_tabs"
@@ -266,6 +271,9 @@ impl Service {
                 if self.decisions.is_some(){methods.push("browser_decide");}
                 if let Some(browsers) = &self.browsers {
                     methods.extend_from_slice(browser::METHODS);
+                    if browsers.private_session_retention() {
+                        methods.extend_from_slice(private_idle::LOCAL_METHODS);
+                    }
                     if browsers.action_backend != ActionBackend::Disabled {
                         methods.extend_from_slice(actions::METHODS);
                     }
@@ -335,6 +343,7 @@ impl Service {
             }
             method
                 if browser::METHODS.contains(&method)
+                    || private_idle::LOCAL_METHODS.contains(&method)
                     || actions::METHODS.contains(&method)
                     || method == "run_script"
                     || action_journal::CONTROL_METHODS.contains(&method) =>
@@ -354,6 +363,10 @@ impl Service {
                                 && reply.result["status"] == "stopped")
                                 || (request.method == "run_script"
                                     && reply.result["status"] != "completed")
+                                || (request.method == "select_observed" && reply.result["status"] == "blocked")
+                                || (request.method == "click_observed"
+                                    && reply.result["receipt"]["personal_checkout"].is_object()
+                                    && reply.result["verification"] == "awaiting_site_confirmation")
                             {
                                 "partial"
                             } else {
@@ -453,6 +466,7 @@ async fn serve(
     http_config: Option<http_api::Config>,
     mcp_scope: Option<(String, String)>,
     decision_config: Option<&str>,
+    persist_private: bool,
 ) -> io::Result<()> {
     let decisions=decision_config.map(|path|decisions::Runtime::load(std::path::Path::new(path),&state.root).map(Arc::new)).transpose()?;
     let managed = canary_workspace
@@ -491,6 +505,7 @@ async fn serve(
                 action_backend,
                 adapters,
                 managed,
+                persist_private.then(|| state.epoch.clone()),
             )
         }),
         state,
@@ -569,6 +584,10 @@ fn main() {
 async fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [mode, executable, root] = args.as_slice() {
+        if mode == "--keep-private-chromium" {
+            let result = private_profile::keep(std::path::Path::new(executable), std::path::Path::new(root)).await;
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
         if mode == "--watch-owned-chromium" {
             let result =
                 watchdog::watch(std::path::Path::new(executable), std::path::Path::new(root)).await;
@@ -582,7 +601,7 @@ async fn run() {
         return;
     }
     if args == ["--help"] {
-        println!("kageha-browser --state-dir ABSOLUTE_PRIVATE_DIR --instance-id ID --application-id ID [--chromium ABSOLUTE_EXECUTABLE] [--lightpanda ABSOLUTE_EXECUTABLE] [--curl ABSOLUTE_EXECUTABLE] [--adapter-config ABSOLUTE_JSON] [--standalone on | --fixture-actions on | --application-bridge on]\nStandalone HTTP: --http-listen IP:PORT --http-token-file ABSOLUTE_PRIVATE_FILE\nStandalone MCP: --mcp on --mcp-workspace ID --mcp-client ID\nUse --canary-workspace ID with application mode to restrict the daemon to one workspace and private Chromium. --schema prints the contract.");
+        println!("kageha-browser --state-dir ABSOLUTE_PRIVATE_DIR --instance-id ID --application-id ID [--chromium ABSOLUTE_EXECUTABLE] [--lightpanda ABSOLUTE_EXECUTABLE] [--curl ABSOLUTE_EXECUTABLE] [--adapter-config ABSOLUTE_JSON] [--standalone on | --fixture-actions on | --application-bridge on]\nStandalone private profile retention: --persist-private on\nStandalone HTTP: --http-listen IP:PORT --http-token-file ABSOLUTE_PRIVATE_FILE\nStandalone MCP: --mcp on --mcp-workspace ID --mcp-client ID\nUse --canary-workspace ID with application mode to restrict the daemon to one workspace and private Chromium. --schema prints the contract.");
         return;
     }
     let mut root = None;
@@ -595,6 +614,7 @@ async fn run() {
     let mut fixture_actions = None;
     let mut application_bridge = None;
     let mut standalone = None;
+    let mut persist_private = None;
     let mut canary_workspace = None;
     let mut initial_profile = None;
     let mut http_listen = None;
@@ -619,6 +639,7 @@ async fn run() {
             "--fixture-actions" => &mut fixture_actions,
             "--application-bridge" => &mut application_bridge,
             "--standalone" => &mut standalone,
+            "--persist-private" => &mut persist_private,
             "--canary-workspace" => &mut canary_workspace,
             "--initial-profile" => &mut initial_profile,
             "--http-listen" => &mut http_listen,
@@ -680,6 +701,14 @@ async fn run() {
         (None, None, Some("on")) => ActionBackend::Standalone,
         _ => {
             eprintln!("select one action backend with --chromium");
+            std::process::exit(2);
+        }
+    };
+    let persist_private = match persist_private.as_deref() {
+        None => false,
+        Some("on") if action_backend == ActionBackend::Standalone && chromium.is_some() => true,
+        _ => {
+            eprintln!("--persist-private on requires standalone mode and a Chromium executable");
             std::process::exit(2);
         }
     };
@@ -763,6 +792,7 @@ async fn run() {
                         http_config,
                         mcp_scope,
                         decision_config.as_deref(),
+                        persist_private,
                     )
                     .await
                 }

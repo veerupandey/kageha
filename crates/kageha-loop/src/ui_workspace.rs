@@ -32,13 +32,17 @@ use crate::{ui_uploads, webui::Database};
 use kageha_workspace::task::{FileChange, TaskWorkspace, STATE_DIR, WORKSPACE_DIR};
 use rusqlite::{params, OptionalExtension};
 use std::io;
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS ui_artifact_evidence(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,
             outcome_id TEXT NOT NULL,path TEXT NOT NULL,sha256 TEXT NOT NULL,
-            PRIMARY KEY(chat_id,turn_id,outcome_id,path));",
+            PRIMARY KEY(chat_id,turn_id,outcome_id,path));
+         CREATE TABLE IF NOT EXISTS ui_inline_reports(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,
+            path TEXT NOT NULL,sha256 TEXT NOT NULL,markdown TEXT NOT NULL,
+            PRIMARY KEY(chat_id,turn_id));",
     )
 }
 
@@ -352,6 +356,23 @@ pub(crate) fn inputs_note(db: &Database, chat: &str, request: &str) -> Option<se
     )}))
 }
 
+pub(crate) fn approved_media_note(db: &Database, chat: &str) -> io::Result<Option<Value>> {
+    let connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+    let mut statement = connection.prepare(
+        "SELECT u.path,u.filename,u.mime,u.sha256 FROM ui_reused_files r
+         JOIN ui_uploads u USING(chat_id,path,sha256) WHERE r.chat_id=?
+         AND (u.mime LIKE 'image/%' OR u.mime LIKE 'video/%') ORDER BY r.rowid DESC LIMIT 16",
+    ).map_err(io::Error::other)?;
+    let references = statement.query_map([chat], |row| Ok(json!({
+        "path":row.get::<_,String>(0)?,"filename":row.get::<_,String>(1)?,
+        "mime":row.get::<_,String>(2)?,"sha256":row.get::<_,String>(3)?,
+    }))).map_err(io::Error::other)?.collect::<rusqlite::Result<Vec<_>>>().map_err(io::Error::other)?;
+    Ok((!references.is_empty()).then(|| json!({"role":"system","content":format!(
+        "These media files were already approved and copied into this chat. Reuse the matching exact path for follow-ups about them. Inspect the selected video or image when asked about its content. Approved media: {}",
+        Value::Array(references)
+    )})))
+}
+
 /// Chat-root relative artifact path for a workspace-relative path, or `None` for paths that
 /// are Host-owned (`.kageha/`) or not a plain relative path.
 pub(crate) fn artifact_path(workspace_path: &str) -> Option<String> {
@@ -381,6 +402,26 @@ pub(crate) fn register_changes(
     turn: &str,
     changes: &[FileChange],
 ) -> io::Result<Vec<String>> {
+    register_file_changes(db, chat, turn, changes, None)
+}
+
+pub(crate) fn register_inline_report(
+    db: &Database,
+    chat: &str,
+    turn: &str,
+    change: &FileChange,
+    markdown: &str,
+) -> io::Result<Vec<String>> {
+    register_file_changes(db, chat, turn, std::slice::from_ref(change), Some(markdown))
+}
+
+fn register_file_changes(
+    db: &Database,
+    chat: &str,
+    turn: &str,
+    changes: &[FileChange],
+    inline_report: Option<&str>,
+) -> io::Result<Vec<String>> {
     let mut connection = db
         .lock()
         .map_err(|_| io::Error::other("database unavailable"))?;
@@ -407,10 +448,35 @@ pub(crate) fn register_changes(
             params![chat, turn, path],
         )
         .map_err(io::Error::other)?;
+        if let Some(markdown) = inline_report {
+            tx.execute(
+                "INSERT INTO ui_inline_reports(chat_id,turn_id,path,sha256,markdown) VALUES (?,?,?,?,?)
+                 ON CONFLICT(chat_id,turn_id) DO UPDATE SET path=excluded.path,
+                    sha256=excluded.sha256,markdown=excluded.markdown",
+                params![chat, turn, path, change.sha256, markdown],
+            )
+            .map_err(io::Error::other)?;
+        }
         registered.push(path);
     }
     tx.commit().map_err(io::Error::other)?;
     Ok(registered)
+}
+
+/// The email can reuse the report only while its registered artifact version is current.
+pub(crate) fn inline_report_source(
+    db: &rusqlite::Connection,
+    chat: &str,
+    turn: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT r.markdown FROM ui_inline_reports r
+         JOIN ui_uploads u ON u.chat_id=r.chat_id AND u.path=r.path AND u.sha256=r.sha256
+         WHERE r.chat_id=? AND r.turn_id=?",
+        params![chat, turn],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 /// Writes `notes/progress.md` when the runtime compacts the context (Requirement 11.3) and
@@ -619,6 +685,22 @@ mod tests {
         // Opening the workspace restores a deleted plan as an empty file.
         std::fs::remove_file(workspace.root().join("todo.md")).unwrap();
         assert_eq!(read_plan(&db, "chat").unwrap().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn an_inline_report_is_bound_to_its_turn_and_exact_artifact() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = database(directory.path());
+        let workspace = open_for_chat(&db, "chat").unwrap();
+        let change = workspace.write("outputs/report.html", b"rendered report").unwrap();
+        register_inline_report(&db, "chat", "turn", &change, "# Edited report").unwrap();
+        let get = |turn| inline_report_source(&db.lock().unwrap(), "chat", turn).unwrap();
+        assert_eq!(get("turn").as_deref(), Some("# Edited report"));
+        assert_eq!(get("other turn"), None);
+
+        let replacement = workspace.write("outputs/report.html", b"replacement").unwrap();
+        register_changes(&db, "chat", "other turn", &[replacement]).unwrap();
+        assert_eq!(get("turn"), None);
     }
 
     #[test]

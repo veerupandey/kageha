@@ -190,7 +190,7 @@ pub fn rank(
     now: u64,
 ) -> LearnedContext {
     rank_visible(lessons.iter().filter(|lesson| lesson.status == LessonStatus::Active),
-        skills, stats, request_text, task_type, now)
+        skills, stats, request_text, task_type, now, MAX_CONTEXT_BYTES)
 }
 
 fn rank_visible<'a>(
@@ -200,6 +200,7 @@ fn rank_visible<'a>(
     request_text: &str,
     task_type: Option<&str>,
     now: u64,
+    max_bytes: usize,
 ) -> LearnedContext {
     let mut candidates: Vec<Scored<'_>> = Vec::new();
     for lesson in lessons {
@@ -342,7 +343,7 @@ fn rank_visible<'a>(
     let mut context = LearnedContext::default();
     let mut text = String::from(CONTEXT_HEADER);
     for entry in ranked {
-        if text.len() + 1 + entry.line.len() > MAX_CONTEXT_BYTES {
+        if text.len() + 1 + entry.line.len() > max_bytes {
             continue;
         }
         text.push('\n');
@@ -387,6 +388,30 @@ impl SqliteLearning {
         skills: &[SkillCandidate],
         now: u64,
     ) -> io::Result<LearnedContext> {
+        self.context_at_with_budget(agent, request_text, task_type, skills, now, MAX_CONTEXT_BYTES)
+    }
+
+    /// Use the same ranked, access-scoped results with a smaller byte budget.
+    pub fn context_with_budget(
+        &self,
+        agent: &str,
+        request_text: &str,
+        task_type: Option<&str>,
+        skills: &[SkillCandidate],
+        max_bytes: usize,
+    ) -> io::Result<LearnedContext> {
+        self.context_at_with_budget(agent, request_text, task_type, skills, now_ms(), max_bytes)
+    }
+
+    fn context_at_with_budget(
+        &self,
+        agent: &str,
+        request_text: &str,
+        task_type: Option<&str>,
+        skills: &[SkillCandidate],
+        now: u64,
+        max_bytes: usize,
+    ) -> io::Result<LearnedContext> {
         let lessons = self.visible_lessons(agent, false)?;
         let db = self.lock()?;
         let mut stats = BTreeMap::new();
@@ -399,13 +424,14 @@ impl SqliteLearning {
             }
         }
         drop(db);
-        Ok(rank(&lessons, skills, &stats, request_text, task_type, now))
+        Ok(rank_visible(lessons.iter().filter(|lesson| lesson.status == LessonStatus::Active),
+            skills, &stats, request_text, task_type, now, max_bytes.min(MAX_CONTEXT_BYTES)))
     }
 
     /// Explicit recall also shows the requesting agent's relevant unverified candidates.
     pub fn search_lessons(&self, agent: &str, query: &str) -> io::Result<LearnedContext> {
         let lessons = self.visible_lessons(agent, true)?;
-        Ok(rank_visible(lessons.iter(), &[], &BTreeMap::new(), query, None, now_ms()))
+        Ok(rank_visible(lessons.iter(), &[], &BTreeMap::new(), query, None, now_ms(), MAX_CONTEXT_BYTES))
     }
 
     fn visible_lessons(&self, agent: &str, include_candidates: bool) -> io::Result<Vec<Lesson>> {
@@ -519,8 +545,9 @@ fn skill_stats(db: &Connection, skill: &str, revision: u64) -> io::Result<SkillS
     let revision = i64::try_from(revision).unwrap_or(i64::MAX);
     let (successes, decided): (i64, i64) = db
         .query_row(
-            "SELECT COALESCE(SUM(success),0),COUNT(*) FROM (SELECT success FROM learn_skill_uses
-             WHERE skill=? AND revision=? AND success IS NOT NULL ORDER BY at DESC,request_id LIMIT ?)",
+            "SELECT COALESCE(SUM(success),0),COUNT(*) FROM (SELECT a.success FROM learn_skill_assessments a
+             JOIN learn_skill_uses u USING(skill,request_id)
+             WHERE u.skill=? AND u.revision=? AND a.success IS NOT NULL ORDER BY u.at DESC,u.request_id LIMIT ?)",
             params![skill, revision, SKILL_WINDOW as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

@@ -37,7 +37,7 @@ const model = http.createServer(async (req, res) => {
   if (intent === "stream incremental fixture") {
     assert.equal(body.stream, true);
     res.writeHead(200, {"Content-Type":"text/event-stream"});
-    res.write('data: {"choices":[{"delta":{"content":"First "}}]}\n\n');
+    res.write('data: {"choices":[{"delta":{"reasoning_content":"Checked the evidence.","content":"First "}}]}\n\n');
     await new Promise(resolve => { releaseStream = resolve; });
     res.end('data: {"choices":[{"delta":{"content":"second."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
     return;
@@ -131,10 +131,11 @@ async function api(url, body) {
   assert.equal(r.status, 200, text);
   return JSON.parse(text);
 }
-async function feed(chat, after = 0) {
+async function feed(chat, after = 0, fromSnapshot = false) {
   const abort = new AbortController();
+  const cursor = fromSnapshot ? "from_snapshot=1&include_live=0" : `after_sequence=${after}`;
   const response = await fetch(
-    base + `/api/sessions/${chat}/live/stream?after_sequence=${after}`,
+    base + `/api/sessions/${chat}/live/stream?${cursor}`,
     { headers: { Authorization: "Bearer " + token }, signal: abort.signal },
   );
   assert.equal(response.status, 200);
@@ -211,6 +212,10 @@ try {
   await until(() => events(reconnected).find(event => event.kind === "stream_item" && event.payload?.text === "second."));
   await until(() => events(reconnected).find(event => event.kind === "done"));
   assert((await api(`/api/sessions/${streamChat}`)).messages.some(message => message.text === "First second."));
+  const saved = await api(`/api/sessions/${streamChat}/events?turn_id=${streamed.turn_id}&include_live=0`);
+  const thoughts = saved.events.filter(event => event.kind === "stream_item" && event.payload?.channel === "reasoning");
+  assert(thoughts.some(event => event.payload.state === "delta" && event.payload.text === "Checked the evidence."));
+  assert(thoughts.some(event => event.payload.state === "completed" && event.payload.text === "Checked the evidence."));
   reconnected.abort.abort();
   await reconnected.pump;
   const accepted = await api("/api/chat/stream", {
@@ -276,6 +281,11 @@ try {
   const last = live.last;
   live.abort.abort();
   await live.pump;
+  const passive = await feed(chat, 0, true);
+  const passiveSnap = await until(() => passive.frames.find(f => f.event === "snapshot"));
+  assert(passiveSnap.data.sequence >= last);
+  assert.equal(passiveSnap.data.live, undefined);
+  assert.equal(passiveSnap.data.workers[0].state, "succeeded");
   const next = await api("/api/jobs", {
     session_id: chat,
     agent_id: "main",
@@ -285,6 +295,14 @@ try {
   await until(
     async () => (await api("/api/jobs/" + next.id)).job.state === "succeeded",
   );
+  await until(() => events(passive).some(e => e.kind === "worker" && e.job.id === next.id && e.job.state === "succeeded"));
+  assert(events(passive).every(e => e.sequence > passiveSnap.data.sequence));
+  passive.abort.abort();
+  await passive.pump;
+  assert.deepEqual((await api("/api/jobs?view=summary&limit=1")).jobs, [
+    { id: next.id, objective: "reconnected child", state: "succeeded" },
+  ]);
+  assert.deepEqual((await api("/api/jobs?limit=1")).jobs.map(job => job.id), [next.id]);
   const calls = modelCalls;
   const restored = await feed(chat, last);
   const snap = await until(() =>

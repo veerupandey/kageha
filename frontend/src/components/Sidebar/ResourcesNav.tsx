@@ -11,14 +11,20 @@ const RESOURCES: { id: string; label: string; Icon: ComponentType<IconProps> }[]
 interface ResourcesNavProps {
   onNavigate?: (id: string) => void;
   knowledgeEnabled?: boolean;
+  peersEnabled?: boolean;
 }
 
-export function ResourcesNav({ onNavigate, knowledgeEnabled = true }: ResourcesNavProps) {
-  const resources = knowledgeEnabled ? RESOURCES : RESOURCES.filter((item) => item.id !== "knowledge");
+export function ResourcesNav({ onNavigate, knowledgeEnabled = true, peersEnabled = true }: ResourcesNavProps) {
+  const resources = RESOURCES.filter((item) => {
+    if (item.id === "knowledge" && !knowledgeEnabled) return false;
+    if (item.id === "agent_network" && !peersEnabled) return false;
+    return true;
+  });
   const peerPendingCount = useAppStore((s) => s.peerPendingCount);
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem("kageha.sidebar.resources") !== "0"; } catch { return true; }
   });
+  if (resources.length === 0) return null;
   const toggle = () => {
     const next = !collapsed;
     setCollapsed(next);

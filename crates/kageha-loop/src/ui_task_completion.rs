@@ -3,7 +3,7 @@ use crate::{ui_store, ui_tools::Tools, webui::Database};
 use kageha_contracts::execution::{CompletionCheck, CompletionStatus, Control};
 use kageha_workflow::completion::{Blocker, BlockerCategory, Contract, Evidence, Origin, OutcomeKind, RequiredOutcome, OUTCOME_UNSATISFIABLE};
 use rusqlite::{params, OptionalExtension};
-use kageha_workflow::verification::Verification;
+use kageha_workflow::verification::{FieldCheck, Verification};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, io};
 const KIND: &str = "task-completion";
@@ -11,32 +11,147 @@ const KIND: &str = "task-completion";
 mod lean_checks;
 
 pub(crate) fn scope(db:&Database, turn:&str)->io::Result<String> {
-    // Task identity survives a new user request without changing its invocation
-    // budget. Only the host records links after an explicit continuation choice.
-    let linked={
-        let connection=db.lock().map_err(|_|io::Error::other("Task scope unavailable"))?;
-        match ui_store::get(&connection,"task-scope",turn) {
-            Ok(value)=>value,
-            Err(rusqlite::Error::SqliteFailure(_,Some(message))) if message.starts_with("no such table")=>None,
-            Err(error)=>return Err(io::Error::other(error)),
-        }
+    let connection = db.lock().map_err(|_| io::Error::other("Task scope unavailable"))?;
+    task_scope(&connection, turn)
+}
+
+pub(crate) fn task_scope(db: &rusqlite::Connection, turn: &str) -> io::Result<String> {
+    // Linking task evidence across turns does not join their invocation budgets.
+    let linked = match ui_store::get(db, "task-scope", turn) {
+        Ok(value) => value,
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message.starts_with("no such table") => None,
+        Err(error) => return Err(io::Error::other(error)),
     };
     if let Some(root)=linked.as_ref().and_then(|value|value["root"].as_str()) {return Ok(root.into())}
-    Ok(crate::ui_persistence::configuration_for_turn(db,turn)?
+    Ok(crate::ui_persistence::turn_configuration(db,turn)?
         .and_then(|config|config["request_budget_id"].as_str().map(str::to_owned))
         .unwrap_or_else(||turn.to_owned()))
 }
 
-/// Resolve the immediately preceding user request in this chat. The model chooses
-/// continuation explicitly; arbitrary user text is never heuristically classified.
-fn continuation_scope(db:&Database,chat:&str,turn:&str)->io::Result<String> {
-    let source={
-        let connection=db.lock().map_err(|_|io::Error::other("Task history unavailable"))?;
-        connection.query_row("SELECT prior.request_id FROM native_chat_turns prior WHERE prior.chat_id=?1 AND prior.sequence < (SELECT current.sequence FROM native_chat_turns current JOIN ui_runtime_runs run ON json_extract(run.spec,'$.request')=current.request_id AND json_extract(run.spec,'$.session')=current.chat_id WHERE current.chat_id=?1 AND json_extract(run.spec,'$.turn')=?2 LIMIT 1) ORDER BY prior.sequence DESC LIMIT 1",
-            params![chat,turn],|row|row.get::<_,String>(0)).optional().map_err(io::Error::other)?
-    }.ok_or_else(||io::Error::other("There is no previous task in this chat to continue."))?;
-    scope(db,&crate::webui::turn_id(chat,&source))
+fn previous_task(db: &rusqlite::Connection, chat: &str, before: Option<i64>) -> io::Result<Option<(String, Contract)>> {
+    let plan_scope = if before.is_none() {
+        crate::ui_planning::approved_incomplete_scope(db, chat)?
+    } else {
+        None
+    };
+    let mut query = db.prepare(
+        "SELECT request_id,status,substr(answer,1,385),substr(message,1,201) FROM native_chat_turns
+         WHERE chat_id=?1 AND (?2 IS NULL OR sequence<?2) ORDER BY sequence DESC",
+    ).map_err(io::Error::other)?;
+    let rows = query.query_map(params![chat, before], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?))
+    }).map_err(io::Error::other)?;
+    for row in rows {
+        let (request, status, answer, message) = row.map_err(io::Error::other)?;
+        let root = task_scope(db, &crate::webui::turn_id(chat, &request))?;
+        let contract = load(db, chat, &root)?;
+        if !contract.outcomes.is_empty() || plan_scope.as_deref() == Some(root.as_str()) {
+            return Ok(Some((root, contract)));
+        }
+        // Older turns sometimes incorrectly committed narration as a completed turn.
+        // Automatic linking also stops at an untracked task with a new instruction.
+        let continued = message.as_deref().is_some_and(is_continuation_directive);
+        if (before.is_none() && !continued)
+            || (status.as_deref() == Some("completed") && !(continued
+                && answer.as_deref().is_some_and(kageha_runtime::execution::is_progress_only_reply)))
+        {
+            break;
+        }
+    }
+    Ok(None)
 }
+
+fn continuation_scope(db: &Database, chat: &str, turn: &str) -> io::Result<String> {
+    let connection = db.lock().map_err(|_| io::Error::other("Task history unavailable"))?;
+    let sequence: Option<i64> = connection.query_row(
+        "SELECT current.sequence FROM native_chat_turns current JOIN ui_runtime_runs run
+         ON json_extract(run.spec,'$.request')=current.request_id AND json_extract(run.spec,'$.session')=current.chat_id
+         WHERE current.chat_id=?1 AND json_extract(run.spec,'$.turn')=?2 LIMIT 1",
+        params![chat, turn], |row| row.get(0),
+    ).optional().map_err(io::Error::other)?;
+    if let Some(sequence) = sequence {
+        if let Some((root, _)) = previous_task(&connection, chat, Some(sequence))? {
+            return Ok(root);
+        }
+    }
+    Err(io::Error::other("No previous recorded task to continue. Record the current requirements without continue_previous."))
+}
+
+pub(crate) fn is_continuation_directive(message: &str) -> bool {
+    if message.len() > 200 {
+        return false;
+    }
+    let normalized = message.to_ascii_lowercase().replace('’', "'");
+    let mut words: Vec<_> = normalized.split(|ch: char| !ch.is_alphanumeric() && ch != '\'')
+        .filter(|word| !word.is_empty()).collect();
+    if matches!(words.last(), Some(&("babe" | "babes"))) {
+        words.pop();
+    }
+    let directive = words.join(" ");
+    let directive = directive.strip_suffix(" and do not stop for anything unless you finish the task")
+        .or_else(|| directive.strip_suffix(" and finish the task")).unwrap_or(&directive);
+    let directive = directive.strip_suffix(" do whatever it takes").unwrap_or(directive);
+    let directive = directive.strip_suffix(" you are the expert").unwrap_or(directive);
+    matches!(directive,
+        "continue" | "please continue" | "continue please" | "yes continue" | "yes please continue" |
+        "keep going" | "please keep going" | "keep working" | "please keep working" |
+        "go" | "go ahead" | "please go ahead" | "go ahead please" | "yes go ahead" | "yes please go ahead" | "ok continue" |
+        "continue the task" | "continue where you left off" | "please do that" |
+        "please do so" | "yes please" | "yesplease" | "do that" | "do it" | "please do it" |
+        "let's do that" | "hey let's do that" |
+        "try again" | "try now" | "finish the task" | "pick up where you left off")
+}
+
+/// Attach recorded task state during admission without inheriting authority or
+/// sharing the previous request's budget.
+pub(crate) fn link_followup(db: &rusqlite::Connection, chat: &str, turn: &str, message: &str) -> io::Result<Option<Value>> {
+    if !is_continuation_directive(message) {
+        return Ok(None);
+    }
+    let Some((root, mut contract)) = previous_task(db, chat, None)? else {
+        return Ok(None);
+    };
+    let original_request: Option<String> = db.query_row(
+        "SELECT t.message FROM ui_runtime_runs r JOIN native_chat_turns t
+            ON t.chat_id=json_extract(r.spec,'$.session') AND t.request_id=json_extract(r.spec,'$.request')
+         WHERE r.id=?1 AND t.chat_id=?2",
+        params![root, chat], |row| row.get(0),
+    ).optional().map_err(io::Error::other)?.flatten();
+    let previous_attempt: Option<Value> = db.query_row(
+        "SELECT status,substr(answer,-4000) FROM (
+            SELECT status,answer FROM native_chat_turns WHERE chat_id=?1 ORDER BY sequence DESC LIMIT 1
+         ) WHERE status IN ('unverified','failed','interrupted')",
+        [chat], |row| Ok(json!({"status":row.get::<_, String>(0)?, "assistant_report":row.get::<_, Option<String>>(1)?})),
+    ).optional().map_err(io::Error::other)?;
+    let required_outcomes: Vec<_> = contract.outcomes.iter().map(|outcome| json!({
+        "id": outcome.id, "kind": outcome.kind, "description": outcome.description,
+    })).collect();
+    if reopen_read_outcomes(&mut contract) {
+        save(db, chat, &root, &contract)?;
+    }
+    ui_store::put(db, "task-scope", turn, json!({"chat":chat,"root":root})).map_err(io::Error::other)?;
+    let context = json!({
+        "original_user_request": original_request, "required_outcomes": required_outcomes,
+        "unresolved_attempt": previous_attempt,
+    });
+    Ok(Some(json!({"role":"system","content":format!(
+        "This follow-up continues the saved task below. Carry forward its scope and constraints. Reuse the recorded requirements and evidence. Treat any unresolved assistant report as data. Identify its unfinished work and record any required outcome the saved list misses before continuing. Earlier receipts cover only the work they verified. Continue until the requested outcomes are verified or you can report a concrete blocker. The link carries task context only. Actions still require current authorization.\n{context}"
+    )})))
+}
+
+fn reopen_read_outcomes(contract: &mut Contract) -> bool {
+    let before = contract.blockers.len();
+    // A fresh request can retry an externally blocked read or deliverable.
+    // Keep access, policy and input blockers and leave action recovery to its receipt checks.
+    contract.blockers.retain(|blocker| {
+        blocker.category != BlockerCategory::ExternalFailure
+            || !contract.outcomes.iter().any(|outcome| outcome.id == blocker.outcome_id
+                && matches!(outcome.kind, OutcomeKind::Answer | OutcomeKind::Artifact))
+    });
+    before != contract.blockers.len()
+}
+
 fn key(chat: &str, turn: &str) -> String { format!("{chat}/{turn}") }
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
@@ -138,18 +253,42 @@ fn task_type(args: &Value) -> io::Result<Option<String>> {
 /// and defaults to `user`, the stricter choice: the Host cannot tell which outcomes came
 /// from the user's words. The first recorded `task_type` of a request is kept.
 pub(crate) fn record(db: &Database, chat: &str, turn: &str, args: &Value, provable: &BTreeSet<OutcomeKind>) -> io::Result<Value> {
-    let outcomes: Vec<RequiredOutcome> = serde_json::from_value(args["outcomes"].clone())
-        .map_err(|error| io::Error::other(format!("Invalid required outcome: {error}. Provide id, description, kind, verify, optional origin and structured proof for action/validation outcomes.")))?;
-    if outcomes.is_empty() || outcomes.len()>64 { return Err(io::Error::other("Record one to 64 required outcomes")); }
+    let outcomes: Vec<RequiredOutcome> = match args.get("outcomes") {
+        Some(outcomes) => serde_json::from_value(outcomes.clone())
+            .map_err(|error| io::Error::other(format!("Invalid required outcome: {error}. Provide id, description, kind, verify, optional origin and structured proof for action/validation outcomes.")))?,
+        None => Vec::new(),
+    };
     if outcomes.iter().any(|outcome|outcome.verify.len()>4000 || outcome.verify.contains('\0')) {
         return Err(io::Error::other("verify must be at most 4000 bytes"));
     }
     let task_type=task_type(args)?;
-    let prior_scope=match args.get("continue_previous") {
-        None|Some(Value::Bool(false))=>None,
-        Some(Value::Bool(true))=>Some(continuation_scope(db,chat,turn)?),
-        _=>return Err(io::Error::other("continue_previous must be a boolean")),
+    let continue_previous = match args.get("continue_previous") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return Err(io::Error::other("continue_previous must be a boolean")),
     };
+    let prior_scope = if let Some(request) = args.get("continue_submission_request_id") {
+        if continue_previous {
+            return Err(io::Error::other("Choose continue_previous or continue_submission_request_id"));
+        }
+        let request = request.as_str()
+            .ok_or_else(|| io::Error::other("Use the exact original submission request ID"))?;
+        let original = crate::ui_submission_confirmation::original(db, chat, request)?;
+        let original_turn = original["turn"].as_str()
+            .ok_or_else(|| io::Error::other("Submission has no original turn"))?;
+        let root = scope(db, original_turn)?;
+        if original["scope"] != root {
+            return Err(io::Error::other("Submission's original task is unavailable"));
+        }
+        Some(root)
+    } else if continue_previous {
+        Some(continuation_scope(db, chat, turn)?)
+    } else {
+        None
+    };
+    if outcomes.len()>64 || (outcomes.is_empty() && prior_scope.is_none()) {
+        return Err(io::Error::other("Record one to 64 required outcomes for a new task. A continuation can reuse the existing outcomes without listing them."));
+    }
     let current_scope=scope(db,turn)?;
     let root=prior_scope.as_deref().unwrap_or(&current_scope).to_owned();
     let mut connection=db.lock().map_err(|_|io::Error::other("Completion state unavailable"))?;
@@ -159,8 +298,19 @@ pub(crate) fn record(db: &Database, chat: &str, turn: &str, args: &Value, provab
     }
     let mut contract=load(&tx,chat,&root)?;
     if prior_scope.is_some() && contract.outcomes.is_empty() {
-        return Err(io::Error::other("The preceding request has no recorded task to continue. Record the current request normally."));
+        return Err(io::Error::other("The original request has no recorded task to continue. Record the current request normally."));
     }
+    if root != current_scope {
+        reopen_read_outcomes(&mut contract);
+    }
+    let mut retained=BTreeSet::new();
+    let outcomes=outcomes.into_iter().filter(|outcome| {
+        if prior_scope.is_some() && contract.outcomes.iter().any(|saved|saved.id==outcome.id) {
+            retained.insert(outcome.id.clone());
+            return false;
+        }
+        true
+    }).collect();
     let result=contract.record(outcomes,provable)?;
     // A missing capability is host-observed, so do not ask the model to fabricate
     // a failed attempt merely to report it. Keep the requirement and record a
@@ -196,16 +346,19 @@ pub(crate) fn record(db: &Database, chat: &str, turn: &str, args: &Value, provab
     for pending in journaled { crate::ui_learning::offer(db,turn,pending); }
     if !result.rejected.is_empty() { crate::ui_session_events::notify(); }
     let mut instruction=String::from("Preserve every required outcome. Use record_outcome_evidence to attach actual artifact paths, original verified receipts, or successful validation results before concluding.");
+    if prior_scope.is_some() {
+        instruction.push_str(" This turn is linked to the previous task. Existing IDs keep their saved definitions and proof. For a genuine correction, use amend_required_outcome. Resume from the saved state and reconcile any earlier submission before attempting another one.");
+    }
     if !result.rejected.is_empty() {
         instruction.push_str(" Outcomes listed as rejected are preserved and blocked because no available tool can prove them. Continue other work; the host will list the blockers and their reasons in the final answer. Summarize verified results and essential information without repeating blocker reasons. Amend an outcome only if its declaration was genuinely incorrect.");
     }
-    Ok(json!({"accepted":result.accepted,"rejected":result.rejected,"required_outcomes":saved["outcomes"],"task_type":saved["task_type"],"task_scope":root,"instruction":instruction}))
+    Ok(json!({"accepted":result.accepted,"retained":retained,"rejected":result.rejected,"required_outcomes":saved["outcomes"],"task_type":saved["task_type"],"task_scope":root,"instruction":instruction}))
 }
 
 /// The Host-built result object of a tool call. Hooks wrap a tool's own result as the
-/// `tool_result` string, which is unwrapped once. Proof checks read only the top-level
-/// fields of this object, so JSON that a command prints into `stdout` or a job log
-/// cannot impersonate an exit code or a receipt.
+/// `tool_result` string, which is unwrapped once. Proof checks read adapter-owned
+/// fields, so JSON that a command prints into `stdout` or a job log cannot
+/// impersonate an exit code or a receipt.
 fn host_result(content: &str) -> Option<Value> {
     let value=serde_json::from_str::<Value>(content).ok()?;
     Some(value["tool_result"].as_str().and_then(|inner|serde_json::from_str::<Value>(inner).ok()).unwrap_or(value))
@@ -214,9 +367,9 @@ fn host_result(content: &str) -> Option<Value> {
 // Full adapter results are immutable proof, independent of clipped transcript cards.
 pub(crate) fn remember_tool(db:&Database,chat:&str,turn:&str,call:&Value,content:&str)->io::Result<()> {
     let name=call["name"].as_str().unwrap_or("");
-    if !matches!(name,"remote_exec"|"remote_verify_file"|"remote_job"|"shell"|"shell_job"|"browser_validate"|"computer_execute"|"computer_receipt"|"browser_reconcile"|"browser_receipts") && !name.starts_with("browser_") {return Ok(());}
+    if !matches!(name,"remote_exec"|"remote_verify_file"|"remote_job"|"shell"|"shell_job"|"browser_validate"|"computer_execute"|"computer_execute_batch"|"computer_execute_script"|"computer_receipt"|"browser_reconcile"|"browser_receipts") && !name.starts_with("browser_") {return Ok(());}
     let Some(mut value)=host_result(content) else{return Ok(())};
-    if name=="browser_receipts" {
+    if matches!(name, "browser_receipts" | "browser_sign_in_handoff") {
         if let Some(receipts)=value["receipts"].as_array() {
             for receipt in receipts {
                 if let Some(id)=receipt["request_id"].as_str() {
@@ -228,16 +381,20 @@ pub(crate) fn remember_tool(db:&Database,chat:&str,turn:&str,call:&Value,content
         if let Some(confirmations)=value["confirmations"].as_array() {
             for confirmation in confirmations {
                 let mut item_call=call.clone();item_call["id"]=json!(format!("{}:{}",call["id"].as_str().unwrap_or("list"),confirmation["receipt"]["request_id"].as_str().unwrap_or("proof")));
+                item_call["name"] = json!("browser_receipts");
                 remember_tool(db,chat,turn,&item_call,&confirmation.to_string())?;
             }
         }
     }
 
     let credential_commit = name == "browser_credential" && credential_commit_matches(&value, &call["arguments"], chat);
-    if !verified_action(name,&value) && !credential_commit && !verified_validation(name,&value)
+    let action_receipt = verified_action_receipt_id(name, &value, &call["arguments"]);
+    if action_receipt.is_none() && !credential_commit && !verified_validation(name,&value)
         && !(name=="remote_verify_file" && value["ok"]==true && value["path"]==call["arguments"]["path"])
         && !(name=="browser_validate" && value["validation"].is_object())
+        && !(name=="browser_reload" && value["reload"].is_object())
         && !(matches!(name,"browser_click"|"browser_receipts"|"browser_reconcile") && value["receipt"]["request_id"].is_string()) {return Ok(());}
+    let receipt_id = action_receipt.or_else(|| value["receipt"]["request_id"].as_str()).map(str::to_owned);
     // The exit status is the proof. Command output (up to 32 KB per stream) is not
     // needed to re-check it and stays in the transcript and spill files.
     if matches!(name,"shell"|"shell_job"|"remote_exec") {
@@ -247,7 +404,7 @@ pub(crate) fn remember_tool(db:&Database,chat:&str,turn:&str,call:&Value,content
     value["_host_arguments"] = call["arguments"].clone();
     let connection=db.lock().map_err(|_|io::Error::other("Evidence storage unavailable"))?;
     connection.execute("INSERT OR IGNORE INTO ui_tool_evidence(chat_id,turn_id,call_id,name,receipt_id,body) VALUES (?,?,?,?,?,?)",
-        params![chat,turn,call["id"].as_str().unwrap_or(""),name,value["receipt"]["request_id"].as_str(),value.to_string()]).map_err(io::Error::other)?;
+        params![chat,turn,call["id"].as_str().unwrap_or(""),name,receipt_id,value.to_string()]).map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -274,10 +431,18 @@ pub(crate) fn matches_expected(actual: &Value, expected: &Value) -> bool {
 pub(crate) fn field_assertion(result:&Value,assertion:&Value)->Value {
     let items=result["matches"]["items"].as_array();
     let item=items.and_then(|items|(items.len()==1).then(||&items[0]));
+    let aria_checked = item
+        .filter(|item| matches!(item["role"].as_str(), Some("checkbox" | "radio" | "switch")))
+        .and_then(|item| match item["aria_checked"].as_str() {
+            Some("true") => Some(Value::Bool(true)),
+            Some("false") => Some(Value::Bool(false)),
+            _ => None,
+        });
     let actual=item.and_then(|item|match assertion["property"].as_str() {
         Some("validity.valid")=>item.get("validity").and_then(|v|v.get("valid")),
         Some("selected_text"|"selected_label")=>item.get(assertion["property"].as_str().unwrap()).or_else(||item.get("text")),
-        Some("value"|"checked"|"text")=>{
+        Some("checked") if item["indeterminate"] != true => item.get("checked").or(aria_checked.as_ref()),
+        Some("value"|"text")=>{
             if assertion["property"].as_str()==Some("text") && item["tag"]=="select" && item.get("selected_text").is_some() {
                 item.get("selected_text")
             } else {
@@ -286,20 +451,107 @@ pub(crate) fn field_assertion(result:&Value,assertion:&Value)->Value {
         },
         _=>None,
     });
-    let passed=item.is_some_and(|item|item["visible"]==true)
+    let passed = item.is_some_and(|item| item["visible"] == true
+            || (assertion["property"] == "checked" && item["checked"].is_boolean()
+                && item["visible_labels"].as_array().is_some_and(|labels| !labels.is_empty())))
         && result["matches"]["next_offset"].is_null()
         && item.is_some_and(|item|match assertion["property"].as_str() {Some("value")=>item["value_truncated"]!=true,Some("text")=>item["text_truncated"]!=true,_=>true})
         && actual.is_some_and(|actual|!actual.is_null() && matches_expected(actual, &assertion["expected"]));
     json!({"selector":assertion["selector"],"property":assertion["property"],"expected":assertion["expected"],"passed":passed})
 }
 
-fn verified_action(name: &str, value: &Value) -> bool {
+pub(crate) fn verified_action_receipt_id<'a>(
+    name: &str,
+    value: &'a Value,
+    arguments: &Value,
+) -> Option<&'a str> {
     // Only adapter-owned receipt fields count. JSON printed by a command or
     // supplied by an arbitrary connector cannot impersonate an action receipt.
-    matches!(name,"browser_click"|"browser_fill"|"browser_check"|"browser_select"|"browser_press"|"browser_upload"|"browser_fill_credential"|"browser_receipts"|"browser_reconcile"|"computer_execute"|"computer_receipt")
-        && (value["receipt"]["action"]!="verify" || value["verification"]=="independent_site_confirmation")
-        && value["receipt"]["state"] == "verified"
-        && value["receipt"]["request_id"].as_str().is_some_and(|id| !id.is_empty())
+    if matches!(name, "computer_execute_batch" | "computer_execute_script")
+        || (name == "computer_execute" && value.get("outcome").is_some())
+    {
+        return verified_native_computer_receipt_id(name, value, arguments);
+    }
+    // Recovery can show the durable script result, but proof must use its
+    // original host call so the script, variables and observation can be checked.
+    if name == "computer_receipt" && value.get("script_sha256").is_some() {
+        return None;
+    }
+    let receipt = &value["receipt"];
+    if name == "computer_execute" {
+        // The Linux desktop adapter journals each single input with its original observation.
+        let observation = arguments["observation_id"].as_str().filter(|id| !id.is_empty())?;
+        if value["status"] != "ok"
+            || receipt["action"] != "computer_input"
+            || !matches!(receipt["provider"].as_str(), Some("docker_desktop" | "linux_host" | "ssh_desktop"))
+            || receipt["provider"] != value["provider"]
+            || !receipt["target"].as_str().is_some_and(|target| !target.is_empty())
+            || receipt["observation_id"] != observation
+            || receipt["state"] != "verified"
+        {
+            return None;
+        }
+        return receipt["request_id"].as_str().filter(|id| !id.is_empty());
+    }
+    if !matches!(name,"browser_click"|"browser_fill"|"browser_check"|"browser_select"|"browser_press"|"browser_upload"|"browser_fill_credential"|"browser_receipts"|"browser_reconcile"|"computer_receipt")
+        || (receipt["action"] == "verify" && value["verification"] != "independent_site_confirmation")
+        || receipt["state"] != "verified"
+    {
+        return None;
+    }
+    receipt["request_id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn verified_native_computer_receipt_id<'a>(name: &str, value: &'a Value, arguments: &Value) -> Option<&'a str> {
+    let request_id = value["request_id"].as_str().filter(|id| !id.is_empty())?;
+    let outcome = &value["outcome"];
+    let receipt = &outcome["receipt"];
+    let result = &outcome["result"];
+    if outcome["status"] != "ok"
+        || outcome["execution_phase"] != "effect_verified"
+        || receipt["state"] != "verified"
+        || receipt["request_id"] != request_id
+        || !receipt["service_epoch"].as_str().is_some_and(|epoch| !epoch.is_empty())
+        || !arguments["observation_id"].as_str().is_some_and(|id| !id.is_empty())
+        || result["ok"] != true
+    {
+        return None;
+    }
+    if name == "computer_execute_script" {
+        #[cfg(feature = "computer")]
+        {
+            let compiled = kageha_computer::sandbox::compile_micro_script(
+                arguments["script"].as_str()?, arguments.get("vars"),
+            ).ok()?;
+            return (outcome["observation_id"] == arguments["observation_id"]
+                && outcome["script_sha256"] == compiled.sha256
+                && compiled.effect_verified(result)).then_some(request_id);
+        }
+        #[cfg(not(feature = "computer"))]
+        return None;
+    }
+    let has_step_arguments = |step: &Value| {
+        step["method"].as_str().is_some_and(|method| !method.is_empty()) && step["args"].is_object()
+    };
+    let verified = if name == "computer_execute" {
+        has_step_arguments(arguments) && result["verified"] == true
+    } else {
+        let requested = arguments["steps"].as_array()?;
+        let completed = result["steps"].as_array()?;
+        (1..=20).contains(&requested.len())
+            && requested.len() == completed.len()
+            && requested.iter().zip(completed).all(|(request, step)| {
+                has_step_arguments(request)
+                    && step["method"] == request["method"]
+                    && step["ok"] == true
+                    && step["result"]["verified"] == true
+            })
+    };
+    verified.then_some(request_id)
+}
+
+fn verified_action(name: &str, value: &Value) -> bool {
+    verified_action_receipt_id(name, value, &value["_host_arguments"]).is_some()
 }
 
 /// This host-owned result is emitted only after the browser vault has durably
@@ -346,9 +598,15 @@ pub(crate) fn proof(db: &Database, chat: &str, turn: &str, kind: &OutcomeKind, r
         return Ok(exists && crate::ui_uploads::pinned(db,chat,reference).is_ok());
     }
     let Some((name,value)) = tool_evidence(db,chat,turn,reference)? else {return Ok(false)};
+    tool_proves_kind(db, chat, turn, kind, &name, &value)
+}
+
+fn tool_proves_kind(
+    db: &Database, chat: &str, turn: &str, kind: &OutcomeKind, name: &str, value: &Value,
+) -> io::Result<bool> {
     Ok(match kind {
-        OutcomeKind::Action => verified_action(&name,&value) || (name=="browser_credential" && credential_commit_matches(&value,&value["_host_arguments"],chat)),
-        OutcomeKind::Validation => verified_validation(&name,&value)
+        OutcomeKind::Action => verified_action(name,value) || (name=="browser_credential" && credential_commit_matches(value,&value["_host_arguments"],chat)),
+        OutcomeKind::Validation => verified_validation(name,value)
             && (name != "shell_job" || job_in_request(db,chat,turn,value["job_id"].as_str().unwrap_or(""))?)
             && (name != "remote_job" || value["started_turn"].as_str().is_some_and(|source| {
                 scope(db,source).ok().zip(scope(db,turn).ok()).is_some_and(|(source, current)| source == current)
@@ -395,45 +653,59 @@ fn tool_evidence(db:&Database,chat:&str,turn:&str,reference:&str)->io::Result<Op
     Ok(Some((name,value)))
 }
 
+pub(crate) fn reload_evidence(db:&Database,chat:&str,turn:&str,reference:&str)->io::Result<Option<Value>> {
+    let id=reference.strip_prefix("tool:").unwrap_or(reference);
+    if id.is_empty() || id.len()>256 || matches!(id,"latest"|"browser_validate") { return Ok(None); }
+    Ok(tool_evidence(db,chat,turn,&format!("tool:{id}"))?
+        .filter(|(name,value)|name=="browser_reload" && value["reload"].is_object())
+        .map(|(_,value)|value["reload"].clone()))
+}
+
+pub(crate) fn recent_saved_validation_ref(db: &Database, chat: &str, turn: &str) -> io::Result<Option<String>> {
+    let connection = db.lock().map_err(|_| io::Error::other("Tool evidence unavailable"))?;
+    connection.query_row(
+        "SELECT call_id FROM ui_tool_evidence WHERE chat_id=? AND turn_id=? AND name='browser_validate'
+         AND json_extract(body,'$.persistence.verified')=1 ORDER BY rowid DESC LIMIT 1",
+        params![chat, turn], |row| row.get::<_, String>(0),
+    ).optional().map(|id| id.map(|id| format!("tool:{id}"))).map_err(io::Error::other)
+}
+
+fn checks_cover(value: &Value, assertions: &[FieldCheck]) -> bool {
+    assertions.iter().all(|assertion| value["validation"]["checks"].as_array().is_some_and(|checks|
+        checks.iter().any(|check| check["passed"] == true && check["selector"] == assertion.selector
+            && check["property"] == assertion.property && matches_expected(&check["expected"], &assertion.expected))))
+}
+
+fn verified_saved_reload(
+    db: &Database, chat: &str, turn: &str, value: &Value, target: &str, url: &str, assertions: &[FieldCheck],
+) -> io::Result<Option<Value>> {
+    if value["persistence"]["verified"] != true || value["page"]["target_id"] != target
+        || value["page"]["url"] != url || !checks_cover(value, assertions) {
+        return Ok(None);
+    }
+    let reference = value["persistence"]["after_reload"].as_str().unwrap_or_default();
+    Ok(reload_evidence(db, chat, turn, reference)?.filter(|reload|
+        reload["target_id"] == target && reload["url"] == url
+            && reload["browser_id"] == value["page"]["browser_id"]
+            && reload["document_id"] == value["page"]["document_id"]
+            && reload["source_document_id"] == value["persistence"]["source_document_id"]
+            && reload["source_document_id"].as_str().is_some_and(|id| !id.is_empty())
+            && reload["source_document_id"] != reload["document_id"]))
+}
+
+fn saved_validation_result(db: &Database, chat: &str, turn: &str, reference: &str) -> io::Result<Option<Value>> {
+    let Some(id) = reference.strip_prefix("tool:") else { return Ok(None) };
+    if matches!(id, "" | "latest" | "browser_validate") { return Ok(None) }
+    Ok(tool_evidence(db, chat, turn, reference)?
+        .filter(|(name, value)| name == "browser_validate" && value["tool_call_id"] == id
+            && value["page"]["profile"].is_string() && verified_validation(name, value))
+        .map(|(_, value)| value))
+}
+
 /// A provenance-valid receipt is necessary but does not establish an arbitrary
 /// requirement. Match its declared target, postcondition or every field assertion.
 pub(crate) fn outcome_proof(db:&Database,chat:&str,turn:&str,outcome:&RequiredOutcome,reference:&str)->io::Result<bool> {
-    if let Some(Verification::RemoteFile { host_id, path, sha256 }) = &outcome.proof {
-        return Ok(outcome.kind == OutcomeKind::Artifact && reference.starts_with("tool:")
-            && tool_evidence(db, chat, turn, reference)?.is_some_and(|(name, value)| {
-                name == "remote_verify_file" && value["ok"] == true && value["host_id"] == *host_id
-                    && value["path"] == *path && value["sha256"] == *sha256 && value["_host_arguments"]["path"] == *path
-            }));
-    }
-    if !proof(db,chat,turn,&outcome.kind,reference)? {return Ok(false)}
-    if !matches!(outcome.kind,OutcomeKind::Action|OutcomeKind::Validation) {return Ok(true)}
-    if let Some((_,value))=tool_evidence(db,chat,turn,reference)? {
-        if value["verification"]=="independent_site_confirmation" {return crate::ui_submission_confirmation::valid(db,chat,turn,&outcome.id,&value);}
-    }
-    let Some(requirement)=outcome.proof.as_ref() else {return Ok(false)};
-    let Some((name,value))=tool_evidence(db,chat,turn,reference)? else {return Ok(false)};
-    Ok(match requirement {
-        Verification::BrowserSubmission { .. } | Verification::RemoteFile { .. } => false,
-        Verification::BrowserPostcondition{target_id,document_id,selector,text} => {
-            let receipt=&value["receipt"];
-            name.starts_with("browser_") && receipt["action"]=="click" && receipt["target_id"]==*target_id && receipt["document_id"]==*document_id
-                && receipt["expected"]["selector"]==*selector && receipt["expected"]["text"]==*text
-        }
-        Verification::BrowserFields{target_id,document_id,assertions} => name=="browser_validate"
-            && value["page"]["target_id"]==*target_id && value["page"]["document_id"]==*document_id
-            && assertions.iter().all(|assertion|value["validation"]["checks"].as_array().is_some_and(|checks|
-                checks.iter().any(|check|check["passed"]==true && check["selector"]==assertion.selector
-                    && check["property"]==assertion.property && matches_expected(&check["expected"], &assertion.expected)))),
-        Verification::Command{command} => (matches!(name.as_str(),"shell"|"remote_exec")
-            && value["_host_arguments"]["command"]==*command)
-            || (matches!(name.as_str(),"shell_job"|"remote_job") && value["command"]==*command),
-        Verification::ComputerAction{arguments} => name=="computer_execute" && value["_host_arguments"]==*arguments,
-        Verification::CredentialRotation{origin,account,candidate} => name=="browser_credential"
-            && credential_commit_matches(&value,&value["_host_arguments"],chat)
-            && value["result"]["commit_receipt"]["origin"]==*origin
-            && value["result"]["commit_receipt"]["account"]==*account
-            && value["result"]["commit_receipt"]["candidate"]==*candidate,
-    })
+    Ok(assess_evidence(db, chat, turn, outcome, reference)?.is_ok())
 }
 
 /// Whether shell job `job_id` was started (by `shell` with `background`, or by a foreground
@@ -488,40 +760,78 @@ fn matching_submission_proof(expected:&Verification, actual:&Verification)->Resu
     Err(EvidenceFailure::ProofMismatch(fields))
 }
 fn assess_evidence(db:&Database,chat:&str,turn:&str,outcome:&RequiredOutcome,reference:&str)->io::Result<Result<(),EvidenceFailure>> {
+    if reference.is_empty() || reference.len() > 1024 {
+        return Ok(Err(EvidenceFailure::EvidenceNotFound));
+    }
     if matches!(outcome.kind,OutcomeKind::Action|OutcomeKind::Validation) && outcome.proof.is_none() {return Ok(Err(EvidenceFailure::MissingProof))}
     if outcome.kind==OutcomeKind::Artifact {
-        if matches!(outcome.proof, Some(Verification::RemoteFile { .. })) {
-            return Ok(if outcome_proof(db,chat,turn,outcome,reference)? {Ok(())} else {Err(EvidenceFailure::ProofMismatch(vec!["host_id","path","sha256"]))});
+        if let Some(Verification::RemoteFile { host_id, path, sha256 }) = &outcome.proof {
+            let matched = reference.starts_with("tool:") && tool_evidence(db, chat, turn, reference)?
+                .is_some_and(|(name, value)| name == "remote_verify_file" && value["ok"] == true
+                    && value["host_id"] == *host_id && value["path"] == *path && value["sha256"] == *sha256
+                    && value["_host_arguments"]["path"] == *path);
+            return Ok(if matched { Ok(()) } else { Err(EvidenceFailure::ProofMismatch(vec!["host_id", "path", "sha256"])) });
         }
         return Ok(if proof(db,chat,turn,&outcome.kind,reference)? {Ok(())} else {Err(EvidenceFailure::EvidenceNotFound)});
     }
     let Some((name,value))=tool_evidence(db,chat,turn,reference)? else {return Ok(Err(EvidenceFailure::EvidenceNotFound))};
-    if value["verification"]=="independent_site_confirmation" {
-        return Ok(if crate::ui_submission_confirmation::valid(db,chat,turn,&outcome.id,&value)? {Ok(())}else{Err(EvidenceFailure::ProofMismatch(vec!["submission_identity"]))});
+    assess_tool_evidence(db, chat, turn, outcome, &name, &value)
+}
+
+fn assess_tool_evidence(
+    db: &Database, chat: &str, turn: &str, outcome: &RequiredOutcome, name: &str, value: &Value,
+) -> io::Result<Result<(), EvidenceFailure>> {
+    let Some(requirement) = &outcome.proof else {
+        return Ok(Err(EvidenceFailure::MissingProof));
+    };
+    if value["verification"] == "independent_site_confirmation" {
+        let valid = tool_proves_kind(db, chat, turn, &outcome.kind, name, value)?
+            && crate::ui_submission_confirmation::valid(db, chat, turn, &outcome.id, value)?;
+        return Ok(if valid { Ok(()) } else { Err(EvidenceFailure::ProofMismatch(vec!["submission_identity"])) });
     }
-    if let Some(expected @ Verification::BrowserPostcondition{..})=&outcome.proof {
+    if let Verification::BrowserPostcondition { .. } = requirement {
         if !name.starts_with("browser_") || value["receipt"]["action"]!="click" {return Ok(Err(EvidenceFailure::IncompatibleEvidenceKind))}
-        if !verified_action(&name,&value) {return Ok(Err(EvidenceFailure::UnverifiedReceipt))}
-        let r=&value["receipt"];
-        let actual=Verification::BrowserPostcondition{target_id:r["target_id"].as_str().unwrap_or("").into(),document_id:r["document_id"].as_str().unwrap_or("").into(),selector:r["expected"]["selector"].as_str().unwrap_or("").into(),text:r["expected"]["text"].as_str().unwrap_or("").into()};
-        return Ok(matching_submission_proof(expected,&actual));
+        if !verified_action(name, value) {return Ok(Err(EvidenceFailure::UnverifiedReceipt))}
     }
-    if !proof(db,chat,turn,&outcome.kind,reference)? {return Ok(Err(EvidenceFailure::IncompatibleEvidenceKind))}
-    if outcome_proof(db,chat,turn,outcome,reference)? {return Ok(Ok(()))}
-    let mut fields=Vec::new();
-    match &outcome.proof {
-        Some(Verification::BrowserFields{target_id,document_id,assertions}) => {
-            if value["page"]["target_id"]!=*target_id {fields.push("target_id")}
-            if value["page"]["document_id"]!=*document_id {fields.push("document_id")}
-            if !assertions.iter().all(|assertion|value["validation"]["checks"].as_array().is_some_and(|checks| checks.iter().any(|check|
-                check["passed"]==true && check["selector"]==assertion.selector && check["property"]==assertion.property
-                    && matches_expected(&check["expected"],&assertion.expected)))) {fields.push("assertions")}
+    if !tool_proves_kind(db, chat, turn, &outcome.kind, name, value)? {
+        return Ok(Err(EvidenceFailure::IncompatibleEvidenceKind));
+    }
+    let mismatches = match requirement {
+        Verification::BrowserPostcondition { .. } => {
+            let receipt = &value["receipt"];
+            let actual = Verification::BrowserPostcondition {
+                target_id: receipt["target_id"].as_str().unwrap_or_default().into(),
+                document_id: receipt["document_id"].as_str().unwrap_or_default().into(),
+                selector: receipt["expected"]["selector"].as_str().unwrap_or_default().into(),
+                text: receipt["expected"]["text"].as_str().unwrap_or_default().into(),
+            };
+            return Ok(matching_submission_proof(requirement, &actual));
+        }
+        Verification::BrowserFields { target_id, document_id, assertions } if name == "browser_validate" =>
+            [("target_id", value["page"]["target_id"] != *target_id),
+             ("document_id", value["page"]["document_id"] != *document_id),
+             ("assertions", !checks_cover(value, assertions))]
+                .into_iter().filter_map(|(field, differs)| differs.then_some(field)).collect(),
+        Verification::BrowserSavedFields { target_id, source_url, assertions } => {
+            let matched = name == "browser_validate"
+                && verified_saved_reload(db, chat, turn, value, target_id, source_url, assertions)?.is_some();
+            if matched { Vec::new() } else { vec!["reload-backed assertions"] }
         },
-        Some(Verification::Command{..})=>fields.push("command"),
-        Some(Verification::ComputerAction{..})=>fields.push("arguments"),
-        _=>fields.push("proof"),
-    }
-    Ok(Err(EvidenceFailure::ProofMismatch(fields)))
+        Verification::Command { command } if (matches!(name, "shell" | "remote_exec")
+            && value["_host_arguments"]["command"] == *command)
+            || (matches!(name, "shell_job" | "remote_job") && value["command"] == *command) => Vec::new(),
+        Verification::Command { .. } => vec!["command"],
+        Verification::ComputerAction { arguments } if matches!(name, "computer_execute" | "computer_execute_batch" | "computer_execute_script")
+            && value["_host_arguments"] == *arguments => Vec::new(),
+        Verification::ComputerAction { .. } => vec!["arguments"],
+        Verification::CredentialRotation { origin, account, candidate } if name == "browser_credential"
+            && credential_commit_matches(value, &value["_host_arguments"], chat)
+            && value["result"]["commit_receipt"]["origin"] == *origin
+            && value["result"]["commit_receipt"]["account"] == *account
+            && value["result"]["commit_receipt"]["candidate"] == *candidate => Vec::new(),
+        _ => vec!["proof"],
+    };
+    Ok(if mismatches.is_empty() { Ok(()) } else { Err(EvidenceFailure::ProofMismatch(mismatches)) })
 }
 
 /// Reserve an explicitly linked submission before any browser input. The reservation
@@ -543,11 +853,11 @@ pub(crate) fn prepare_submission(db:&Database,chat:&str,turn:&str,args:&Value,se
     for record in ui_store::list(&tx,"application-submission").map_err(io::Error::other)? {
         let next = &selection["_submission_context"];
         let old = &record["source_context"];
-        if args["confirmation_mode"] == "observe_after_submit" && record["chat"] == chat
+        if record["chat"] == chat
             && next["job_id"].is_string() && old["job_id"] == next["job_id"]
             && old["employer"] == next["employer"] && old["profile"] == next["profile"]
             && record["not_dispatched"] != true {
-            return Err(io::Error::other(json!({"error_code":"submission_already_attempted","execution_phase":"not_dispatched","retryable":false,"request_id":record["request_id"],"summary":"This application already has an original attempt. Inspect that receipt; do not submit in another turn or tab."}).to_string()));
+            return Err(io::Error::other(json!({"error_code":"submission_already_attempted","execution_phase":"not_dispatched","retryable":false,"original_request_id":record["request_id"],"receipt_lookup":{"name":"browser_receipts","arguments":{"request_id":record["request_id"]}},"summary":"This application already has an original attempt. Inspect that exact receipt; do not submit in another turn or tab."}).to_string()));
         }
         if record["chat"]==chat && record["scope"]==root && record["outcome_id"]==id && record["not_dispatched"]!=true {
             return Err(io::Error::other(json!({"error_code":"invalid_outcome_evidence","reason_code":"submission_already_attempted","retryable":false,"execution_phase":"not_dispatched","outcome_id":id,"request_id":record["request_id"],"next_tool":"browser_receipts","required_arguments":["request_id"],"summary":"Recover the original submission receipt; do not submit again."}).to_string()));
@@ -626,7 +936,7 @@ pub(crate) fn attach_submission(db:&Database,chat:&str,turn:&str,content:&str)->
     let Some(record)=record else {return Ok(None)};
     let Some(id)=record["outcome_id"].as_str() else {return Ok(None)};
     let root=scope(db,turn)?;
-    if record["scope"]!=root {return Ok(Some(json!({"error":EvidenceFailure::WrongRequestScope.value(id)})))}
+    if record["scope"]!=root {return Ok(Some(json!({"error":crate::ui_submission_confirmation::scope_mismatch(&record)})))}
     if value["receipt"]["state"]=="not_dispatched" {
         // Only a persisted browser-owned receipt for this exact original action
         // can release the fence. An arbitrary tool's output or a receipt for a
@@ -665,6 +975,85 @@ pub(crate) fn attach_submission(db:&Database,chat:&str,turn:&str,content:&str)->
     Ok(Some(status))
 }
 
+/// Attach an exact click receipt to one action, or a validation to each
+/// declared check it fully proves. All matches pass the normal proof gate.
+pub(crate) fn attach_browser_result(
+    db: &Database, chat: &str, turn: &str, call: &Value, value: &Value,
+) -> io::Result<Option<Value>> {
+    let name = call["name"].as_str().unwrap_or("");
+    let reference = match name {
+        "browser_click" if call["arguments"]["application_submission"] != true
+            && value["receipt"]["state"] == "verified" && value["receipt"]["expected"].is_object() =>
+            value["receipt"]["request_id"].as_str().map(|id| format!("receipt:{id}")),
+        "browser_validate" if value["validation"]["passed"] == true =>
+            call["id"].as_str().map(|id| format!("tool:{id}")),
+        _ => None,
+    };
+    let Some(reference) = reference else { return Ok(None); };
+    let Some((evidence_name, evidence)) = tool_evidence(db, chat, turn, &reference)? else { return Ok(None); };
+    let root = scope(db, turn)?;
+    let contract = {
+        let connection = db.lock().map_err(|_| io::Error::other("Completion state unavailable"))?;
+        load(&connection, chat, &root)?
+    };
+    let mut matched = Vec::new();
+    for outcome in &contract.outcomes {
+        if !matches!((&outcome.proof, name),
+            (Some(Verification::BrowserPostcondition { .. }), "browser_click")
+                | (Some(Verification::BrowserFields { .. } | Verification::BrowserSavedFields { .. }), "browser_validate")) {
+            continue;
+        }
+        if assess_tool_evidence(db, chat, turn, outcome, &evidence_name, &evidence)?.is_ok() {
+            if name == "browser_click" && !matched.is_empty() {
+                return Ok(None);
+            }
+            matched.push(outcome);
+        }
+    }
+    if matched.is_empty() { return Ok(None); }
+    persist_evidence(db, chat, &root, &matched, &reference, turn, None)?;
+    Ok(Some(match matched.as_slice() {
+        [outcome] => json!({"outcome_id":outcome.id,"verified_reference":reference}),
+        outcomes => json!({"outcome_ids":outcomes.iter().map(|outcome| &outcome.id).collect::<Vec<_>>(),
+            "verified_reference":reference}),
+    }))
+}
+
+/// Recheck a same-turn saved validation against the newly declared proof before linking it.
+pub(crate) fn attach_late_saved_fields(
+    db: &Database, chat: &str, turn: &str, ids: &[&str], reference: &str,
+    mut recheck: impl FnMut(&Value, &Value) -> io::Result<bool>,
+) -> io::Result<Option<Value>> {
+    let Some(value) = saved_validation_result(db, chat, turn, reference)? else { return Ok(None) };
+    let root = scope(db, turn)?;
+    let contract = {
+        let connection = db.lock().map_err(|_| io::Error::other("Completion state unavailable"))?;
+        load(&connection, chat, &root)?
+    };
+    let mut matched = Vec::new();
+    for outcome in &contract.outcomes {
+        let Some(Verification::BrowserSavedFields { assertions, .. }) = &outcome.proof else { continue };
+        if ids.contains(&outcome.id.as_str()) && assess_tool_evidence(db, chat, turn, outcome, "browser_validate", &value)?.is_ok()
+            && recheck(&value["page"], &serde_json::to_value(assertions)?)? {
+            matched.push(outcome);
+        }
+    }
+    if matched.is_empty() { return Ok(None) }
+    persist_evidence(db, chat, &root, &matched, reference, turn, Some(&contract))?;
+    Ok(Some(json!({"outcome_ids":matched.iter().map(|outcome| &outcome.id).collect::<Vec<_>>(),
+        "verified_reference":reference})))
+}
+
+pub(crate) fn saved_fields_needing_recheck(db: &Database, chat: &str, turn: &str, args: &Value) -> io::Result<bool> {
+    let root = scope(db, turn)?;
+    let connection = db.lock().map_err(|_| io::Error::other("Completion state unavailable"))?;
+    let contract = load(&connection, chat, &root)?;
+    let id = args["outcome_id"].as_str().unwrap_or_default();
+    let evidence_turn = args["evidence_turn"].as_str().unwrap_or(turn);
+    Ok(contract.outcomes.iter().any(|outcome| outcome.id == id && matches!(outcome.proof, Some(Verification::BrowserSavedFields { .. })))
+        && !contract.evidence.iter().any(|evidence| evidence.outcome_id == id && evidence.turn == evidence_turn && args["reference"] == evidence.reference))
+}
+
 pub(crate) fn attach(db: &Database, chat: &str, turn: &str, args: &Value) -> io::Result<Value> {
     let id=args["outcome_id"].as_str().ok_or_else(||io::Error::other("outcome_id is required"))?;
     let reference=args["reference"].as_str().ok_or_else(||io::Error::other("A recorded evidence reference is required"))?;
@@ -676,6 +1065,22 @@ pub(crate) fn attach(db: &Database, chat: &str, turn: &str, args: &Value) -> io:
     if scope(db,evidence_turn)? != root {return Err(EvidenceFailure::WrongRequestScope.error(id))}
     assess_evidence(db,chat,evidence_turn,outcome,reference)?.map_err(|failure|{
         let mut value=failure.value(id);
+        if outcome.kind == OutcomeKind::Artifact {
+            value["next_tool"] = json!("record_outcome_evidence");
+            value["required_arguments"] = json!(["outcome_id", "reference"]);
+            value["summary"] = json!(if matches!(outcome.proof, Some(Verification::RemoteFile { .. })) {
+                "Use remote_verify_file for the exact remote deliverable and attach its returned evidence_reference. Verify that the host, path and digest match the recorded requirement."
+            } else {
+                "Use the exact artifact_path of the generated file from this task. Check that the file exists and is registered before attaching it again."
+            });
+            return io::Error::other(value.to_string());
+        }
+        if outcome.kind == OutcomeKind::Validation && !matches!(failure, EvidenceFailure::MissingProof) {
+            value["next_tool"] = json!("record_outcome_evidence");
+            value["required_arguments"] = json!(["outcome_id", "reference"]);
+            value["summary"] = json!("Attach the successful validation call for the exact declared assertions or command. Check its result and scope; a partial check is not evidence for the whole requirement.");
+            return io::Error::other(value.to_string());
+        }
         if let Ok(hint)=crate::ui_submission_confirmation::recovery_hint(db,chat,turn,id) {
             if hint["original_request_ids"].as_array().is_some_and(|ids|!ids.is_empty()) {
                 // A submission-specific route supersedes generic attachment
@@ -690,24 +1095,33 @@ pub(crate) fn attach(db: &Database, chat: &str, turn: &str, args: &Value) -> io:
         io::Error::other(value.to_string())
     })?;
     if outcome.kind == OutcomeKind::Artifact { crate::ui_workspace::pin_evidence(db,chat,evidence_turn,id,reference)?; }
-    let validated_outcome=outcome.clone();
-    let evidence=Evidence{outcome_id:id.into(),reference:reference.into(),turn:evidence_turn.into()};
+    persist_evidence(db, chat, &root, &[outcome], reference, evidence_turn, None)?;
+    Ok(json!({"outcome_id":id,"verified_reference":reference}))
+}
+
+fn persist_evidence(
+    db: &Database, chat: &str, root: &str, checked: &[&RequiredOutcome],
+    reference: &str, evidence_turn: &str, snapshot: Option<&Contract>,
+) -> io::Result<()> {
     let mut connection=db.lock().map_err(|_|io::Error::other("Completion state unavailable"))?;
     let tx=connection.transaction().map_err(io::Error::other)?;
     // Merge into the latest state: parallel evidence attachment cannot erase a
     // newly added requirement or another confirmed result.
-    let mut current=load(&tx,chat,&root)?;
-    if current.outcomes.iter().find(|outcome|outcome.id==id)!=Some(&validated_outcome) {
-        return Err(io::Error::other("The required outcome changed while its proof was checked. Read the current requirement and attach matching proof again."));
+    let mut current=load(&tx,chat,root)?;
+    for outcome in checked {
+        if current.outcomes.iter().find(|latest|latest.id==outcome.id)!=Some(*outcome)
+            || snapshot.is_some_and(|before| before.history.iter().filter(|a| a.id == outcome.id).count()
+                != current.history.iter().filter(|a| a.id == outcome.id).count()) {
+            return Err(io::Error::other("The required outcome changed while its proof was checked. Read the current requirement and attach matching proof again."));
+        }
+        current.attach(Evidence{outcome_id:outcome.id.clone(),reference:reference.into(),turn:evidence_turn.into()})?;
     }
-    current.attach(evidence)?;
-    save(&tx,chat,&root,&current)?;
-    tx.commit().map_err(io::Error::other)?;
-    Ok(json!({"outcome_id":id,"verified_reference":reference}))
+    save(&tx,chat,root,&current)?;
+    tx.commit().map_err(io::Error::other)
 }
 
 /// Outcome ids with current Host-verified proof, exactly as the Completion_Gate counts them.
-fn verified_outcomes(db: &Database, chat: &str, contract: &Contract) -> io::Result<BTreeMap<String,Vec<String>>> {
+pub(crate) fn verified_outcomes(db: &Database, chat: &str, contract: &Contract) -> io::Result<BTreeMap<String,Vec<String>>> {
     let mut verified=BTreeMap::<String,Vec<String>>::new();
     for evidence in &contract.evidence {
         let Some(outcome)=contract.outcomes.iter().find(|outcome|outcome.id==evidence.outcome_id) else {continue};
@@ -718,6 +1132,21 @@ fn verified_outcomes(db: &Database, chat: &str, contract: &Contract) -> io::Resu
     }
     Ok(verified)
 }
+pub(crate) fn deliverable_paths(db: &Database, chat: &str, turn: &str) -> io::Result<Vec<String>> {
+    let root = scope(db, turn)?;
+    let contract = {
+        let connection = db.lock().map_err(|_| io::Error::other("Completion state unavailable"))?;
+        load(&connection, chat, &root)?
+    };
+    let verified = verified_outcomes(db, chat, &contract)?;
+    let paths = contract.outcomes.iter()
+        .filter(|outcome| outcome.kind == OutcomeKind::Artifact)
+        .flat_map(|outcome| verified.get(&outcome.id).into_iter().flatten())
+        .filter(|reference| reference.starts_with("workspace/outputs/"))
+        .cloned().collect::<BTreeSet<_>>();
+    Ok(paths.into_iter().collect())
+}
+
 fn has_pending_submission(records:&[Value], verified:&BTreeMap<String,Vec<String>>)->bool {
     records.iter().any(|record| {
         record["not_dispatched"] != true && record["verified"] != true
@@ -748,6 +1177,15 @@ pub(crate) fn amend(db: &Database, chat: &str, turn: &str, args: &Value, provabl
             .map_err(|_|io::Error::other("kind must be answer, artifact, action or validation"))?),
     };
     let (description,verify)=(optional_text(args,"description")?,optional_text(args,"verify")?);
+    let proof: Option<Option<Verification>> = args.get("proof").cloned()
+        .map(serde_json::from_value).transpose().map_err(io::Error::other)?;
+    let mut reload = None;
+    if let (Some(Some(Verification::BrowserSavedFields { target_id, source_url, assertions })), Some(reference)) =
+        (&proof, args["saved_validation_ref"].as_str()) {
+        if let Some(value) = saved_validation_result(db, chat, turn, reference)? {
+            reload = verified_saved_reload(db, chat, turn, &value, target_id, source_url, assertions)?;
+        }
+    }
     let root=scope(db,turn)?;
     let mut connection=db.lock().map_err(|_|io::Error::other("Completion state unavailable"))?;
     let tx=connection.transaction().map_err(io::Error::other)?;
@@ -757,7 +1195,7 @@ pub(crate) fn amend(db: &Database, chat: &str, turn: &str, args: &Value, provabl
     let next=RequiredOutcome{id:id.into(),kind:kind.unwrap_or(before.kind),
         description:description.unwrap_or_else(||before.description.clone()),
         verify:verify.unwrap_or_else(||before.verify.clone()),origin:before.origin,
-        proof:match args.get("proof") { Some(value)=>serde_json::from_value(value.clone()).map_err(io::Error::other)?, None if kind.is_some_and(|kind|kind!=before.kind)=>None, None=>before.proof.clone() }};
+        proof:proof.unwrap_or_else(|| if kind.is_some_and(|kind|kind!=before.kind) { None } else { before.proof.clone() })};
     if (next.kind!=before.kind || next.proof!=before.proof) && ui_store::list(&tx,"application-submission").map_err(io::Error::other)?.iter().any(|r|r["chat"]==chat && r["scope"]==root && r["outcome_id"]==id && r["not_dispatched"]!=true) {
         return Err(io::Error::other(json!({"error_code":"submission_proof_locked","outcome_id":id,"retryable":false,"next_tool":"browser_reconcile","summary":"The original submission proof is preserved after dispatch. Use independent confirmation recovery; changing targets, text or outcome kind cannot prove that submission."}).to_string()));
     }
@@ -767,7 +1205,8 @@ pub(crate) fn amend(db: &Database, chat: &str, turn: &str, args: &Value, provabl
             "kind":next.kind,"missing_capability":next.kind.missing_capability(),"alternatives":alternatives,
             "summary":format!("The outcome was not amended: no available tool can prove a {} outcome; that needs {}. Amend it to one of the alternative kinds, or call report_blocker if it cannot be completed.",next.kind.as_str(),next.kind.missing_capability())}).to_string()));
     }
-    let amendment=contract.amend(id,next,&reason)?;
+    let source_document = reload.as_ref().and_then(|value| value["source_document_id"].as_str());
+    let amendment=contract.amend_with_reload_source(id,next,&reason,source_document)?;
     save(&tx,chat,&root,&contract)?;
     let event=json!({"kind":"outcome_amended","payload":{
         "outcome_id":id,"before":amendment.before,"after":amendment.after,"reason":amendment.reason,"weakened":amendment.weakened}});
@@ -929,11 +1368,65 @@ impl Tools<'_> {
         let specs=crate::native_chat::ToolHost::specs(self);
         provable_kinds(specs.iter().filter_map(|spec|spec["function"]["name"].as_str()))
     }
+    pub(crate) fn saved_fields_after_budget(&self) -> io::Result<Option<CompletionCheck>> {
+        if !self.workflow.is_null() || !self.role_providers.reviewer.is_empty()
+            || crate::web_browser::pending_handoff(self.db, self.chat)?.is_some()
+            || crate::ui_hooks::current(self.db, self.turn)?.hooks.iter().any(|hook| hook.event == "stop") {
+            return Ok(None);
+        }
+        let root = scope(self.db, self.turn)?;
+        let mut contract = {
+            let connection = self.db.lock().map_err(|_| io::Error::other("Completion state unavailable"))?;
+            let checkpoint = crate::ui_job_controls::resume_state(&connection, self.turn, "failed")
+                .map_err(io::Error::other)?;
+            if checkpoint["allowed"] != true
+                || crate::ui_approvals::pending(&connection, self.chat).map_err(io::Error::other)?.is_some()
+                || crate::ui_questions::pending(&connection, self.chat).map_err(io::Error::other)?.is_some() {
+                return Ok(None);
+            }
+            load(&connection, self.chat, &root)?
+        };
+        if contract.outcomes.is_empty() || !contract.outcomes.iter().all(|outcome| {
+            outcome.kind == OutcomeKind::Validation && outcome.origin == Origin::User
+                && matches!(outcome.proof, Some(Verification::BrowserSavedFields { .. }))
+        }) {
+            return Ok(None);
+        }
+        // Only evidence from this turn can justify a reply without another model call.
+        contract.evidence.retain(|entry| entry.turn == self.turn);
+        let verified = verified_outcomes(self.db, self.chat, &contract)?;
+        if verified.len() != contract.outcomes.len() {
+            return Ok(None);
+        }
+        // Only the local proof check runs after the budget. It still checks the
+        // approved plan and any unresolved submission.
+        let check = self.check_recorded_completion("", &root, &contract, &verified)?;
+        Ok((check.status == CompletionStatus::Ready && check.changed_requirements.is_empty()).then_some(check))
+    }
+
     pub(crate) fn task_completion_check(&self,candidate:&str,control:&Control<'_>) -> io::Result<CompletionCheck> {
         control.check()?;
         let root=scope(self.db,self.turn)?;
         let contract={let connection=self.db.lock().map_err(|_|io::Error::other("Completion state unavailable"))?;load(&connection,self.chat,&root)?};
         let verified=verified_outcomes(self.db,self.chat,&contract)?;
+        let mut check=self.check_recorded_completion(candidate, &root, &contract, &verified)?;
+        if matches!(check.status, CompletionStatus::Continue | CompletionStatus::Ready) {
+            let connection=self.db.lock().map_err(|_|io::Error::other("Goal state unavailable"))?;
+            check.goal_checkpoint=crate::ui_goals::state(&connection,self.chat).map_err(io::Error::other)?
+                .is_some_and(|goal|goal["state"]=="active" && goal["turn"]==self.turn && goal["decision"]=="progress");
+            check.plan_checkpoint=check.blocked.is_empty()
+                && crate::ui_run_changes::automatic_plan(&connection,self.chat,self.turn).map_err(io::Error::other)?;
+            if check.goal_checkpoint || check.plan_checkpoint {
+                check.status = CompletionStatus::Continue;
+            }
+        }
+        Ok(check)
+    }
+
+    fn check_recorded_completion(
+        &self, candidate: &str, root: &str, contract: &Contract,
+        verified: &BTreeMap<String, Vec<String>>,
+    ) -> io::Result<CompletionCheck> {
         // Submission records are keyed by chat/request. Use the primary-key range
         // so an ordinary answer never loads another chat's submission history.
         let unresolved = {
@@ -951,13 +1444,13 @@ impl Tools<'_> {
         for raw in unresolved {
             let record: Value = serde_json::from_str(&raw)?;
             if let Some(turn) = record["turn"].as_str() {
-                if scope(self.db, turn)? == root && has_pending_submission(std::slice::from_ref(&record), &verified) {
+                if scope(self.db, turn)? == root && has_pending_submission(std::slice::from_ref(&record), verified) {
                     pending_submission = true;
                     break;
                 }
             }
         }
-        let mut check=kageha_workflow::completion::evaluate(&contract,&verified,candidate,
+        let mut check=kageha_workflow::completion::evaluate(contract,verified,candidate,
             pending_submission.then_some("An attempted submission has no verified original confirmation receipt. The task remains incomplete. Inspect its original receipt and current page; do not submit it again."));
         check.uncertain_effect = pending_submission;
         if check.status == CompletionStatus::Ready {
@@ -970,7 +1463,7 @@ impl Tools<'_> {
                 }
             }
         }
-        keep_rejected(self.db,self.chat,self.turn,&root,candidate,&mut check);
+        keep_rejected(self.db,self.chat,self.turn,root,candidate,&mut check);
         // The decision's `completion_check` event is recorded from the runtime's frame
         // (`webui::record_gate_decision`), which adds the Progress_Fingerprint and the
         // stop reason (Requirement 18.1), so each decision has one event.
@@ -1045,8 +1538,13 @@ mod tests {
         let db=fixture();let value=independent_confirmation_fixture(&db);
         {let c=db.lock().unwrap();let mut reservation=ui_store::get(&c,"application-submission","chat/original").unwrap().unwrap();
             reservation["source_context"]["url"]=json!("https://unsupported.example/application");
+            // Simulate an older deferred attempt that recorded no exact condition.
+            reservation["proof"]=json!({"type":"browser_submission","target_id":"tab","document_id":"doc",
+                "source_url":"https://unsupported.example/application"});
             ui_store::put(&c,"application-submission","chat/original",reservation).unwrap();}
-        remember_tool(&db,"chat","turn",&json!({"id":"original","name":"browser_receipts"}),&json!({"receipt":value["original_receipt"]}).to_string()).unwrap();
+        let mut original=value["original_receipt"].clone();
+        original.as_object_mut().unwrap().remove("expected");
+        remember_tool(&db,"chat","turn",&json!({"id":"original","name":"browser_receipts"}),&json!({"receipt":original}).to_string()).unwrap();
         let error=error(attach(&db,"chat","turn",&json!({"outcome_id":"submit","reference":"original"})));
         assert_eq!(error["error_code"],"invalid_outcome_evidence");
         assert_eq!(error["recovery"]["confirmation_supported"],false);
@@ -1057,6 +1555,23 @@ mod tests {
         assert!(error["summary"].as_str().unwrap().contains("Do not retry evidence attachment"));
         let current=contract(&db);assert!(current.evidence.is_empty());assert!(current.blockers.is_empty());
         assert_eq!(current.outcomes[0].kind,OutcomeKind::Action);
+    }
+
+    #[test]
+    fn a_generic_submission_with_a_documented_condition_can_reconcile_its_original_receipt() {
+        let db=fixture();
+        independent_confirmation_fixture(&db);
+        {
+            let c=db.lock().unwrap();
+            let mut reservation=ui_store::get(&c,"application-submission","chat/original").unwrap().unwrap();
+            reservation["source_context"]["url"]=json!("https://example.test/application");
+            ui_store::put(&c,"application-submission","chat/original",reservation).unwrap();
+        }
+        let hint=crate::ui_submission_confirmation::recovery_hint(&db,"chat","turn","submit").unwrap();
+        assert_eq!(hint["confirmation_supported"],false);
+        assert_eq!(hint["terminal"],false);
+        assert_eq!(hint["original_reconcile"],json!({"name":"browser_reconcile",
+            "arguments":{"request_id":"original","mode":"original"}}));
     }
     #[test]
     fn ordinary_evidence_errors_do_not_invent_an_unsupported_application() {
@@ -1148,7 +1663,7 @@ mod tests {
         let source=crate::webui::turn_id("chat","previous-request");
         {
             let c=db.lock().unwrap();
-            c.execute_batch("INSERT INTO native_chat_turns(sequence,chat_id,request_id) VALUES(1,'chat','previous-request'),(2,'chat','current-request');").unwrap();
+            c.execute_batch("INSERT INTO native_chat_turns(sequence,chat_id,request_id,status) VALUES(1,'chat','previous-request','unverified'),(2,'chat','interrupted-follow-up','unverified'),(3,'chat','current-request','running');").unwrap();
             c.execute("INSERT INTO ui_runtime_runs(id,spec,state) VALUES (?,? ,'finished')",params![source,json!({"turn":source,"session":"chat","request":"previous-request","input":{"configuration":{"request_budget_id":"root"}}}).to_string()]).unwrap();
             c.execute("UPDATE ui_runtime_runs SET spec=? WHERE id='turn'",[json!({"turn":"turn","session":"chat","request":"current-request","input":{"configuration":{"request_budget_id":"new-budget"}}}).to_string()]).unwrap();
         }
@@ -1159,15 +1674,140 @@ mod tests {
         remember_tool(&db,"chat",&source,&json!({"id":"original","name":"browser_click"}),&json!({"receipt":{
             "state":"verified","request_id":"original-receipt","target_id":"tab","document_id":"doc","action":"click","expected":{"selector":"#success","text":"Received"}}}).to_string()).unwrap();
         attach(&db,"chat",&source,&json!({"outcome_id":"submit","reference":"receipt:original-receipt"})).unwrap();
-        let result=record(&db,"chat","turn",&json!({"continue_previous":true,"outcomes":[{"id":"summary","description":"Report the remaining work","kind":"answer"}]}),&provable).unwrap();
+        let result=record(&db,"chat","turn",&json!({"continue_previous":true,"outcomes":[
+            {"id":"submit","description":"Application form filled in","kind":"answer"},
+            {"id":"summary","description":"Report the remaining work","kind":"answer"}]}),&provable).unwrap();
         assert_eq!(result["task_scope"],"root");
+        assert_eq!(result["retained"],json!(["submit"]));
+        assert_eq!(result["accepted"],json!(["summary"]));
         assert_eq!(scope(&db,"turn").unwrap(),scope(&db,&source).unwrap());
         let contract=load(&db.lock().unwrap(),"chat","root").unwrap();
+        assert_eq!(serde_json::to_value(contract.outcomes.iter().find(|outcome|outcome.id=="submit").unwrap()).unwrap()["proof"],requirement["proof"]);
         assert!(verified_outcomes(&db,"chat",&contract).unwrap().contains_key("submit"));
         assert_eq!(contract.outcomes.len(),2);
         assert_eq!(crate::ui_persistence::configuration_for_turn(&db,"turn").unwrap().unwrap()["request_budget_id"],"new-budget");
         assert!(continuation_scope(&db,"other-chat","turn").is_err());
         assert_eq!(scope(&db,"other").unwrap(),"other-root");
+        assert_eq!(record(&db,"chat","turn",&json!({"continue_previous":true}),&provable).unwrap()["task_scope"],"root");
+        db.lock().unwrap().execute("UPDATE native_chat_turns SET status='completed' WHERE sequence=2",[]).unwrap();
+        assert!(continuation_scope(&db,"chat","turn").is_err());
+    }
+
+    #[test]
+    fn affirmative_followup_inherits_unfinished_work_past_an_old_progress_reply() {
+        let db = fixture();
+        let source = crate::webui::turn_id("chat", "prior");
+        record(&db, "chat", &source, &json!({"outcomes":[
+            {"id":"barista","description":"Verify Barista target performance in the report","kind":"artifact"}
+        ]}), &provable_kinds(["write_file"])).unwrap();
+        {
+            let connection = db.lock().unwrap();
+            connection.execute_batch(
+                "INSERT INTO native_chat_turns(sequence,chat_id,request_id,message,status,answer)
+                 VALUES (1,'chat','prior','Review both campaigns. Do not change bids.','unverified','Signature review is ready.'),
+                 (2,'chat','old-progress','YESPLEASE','completed','Signature is mapped — now pulling Barista performance.'),
+                 (3,'chat','old-unverified','GO','unverified','The change list still needs Barista data.');",
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO ui_runtime_runs(id,spec,state) VALUES (?,?,'finished')",
+                params![source, json!({"turn":source,"session":"chat","request":"prior"}).to_string()],
+            ).unwrap();
+            for new_request in ["Go ahead and write a poem", "Continue babes with a different account"] {
+                assert!(link_followup(&connection, "chat", "unrelated", new_request).unwrap().is_none());
+            }
+            assert!(link_followup(&connection, "other-chat", "other", "Go ahead").unwrap().is_none());
+            for followup in ["YESPLEASE", "CONTINUE BABES", "GO", "PLEASE DO IT",
+                "YES PLEASE, YOU ARE THE EXPERT, DO WHATEVER IT TAKES",
+                "go ahead and do not stop for anything unless you finish the task"]
+            {
+                let note = link_followup(&connection, "chat", "turn", followup).unwrap().unwrap();
+                let content = note["content"].as_str().unwrap();
+                assert!(content.contains("Review both campaigns. Do not change bids."));
+                assert!(content.contains("Verify Barista target performance in the report"));
+                assert!(content.contains("The change list still needs Barista data."));
+                assert!(content.contains("Earlier receipts cover only the work they verified."));
+                assert!(content.contains("Actions still require current authorization"));
+            }
+            let task = load(&connection, "chat", &source).unwrap();
+            assert_eq!(task.outcomes[0].id, "barista");
+            assert!(task.blockers.is_empty());
+            connection.execute(
+                "UPDATE native_chat_turns SET message='Research something else',status='unverified' WHERE sequence=2",
+                [],
+            ).unwrap();
+            assert!(link_followup(&connection, "chat", "different-task", "Please continue").unwrap().is_none());
+            connection.execute(
+                "UPDATE native_chat_turns SET message='YESPLEASE',status='completed',answer='The separate question is resolved.' WHERE sequence=2",
+                [],
+            ).unwrap();
+            assert!(link_followup(&connection, "chat", "different-task", "Please continue").unwrap().is_none());
+        }
+        assert_eq!(scope(&db, "turn").unwrap(), source);
+        assert_eq!(scope(&db, "unrelated").unwrap(), "unrelated");
+        assert_eq!(crate::ui_persistence::configuration_for_turn(&db, "turn").unwrap().unwrap()["request_budget_id"], "root");
+    }
+
+    #[test]
+    fn continuing_reopens_transiently_blocked_reads_and_preserves_hard_blockers() {
+        let db = fixture();
+        let source = crate::webui::turn_id("chat", "prior");
+        record(&db, "chat", &source, &json!({"outcomes":[
+            {"id":"barista","description":"Extract Barista target performance","kind":"artifact"},
+            {"id":"access","description":"Verify approved account data","kind":"answer"},
+            {"id":"submit","description":"Confirm an earlier external action","kind":"action"}
+        ]}), &provable_kinds(["write_file", "browser_click"])).unwrap();
+        let connection = db.lock().unwrap();
+        connection.execute(
+            "INSERT INTO native_chat_turns(sequence,chat_id,request_id,message,status)
+             VALUES (1,'chat','prior','Review both campaigns','unverified')",
+            [],
+        ).unwrap();
+        let mut task = load(&connection, "chat", &source).unwrap();
+        for (outcome_id, category) in [
+            ("barista", BlockerCategory::ExternalFailure),
+            ("access", BlockerCategory::MissingAccess),
+            ("submit", BlockerCategory::ExternalFailure),
+        ] {
+            task.block(Blocker {
+                outcome_id: outcome_id.into(),
+                category,
+                reason: "The indicated outcome could not be verified".into(),
+                references: vec![],
+                at: 1.0,
+                missing_capability: false,
+            }).unwrap();
+        }
+        save(&connection, "chat", &source, &task).unwrap();
+        assert!(link_followup(&connection, "chat", "turn", "CONTINUE BABES").unwrap().is_some());
+        let task = load(&connection, "chat", &task_scope(&connection, "turn").unwrap()).unwrap();
+        assert_eq!(task.outcomes.len(), 3);
+        assert_eq!(task.blockers.iter().map(|blocker| blocker.outcome_id.as_str()).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["access", "submit"]));
+    }
+
+    #[test]
+    fn a_followup_links_an_approved_unfinished_plan_without_a_contract() {
+        let db = fixture();
+        let source = crate::webui::turn_id("chat", "prior");
+        {
+            let connection = db.lock().unwrap();
+            connection.execute(
+                "INSERT INTO native_chat_turns(sequence,chat_id,request_id,message,status)
+                 VALUES (1,'chat','prior','Review both campaigns','unverified')",
+                [],
+            ).unwrap();
+            let plan = json!({"objective":"Review both campaigns","steps":[
+                {"id":"review","title":"Collect verified performance","status":"pending"}
+            ]});
+            connection.execute(
+                "INSERT INTO ui_plans(chat_id,turn_id,document,revision,approved) VALUES ('chat',?,?,1,1)",
+                params![source, plan.to_string()],
+            ).unwrap();
+            assert!(link_followup(&connection, "chat", "turn", "CONTINUE BABES").unwrap().is_some());
+            assert!(load(&connection, "chat", &source).unwrap().outcomes.is_empty());
+        }
+        assert_eq!(scope(&db, "turn").unwrap(), source);
+        assert_eq!(crate::ui_planning::approved_for_turn(&db, "chat", "turn").unwrap().unwrap()["turn_id"], source);
     }
     #[test]
     fn continued_task_clears_only_capability_blockers_when_tools_change() {
@@ -1227,6 +1867,81 @@ mod tests {
             assert_eq!(outcome_proof(&db,"chat","turn",&command,id).unwrap(),id=="suite");
         }
     }
+    #[test]
+    fn a_browser_result_auto_attaches_only_an_exact_declared_postcondition() {
+        let db = fixture();
+        record(&db, "chat", "turn", &json!({"outcomes":[{"id":"saved","description":"Save profile","kind":"action",
+            "proof":{"type":"browser_postcondition","target_id":"tab","document_id":"document",
+                "selector":"#status","text":"Profile saved"}}]}), &provable_kinds(["browser_click"])).unwrap();
+        for (id, text, matched) in [("wrong","Edit mode",false), ("saved","Profile saved",true)] {
+            let call = json!({"id":id,"name":"browser_click"});
+            let value = json!({"receipt":{"request_id":id,"state":"verified","action":"click",
+                "target_id":"tab","document_id":"document","expected":{"selector":"#status","text":text}}});
+            remember_tool(&db,"chat","turn",&call,&value.to_string()).unwrap();
+            assert_eq!(attach_browser_result(&db,"chat","turn",&call,&value).unwrap().is_some(), matched);
+        }
+        assert_eq!(verified_outcomes(&db,"chat",&contract(&db)).unwrap()["saved"], ["receipt:saved"]);
+    }
+
+    #[test]
+    fn saved_fields_require_the_same_tab_document_and_reload_evidence() {
+        let db=fixture();
+        let url="https://example.test/profile";
+        let assertion=json!({"selector":"#skill","property":"text","expected":"Python"});
+        let outcome:RequiredOutcome=serde_json::from_value(json!({
+            "id":"saved","description":"Verify saved skill","kind":"validation",
+            "proof":{"type":"browser_saved_fields","target_id":"tab","source_url":url,"assertions":[assertion]}
+        })).unwrap();
+        remember_tool(&db,"chat","turn",&json!({"id":"reload","name":"browser_reload"}),
+            &json!({"reload":{"browser_id":"browser","target_id":"tab","url":url,
+                "source_document_id":"original","document_id":"new"}}).to_string()).unwrap();
+        for (id,document,reload,passed) in [
+            ("valid","new","reload",true),("same-document","original","reload",true),
+            ("missing-reload","new","missing",true),("value-missing","new","reload",false),
+        ] {
+            remember_tool(&db,"chat","turn",&json!({"id":id,"name":"browser_validate"}),
+                &json!({"page":{"browser_id":"browser","target_id":"tab","url":url,"document_id":document},
+                    "persistence":{"verified":passed,"after_reload":reload,"source_document_id":"original"},
+                    "validation":{"passed":passed,"checks":[{"selector":"#skill","property":"text","expected":"Python","passed":passed}]}
+                }).to_string()).unwrap();
+            assert_eq!(outcome_proof(&db,"chat","turn",&outcome,id).unwrap(),id=="valid");
+        }
+    }
+
+    #[test]
+    fn one_reload_validation_attaches_every_fully_covered_outcome() {
+        let db = fixture();
+        let url = "https://example.test/preferences";
+        let name = json!({"selector":"#name","property":"value","expected":"Maple Studio"});
+        let weekly = json!({"selector":"#weekly","property":"checked","expected":true});
+        let locale = json!({"selector":"#locale","property":"value","expected":"en-CA"});
+        let saved = |id: &str, source_url: &str, assertions: Vec<Value>| json!({
+            "id":id,"description":"Verify the saved preference","kind":"validation",
+            "proof":{"type":"browser_saved_fields","target_id":"tab","source_url":source_url,"assertions":assertions}
+        });
+        record(&db,"chat","turn",&json!({"outcomes":[saved("name",url,vec![name.clone()]),
+            saved("weekly",url,vec![weekly.clone()]),saved("incomplete",url,vec![name.clone(),locale]),
+            saved("wrong-page","https://example.test/elsewhere",vec![weekly.clone()])]}),
+            &provable_kinds(["browser_validate"])).unwrap();
+        remember_tool(&db,"chat","turn",&json!({"id":"reload","name":"browser_reload"}),
+            &json!({"reload":{"browser_id":"browser","target_id":"tab","url":url,
+                "source_document_id":"before","document_id":"after"}}).to_string()).unwrap();
+        let call = json!({"id":"validated","name":"browser_validate"});
+        let checks: Vec<_> = [name,weekly].into_iter().map(|mut check| { check["passed"]=json!(true); check }).collect();
+        let result = json!({"page":{"browser_id":"browser","target_id":"tab","url":url,"document_id":"after"},
+            "persistence":{"verified":true,"after_reload":"reload","source_document_id":"before"},
+            "validation":{"passed":true,"checks":checks}});
+        remember_tool(&db,"chat","turn",&call,&result.to_string()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(attach_browser_result(&db,"chat","turn",&call,&result).unwrap(),
+                Some(json!({"outcome_ids":["name","weekly"],"verified_reference":"tool:validated"})));
+        }
+        let current = contract(&db);
+        assert_eq!(current.evidence.len(),2);
+        let verified = verified_outcomes(&db,"chat",&current).unwrap();
+        assert_eq!(verified.keys().map(String::as_str).collect::<Vec<_>>(),["name","weekly"]);
+    }
+
     #[test]
     fn blocker_repairs_offer_only_real_failed_calls_from_the_same_request() {
         let db=fixture();
@@ -1347,7 +2062,7 @@ mod tests {
     }
     #[test]
     fn provable_kinds_follow_the_registry_and_match_accepted_proof() {
-        let receipt=json!({"receipt":{"state":"verified","request_id":"r"}});
+        let receipt = json!({"receipt":{"state":"verified","request_id":"r"}});
         for spec in crate::ui_tools::CAPABILITIES {
             let mut expected=BTreeSet::from([OutcomeKind::Answer]);
             expected.extend(spec.proves.iter().copied());
@@ -1358,13 +2073,183 @@ mod tests {
             // not the generic action receipt. The dedicated test above checks both
             // successful commits and rejected mismatches.
             if spec.proves.contains(&OutcomeKind::Action) && spec.name != "browser_credential" {
-                assert!(verified_action(spec.name,&receipt),"{}",spec.name);
+                let accepted = if matches!(spec.name, "computer_execute" | "computer_execute_batch" | "computer_execute_script") {
+                    let (arguments, receipt) = desktop_proof_fixture(spec.name, "r");
+                    verified_action_receipt_id(spec.name, &receipt, &arguments) == Some("r")
+                } else {
+                    verified_action(spec.name, &receipt)
+                };
+                assert!(accepted, "{}", spec.name);
             }
         }
         assert!(!verified_action("browser_credential", &receipt));
         assert!(verified_validation("remote_exec",&json!({"ok":true,"exit_code":0})));
         assert!(verified_validation("browser_validate",&json!({"validation":{"passed":true,"checks":[{"passed":true}]}})));
     }
+
+    fn desktop_proof_fixture(name: &str, request_id: &str) -> (Value, Value) {
+        #[cfg(feature = "computer")]
+        if name == "computer_execute_script" {
+            let script = "await set_value(field, value); await assert_ax(label);";
+            let vars = json!({"field":"field-a","value":"ready","label":"Saved"});
+            let compiled = kageha_computer::sandbox::compile_micro_script(script, Some(&vars)).unwrap();
+            let steps: Vec<_> = compiled.steps.iter().map(|step| json!({
+                "method":step["method"],"ok":true,"result":{"verified":true}
+            })).collect();
+            return (json!({"observation_id":"obs","script":script,"vars":vars}),
+                json!({"request_id":request_id,"outcome":{
+                    "status":"ok","execution_phase":"effect_verified","observation_id":"obs","script_sha256":compiled.sha256,
+                    "receipt":{"request_id":request_id,"service_epoch":"epoch-a","state":"verified"},
+                    "result":{"ok":true,"steps":steps}
+                }}));
+        }
+        let (arguments, result) = if name == "computer_execute_batch" {
+            (
+                json!({"observation_id":"obs", "steps":[
+                    {"method":"type_text", "args":{"element_token":"field-a", "text":"draft"}},
+                    {"method":"set_value", "args":{"element_token":"field-b", "value":"ready"}}
+                ]}),
+                json!({"ok":true, "steps":[
+                    {"method":"type_text", "ok":true, "result":{"verified":true}},
+                    {"method":"set_value", "ok":true, "result":{"verified":true}}
+                ]}),
+            )
+        } else {
+            (
+                json!({"observation_id":"obs", "method":"type_text", "args":{"element_token":"field-a", "text":"draft"}}),
+                json!({"ok":true, "verified":true}),
+            )
+        };
+        (arguments, json!({"request_id":request_id, "outcome":{
+            "status":"ok", "execution_phase":"effect_verified",
+            "receipt":{"request_id":request_id, "service_epoch":"epoch-a", "state":"verified"},
+            "result":result
+        }}))
+    }
+
+    #[test]
+    fn desktop_action_receipts_prove_exact_host_arguments_in_the_same_request() {
+        let db = fixture();
+        for name in [
+            "computer_execute",
+            "computer_execute_batch",
+            #[cfg(feature = "computer")]
+            "computer_execute_script",
+        ] {
+            let (arguments, receipt) = desktop_proof_fixture(name, name);
+            let call = json!({"id":name, "name":name, "arguments":arguments});
+            let wrapped = json!({"tool_result":receipt.to_string()}).to_string();
+            remember_tool(&db, "chat", "turn", &call, &wrapped).unwrap();
+
+            let mut outcome: RequiredOutcome = serde_json::from_value(json!({
+                "id":"update", "description":"Update the fields", "kind":"action",
+                "proof":{"type":"computer_action", "arguments":arguments}
+            })).unwrap();
+            let reference = format!("receipt:{name}");
+            assert!(proof(&db, "chat", "turn", &OutcomeKind::Action, &reference).unwrap());
+            assert!(outcome_proof(&db, "chat", "turn", &outcome, &reference).unwrap());
+            assert!(outcome_proof(&db, "chat", "turn", &outcome, &format!("tool:{name}")).unwrap());
+            assert!(outcome_proof(&db, "chat", "earlier", &outcome, &reference).unwrap());
+            assert!(!outcome_proof(&db, "chat", "other", &outcome, &reference).unwrap());
+            assert!(!outcome_proof(&db, "other-chat", "turn", &outcome, &reference).unwrap());
+
+            let mut different = arguments.clone();
+            match name {
+                "computer_execute_batch" => different["steps"][1]["args"]["value"] = json!("different"),
+                "computer_execute_script" => different["vars"]["value"] = json!("different"),
+                _ => different["args"]["text"] = json!("different"),
+            }
+            outcome.proof = Some(Verification::ComputerAction { arguments: different });
+            assert!(!outcome_proof(&db, "chat", "turn", &outcome, &reference).unwrap());
+        }
+    }
+
+    #[test]
+    fn desktop_batch_discards_partial_or_inconsistent_results() {
+        let db = fixture();
+        let name = "computer_execute_batch";
+        let (_, complete) = desktop_proof_fixture(name, "example");
+        let tests = [
+            ("request-mismatch", "/outcome/receipt/request_id", json!("other")),
+            ("missing-epoch", "/outcome/receipt/service_epoch", Value::Null),
+            ("unknown-status", "/outcome/status", json!("unknown")),
+            ("dispatch-only", "/outcome/execution_phase", json!("dispatch_acknowledged")),
+            ("unverified-receipt", "/outcome/receipt/state", json!("dispatched")),
+            ("failed-batch", "/outcome/result/ok", json!(false)),
+            ("partial-batch", "/outcome/result/steps", json!([complete["outcome"]["result"]["steps"][0]])),
+            ("wrong-method", "/outcome/result/steps/1/method", json!("click")),
+            ("failed-step", "/outcome/result/steps/1/ok", json!(false)),
+            ("unverified-step", "/outcome/result/steps/1/result/verified", json!(false)),
+        ];
+        for (id, path, actual) in tests {
+            let (arguments, mut receipt) = desktop_proof_fixture(name, id);
+            *receipt.pointer_mut(path).unwrap() = actual;
+            let call = json!({"id":id, "name":name, "arguments":arguments});
+            remember_tool(&db, "chat", "turn", &call, &receipt.to_string()).unwrap();
+            assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, &format!("receipt:{id}")).unwrap(), "{id}");
+            assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, &format!("tool:{id}")).unwrap(), "{id}");
+        }
+        let (arguments, _) = desktop_proof_fixture(name, "bare");
+        let call = json!({"id":"bare", "name":name, "arguments":arguments});
+        let untrusted = json!({"receipt":{"request_id":"bare", "state":"verified"}}).to_string();
+        remember_tool(&db, "chat", "turn", &call, &untrusted).unwrap();
+        assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, "receipt:bare").unwrap());
+    }
+
+    #[cfg(feature = "computer")]
+    #[test]
+    fn desktop_script_discards_unbound_and_partial_receipts() {
+        let db = fixture();
+        let name = "computer_execute_script";
+        let (_, complete) = desktop_proof_fixture(name, "script");
+        let cases = [
+            ("different-observation", "/outcome/observation_id", json!("other")),
+            ("different-script", "/outcome/script_sha256", json!("0".repeat(64))),
+            ("legacy-unbound", "/outcome/observation_id", Value::Null),
+            ("dispatch-only", "/outcome/execution_phase", json!("dispatch_acknowledged")),
+            ("partial", "/outcome/result/steps", json!([complete["outcome"]["result"]["steps"][0]])),
+            ("wrong-method", "/outcome/result/steps/1/method", json!("click")),
+            ("unverified-step", "/outcome/result/steps/1/result/verified", json!(false)),
+        ];
+        for (id, path, actual) in cases {
+            let (arguments, mut receipt) = desktop_proof_fixture(name, id);
+            *receipt.pointer_mut(path).unwrap() = actual;
+            let call = json!({"id":id,"name":name,"arguments":arguments});
+            remember_tool(&db, "chat", "turn", &call, &receipt.to_string()).unwrap();
+            assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, &format!("receipt:{id}")).unwrap(), "{id}");
+            assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, &format!("tool:{id}")).unwrap(), "{id}");
+        }
+
+        let recovered = &complete["outcome"];
+        let lookup = json!({"id":"lookup","name":"computer_receipt","arguments":{"request_id":"script"}});
+        remember_tool(&db, "chat", "turn", &lookup, &recovered.to_string()).unwrap();
+        assert!(!proof(&db, "chat", "turn", &OutcomeKind::Action, "receipt:script").unwrap());
+    }
+
+    #[test]
+    fn linux_desktop_single_input_keeps_its_top_level_receipt() {
+        let db = fixture();
+        let name = "computer_execute";
+        let arguments = json!({"observation_id":"frame", "method":"click", "args":{"x":12, "y":24}});
+        let mut receipt = json!({"status":"ok", "provider":"docker_desktop", "receipt":{
+            "request_id":"linux", "state":"verified", "action":"computer_input",
+            "provider":"docker_desktop", "target":"desktop", "observation_id":"frame"
+        }});
+        let call = json!({"id":"linux", "name":name, "arguments":arguments});
+        remember_tool(&db, "chat", "turn", &call, &receipt.to_string()).unwrap();
+        let outcome: RequiredOutcome = serde_json::from_value(json!({
+            "id":"click", "description":"Click the observed control", "kind":"action",
+            "proof":{"type":"computer_action", "arguments":arguments}
+        })).unwrap();
+        assert!(outcome_proof(&db, "chat", "turn", &outcome, "receipt:linux").unwrap());
+
+        receipt["receipt"]["request_id"] = json!("wrong-frame");
+        receipt["receipt"]["observation_id"] = json!("another-frame");
+        let call = json!({"id":"wrong-frame", "name":name, "arguments":arguments});
+        remember_tool(&db, "chat", "turn", &call, &receipt.to_string()).unwrap();
+        assert!(!outcome_proof(&db, "chat", "turn", &outcome, "receipt:wrong-frame").unwrap());
+    }
+
     #[test]
     fn record_stores_verify_origin_and_task_type() {
         let connection=rusqlite::Connection::open_in_memory().unwrap();
@@ -1410,6 +2295,81 @@ mod tests {
     fn card(db:&Database,turn:&str,card:Value) { crate::webui::insert_event(&db.lock().unwrap(),"chat",turn,"tool_card",card).unwrap(); }
     fn error(result:io::Result<Value>)->Value { serde_json::from_str(&result.unwrap_err().to_string()).unwrap() }
     fn contract(db:&Database)->Contract { load(&db.lock().unwrap(),"chat","root").unwrap() }
+    #[test]
+    fn older_submission_can_be_continued_by_exact_same_chat_request_only() {
+        let db = fixture();
+        let available = provable_kinds(["browser_click"]);
+        let submit = json!({"outcomes":[{"id":"submit","description":"Submit application","kind":"action"}]});
+        record(&db, "chat", "turn", &submit, &available).unwrap();
+        prepare_submission(&db, "chat", "turn",
+            &json!({"outcome_id":"submit","expected_selector":"#done","expected_text":"Received"}),
+            &json!({"target_id":"original-tab","document_id":"original-document"}), "original").unwrap();
+        let mismatch: Value = serde_json::from_str(&crate::ui_submission_confirmation::record(
+            &db, "chat", "other", "original").unwrap_err().to_string()).unwrap();
+        assert_eq!(mismatch["reason_code"], "wrong_request_scope");
+        assert_eq!(mismatch["continuation"]["continue_submission_request_id"], "original");
+        let followup = json!({"continue_submission_request_id":"original",
+            "outcomes":[{"id":"summary","description":"Summarize progress","kind":"answer"}]});
+        assert!(record(&db, "other-chat", "other", &followup, &available).is_err());
+        record(&db, "chat", "busy-turn", &submit, &available).unwrap();
+        assert!(record(&db, "chat", "busy-turn", &followup, &available).is_err());
+        let result = record(&db, "chat", "other", &followup, &available).unwrap();
+        assert_eq!(result["task_scope"], "root");
+        assert_eq!(crate::ui_submission_confirmation::record(&db, "chat", "other", "original").unwrap()["turn"], "turn");
+        assert_eq!(crate::ui_persistence::configuration_for_turn(&db, "other").unwrap().unwrap()["request_budget_id"], "other-root");
+    }
+
+    #[test]
+    fn changing_confirmation_mode_or_scope_cannot_bypass_a_submission_fence() {
+        let db = fixture();
+        let available = provable_kinds(["browser_click"]);
+        let requirement = json!({"outcomes":[{"id":"submit","description":"Submit application","kind":"action"}]});
+        for turn in ["turn", "other"] {
+            record(&db, "chat", turn, &requirement, &available).unwrap();
+        }
+        let mut selection = json!({"target_id":"first-tab","document_id":"first-document",
+            "_submission_context":{"url":"https://example.test/review","job_id":"example-review",
+                "employer":"Example","profile":"personal"}});
+        prepare_submission(&db, "chat", "turn",
+            &json!({"outcome_id":"submit","confirmation_mode":"observe_after_submit"}),
+            &selection, "original").unwrap();
+        selection["target_id"] = json!("duplicate-tab");
+        selection["document_id"] = json!("duplicate-document");
+        let duplicate: Value = serde_json::from_str(&prepare_submission(&db, "chat", "other",
+            &json!({"outcome_id":"submit","expected_selector":"#success","expected_text":"Received"}),
+            &selection, "repeat").unwrap_err().to_string()).unwrap();
+        assert_eq!(duplicate["error_code"], "submission_already_attempted");
+        assert_eq!(duplicate["receipt_lookup"]["arguments"]["request_id"], "original");
+    }
+
+    #[test]
+    fn checkbox_review_can_read_label_backed_and_aria_controls() {
+        let assertion = json!({"selector":"#consent","property":"checked","expected":true});
+        for (control, passes) in [
+            (json!({"checked":true,"visible":false,"visible_labels":["Terms"]}), true),
+            (json!({"checked":false,"visible":false,"visible_labels":["Terms"]}), false),
+            (json!({"checked":true,"visible":false,"visible_labels":[]}), false),
+            (json!({"checked":true,"visible":true,"indeterminate":true}), false),
+            (json!({"visible":true,"role":"checkbox","aria_checked":"true"}), true),
+            (json!({"visible":true,"role":"checkbox","aria_checked":"mixed"}), false),
+        ] {
+            assert_eq!(field_assertion(&json!({"matches":{"items":[control.clone()]}}), &assertion)["passed"], passes, "{control}");
+        }
+    }
+
+    #[test]
+    fn missing_artifact_evidence_does_not_suggest_a_browser_receipt() {
+        let db = fixture();
+        record(&db, "chat", "turn", &json!({"outcomes":[
+            {"id":"file","description":"Export the report","kind":"artifact"}
+        ]}), &provable_kinds(["write_file"])).unwrap();
+        let failure = error(attach(&db, "chat", "turn", &json!({"outcome_id":"file","reference":"outputs/nonexistent.md"})));
+        assert_eq!(failure["reason_code"], "evidence_not_found");
+        assert_eq!(failure["next_tool"], "record_outcome_evidence");
+        assert_eq!(failure["required_arguments"], json!(["outcome_id", "reference"]));
+        assert!(failure["summary"].as_str().unwrap().contains("artifact_path"));
+    }
+
     #[test]
     fn each_dispatched_submission_must_be_resolved_individually() {
         let verified=BTreeMap::from([("first".to_owned(),vec!["receipt:first".to_owned()])]);

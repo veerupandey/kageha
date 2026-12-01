@@ -455,17 +455,17 @@ describe("openOutsideKind", () => {
 });
 
 describe("getArtifactUrl", () => {
-  const sessionId = "910921f583ad";
+  const sessionId = "a1b2c3d4e5f6";
 
   it.each([
     "https://example.org/artifacts/report.html",
     "https://example.org/artifacts/chart.svg?theme=dark#chart",
     "//example.org/artifacts/report.pdf",
-    "https://example.org/910921f583ad/report.html",
-    "https://example.org/api/sessions/910921f583ad/files/artifacts/report.html",
+    "https://example.org/a1b2c3d4e5f6/report.html",
+    "https://example.org/api/sessions/a1b2c3d4e5f6/files/artifacts/report.html",
     "file:///Users/example/.kageha/sessions/other-chat/artifacts/report.html",
     "/api/sessions/other-chat/files/artifacts/report.html",
-    "file://remote-server/sessions/910921f583ad/artifacts/report.html",
+    "file://remote-server/sessions/a1b2c3d4e5f6/artifacts/report.html",
     ".artifacts/report.html",
   ])("does not substitute a local file for remote or foreign content: %s", url => {
     expect(getArtifactUrl(url, sessionId)).toBeNull();
@@ -481,35 +481,35 @@ describe("getArtifactUrl", () => {
   it("extracts session artifact URL preserving hashes and queries", () => {
     expect(
       getArtifactUrl(
-        "/Users/rakesh.pandey/.kageha/sessions/910921f583ad/artifacts/decision-model-explainer.html#ch2",
+        "/Users/example/.kageha/sessions/a1b2c3d4e5f6/artifacts/decision-model-explainer.html#ch2",
         sessionId,
       ),
-    ).toBe("/api/sessions/910921f583ad/files/artifacts/decision-model-explainer.html#ch2");
+    ).toBe("/api/sessions/a1b2c3d4e5f6/files/artifacts/decision-model-explainer.html#ch2");
 
     expect(
       getArtifactUrl(
-        "file:///Users/rakesh.pandey/.kageha/sessions/910921f583ad/artifacts/decision-model-explainer.html?theme=dark#ch2",
+        "file:///Users/example/.kageha/sessions/a1b2c3d4e5f6/artifacts/decision-model-explainer.html?theme=dark#ch2",
         sessionId,
       ),
-    ).toBe("/api/sessions/910921f583ad/files/artifacts/decision-model-explainer.html?theme=dark#ch2");
+    ).toBe("/api/sessions/a1b2c3d4e5f6/files/artifacts/decision-model-explainer.html?theme=dark#ch2");
   });
 
   it("handles relative artifact paths", () => {
     expect(getArtifactUrl("artifacts/chart.svg", sessionId)).toBe(
-      "/api/sessions/910921f583ad/files/artifacts/chart.svg",
+      "/api/sessions/a1b2c3d4e5f6/files/artifacts/chart.svg",
     );
     expect(getArtifactUrl("decision-model-explainer.html", sessionId)).toBe(
-      "/api/sessions/910921f583ad/files/artifacts/decision-model-explainer.html",
+      "/api/sessions/a1b2c3d4e5f6/files/artifacts/decision-model-explainer.html",
     );
   });
 
   it("passes through existing session file URLs", () => {
     expect(
       getArtifactUrl(
-        "/api/sessions/910921f583ad/files/artifacts/report.pdf#page=2",
+        "/api/sessions/a1b2c3d4e5f6/files/artifacts/report.pdf#page=2",
         sessionId,
       ),
-    ).toBe("/api/sessions/910921f583ad/files/artifacts/report.pdf#page=2");
+    ).toBe("/api/sessions/a1b2c3d4e5f6/files/artifacts/report.pdf#page=2");
   });
 
   it("returns null for non-artifact external URLs", () => {
@@ -522,7 +522,7 @@ describe("getArtifactUrl", () => {
 describe("formatTabTitle and pageProtocolInfo", () => {
   it("formats tab title cleanly from URL when title is absent", () => {
     expect(
-      formatTabTitle("", "/Users/rakesh.pandey/.../artifacts/decision-model-explainer.html#ch2"),
+      formatTabTitle("", "/Users/example/.../artifacts/decision-model-explainer.html#ch2"),
     ).toBe("decision-model-explainer.html#ch2");
     expect(formatTabTitle("Explainer", "/some/path")).toBe("Explainer");
   });
@@ -530,7 +530,7 @@ describe("formatTabTitle and pageProtocolInfo", () => {
   it("identifies security protocol badge", () => {
     expect(pageProtocolInfo("https://example.com")).toEqual({ kind: "https", label: "Secure", isSecure: true });
     expect(pageProtocolInfo("http://localhost:3000")).toEqual({ kind: "localhost", label: "Local", isSecure: true });
-    expect(pageProtocolInfo("/Users/rakesh.pandey/artifacts/foo.html")).toEqual({ kind: "file", label: "File", isSecure: true });
+    expect(pageProtocolInfo("/Users/example/artifacts/foo.html")).toEqual({ kind: "file", label: "File", isSecure: true });
     expect(pageProtocolInfo("http://insecure.site")).toEqual({ kind: "http", label: "Web", isSecure: false });
   });
 

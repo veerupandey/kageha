@@ -73,6 +73,7 @@ impl Fixture {
              CREATE UNIQUE INDEX native_chat_running ON native_chat_turns(chat_id) WHERE status IN ('running','waiting_for_unlock');",
         ).unwrap();
         webui::initialize(&connection).unwrap();
+        crate::ui_credentials::use_disposable_key(&connection).unwrap();
         connection.execute("INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,0,0)", [chat, "Photos"]).unwrap();
         crate::ui_approvals::main_default(&connection, chat, "main").unwrap();
         for id in ["fixture", "planner"] {
@@ -206,149 +207,114 @@ fn an_unrecognized_setup_error_is_logged_and_its_redacted_detail_reaches_the_res
 }
 
 #[test]
-fn dedicated_acknowledgment_starts_before_executor_routing_finishes() {
-    let fixture = Fixture::new("ack-routing");
-    let endpoint = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let spec = json!({"interactive":true});
+fn workspace_reaction_arrives_within_five_seconds_and_the_executor_continues() {
+    use std::io::{BufRead, BufReader};
+    use std::time::Instant;
+
+    let fixture = Fixture::new("workspace-reaction");
+    let main = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let retired = tiny_http::Server::http("127.0.0.1:0").unwrap();
     {
         let conn = fixture.db.lock().unwrap();
-        crate::ui_store::put(&conn, "model", "brief", json!({
-            "provider":"lmstudio","model":"brief","protocol":"openai_compat",
-            "base_url":format!("http://{}/v1", endpoint.server_addr())
-        })).unwrap();
+        for (name, endpoint) in [("fixture", &main), ("brief", &retired)] {
+            crate::ui_store::put(&conn, "model", name, json!({
+                "id":name,"provider":"environment","model":name,"protocol":"openai_compat",
+                "base_url":format!("http://{}/v1/chat/completions", endpoint.server_addr())
+            })).unwrap();
+        }
         crate::ui_store::put(&conn, "setting", "roles", json!({"acknowledgment":"brief"})).unwrap();
-        conn.execute("INSERT INTO ui_run_specs VALUES (?,?,?)", params![fixture.chat, "request", spec.to_string()]).unwrap();
     }
-    let (routing, executor) = std::sync::mpsc::channel();
-    let worker = crate::ui_acknowledgment::start(&fixture.db, &fixture.chat, "request", "turn",
-        &spec, &[json!({"role":"user","content":"What did we decide?"})], executor, &Arc::default()).unwrap();
-    // Keep the sender alive without providing an executor. Waiting for routing here
-    // would prevent the independent model from ever reaching the HTTP endpoint.
-    let request = endpoint.recv_timeout(Duration::from_secs(3)).unwrap().expect("ack should already be running");
-    worker.stop();
-    let _ = request.respond(tiny_http::Response::from_string(r#"{"choices":[{"message":{"role":"assistant","content":"Received"}}]}"#));
-    drop(routing);
-}
-
-#[test]
-fn acknowledgment_streams_while_the_executor_reads_and_replay_does_not_charge_again() {
-    use std::sync::mpsc;
-    let fixture = Fixture::new("ack-overlap");
-    let main = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let ack = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let turn = webui::turn_id(&fixture.chat, "overlap");
-    let db = fixture.db.clone();
-    {
-        let conn = db.lock().unwrap();
-        for (name, address) in [("fixture", main.server_addr().to_string()), ("brief", ack.local_addr().unwrap().to_string())] {
-            crate::ui_store::put(&conn, "model", name, json!({"id":name,"provider":"environment","model":name,
-                "base_url":format!("http://{address}/v1/chat/completions"),"protocol":"openai_compat"})).unwrap();
-        }
-        crate::ui_store::put(&conn,"setting","roles",json!({"acknowledgment":"brief"})).unwrap();
-    }
-    let root = crate::ui_workspace::open_for_chat(&db, &fixture.chat).unwrap();
+    let root = crate::ui_workspace::open_for_chat(&fixture.db, &fixture.chat).unwrap();
     std::fs::write(root.root().join("fixture.txt"), "violet").unwrap();
-    let (read_finished, release) = mpsc::channel();
-    let (ack_done, completed) = mpsc::channel();
     let timeout = Duration::from_secs(5);
-    let ack_thread = std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        let (mut stream, _) = ack.accept().unwrap();
-        stream.set_read_timeout(Some(timeout)).unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line.trim().is_empty() { break; }
-            if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") { len = raw.trim().parse().unwrap(); }
-        }
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes).unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["model"], "brief");
-        assert_eq!(body["max_tokens"], 48);
-        assert!(body["tools"].as_array().is_none_or(Vec::is_empty));
-        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
-        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {}\n\n",
-            json!({"choices":[{"delta":{"content":"I'll check"},"finish_reason":null}]})).unwrap();
-        release.recv_timeout(timeout).expect("file read must complete before acknowledgment finishes");
-        write!(stream,"data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices":[{"delta":{"content":" the file."},"finish_reason":"stop"}],"usage":{
-                "prompt_tokens":80,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":12}}})).unwrap();
-        drop(stream);
-        ack_done.send(()).unwrap();
-    });
-    let executor = std::thread::spawn(move || {
-        let respond = |request: tiny_http::Request, message: Value| {
-            request.respond(tiny_http::Response::from_string(json!({"choices":[{"message":message}]}).to_string())).unwrap();
+    let message = "Read the file fixture.txt and tell me the color.";
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let reaction = scope.spawn(|| {
+            let client = reqwest::blocking::Client::builder().timeout(timeout).build().unwrap();
+            let base = format!("http://{}", fixture.api.server_addr());
+            let mut payload = json!({
+                "session_id":fixture.chat,"client_request_id":"overlap",
+                "model":"fixture","planner_model":"planner","capability_preferences":{"vision":"auto"},
+                "message":message,"event_stream":"session"
+            });
+            let accepted: Value = client
+                .post(format!("{base}/api/chat/stream"))
+                .json(&payload)
+                .send().unwrap().error_for_status().unwrap().json().unwrap();
+            let after = accepted["after_sequence"].as_i64().unwrap();
+            let response = client
+                .get(format!("{base}/api/sessions/{}/live/stream?after={after}&include_live=0", fixture.chat))
+                .send().unwrap().error_for_status().unwrap();
+            let is_reaction = |frame: &Value| {
+                frame["kind"] == "assistant_progress" && frame["payload"]["origin"] == "local"
+            };
+            let data = |line: String| -> Option<Value> {
+                serde_json::from_str(line.strip_prefix("data: ")?).ok()
+            };
+            let frame = BufReader::new(response).lines().map(Result::unwrap).filter_map(data).find_map(|packet| {
+                packet["events"].as_array()?.iter().find(|frame| is_reaction(frame)).cloned()
+            }).expect("workspace reaction should reach the session stream while the model is pending");
+            let elapsed = started.elapsed();
+            assert!(elapsed < timeout, "reaction took {elapsed:?} on the session stream");
+
+            payload.as_object_mut().unwrap().remove("event_stream");
+            let legacy = client
+                .post(format!("{base}/api/chat/stream"))
+                .json(&payload)
+                .send().unwrap().error_for_status().unwrap();
+            let replayed = BufReader::new(legacy).lines().map(Result::unwrap)
+                .filter_map(data).find(is_reaction)
+                .expect("the turn stream should flush the reaction while the model is pending");
+            assert!(started.elapsed() < timeout, "reaction was delayed on the turn stream");
+            assert_eq!(replayed["sequence"], frame["sequence"]);
+            (frame, elapsed)
+        });
+        let first = main.recv_timeout(timeout).unwrap().expect("executor started before the reaction");
+        let executor_started = started.elapsed();
+        let (frame, elapsed) = reaction.join().unwrap();
+        assert!(executor_started < elapsed, "executor waited for the reaction");
+        assert_eq!(frame["payload"]["text"], "👀");
+        assert!(elapsed < timeout, "reaction took {elapsed:?}");
+        eprintln!("Workspace reaction reached the stream in {elapsed:?}");
+
+        let answer = |request: tiny_http::Request, message: Value| {
+            request.respond(tiny_http::Response::from_string(
+                json!({"choices":[{"message":message}]}).to_string()
+            )).unwrap();
         };
-        let first = main.recv_timeout(timeout).unwrap().expect("executor starts concurrently");
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let visible: bool = db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM ui_events WHERE turn_id=? AND json_extract(payload,'$.payload.text')=?)",
-                params![turn, "I'll check"], |r|r.get(0)).unwrap();
-            if visible { break; }
-            assert!(std::time::Instant::now() < deadline, "partial acknowledgment should be visible before the tool is selected");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        respond(first, json!({"role":"assistant","content":null,"tool_calls":[{"id":"read","type":"function",
-            "function":{"name":"read_file","arguments":"{\"path\":\"fixture.txt\"}"}}]}));
-        let mut second = main.recv_timeout(timeout).unwrap().expect("tool finished during acknowledgment");
+        answer(first, json!({"role":"assistant","content":null,"tool_calls":[{
+            "id":"read","type":"function","function":{"name":"read_file","arguments":r#"{"path":"fixture.txt"}"#}
+        }]}));
+        let mut second = main.recv_timeout(timeout).unwrap().expect("executor continued after reading the file");
         let mut body = String::new();
         second.as_reader().read_to_string(&mut body).unwrap();
         assert!(body.contains("violet"), "executor should receive the file contents");
-        assert!(!body.contains("I'll check"));
-        read_finished.send(()).unwrap();
-        completed.recv_timeout(timeout).unwrap();
-        let deadline = std::time::Instant::now() + timeout;
-        while !db.lock().unwrap().query_row("SELECT EXISTS(SELECT 1 FROM ui_events WHERE turn_id=? AND json_extract(payload,'$.payload.text')=?)",
-            params![turn,"I'll check the file."], |r|r.get::<_,bool>(0)).unwrap() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        respond(second, json!({"role":"assistant","content":"violet"}));
+        assert!(!body.contains("👀"), "the reaction should stay out of model context");
+        answer(second, json!({"role":"assistant","content":"violet"}));
     });
-    let message = "Read the file fixture.txt and tell me the color.";
-    let (_, result) = fixture.send("overlap", message, &[]);
-    assert_eq!(result["message"], "violet", "{result}");
-    ack_thread.join().unwrap();
-    executor.join().unwrap();
-    let (_, replay) = fixture.send("overlap", message, &[]);
-    assert_eq!(replay["message"], "violet");
-    let conn = fixture.db.lock().unwrap();
-    let (calls, cached): (u32,u32) = conn.query_row("SELECT used_model_calls,cached_tokens FROM ui_request_budgets WHERE id=?",
-        [webui::turn_id(&fixture.chat, "overlap")], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
-    assert_eq!((calls,cached),(3,12));
-    let usage: String = conn.query_row("SELECT json_extract(spec,'$.acknowledgment.usage') FROM ui_run_specs WHERE request_id='overlap'", [], |r|r.get(0)).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&usage).unwrap(),json!({"input_tokens":80,"output_tokens":6,"cached_tokens":12}));
+    assert_eq!(fixture.send("overlap", message, &[]).1["message"], "violet");
+    assert!(retired.try_recv().unwrap().is_none(), "the old role should make no calls");
+    let turn = webui::turn_id(&fixture.chat, "overlap");
+    let connection = fixture.db.lock().unwrap();
+    let calls: u32 = connection.query_row(
+        "SELECT used_model_calls FROM ui_request_budgets WHERE id=?", [&turn], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(calls, 2);
+    let frames = webui::event_frames(&connection, &fixture.chat, &turn, 0).unwrap();
+    assert_eq!(frames.iter().filter(|frame| frame["payload"]["origin"] == "local").count(), 1);
 }
 
 #[test]
-fn stalled_acknowledgment_cannot_delay_or_follow_a_direct_answer() {
-    let fixture = Fixture::new("ack-stall");
-    let main = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    let brief = tiny_http::Server::http("127.0.0.1:0").unwrap();
-    {
-        let conn = fixture.db.lock().unwrap();
-        for (name, endpoint) in [("fixture", &main), ("brief", &brief)] {
-            crate::ui_store::put(&conn, "model", name, json!({"id":name,"provider":"environment","model":name,
-                "base_url":format!("http://{}/v1/chat/completions", endpoint.server_addr()),"protocol":"openai_compat"})).unwrap();
-        }
-        crate::ui_store::put(&conn,"setting","roles",json!({"acknowledgment":"brief"})).unwrap();
-    }
-    std::thread::scope(|scope| {
-        let turn = scope.spawn(|| fixture.send("stalled", "Look up the color", &[]));
-        let timeout = Duration::from_secs(3);
-        let ack = brief.recv_timeout(timeout).unwrap().expect("ack started");
-        let executor = main.recv_timeout(timeout).unwrap().expect("executor started independently");
-        executor.respond(tiny_http::Response::from_string(json!({"choices":[{"message":{"role":"assistant","content":"Blue."}}]}).to_string())).unwrap();
-        let start = std::time::Instant::now();
-        assert_eq!(turn.join().unwrap().1["message"], "Blue.");
-        assert!(start.elapsed() < timeout, "answer waited for the stalled acknowledgment");
-        let _ = ack.respond(tiny_http::Response::from_string(json!({"choices":[{"message":{"role":"assistant","content":"Too late."}}]}).to_string()));
-    });
-    let turn = webui::turn_id(&fixture.chat, "stalled");
-    let count: i64 = fixture.db.lock().unwrap().query_row("SELECT COUNT(*) FROM ui_events WHERE turn_id=? AND json_extract(payload,'$.payload.acknowledgment_id') IS NOT NULL", [turn], |r|r.get(0)).unwrap();
-    assert_eq!(count, 0);
+fn a_quick_answer_suppresses_the_workspace_reaction() {
+    let fixture = Fixture::new("quick-answer");
+    let started = std::time::Instant::now();
+    let (status, result) = fixture.send("quick", "Hello!", &[]);
+    assert_eq!(status, 200);
+    assert_eq!(result["message"], ANSWER);
+    // Check after the one-shot timer would have fired.
+    std::thread::sleep(Duration::from_millis(2200).saturating_sub(started.elapsed()));
+    let turn = webui::turn_id(&fixture.chat, "quick");
+    let frames = webui::event_frames(&fixture.db.lock().unwrap(), &fixture.chat, &turn, 0).unwrap();
+    assert!(!frames.iter().any(|frame| frame["payload"]["origin"] == "local"));
 }

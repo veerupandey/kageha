@@ -86,6 +86,9 @@ pub(crate) fn normalize_call(call: &kageha_contracts::execution::ToolCall, error
     let mut value: Value = serde_json::from_str(&error.to_string()).expect("normalized tool error");
     value["tool_call_id"] = json!(call.id);
     if call.name.starts_with("browser_") {
+        if call.name == "browser_read_script" {
+            value["input_dispatched"] = json!(false);
+        }
         if value["request_id"].is_string() && value["receipt"].is_null() {
             value["request_id_kind"]=json!("rpc_request");
         }
@@ -95,9 +98,50 @@ pub(crate) fn normalize_call(call: &kageha_contracts::execution::ToolCall, error
             value["recovery_hint"]=json!("Navigation may have committed. Select the original tab using browser_tabs and take a fresh browser_snapshot to inspect its URL and state. Do not automatically repeat navigation. The RPC request_id is not an input receipt.");
         } else if matches!(code(&value),Some("action_receipt_pending"|"action_outcome_uncertain"|"script_upload_unconfirmed")) {
             value["recovery_hint"]=json!("Input may already have been sent. Do not repeat the action. Use upload_receipt_ids when present; otherwise call browser_receipts without request_id to list the original pending actions for this tab. The error's RPC request_id is not necessarily an action receipt. Use tool_call_id for report_blocker.");
+        } else if let Some(hint) = browser_read_recovery(&call.name, code(&value)) {
+            value["recovery_hint"] = json!(hint);
         }
     }
     io::Error::new(error.kind(), value.to_string())
+}
+
+fn browser_read_recovery(tool: &str, code: Option<&str>) -> Option<&'static str> {
+    match (tool, code?) {
+        ("browser_read_script", "browser_read_script_result_too_large" | "observation_too_large") => Some(
+            "Read the same authorized tab with one query step, a narrower CSS selector, and a smaller limit. Use next_offset to page through the report.",
+        ),
+        ("browser_read_script", "browser_read_script_invalid" | "invalid_params" | "invalid_request" | "browser_read_script_invalid_reply") => Some(
+            "Use browser_read_script on the caller-pinned tab with an observe step or a query step with an exact CSS selector and a small page limit.",
+        ),
+        ("browser_read_script", "browser_task_scope_read_tab_denied") => Some(
+            "Use an exact tab handle the caller already authorized for this read script. Continue independent work if no authorized tab has the required report.",
+        ),
+        ("browser_read_script", "invalid_locator" | "locator_ambiguous" | "frame_scope_unavailable") => Some(
+            "Run an observe step on the same authorized tab. Use a fresh CSS selector in the next query, with a current frame_id only if the report is inside that frame.",
+        ),
+        ("browser_read_script", "observation_stale" | "observation_expired" | "stale_observation" | "stale_document" | "stale_binding" | "document_changed" | "browser_binding_changed" | "observation_changed") => Some(
+            "Run a fresh browser_read_script observe step on the same authorized tab to recover the report view. Then repeat only the narrow query on that document.",
+        ),
+        ("browser_script", "script_syntax_error") => Some(
+            "This script did not compile and sent no input. Continue the read on the same tab with browser_snapshot and bounded browser_inspect. For a custom control that these tools cannot reach, write a corrected short synchronous script using observed controls.",
+        ),
+        ("browser_script", "script_result_too_large") => Some(
+            "The script ran before its result exceeded 8 KiB. Inspect the original tab and check receipts for any input it attempted. Continue with bounded read-only inspection using limit and next_offset, or retrieve a saved artifact. Do not rerun the script or repeat input to obtain output.",
+        ),
+        ("browser_inspect", "invalid_locator" | "locator_ambiguous" | "invalid_request" | "invalid_params") => Some(
+            "Take a fresh browser_snapshot of the original tab. For browser_inspect use an observed CSS selector and request a few matching rows, using next_offset for more. Accessibility refs, XPath and Playwright locator extensions are not CSS selectors.",
+        ),
+        ("browser_inspect", "frame_scope_unavailable") => Some(
+            "Take a fresh browser_snapshot of the original tab. Omit frame_id if the target is in the main frame. For a target inside a frame, use its current frame_id from that snapshot.",
+        ),
+        (_, "frame_scope_unavailable") => Some(
+            "Take a fresh browser_snapshot of the original tab. Find the intended target in the fresh observation before acting on it, using a current frame_id where needed. If input may have been sent, reconcile the original receipt first.",
+        ),
+        (_, "observation_stale" | "observation_expired" | "stale_observation" | "stale_document" | "stale_binding" | "document_changed" | "browser_binding_changed" | "observation_changed" | "invalid_locator" | "locator_ambiguous") => Some(
+            "Read the original tab with browser_snapshot or bounded browser_inspect. Find the same intended control in the fresh observation before choosing another action. If input may have been sent, reconcile the original receipt first.",
+        ),
+        _ => None,
+    }
 }
 
 /// A transient failure and the wait the upstream asked for, if any.

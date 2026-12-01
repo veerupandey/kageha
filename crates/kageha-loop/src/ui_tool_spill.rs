@@ -19,7 +19,7 @@ const HINT: &str = "The full output is saved at spilled_path. Use read_file with
 /// receipt identity, pagination and a shell command's exit status. `exit_code` and `job_id`
 /// are what `ui_task_completion` reads to accept a `shell` result as validation, so a card
 /// that holds an excerpt is judged like the full result.
-const KEPT_FIELDS: [&str; 20] = [
+const KEPT_FIELDS: &[&str] = &[
     "reason_code", "outcome_id", "next_tool", "required_arguments", "mismatched_fields", "submission_evidence",
     "error_code",
     "retryable",
@@ -29,6 +29,9 @@ const KEPT_FIELDS: [&str; 20] = [
     "request_id",
     "request_id_kind",
     "input_dispatched",
+    "recovery_hint",
+    "observation_id",
+    "tab_handle",
     "tool_call_id",
     "upload_receipt_ids",
     "source_id",
@@ -40,6 +43,8 @@ const KEPT_FIELDS: [&str; 20] = [
 /// Largest `known_fix` kept in an excerpt. A fix is at most 3 steps of
 /// `kageha_learning::MAX_STEP_BYTES`, so this keeps every fix the Host attaches.
 const KNOWN_FIX_BYTES: usize = 4096;
+/// Reserve at least half the envelope for other metadata and a raw preview.
+const INSPECTION_BYTES: usize = SPILL_BYTES / 2;
 
 /// The model-facing copy of a tool result: `None` when the result is within the bound,
 /// otherwise the excerpt after the full result is written to its spill file.
@@ -95,19 +100,27 @@ pub(crate) fn excerpt(content: &str, spilled_path: &str) -> String {
             let inner = inner.strip_prefix(FAILED).unwrap_or(inner);
             if let Ok(Value::Object(inner)) = serde_json::from_str::<Value>(inner) {
                 if inner.get("error_code").is_some_and(|v| v == "invalid_outcome_evidence") {
-                    for field in KEPT_FIELDS {
+                    for &field in KEPT_FIELDS {
                         if let Some(value) = inner.get(field) { fields.insert(field.into(), value.clone()); }
                     }
                     fields.remove("known_fix");
                 }
             }
         }
-        for field in KEPT_FIELDS {
+        for &field in KEPT_FIELDS {
+            let limit = match field {
+                "required_arguments" | "mismatched_fields" | "submission_evidence" => 2048,
+                "recovery_hint" => 512,
+                _ => 256,
+            };
             if let Some(value) = fields.get(field)
-                .filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() < if matches!(field,"required_arguments"|"mismatched_fields"|"submission_evidence") {2048} else {256}))
+                .filter(|value| serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() < limit))
             {
                 envelope[field] = value.clone();
             }
+        }
+        if let Some(matches) = bounded_inspection(&fields) {
+            envelope["matches"] = matches;
         }
         // A learned fix for a failure (`ui_learning::attach_known_fix`) stays with it.
         if let Some(fix) = fields.get("known_fix")
@@ -130,6 +143,24 @@ pub(crate) fn excerpt(content: &str, spilled_path: &str) -> String {
         let scaled = (budget as u128 * room as u128 / preview_bytes.max(1) as u128) as usize;
         budget = scaled.min(budget - 1);
     }
+}
+
+/// Retain usable rows when the duplicated observation tree made the read large.
+fn bounded_inspection(fields: &serde_json::Map<String, Value>) -> Option<Value> {
+    fields.get("observation_id")?.as_str()?;
+    let mut matches = fields.get("matches")?.clone();
+    if matches["items"].as_array()?.len() > 12 {
+        return None;
+    }
+    let within_limit = |value: &Value| serde_json::to_vec(value).is_ok_and(|data| data.len() <= INSPECTION_BYTES);
+    if !within_limit(&matches) {
+        for item in matches["items"].as_array_mut()? {
+            if let Some(row) = item.as_object_mut() {
+                row.remove("ancestor_context");
+            }
+        }
+    }
+    within_limit(&matches).then_some(matches)
 }
 
 /// About `budget` bytes of `text`: its first and last halves on character boundaries.
@@ -195,6 +226,26 @@ mod tests {
         let second: Value = serde_json::from_str(&spill(&workspace, "call_1", &other).unwrap().unwrap()).unwrap();
         assert_eq!(second["spilled_path"], ".kageha/tool-output/call_1-2.txt");
         assert_eq!(fs::read(workspace.root().join(".kageha/tool-output/call_1.txt")).unwrap(), full.as_bytes());
+    }
+
+    #[test]
+    fn spilled_inspections_keep_rows_refs_and_pagination() {
+        let content = json!({
+            "observation_id": "barista-page",
+            "tab_handle": "reports-tab",
+            "matches": {"count":10,"next_offset":4,"items":[
+                {"ref":"backend=43@document","text":"Target 123 · Spend CA$6.20","ancestor_context":"x".repeat(SPILL_BYTES)}
+            ]},
+            "observation":{"ax":"x".repeat(SPILL_BYTES)},
+        }).to_string();
+        let bounded = excerpt(&content, "saved.txt");
+        assert!(bounded.len() <= SPILL_BYTES);
+        let reply: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(reply["observation_id"], "barista-page");
+        assert_eq!(reply["matches"]["items"][0]["ref"], "backend=43@document");
+        assert_eq!(reply["matches"]["items"][0]["text"], "Target 123 · Spend CA$6.20");
+        assert_eq!(reply["matches"]["next_offset"], 4);
+        assert!(reply["matches"]["items"][0].get("ancestor_context").is_none());
     }
 
     #[test]

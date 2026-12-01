@@ -29,11 +29,11 @@ describe("SkillsSettings", () => {
     cleanup();
   });
 
-  it("lists installed skills and installs from a URL", async () => {
+  it("lists installed skills and installs from an absolute local path", async () => {
     render(<SkillsSettings />);
     expect(await screen.findByText("demo-skill")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Skill source"), {
-      target: { value: "https://github.com/owner/skill-repo" },
+      target: { value: "/workspace/skills/new-skill" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Install" }));
     await waitFor(() =>
@@ -41,7 +41,7 @@ describe("SkillsSettings", () => {
         "/api/skills/install",
         expect.objectContaining({
           method: "POST",
-          body: JSON.stringify({ source: "https://github.com/owner/skill-repo" }),
+          body: JSON.stringify({ source: "/workspace/skills/new-skill" }),
         }),
       ),
     );

@@ -1,10 +1,6 @@
 # Gmail integration
 
-Gmail appears in Settings → Integrations alongside GitHub. This first release
-supports one mailbox per Kageha home, explicitly assigned agents, and read-only
-email search, message reading, and thread reading. It does not send, delete,
-archive, change labels, or mark messages as read. Attachments are listed but
-not downloaded or parsed.
+Connect Gmail in **Settings → Integrations → Gmail** to search and read mail. To work from your inbox, pair your Gmail with a dedicated Kageha mailbox and enable email commands. Kageha checks requests against your Sent folder, runs the work under the workspace’s permissions, and replies with the result in the same thread. It can also run recurring requests and attach HTML or PDF reports. [Set up email commands](../integrations/personal/README.md#email-commands)
 
 ## Configure Google sign-in
 
@@ -12,7 +8,7 @@ not downloaded or parsed.
    the Gmail API.
 2. Configure Google Auth Platform branding and audience. During development,
    use Testing and add the Google accounts that will connect as test users.
-3. Configure the `https://www.googleapis.com/auth/gmail.readonly` scope.
+3. Configure the `https://www.googleapis.com/auth/gmail.readonly` scope. To enable sending on the dedicated mailbox, also configure `https://www.googleapis.com/auth/gmail.send` and grant it through the Gmail settings.
 4. Create an OAuth client of type **Web application**.
 5. Add an authorized redirect URI that reaches this Kageha instance, ending
    in `/api/integrations/gmail/callback`. For local use, for example:
@@ -26,7 +22,7 @@ not downloaded or parsed.
 Saved setup is encrypted in `integrations/google_config.enc` and overrides the
 environment configuration below. A blank secret keeps the existing secret when
 the Client ID is unchanged. Changing the Client ID clears the old mailbox and
-agent assignments. Disconnecting Gmail preserves provider setup.
+agent assignments. Disconnecting a mailbox preserves provider setup.
 
 Environment configuration remains available as an alternative:
 
@@ -72,7 +68,7 @@ previous assignments. Cancelling sign-in invalidates pending authorization.
 Disconnect deletes local credentials and pending authorization immediately.
 Remove Kageha access in your Google account separately to revoke Google's grant.
 
-The Gmail read-only scope is restricted. Public distribution/production use may
+The Gmail read access uses a restricted scope. Public distribution/production use may
 require Google's verification and security assessment depending on usage; this
 release does not implement that administrative process or a hosted OAuth service.
 

@@ -4,10 +4,6 @@ use std::{cell::RefCell, io, sync::Arc};
 pub trait BudgetPort: Send + Sync {
     /// Reserve durably before dispatch. A crashed reservation is never refunded.
     fn before_model_invocation(&self) -> io::Result<()>;
-    /// Reserve optional work only when the main turn still has capacity.
-    fn before_optional_invocation(&self) -> io::Result<()> {
-        Err(io::Error::other("Optional model calls unavailable"))
-    }
     /// Must be nonblocking: controls may be checked while host storage is locked.
     fn check(&self) -> io::Result<()> {
         Ok(())

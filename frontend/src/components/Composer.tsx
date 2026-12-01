@@ -572,7 +572,7 @@ export function Composer() {
                   <textarea
                     ref={textareaRef}
                     id="message-input"
-                    className="max-h-[200px] min-h-[48px] w-full resize-none bg-transparent px-2 py-2.5 text-[0.92rem] leading-relaxed outline-none placeholder:text-faint/70"
+                    className="max-h-[200px] min-h-[48px] w-full resize-none bg-transparent px-2 py-2.5 text-[0.92rem] leading-relaxed outline-none placeholder:truncate placeholder:text-faint/70"
                     rows={1}
                     placeholder={
                       chipSlash

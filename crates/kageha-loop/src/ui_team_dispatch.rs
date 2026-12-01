@@ -5,6 +5,15 @@ use kageha_runtime::lifecycle::RunState;
 use serde_json::{json, Value};
 use std::{io, path::Path, sync::atomic::{AtomicBool, Ordering}, time::Duration};
 
+pub(crate) fn list(db: &Database) -> ApiResult<Value> {
+    let teams = db.profiles.entries().map_err(crate::ui_store::db_error)?
+        .into_iter().filter(|entry| entry.kind == Kind::Team)
+        .filter_map(|entry| entry.head().value.clone())
+        .map(|entry| json!({"id":entry["id"],"name":entry["name"],"mode":entry["mode"],"agents":entry["agents"]}))
+        .collect::<Vec<_>>();
+    Ok(json!({"teams":teams}))
+}
+
 /// Resolve a team once at admission. Its roster and mode become part of the run spec.
 pub(crate) fn resolve(db: &Database, payload: &Value, message: &str) -> ApiResult<Option<Value>> {
     let explicit = match payload.get("team_id") {
@@ -20,13 +29,13 @@ pub(crate) fn resolve(db: &Database, payload: &Value, message: &str) -> ApiResul
     let Some(id) = explicit.or(mention) else { return Ok(None) };
     if !crate::server::identifier(id) { return Err((400, "Invalid team id".into())); }
     let entry = db.profiles.entry(Kind::Team, id).map_err(|e| (500, e.to_string()))?
-        .and_then(|entry| entry.head().value.clone())
         .ok_or((404, "Team not found".into()))?;
-    let mode = entry["mode"].as_str().unwrap_or("coordinate");
+    let profile = entry.head().value.as_ref().ok_or((404, "Team not found".into()))?;
+    let mode = profile["mode"].as_str().unwrap_or("coordinate");
     if !matches!(mode, "coordinate" | "parallel" | "sequence") {
         return Err((400, "Unsupported team dispatch mode".into()));
     }
-    let agents = entry["agents"].as_array().filter(|v| !v.is_empty() && v.len() <= 8)
+    let agents = profile["agents"].as_array().filter(|v| !v.is_empty() && v.len() <= 8)
         .ok_or((400, "A team needs one to eight agents".into()))?;
     let mut seen = std::collections::HashSet::new();
     let mut profiles = serde_json::Map::new();
@@ -35,7 +44,8 @@ pub(crate) fn resolve(db: &Database, payload: &Value, message: &str) -> ApiResul
         if !seen.insert(agent) { return Err((400, "A team cannot contain duplicate agents".into())); }
         profiles.insert(agent.to_owned(), ui_agents::agent(db, agent)?);
     }
-    Ok(Some(json!({"id": id, "name": entry["name"], "mode": mode, "agents": agents, "profiles": profiles})))
+    Ok(Some(json!({"id": id, "name": profile["name"], "mode": mode, "agents": agents, "profiles": profiles,
+        "work_log": profile["work_log"] == true, "log_generation": crate::ui_team_log::generation(&entry)})))
 }
 
 fn worker_objective(mode: &str, objective: &str, previous: Option<&str>) -> io::Result<String> {
@@ -48,6 +58,18 @@ fn worker_objective(mode: &str, objective: &str, previous: Option<&str>) -> io::
     Ok(text)
 }
 
+pub(crate) fn check_dispatch_permission(team: &Value, persona: &Value) -> io::Result<()> {
+    if team["mode"].as_str().unwrap_or("coordinate") == "coordinate" {
+        return Ok(());
+    }
+    let policy = kageha_policy::specialist::evaluate(&kageha_policy::specialist::policies(persona)?, "agent_spawn")?;
+    if !policy.allowed || policy.review {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "The first team member needs permission to dispatch the team without manual review. Choose a coordinator who can delegate or update their agent_spawn policy."));
+    }
+    Ok(())
+}
+
 /// Dispatch parallel/sequence teams using durable child IDs. Coordinate teams receive
 /// their roster in the coordinator prompt and delegate explicitly through agent_spawn.
 pub(crate) fn dispatch(db: &Database, controls: &Controls, workspace: &Path, chat: &str,
@@ -55,11 +77,8 @@ pub(crate) fn dispatch(db: &Database, controls: &Controls, workspace: &Path, cha
     let agents = team["agents"].as_array().ok_or_else(|| io::Error::other("Invalid pinned team roster"))?;
     let mode = team["mode"].as_str().unwrap_or("coordinate");
     let summary = json!({"id":team["id"], "name":team["name"], "mode":mode, "agents":agents});
+    check_dispatch_permission(team, persona)?;
     if mode == "coordinate" { return Ok(json!({"team": summary, "reports": []})); }
-    let policy = kageha_policy::specialist::evaluate(&kageha_policy::specialist::policies(persona)?, "agent_spawn")?;
-    if !policy.allowed || policy.review {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Team dispatch is blocked by the coordinator's agent_spawn policy"));
-    }
     let host = crate::runtime_host::get(db).map_err(|(_, e)| io::Error::other(e))?;
     let mut jobs = Vec::new();
     let mut reports = Vec::new();
@@ -70,7 +89,7 @@ pub(crate) fn dispatch(db: &Database, controls: &Controls, workspace: &Path, cha
             .ok_or_else(|| io::Error::other("Pinned team member profile unavailable"))?;
         let task = worker_objective(mode, objective, previous)?;
         let job = crate::ui_jobs::spawn_configured(db, controls, workspace, chat, agent, &task,
-            &format!("{turn}:team:{index}"), 1, Some(turn), &json!({"team_read_only":true,"team_persona":profile}))
+            &format!("{turn}:team:{index}"), 1, Some(turn), &json!({"team_read_only":true,"team_preflight":true,"team_persona":profile}))
             .map_err(|(_, e)| io::Error::other(e))?;
         job["id"].as_str().map(str::to_owned).ok_or_else(|| io::Error::other("Team worker did not return a job id"))
     };

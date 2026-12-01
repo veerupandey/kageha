@@ -14,6 +14,16 @@ import CoreGraphics
     assert(matchingWindow(target, [target, target]) == nil)
     assert(matchingWindow(target, [WindowIdentity(pid: 42, nativeID: nil, bounds: nil)]) == nil)
     assert(matchingWindow(target, [WindowIdentity(pid: 42, nativeID: 7, bounds: nil)]) == 0)
-    print("Passed native identity, changing titles, unique geometry, and ambiguous window checks")
+
+    let sibling = WindowIdentity(pid: 42, nativeID: 8, bounds: rect.offsetBy(dx: 300, dy: 0))
+    let siblingAX = WindowIdentity(pid: 42, nativeID: nil, bounds: sibling.bounds)
+    assert(!focusMayReachWindow(7, focused: sibling, candidates: [target, sibling]))
+    assert(!focusMayReachWindow(7, focused: siblingAX, candidates: [target, sibling]))
+    assert(focusMayReachWindow(7, focused: unknown, candidates: [target, sibling]))
+    let overlapping = WindowIdentity(pid: 42, nativeID: 9, bounds: rect)
+    assert(!focusMayReachWindow(7, focused: overlapping, candidates: [target, overlapping]))
+    assert(focusMayReachWindow(7, focused: unknown, candidates: [target, overlapping]))
+    assert(focusMayReachWindow(7, focused: unknown, candidates: [sibling]))
+    print("Passed exact window matching and separate focus for windows of the same app")
   }
 }

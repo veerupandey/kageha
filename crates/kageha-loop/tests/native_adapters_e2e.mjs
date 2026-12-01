@@ -21,7 +21,12 @@ let sent = [];
 let updates = [];
 let cloneReference;
 let releaseToken;
+let holdInviteAttachment = false;
+let releaseInviteAttachment;
+let primaryGmailReadStatus, holdGmailRejection = false, releaseGmailRejection;
+let rejectSecondaryGmailProfile = false;
 let devicePolls = 0;
+let deviceStarts = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(fn) {
   const end = Date.now() + 20000;
@@ -46,16 +51,12 @@ wav.writeUInt16LE(16, 34);
 wav.write("data", 36);
 wav.writeUInt32LE(16000, 40);
 const png = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWZkAAAAASUVORK5CYII=",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOQuNvxHwAFCwJ9fAOvYgAAAABJRU5ErkJggg==",
   "base64",
 );
+const invitationCalendar = Buffer.from("BEGIN:VCALENDAR\r\nEND:VCALENDAR");
 fs.mkdirSync(path.join(root, "bin"));
 fs.mkdirSync(path.join(root, "workspace"));
-fs.writeFileSync(
-  path.join(root, "isolated-models.yaml"),
-  "models: []\nroles: {}\n",
-  { mode: 0o600 },
-);
 fs.writeFileSync(path.join(root, "isolated.env"), "", { mode: 0o600 });
 fs.writeFileSync(
   path.join(root, "workspace/notes.txt"),
@@ -84,6 +85,8 @@ execFileSync(
     "/CN=127.0.0.1",
     "-addext",
     "subjectAltName=IP:127.0.0.1",
+    "-addext",
+    "basicConstraints=critical,CA:FALSE",
     "-keyout",
     path.join(root, "key.pem"),
     "-out",
@@ -124,9 +127,10 @@ const fixture = https.createServer(
         return;
       }
       if (req.url === "/github-device") {
+        const second = ++deviceStarts > 1;
         res.end(
           JSON.stringify({
-            device_code: "private-device-code",
+            device_code: second ? "private-work-device-code" : "private-device-code",
             user_code: "SHOW-CODE",
             verification_uri: provider + "/verify",
             expires_in: 600,
@@ -137,6 +141,10 @@ const fixture = https.createServer(
       }
       if (req.url === "/github-token") {
         const form = new URLSearchParams(raw);
+        if (form.get("device_code") === "private-work-device-code") {
+          res.end(JSON.stringify({ access_token: "github-work-access-token", expires_in: 3600 }));
+          return;
+        }
         assert.equal(form.get("device_code"), "private-device-code");
         devicePolls++;
         res.end(
@@ -152,30 +160,84 @@ const fixture = https.createServer(
         const form = new URLSearchParams(raw);
         assert.equal(form.get("client_secret"), "oauth-client-secret");
         if (form.get("grant_type") === "authorization_code") {
-          assert(["fixture-code", "delayed-code"].includes(form.get("code")));
+          assert(["fixture-code", "delayed-code", "second-code"].includes(form.get("code")));
           if (form.get("code") === "delayed-code")
             await new Promise((r) => (releaseToken = r));
           assert.equal(form.get("code_verifier").length, 43);
         }
+        const second = form.get("code") === "second-code";
         res.end(
           JSON.stringify({
-            access_token: "fixture-access-token",
-            refresh_token: "fixture-refresh-token",
+            access_token: second ? "second-access-token" : "fixture-access-token",
+            refresh_token: second ? "second-refresh-token" : "fixture-refresh-token",
             expires_in:
-              form.get("grant_type") === "authorization_code" ? 0 : 3600,
+              !second && form.get("grant_type") === "authorization_code" ? 0 : 3600,
           }),
         );
         return;
       }
-      if (req.url === "/profile") {
+      if (req.url.startsWith("/messages?") && req.url.includes("maxResults=10")) {
+        const query = new URL(req.url, provider).searchParams;
+        if (query.get("q") === "multi-account fixture") {
+          const work = req.headers.authorization === "Bearer second-access-token";
+          if (!work) assert.equal(req.headers.authorization, "Bearer fixture-access-token");
+          if (!work && primaryGmailReadStatus) {
+            res.statusCode = primaryGmailReadStatus;
+            if (holdGmailRejection) await new Promise(resolve => { releaseGmailRejection = resolve; });
+            res.end(JSON.stringify({error:{message:"private-gmail-error-fixture"}}));
+            return;
+          }
+          res.end(JSON.stringify({messages:[{id:work ? "work-message-id" : "personal-message-id"}]}));
+          return;
+        }
         assert.equal(req.headers.authorization, "Bearer fixture-access-token");
+        if (query.get("q").includes("filename:ics")) {
+          res.end(JSON.stringify(query.has("pageToken") ? {messages:[]} : {messages:[{id:"invite2"}],nextPageToken:"next-invite"}));
+          return;
+        }
+      }
+      if (req.url === "/messages/invite2") {
+        assert.equal(req.headers.authorization, "Bearer fixture-access-token");
+        res.end(JSON.stringify({payload:{headers:[{name:"From",value:"Desk <desk@example.test>"},{name:"Subject",value:"A new subject"}],
+          parts:[{mimeType:"text/calendar",filename:"invite.ics",body:{attachmentId:"invite-calendar",size:invitationCalendar.length}}]}}));
+        return;
+      }
+      if (req.url === "/messages/invite2/attachments/invite-calendar") {
+        assert.equal(req.headers.authorization, "Bearer fixture-access-token");
+        if (holdInviteAttachment) await new Promise(resolve => { releaseInviteAttachment = resolve; });
+        res.end(JSON.stringify({size:invitationCalendar.length,data:invitationCalendar.toString("base64url")}));
+        return;
+      }
+      if (req.url === "/profile") {
+        if (req.headers.authorization === "Bearer github-work-access-token" || req.headers.authorization === "Bearer github-pat-access-token") {
+          const work = req.headers.authorization.includes("work");
+          res.end(JSON.stringify({ id: work ? 42 : 43, login: work ? "work-user" : "pat-user" }));
+          return;
+        }
+        const second = req.headers.authorization === "Bearer second-access-token";
+        if (!second) assert.equal(req.headers.authorization, "Bearer fixture-access-token");
+        if (second && rejectSecondaryGmailProfile) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({error:{message:"private-gmail-error-fixture"}}));
+          return;
+        }
         res.end(
           JSON.stringify({
-            emailAddress: "fixture@example.test",
-            id: "fixture-account",
-            login: "fixture-user",
+            emailAddress: second ? "second@example.test" : "fixture@example.test",
+            id: second ? "second-account" : "fixture-account",
+            login: second ? "second-user" : "fixture-user",
           }),
         );
+        return;
+      }
+      if (req.url.startsWith("/user/repos?")) {
+        const owner = req.headers.authorization === "Bearer github-work-access-token" ? "work-user" : "fixture-user";
+        res.end(JSON.stringify([{ full_name: `${owner}/sample`, private: true }]));
+        return;
+      }
+      if (req.url === "/repos/work-user/sample/issues") {
+        assert.equal(req.headers.authorization, "Bearer github-work-access-token");
+        res.end(JSON.stringify([{ title: "Work repository issue" }]));
         return;
       }
       if (req.url === "/v1/models") {
@@ -229,6 +291,15 @@ const fixture = https.createServer(
         res.end(
           JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }),
         );
+        return;
+      }
+      if (req.url === "/v1/images/edits") {
+        assert.match(req.headers["content-type"], /^multipart\/form-data; boundary=/);
+        for (const field of ['name="image[]"', "Content-Type: image/png", "Keep the same woman and bowl"]) {
+          assert(bytes.includes(Buffer.from(field)));
+        }
+        assert(bytes.includes(png), "the edit must receive the exact saved preview bytes");
+        res.end(JSON.stringify({ data: [{ b64_json: png.toString("base64") }] }));
         return;
       }
       if (req.url?.includes("/botfixture-bot/")) {
@@ -291,8 +362,23 @@ const fixture = https.createServer(
         } else if (text === "read connected Gmail profile") {
           const spec = body.tools.find(tool => tool.function.name === "integration_read");
           assert.deepEqual(spec.function.parameters.properties.integration.enum, ["gmail"]);
-          assert.deepEqual(spec.function.parameters.properties.operation.enum, ["status", "search", "message", "thread"]);
+          for (const operation of ["status", "search", "message", "thread", "attachments"]) {
+            assert.ok(spec.function.parameters.properties.operation.enum.includes(operation));
+          }
           if (last.role !== "tool") message = call("integration_read", { integration: "gmail", path: "profile" });
+          else message.content = last.content;
+        } else if (text.startsWith("Read Gmail account ")) {
+          if (last.role !== "tool") message = call("integration_read", { integration: "gmail", path: "profile", account: text.split(" ").at(-1) });
+          else message.content = last.content;
+        } else if (text === "Search Gmail accounts" || text.startsWith("Search Gmail account ")) {
+          const account = text === "Search Gmail accounts" ? {} : { account: text.split(" ").at(-1) };
+          if (last.role !== "tool") message = call("integration_read", { integration: "gmail", operation: "search", query: "multi-account fixture", ...account });
+          else message.content = last.content;
+        } else if (text === "Discover Zoho account servers") {
+          if (last.role !== "tool") message = call("discover_capabilities", { query: "Zoho Mail", kind: "integration" });
+          else message.content = last.content;
+        } else if (text.startsWith("GitHub fixture ")) {
+          if (last.role !== "tool") message = call("integration_read", { integration: "github", ...JSON.parse(text.slice("GitHub fixture ".length)) });
           else message.content = last.content;
         } else if (text === "Check Gmail for the Seequent interview and prepare system design questions") {
           assert(body.tools.some(tool => tool.function.name === "integration_read"));
@@ -332,6 +418,17 @@ const fixture = https.createServer(
           if (last.role !== "tool")
             message = call("generate_image", { prompt: "fixture" });
           else message.content = last.content;
+        } else if (text.startsWith("Keep the same woman and bowl from ")) {
+          const prefix = "Keep the same woman and bowl from ";
+          if (last.role !== "tool") {
+            const tool = body.tools.find(tool => tool.function.name === "generate_image");
+            assert.equal(tool.function.parameters.properties.reference_paths.type, "array");
+            message = call("generate_image", {
+              prompt: "Keep the same woman and bowl",
+              provider: "native-media",
+              reference_paths: [text.slice(prefix.length)],
+            });
+          } else message.content = last.content;
         } else if (Array.isArray(user?.content)) {
           assert.equal(user.content[1].type, "image_url");
           assert(
@@ -361,6 +458,13 @@ const fixture = https.createServer(
 );
 await new Promise((r) => fixture.listen(0, "127.0.0.1", r));
 const provider = `https://127.0.0.1:${fixture.address().port}`;
+fs.writeFileSync(path.join(root, "isolated-models.yaml"), JSON.stringify({
+  models: [{
+    id: "fixture-vision", provider: "native-fixture", model: "fixture",
+    base_url: provider + "/v1", protocol: "openai_compat", vision: true,
+  }],
+  roles: {},
+}), { mode: 0o600 });
 async function api(url, body, method = body ? "POST" : "GET") {
   const response = await fetch(base + url, {
     method,
@@ -417,6 +521,7 @@ async function start() {
         KAGEHA_OAUTH_GITHUB_DEVICE_URL: provider + "/github-device",
         KAGEHA_OAUTH_GITHUB_TOKEN_URL: provider + "/github-token",
         KAGEHA_OAUTH_GITHUB_PROFILE_URL: provider + "/profile",
+        KAGEHA_OAUTH_GITHUB_API_URL: provider,
         KAGEHA_OAUTH_GMAIL_AUTHORIZE_URL: provider + "/authorize",
         KAGEHA_OAUTH_GMAIL_TOKEN_URL: provider + "/oauth/token",
         KAGEHA_OAUTH_GMAIL_PROFILE_URL: provider + "/profile",
@@ -562,6 +667,7 @@ try {
   assert.equal(
     (
       await turn(session, "vision", "inspect image", {
+        model: "fixture-vision",
         attachments: [image.path],
       })
     ).message,
@@ -571,7 +677,7 @@ try {
     id: "native-media",
     protocol: "openai_compat",
     base_url: provider + "/v1",
-    models: { tts: "speech", stt: "transcription", image: "image" },
+    models: { tts: "speech", stt: "transcription", image: "gpt-image-1" },
   });
   const tts = await fetch(base + `/api/sessions/${session}/tts`, {
     method: "POST",
@@ -633,6 +739,22 @@ try {
     { headers: { Authorization: `Bearer ${token}` } },
   );
   assert.deepEqual(Buffer.from(await imageFile.arrayBuffer()), png);
+  const revise = "Keep the same woman and bowl from " + artifact.path;
+  const edited = await turn(session, "reference-image-edit", revise);
+  const newArtifact = JSON.parse(edited.message);
+  assert.notEqual(newArtifact.path, artifact.path);
+  assert(edited.turn_artifacts.includes(newArtifact.path));
+  const editedFile = await fetch(base + `/api/sessions/${session}/files/${newArtifact.path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(editedFile.status, 200);
+  assert.deepEqual(Buffer.from(await editedFile.arrayBuffer()), png);
+  assert.equal(records.filter(r => r.url === "/v1/images/edits").length, 1);
+  const deniedEdit = await turn(await chat(), "foreign-image-edit", revise);
+  assert.match(deniedEdit.message, /owned by this chat/i);
+  assert.deepEqual(deniedEdit.turn_artifacts ?? [], []);
+  assert.equal(records.filter(r => r.url === "/v1/images/edits").length, 1);
+  assert.equal(records.filter(r => r.url === "/v1/images/generations").length, 1);
   const setup = {
     client_id: "fixture-client.apps.googleusercontent.com",
     client_secret: "oauth-client-secret",
@@ -672,6 +794,18 @@ try {
     ),
   );
   assert((await ok("/api/integrations/gmail")).agents.includes("main"));
+  const calendarChanges = {mode:"calendar_changes",sender:"desk@example.test",after:1700000000,before:1700000900};
+  const changes=await ok("/api/integrations/gmail/invitation-mail",calendarChanges);
+  assert.equal(changes.messages[0].sender,calendarChanges.sender);
+  assert.equal(changes.messages[0].subject,"A new subject");
+  assert.deepEqual(Buffer.from(changes.messages[0].calendar,"base64url"),invitationCalendar);
+  assert.equal(typeof changes.authorizationId,"string");
+  assert(changes.authorizationId && !changes.authorizationId.includes("fixture-access-token"));
+  assert.equal(changes.nextPage,"next-invite");
+  const nextInvitePage={...calendarChanges,page:changes.nextPage,authorizationId:changes.authorizationId};
+  assert.deepEqual(await ok("/api/integrations/gmail/invitation-mail",nextInvitePage),
+    {messages:[],nextPage:null,authorizationId:changes.authorizationId});
+  assert.equal((await api("/api/integrations/gmail/invitation-mail",{...calendarChanges,sender:""})).status,400);
   // Saving a specialist assignment retains main, and stale saves cannot erase it.
   await ok("/api/integrations/gmail/access", { agents: ["research"], expected_agents: ["main"] }, "PUT");
   assert.equal((await api("/api/integrations/gmail/access", { agents: [], expected_agents: ["main"] }, "PUT")).status, 409);
@@ -708,7 +842,13 @@ try {
       "&code=delayed-code",
   );
   await until(() => releaseToken);
+  holdInviteAttachment = true;
+  const inFlightInvitation = api("/api/integrations/gmail/invitation-mail",calendarChanges);
+  await until(() => releaseInviteAttachment);
   await ok("/api/integrations/gmail", undefined, "DELETE");
+  holdInviteAttachment = false;
+  releaseInviteAttachment();
+  assert.equal((await inFlightInvitation).status,403);
   releaseToken();
   assert.equal((await callback).status, 409);
   assert.equal((await ok("/api/integrations/gmail")).connected, false);
@@ -722,7 +862,133 @@ try {
       "&code=fixture-code",
   );
   assert((await ok("/api/integrations/gmail")).agents.includes("main"));
+  const gmailRequests = records.length;
+  assert.equal((await api("/api/integrations/gmail/invitation-mail",nextInvitePage)).status,409);
+  assert.equal(records.length,gmailRequests,"A stale page must not read the new mailbox grant");
+  assert.notEqual((await ok("/api/integrations/gmail/invitation-mail",calendarChanges)).authorizationId,
+    changes.authorizationId);
   assert.match((await turn(routingChat, "gmail-reconnected", "read connected Gmail profile")).message, /fixture@example.test/);
+  const secondary = await ok("/api/integrations/gmail/accounts", {});
+  const secondaryPath = `/api/integrations/gmail/accounts/${secondary.account}`;
+  const finishGmail = (flow, code) => "/api/integrations/gmail/callback?" + new URLSearchParams({
+    state: new URL(flow.authorization_url).searchParams.get("state"), code,
+  });
+  assert.match(new URL(secondary.authorization_url).searchParams.get("prompt"), /select_account/);
+  assert.equal((await ok(secondaryPath)).pending, true);
+  await ok(finishGmail(secondary, "second-code"));
+  const inventory = await ok("/api/integrations/gmail");
+  assert.equal(inventory.email, "fixture@example.test");
+  assert.deepEqual(inventory.accounts.map(row => row.email), ["second@example.test"]);
+  assert.equal(inventory.accounts[0].pending, false);
+  assert(!JSON.stringify(inventory).includes("second-access-token"));
+  assert.equal((await ok("/api/integrations/gmail/label", { label: "Personal" }, "PUT")).label, "Personal");
+  assert.equal((await ok(secondaryPath + "/label", { label: " Work " }, "PUT")).label, "Work");
+  assert.equal((await api(secondaryPath + "/label", { label: "personal" }, "PUT")).status, 409);
+  await ok(secondaryPath + "/access", { agents: ["secondary-reader"] }, "PUT");
+  assert.deepEqual((await ok("/api/integrations/gmail")).agents, ["main"]);
+  assert.match((await turn(routingChat, "gmail-secondary-read", `Read Gmail account ${secondary.account}`)).message, /second@example.test/);
+  const gmailSearch = JSON.parse((await turn(routingChat, "gmail-all-search", "Search Gmail accounts")).message);
+  assert.deepEqual(gmailSearch.accounts.map(row => [row.email, row.data.messages[0].id]), [
+    ["fixture@example.test", "personal-message-id"], ["second@example.test", "work-message-id"],
+  ]);
+  assert.deepEqual(gmailSearch.accounts.map(row => row.label), ["Personal", "Work"]);
+  const gmailWork = JSON.parse((await turn(routingChat, "gmail-work-search", "Search Gmail account work")).message);
+  assert.equal(gmailWork.account, secondary.account);
+  assert.deepEqual(gmailWork.data.messages, [{ id: "work-message-id" }]);
+  async function gmailReadCard(id, message) {
+    await turn(routingChat, id, message);
+    const session = await ok(`/api/sessions/${routingChat}`);
+    const reply = session.messages.findLast(row => row.role === "assistant");
+    const feed = await ok(`/api/sessions/${routingChat}/events?turn_id=${reply.turn_id}`);
+    const card = feed.events.find(event => event.tool_card?.name === "integration_read" && event.tool_card?.result_preview)?.tool_card;
+    assert.ok(card);
+    assert.doesNotMatch(card.result_preview, /private-gmail-error-fixture|access-token/);
+    return card;
+  }
+  function expectGmailRecovery(card, account, operation) {
+    assert.equal(card.status, "blocked");
+    assert.equal(card.connectorOutcome?.connector, "gmail");
+    assert.equal(card.connectorOutcome.account, account);
+    assert.equal(card.connectorOutcome.operation, operation);
+    assert.equal(card.connectorOutcome.state, "needs_verification");
+    assert.equal(card.connectorOutcome.recovery, "manage_access");
+  }
+  rejectSecondaryGmailProfile = true;
+  expectGmailRecovery(await gmailReadCard("gmail-secondary-provider-401", `Read Gmail account ${secondary.account}`), secondary.account, "read");
+  rejectSecondaryGmailProfile = false;
+  const measuredInventory = await ok("/api/integrations/gmail");
+  assert.equal(measuredInventory.read_access, undefined);
+  assert.equal(measuredInventory.accounts[0].read_access.state, "reconnect");
+  primaryGmailReadStatus = 403;
+  const forbidden = await gmailReadCard("gmail-primary-provider-403", "Search Gmail account gmail");
+  assert.equal(forbidden.status, "failed");
+  assert.equal(forbidden.connectorOutcome, undefined);
+  assert.equal((await ok("/api/integrations/gmail")).read_access, undefined);
+  primaryGmailReadStatus = 401;
+  expectGmailRecovery(await gmailReadCard("gmail-primary-provider-401", "Search Gmail account gmail"), "gmail", "search");
+  const mixedGmail = await gmailReadCard("gmail-mixed-provider-401", "Search Gmail accounts");
+  expectGmailRecovery(mixedGmail, "gmail", "search");
+  assert.equal(mixedGmail.connectorOutcome.partial, true);
+  assert.equal(JSON.parse(mixedGmail.result_preview).accounts.find(row => row.id === secondary.account).data.messages[0].id, "work-message-id");
+  const providerRequests = records.length;
+  assert.equal((await ok("/api/integrations/gmail")).read_access.state, "reconnect");
+  assert.equal(records.length, providerRequests);
+
+  holdGmailRejection = true;
+  const oldGmailRead = gmailReadCard("gmail-old-grant-provider-401", "Search Gmail account gmail");
+  try {
+    await until(() => releaseGmailRejection);
+    await ok(finishGmail(await ok("/api/integrations/gmail/connect", {}), "fixture-code"));
+  } finally {
+    holdGmailRejection = false;
+    primaryGmailReadStatus = undefined;
+    releaseGmailRejection?.();
+  }
+  const rejectedPriorGrant = await oldGmailRead;
+  assert.equal(rejectedPriorGrant.connectorOutcome, undefined);
+  assert.equal((await ok("/api/integrations/gmail")).read_access, undefined);
+  const wrongAccount = await ok(secondaryPath + "/connect", {});
+  assert.equal((await api(finishGmail(wrongAccount, "fixture-code"))).status, 409);
+  assert.equal((await ok(secondaryPath)).email, "second@example.test");
+  const duplicate = await ok("/api/integrations/gmail/accounts", {});
+  assert.equal((await api(finishGmail(duplicate, "second-code"))).status, 409);
+  await ok(`/api/integrations/gmail/accounts/${duplicate.account}/cancel`, {});
+
+  const zohoScript = path.join(root, "zoho-mail-mcp", "src", "server.js");
+  fs.mkdirSync(path.dirname(zohoScript), { recursive: true });
+  fs.writeFileSync(zohoScript, `
+    const readline = require('node:readline');
+    readline.createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      if (!id) return;
+      const second = process.env.ZOHO_REFRESH_TOKEN === 'second-zoho-token';
+      const result = method === 'initialize' ? { protocolVersion: '2024-11-05' }
+        : method === 'tools/list' ? { tools: ['zoho_status','zoho_search_messages'].map(name => ({ name, inputSchema: { type: 'object' } })) }
+        : { structuredContent: { ok: true, data: { configured: true, connected: true, accountCount: 1,
+          mailboxes: [{ id: second ? '202' : '101', label: second ? 'second@zoho.test' : 'primary@zoho.test' }] } } };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\\n');
+    });
+  `);
+  await ok("/api/mcp", { name: "zoho-mail", transport: "stdio", command: "/usr/bin/env",
+    args: ["KAGEHA_ZOHO_READ_ONLY=1", process.execPath, zohoScript], enabled: true,
+    env: { ZOHO_CLIENT_ID: "primary-zoho-client", ZOHO_CLIENT_SECRET: "primary-zoho-secret", ZOHO_REFRESH_TOKEN: "primary-zoho-token" },
+    read_only_tools: ["zoho_status", "zoho_search_messages"],
+  });
+  const zohoPath = "/api/extensions/settings/zoho-mail";
+  const addedZoho = await ok(zohoPath + "/accounts", { values: {
+    region: "ca", client_id: "second-zoho-client", client_secret: "second-zoho-secret", refresh_token: "second-zoho-token",
+  } });
+  assert.equal(addedZoho.account_label, "second@zoho.test");
+  assert(!JSON.stringify(addedZoho).includes("second-zoho-token"));
+  const secondaryZohoPath = `/api/extensions/settings/${addedZoho.id}`;
+  assert.equal((await ok(secondaryZohoPath + "/label", { label: "Work" }, "PUT")).label, "Work");
+  assert.equal((await ok(secondaryZohoPath + "/test", {})).mailboxes[0].id, "202");
+  assert.equal((await ok(zohoPath + "/test", {})).mailboxes[0].id, "101");
+  assert.deepEqual((await ok(zohoPath)).accounts.map(row => row.label), ["second@zoho.test"]);
+  const zohoDiscovery = JSON.parse((await turn(routingChat, "zoho-all-discovery", "Discover Zoho account servers")).message);
+  assert.deepEqual(zohoDiscovery.results.find(result=>result.id==="integration:zoho-mail").accounts, ["zoho-mail", addedZoho.id]);
+  assert.deepEqual(zohoDiscovery.results.find(result=>result.id==="integration:zoho-mail").account_labels, { [addedZoho.id]: "Work" });
+
   const device = await ok("/api/integrations/github/device", {});
   assert.equal(device.user_code, "SHOW-CODE");
   assert(!JSON.stringify(device).includes("private-device-code"));
@@ -737,6 +1003,29 @@ try {
     (await ok("/api/integrations/github/device/poll", {})).connected,
     true,
   );
+  const githubPath = "/api/integrations/github";
+  const githubDevice = await ok(githubPath + "/accounts", { device: true });
+  const githubWorkPath = `${githubPath}/accounts/${githubDevice.account}`;
+  await ok(githubWorkPath + "/device/poll", {});
+  const githubPat = await ok(githubPath + "/accounts", { token: "github-pat-access-token" });
+  assert.equal(githubPat.login, "pat-user");
+  assert.equal((await ok(githubPath)).login, "fixture-user");
+  assert.equal((await ok(githubWorkPath + "/repositories")).repositories[0].full_name, "work-user/sample");
+  await ok(githubWorkPath + "/access", { repositories: ["work-user/sample"] }, "PUT");
+  await ok(githubPath + "/access", { repositories: ["fixture-user/sample"] }, "PUT");
+  const githubRead = (id, args) => turn(routingChat, id, "GitHub fixture " + JSON.stringify(args));
+  const githubStatus = (await githubRead("github-discover", { operation: "status" })).message;
+  assert.match(githubStatus, /work-user\/sample/);
+  assert.match(githubStatus, /fixture-user\/sample/);
+  assert.doesNotMatch(githubStatus, /pat-user/);
+  const issues = "repos/work-user/sample/issues";
+  assert.match((await githubRead("github-work", { account: githubDevice.account, path: issues })).message, /Work repository issue/);
+  const githubUnscoped = JSON.parse((await githubRead("github-all", { path: issues })).message);
+  assert.deepEqual(githubUnscoped.accounts.map(row=>row.id), [githubDevice.account]);
+  assert.equal(githubUnscoped.accounts[0].data[0].title, "Work repository issue");
+  assert.doesNotMatch((await githubRead("github-primary-refuses", { account: "github", path: issues })).message, /Work repository issue/);
+  await ok(`${githubPath}/accounts/${githubPat.account}`, undefined, "DELETE");
+  assert.equal((await ok(githubWorkPath)).connected, true);
   const modelLogin = await ok("/api/provider-setup/oauth", {
     provider: "native-login",
   });
@@ -1005,7 +1294,18 @@ try {
   child.kill("SIGKILL");
   await new Promise((r) => child.once("exit", r));
   await start();
+  const persistedGmail = await ok(secondaryPath + "/check", {});
+  assert.equal(persistedGmail.email, "second@example.test");
+  assert.equal(persistedGmail.label, "Work");
+  assert.equal((await ok(secondaryZohoPath)).label, "Work");
+  assert.equal((await ok(secondaryZohoPath + "/test", {})).mailboxes[0].id, "202");
+  assert.equal((await ok(githubWorkPath)).login, "work-user");
+  await ok(secondaryPath, undefined, "DELETE");
+  await ok(secondaryZohoPath, undefined, "DELETE");
+  assert.deepEqual((await ok("/api/integrations/gmail")).accounts, []);
+  assert.deepEqual((await ok(zohoPath)).accounts, []);
   assert.equal((await ok("/api/integrations/gmail")).connected, true);
+  assert.equal((await ok(zohoPath + "/test", {})).mailboxes[0].id, "101");
   assert.equal((await ok("/api/voice-profiles")).profiles.length, 1);
   assert(
     (await ok("/api/sessions/" + session)).messages.some((m) =>
@@ -1023,7 +1323,11 @@ try {
         "voice profile integrity and cloning",
         "multipart transcription",
         "image artifacts",
+        "reference image edits and chat isolation",
         "OAuth PKCE, refresh, replay rejection, disconnect races, device polling and model login",
+        "Gmail and Zoho account selection, isolated credentials and independent disconnect",
+        "Persistent account labels and case-insensitive Gmail routing",
+        "GitHub device and token accounts with scoped repository grants",
         realSshImage
           ? "real loopback OpenSSH, approval, failed-command status and hash-verified upload"
           : "SSH protocol fixture, approval, failed-command status and hash-verified upload",

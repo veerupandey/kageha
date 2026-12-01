@@ -1,5 +1,10 @@
 // Presentation/restore cases retain legacy transport coverage; native streaming is exercised in sessionEvents.test.ts.
-vi.mock("../lib/workerConnection", async () => import("../lib/legacyWorkerConnection"));
+vi.mock("../lib/sessionEvents", () => ({
+  subscribeSessionEvents: (_session: string, receiver: { onUnsupported?: () => void }) => {
+    receiver.onUnsupported?.();
+    return () => {};
+  },
+}));
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";

@@ -178,6 +178,7 @@ describe("fast reattachment", () => {
     const before = state.messages.at(-1)!;
     deliver({ events: [
       { sequence: 2, kind: "request_budget", label: "Budget update", interesting: true,
+        payload: { id: "reattached-request", used_model_calls: 2 },
         tool_card: { id: "budget", name: "request_budget", status: "running" } },
       { sequence: 3, kind: "progress", label: "Another budget update",
         payload: { source_kind: "request_budget" } },
@@ -189,6 +190,7 @@ describe("fast reattachment", () => {
     expect(message.steps).toEqual(before.steps);
     expect(message.blocks).toEqual(before.blocks);
     expect(message.toolCards).toEqual(before.toolCards);
+    expect(message.requestUsage).toMatchObject({ id: "reattached-request", modelCalls: 2 });
     expect(message.streamCursor).toEqual({ turnId: "turn-speed", sequence: 3 });
     expect(run.transport?.lastSequence).toBe(3);
     deliver({ events: [{ sequence: 4, kind: "progress", label: "Reviewing" }], live });

@@ -230,7 +230,10 @@ export function AppShell() {
     else if (agentId === "project_brain") setActivePanel("brain");
     else if (agentId === "knowledge") setActivePanel("knowledge");
     else if (agentId === "agent_network") setActivePanel("agent_network");
-    else setActivePanel(null);
+    else if (agentId === "attach") {
+      setActivePanel(null);
+      requestAnimationFrame(() => document.getElementById("btn-attach")?.click());
+    } else setActivePanel(null);
   }, []);
 
   const isHome = !sessionId && !activePanel;

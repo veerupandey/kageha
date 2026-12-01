@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { refreshWorkers, subscribeWorkers, workerSnapshot } from "./legacyWorkerConnection";
+import { refreshWorkers, subscribeWorkers, workerSnapshot } from "./workerConnection";
+
+vi.mock("./sessionEvents", () => ({
+  subscribeSessionEvents: (_session: string, receiver: { onUnsupported?: () => void }) => {
+    receiver.onUnsupported?.();
+    return () => {};
+  },
+}));
 
 const cleanups: (() => void)[] = [];
 beforeEach(() => {

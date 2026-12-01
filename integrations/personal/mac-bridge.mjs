@@ -1,4 +1,5 @@
 // Run in the signed-in macOS user's session. The server cannot submit shell commands.
+import { readMessageAttachments } from "./mac-attachments.mjs";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -11,6 +12,7 @@ const exec = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 process.umask(0o077);
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const selfChatPrefix = cfg.selfChatPrefix ?? "Kageha:";
 const origin = new URL(cfg.publicUrl);
 const local = origin.protocol === "http:" && origin.hostname === "127.0.0.1";
 if (
@@ -18,6 +20,8 @@ if (
   !Number.isSafeInteger(cfg.chatId) ||
   (cfg.selfChat ? cfg.chatId < 0 : cfg.chatId < 1) ||
   !cfg.owner ||
+  typeof selfChatPrefix !== "string" ||
+  !/^[A-Za-z0-9-]{1,64}:$/.test(selfChatPrefix) ||
   (!local && origin.protocol !== "https:") ||
   cfg.publicUrl !== origin.origin ||
   typeof cfg.token !== "string" ||
@@ -44,7 +48,7 @@ async function post(route, data) {
   if (!res.ok) throw Error("Bridge HTTP " + res.status);
   return res.json();
 }
-let watching = false;
+let watchingChat = null;
 async function accept(m, chatId) {
   if (
     m.type ||
@@ -53,19 +57,23 @@ async function accept(m, chatId) {
     m.is_group
   )
     return;
-  const text = cfg.selfChat
-    ? m.is_from_me && /^\s*Kageha:\s*([\s\S]+)$/i.exec(m.text || "")?.[1].trim()
-    : !m.is_from_me && m.sender === cfg.owner && m.text?.trim();
-  if (text && text.length <= 16000)
-    await post("receive", {
-      id: m.guid || String(m.id),
-      sender: cfg.owner,
-      text,
-    });
+  if (m.service && m.service !== "iMessage") return;
+  const content = (m.text || "").replaceAll("\uFFFC", "").trim();
+  if (cfg.selfChat) {
+    if (!m.is_from_me || !content.toLowerCase().startsWith(selfChatPrefix.toLowerCase())) return;
+  } else if (m.is_from_me || m.sender !== cfg.owner) return;
+  const text = cfg.selfChat ? content.slice(selfChatPrefix.length).trim() : content;
+  if (text.length > 16000) return;
+  const items = m.attachments || [];
+  const files = items.length ? await readMessageAttachments(items) : [];
+  const note = files.length < items.length ? "[An iMessage attachment was unavailable or exceeded 16 MiB.]" : "";
+  const body = [text, note].filter(Boolean).join("\n").slice(0, 16000);
+  if (body || files.length)
+    await post("receive", { id: m.guid || String(m.id), sender: cfg.owner, text: body, files });
 }
 async function incoming() {
   let chatId = cfg.chatId;
-  if (cfg.selfChat) {
+  {
     const { stdout } = await exec(
       "imsg",
       ["chats", "--no-contacts", "--limit", "1000", "--json"],
@@ -95,6 +103,7 @@ async function incoming() {
       String(chatId),
       "--limit",
       cfg.enrolledAt ? "100" : "1",
+      "--attachments",
       "--json",
     ];
     const { stdout } = await exec("imsg", args);
@@ -104,7 +113,7 @@ async function incoming() {
       .filter(Boolean)
       .map((line) => JSON.parse(line))
       .sort((a, b) => a.id - b.id);
-    if (cfg.selfChat && cfg.enrolledAt)
+    if (cfg.enrolledAt)
       for (const m of rows) {
         if (Date.parse(m.created_at) >= Date.parse(cfg.enrolledAt))
           await accept(m, chatId);
@@ -120,13 +129,14 @@ async function incoming() {
       String(chatId),
       "--since-rowid",
       String(last),
+      "--attachments",
       "--json",
     ],
     { stdio: ["ignore", "pipe", "inherit"] },
   );
   child.on("error", () => child.stdout.destroy());
   try {
-    watching = true;
+    watchingChat = chatId;
     for await (const line of createInterface({ input: child.stdout })) {
       const m = JSON.parse(line);
       if (m.type || !Number.isSafeInteger(m.id) || m.id <= last) continue;
@@ -135,12 +145,13 @@ async function incoming() {
       db.prepare("UPDATE cursor SET last=? WHERE id=1").run(last);
     }
   } finally {
-    watching = false;
+    watchingChat = null;
     child.kill();
   }
 }
 async function outgoing() {
-  if (!watching) return;
+  const chatId = watchingChat;
+  if (!chatId) return;
   const { messages, files } = await post("poll", {});
   for (const [kind, rows] of [
     ["message", messages],
@@ -183,12 +194,13 @@ async function outgoing() {
                 "imsg",
                 [
                   "send",
-                  "--to",
-                  cfg.owner,
+                  "--chat-id",
+                  String(chatId),
                   "--service",
                   "imessage",
                   "--file",
                   file,
+                  ...(item.text ? ["--text", cfg.selfChat ? "Kageha Personal · " + item.text : item.text] : []),
                 ],
                 { timeout: 60000 },
               );
@@ -200,8 +212,8 @@ async function outgoing() {
               "imsg",
               [
                 "send",
-                "--to",
-                cfg.owner,
+                "--chat-id",
+                String(chatId),
                 "--service",
                 "imessage",
                 "--text",

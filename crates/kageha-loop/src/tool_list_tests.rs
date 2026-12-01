@@ -76,7 +76,6 @@ impl Fixture {
             turn: &self.turn,
             workspace: &self.project,
             cancel: &self.cancel,
-            acknowledgment: None,
             news_synthesis: AtomicBool::new(false),
             capability_discoveries: Default::default(),
             observations: std::sync::Mutex::new(ObservationCache::default()),
@@ -85,6 +84,7 @@ impl Fixture {
             controls: &self.controls,
             persona: json!({"id":"main","name":"Kageha","tool_policy":{}}),
             knowledge_scope: Value::Null,
+            team_log: None,
             providers: Vec::new(),
             role_providers: Default::default(),
             depth: 0,
@@ -92,7 +92,12 @@ impl Fixture {
             machine: None,
             media_preferences: Value::Null,
             browser_constraints: Value::Null,
+            personal_research: false,
+            scheduled: false,
+            unattended_email: false,
+            scheduled_team_coordinator: false,
             workflow: Value::Null,
+            storefront_lookup: None,
             resume_receipts: Vec::new(),
             browser_decisions: crate::ui_browser_decisions::BrowserDecisions::new(&self.db, CHAT, &self.turn, &Value::Null),
             spilled_outputs: Default::default(),
@@ -251,6 +256,7 @@ fn plugin_connection_checks_authorization_policy_and_durable_receipt() {
     let fixture=Fixture::new();
     let (plugin_rev,server_rev)={
         let db=fixture.db.lock().unwrap();
+        crate::ui_credentials::use_disposable_key(&db).unwrap();
         let plugin=crate::ui_store::put(&db,"plugin-installed","bundle",json!({"name":"bundle","status":"installed","mcp":[{"name":"plugin-server"}]})).unwrap();
         let oauth=json!({"client_id":"fixture-client","callback_url":"http://127.0.0.1:12799/callback"});
         crate::ui_credentials::oauth_store(&db,"mcp-plugin-server",&json!({"access_token":"private-canary","expires_in":3600}),true,0).unwrap();
@@ -515,6 +521,75 @@ fn agent_installs_approved_preview_and_reads_installed_skill() {
 }
 
 #[test]
+fn remote_skill_install_requires_owner_approval_even_with_full_access() {
+    use kageha_contracts::policy::PermissionProfile;
+    use std::{sync::atomic::Ordering, time::{Duration, Instant}};
+
+    let fixture = Fixture::new();
+    let package = kageha_skills::Package::from_files("release-review", BTreeMap::from([
+        ("SKILL.md".into(), b"---\nname: release-review\ndescription: Review a release\n---\nRead the release checklist.\n".to_vec()),
+        ("references/checklist.md".into(), b"Check migration notes.".to_vec()),
+    ])).unwrap();
+    let source = url::Url::parse("https://example.test/SKILL.md").unwrap();
+    let preview = crate::ui_remote_skills::stage(&fixture.db, CHAT, &source, None, &package).unwrap();
+    let id = &preview["preview_id"];
+    let journal = {
+        let db = fixture.db.lock().unwrap();
+        db.execute("INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
+            [CHAT, REQUEST, "Import the release review skill"]).unwrap();
+        crate::ui_approvals::owned(&db).unwrap()
+    };
+    journal.set_profile(CHAT, PermissionProfile::Full).unwrap();
+    let tools = fixture.tools();
+    for name in ["skill_search", "skill_preview", "skill_install", "skill_status"] {
+        assert!(names(&tools.specs()).contains(&name));
+    }
+    let mut worker = fixture.tools();
+    worker.depth = 1;
+    assert!(!names(&worker.specs()).contains(&"skill_install"));
+    let attempted = |id, approved| {
+        let call = json!({"id":id,"name":"skill_install","arguments":{"preview_id":preview["preview_id"]}});
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| fixture.tools().invoke(&call));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let request = loop {
+                let pending = { let db = fixture.db.lock().unwrap(); crate::ui_approvals::pending(&db, CHAT).unwrap() };
+                if let Some(request) = pending { break request; }
+                if Instant::now() >= deadline {
+                    fixture.cancel.store(true, Ordering::Relaxed);
+                    panic!("Expected an exact skill approval");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let decision = crate::ui_approvals::decide(&fixture.db, &json!({
+                "approval_id":request["approval_id"],"approved":approved,"scope":"once",
+            }));
+            if !decision.as_ref().is_ok_and(|value| value["expired"] != true) {
+                fixture.cancel.store(true, Ordering::Relaxed);
+            }
+            let result = running.join().unwrap();
+            assert_ne!(decision.unwrap()["expired"], true);
+            assert_eq!(request["action"], "skill_install");
+            let detail = request["detail"].as_str().unwrap();
+            assert!(detail.contains(&package.sha256) && detail.contains(source.as_str()));
+            result
+        })
+    };
+    assert!(attempted("deny-import", false).is_err());
+    assert!(crate::ui_skills::owned(&fixture.db).unwrap().get("release-review").unwrap().is_none());
+    let installed: Value = serde_json::from_str(&attempted("approve-import", true).unwrap()).unwrap();
+    assert_eq!(installed["package_sha256"], preview["package_sha256"]);
+    let status: Value = serde_json::from_str(&tools.invoke(&json!({
+        "id":"installed","name":"skill_status","arguments":{"preview_id":id},
+    })).unwrap()).unwrap();
+    assert_eq!(status["status"], "installed");
+    let skill = tools.invoke(&json!({"id":"skill","name":"skill_read","arguments":{"name":"release-review"}})).unwrap();
+    assert!(skill.contains("Read the release checklist.") && skill.contains("references/checklist.md"));
+    let file = tools.invoke(&json!({"id":"notes","name":"read_file","arguments":{"path":"skills/release-review/references/checklist.md"}})).unwrap();
+    assert!(file.contains("Check migration notes."));
+}
+
+#[test]
 fn discovery_identifies_integration_availability_and_allowed_mcp_servers() {
     let fixture = Fixture::new();
     let tools = fixture.tools();
@@ -656,6 +731,180 @@ fn mcp_call_and_legacy_tool_ids_reach_the_mcp_tool() {
     // Unknown targets and malformed calls are refused before any dispatch.
     assert_eq!(error_code(&tools.invoke(&mcp_call("m3", "fixture", "missing", json!({}))).unwrap_err()), "mcp_tool_unavailable");
     assert_eq!(error_code(&tools.invoke(&json!({"id":"m4","name":"mcp_call","arguments":{"server":"fixture"}})).unwrap_err()), "invalid_arguments");
+}
+
+#[test]
+fn personal_research_exposes_only_read_tools_and_scoped_coordination() {
+    let fixture = Fixture::new();
+    let mut tools = fixture.tools();
+    let echo = kageha_mcp::tool_id("fixture", "echo");
+    let lookup = kageha_mcp::tool_id("fixture", "lookup");
+    assert_eq!(tools.accepts_unlisted("browser_script"), Some(true));
+    assert_eq!(tools.accepts_unlisted(&echo), Some(true));
+    tools.personal_research = true;
+
+    let specs = tools.specs();
+    let listed = |name| specs.iter().any(|tool| tool["function"]["name"] == name);
+    for name in ["web_search", "read_file", "integration_read", "retrieve_storefront_image",
+        "agent_spawn", "agent_wait_all", "mcp_call"] {
+        assert!(listed(name), "{name}");
+    }
+    let control = kageha_contracts::execution::Control { cancelled: tools.cancel, deadline: None };
+    for name in ["browser_script", "browser_open", "browser_click", "shell", "write_file",
+        "gmail_prepare_send", "plugin_install", &echo] {
+        assert!(!listed(name), "{name}");
+        assert_eq!(tools.accepts_unlisted(name), Some(false), "{name}");
+        let call = ToolCall { id: "research-guard".into(), name: name.into(), arguments: json!({}) };
+        let denied = tools.before_tool(&call, &control).unwrap_err();
+        assert_eq!(error_code(&denied), "personal_research_read_only", "{name}");
+        let denied = tools.invoke(&serde_json::to_value(call).unwrap()).unwrap_err();
+        assert_eq!(error_code(&denied), "personal_research_read_only", "{name}");
+    }
+    let denied = tools.invoke(&mcp_call("write", "fixture", "echo", json!({"text":"test"}))).unwrap_err();
+    assert_eq!(error_code(&denied), "mcp_tool_unavailable");
+    let result = tools.invoke(&mcp_call("read", "fixture", "lookup", json!({"version":"1"}))).unwrap();
+    assert!(result.contains("lookup"), "{result}");
+    assert_eq!(tools.accepts_unlisted(&lookup), Some(true));
+    tools.persona["tool_policy"]["deny"] = json!([lookup]);
+    assert_eq!(tools.accepts_unlisted(&lookup), Some(false));
+}
+
+#[test]
+fn personal_connector_recovery_scopes_gmail_and_calendar_dispatch() {
+    let fixture = Fixture::new();
+    let secondary = "gmail-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    {
+        let db = fixture.db.lock().unwrap();
+        crate::ui_credentials::use_disposable_key(&db).unwrap();
+        for account in ["gmail", secondary, "google-calendar"] {
+            crate::ui_credentials::oauth_store(&db, account, &json!({"access_token":"fixture-token"}), true, 0).unwrap();
+            let authority = crate::ui_credentials::oauth_authority(&db, account).unwrap();
+            crate::ui_store::put(&db, "integration", account,
+                json!({"id":account, "agents":["main"], "authorization_id":authority})).unwrap();
+        }
+    }
+    let mut tools = fixture.tools();
+    tools.persona["_personal_connector_recovery"] = json!("gmail");
+    tools.persona["_personal_connector_account"] = json!(secondary);
+    let control = kageha_contracts::execution::Control { cancelled: tools.cancel, deadline: None };
+    let call = |name: &str, arguments: Value| ToolCall { id: "recovery".into(), name: name.into(), arguments };
+    let deny = |tools: &Tools<'_>, call: ToolCall| {
+        let before = tools.before_tool(&call, &control).unwrap_err();
+        assert_eq!(error_code(&before), "personal_connector_recovery_scope", "{}", call.name);
+        let invoked = tools.invoke(&serde_json::to_value(&call).unwrap()).unwrap_err();
+        assert_eq!(error_code(&invoked), "personal_connector_recovery_scope", "{}", call.name);
+    };
+    let specs = tools.specs();
+    let schema = |name: &str| &specs.iter().find(|tool| tool["function"]["name"] == name).unwrap()["function"]["parameters"];
+    assert_eq!(schema("integration_read")["properties"]["integration"]["enum"], json!(["gmail"]));
+    assert_eq!(schema("integration_read")["properties"]["account"]["enum"], json!([secondary]));
+    assert_eq!(schema("integration_read")["properties"]["operation"]["enum"], json!(["status", "search", "message", "thread", "attachments"]));
+    assert_eq!(schema("gmail_download_attachment")["properties"]["account"]["enum"], json!([secondary]));
+    assert_eq!(schema("gmail_download_attachment")["required"], json!(["message_id", "part_id", "account"]));
+    let mut names = specs.iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["ask_human", "gmail_download_attachment", "integration_read", "read_file", "search_past_chats"]);
+
+    for operation in ["status", "search", "message", "thread", "attachments"] {
+        let read = call("integration_read", json!({"integration":"gmail", "account":secondary, "operation":operation}));
+        assert!(tools.before_tool(&read, &control).is_ok(), "{operation}");
+    }
+    let status: Value = serde_json::from_str(&tools.invoke(&json!({"id":"status", "name":"integration_read", "arguments":{
+        "integration":"gmail", "account":secondary, "operation":"status"
+    }})).unwrap()).unwrap();
+    assert_eq!(status["status"], "ready");
+    assert_eq!(status["account"], secondary);
+    assert!(status["accounts"].is_null());
+    assert!(tools.before_tool(&call("gmail_download_attachment", json!({"account":secondary, "message_id":"m", "part_id":"p"})), &control).is_ok());
+
+    for (name, arguments) in [
+        ("integration_read", json!({"integration":"gmail", "operation":"search"})),
+        ("integration_read", json!({"integration":"gmail", "account":"gmail", "operation":"search"})),
+        ("integration_read", json!({"integration":"gmail", "account":secondary, "operation":"send"})),
+        ("integration_read", json!({"integration":"gmail", "account":secondary, "path":"messages"})),
+        ("integration_read", json!({"integration":"google-drive", "account":secondary, "path":"files"})),
+        ("gmail_download_attachment", json!({"account":"gmail", "message_id":"m", "part_id":"p"})),
+        ("gmail_download_attachment", json!({"message_id":"m", "part_id":"p"})),
+        ("search_past_chats", json!({"scope":"past"})),
+        ("read_file", json!({"path":"/tmp/other-chat.txt"})),
+        ("gmail_prepare_send", json!({})),
+        ("browser_open", json!({})),
+        ("mcp_call", json!({"server":"fixture", "tool":"lookup"})),
+        ("web_search", json!({})),
+        ("write_file", json!({})),
+    ] {
+        deny(&tools, call(name, arguments));
+    }
+
+    tools.persona["_personal_connector_recovery"] = json!("google-calendar");
+    tools.persona["_personal_connector_account"] = json!("google-calendar");
+    for path in ["users/me/calendarList", "calendars/primary/events?maxResults=10"] {
+        assert!(tools.before_tool(&call("integration_read", json!({"integration":"google-calendar", "account":"google-calendar", "path":path})), &control).is_ok());
+    }
+    for (name, arguments) in [
+        ("integration_read", json!({"integration":"google-calendar", "path":"calendars/primary/events"})),
+        ("integration_read", json!({"integration":"google-calendar", "account":"google-calendar", "path":"calendars/other/events"})),
+        ("integration_read", json!({"integration":"google-calendar", "account":"google-calendar", "operation":"insert", "path":"calendars/primary/events"})),
+        ("gmail_download_attachment", json!({"account":"google-calendar", "message_id":"m", "part_id":"p"})),
+    ] {
+        deny(&tools, call(name, arguments));
+    }
+}
+
+#[test]
+fn drive_recovery_limits_metadata_and_pins_exact_file_reads_separately() {
+    let fixture = Fixture::new();
+    let mut tools = fixture.tools();
+    let account = "google-drive";
+    tools.persona["_personal_connector_recovery"] = json!("google-drive");
+    tools.persona["_personal_connector_account"] = json!(account);
+    tools.persona["_personal_drive_recovery_mode"] = json!("metadata");
+    tools.persona["_personal_drive_file_keys"] = json!([crate::webui::personal_drive_file_key(account, "original-file").unwrap()]);
+    let permitted = |tools: &crate::ui_tools::Tools<'_>, arguments: Value| {
+        let call = ToolCall { id: "drive-check".into(), name: "integration_read".into(), arguments };
+        let control = kageha_contracts::execution::Control { cancelled: tools.cancel, deadline: None };
+        tools.before_tool(&call, &control).is_ok()
+    };
+    for path in ["files?pageSize=10", "files/original-file?fields=name"] {
+        assert!(permitted(&tools, json!({"integration":"google-drive","account":account,"path":path})));
+    }
+    assert!(!permitted(&tools, json!({"integration":"google-drive","account":account,"path":"files/unrelated-file"})));
+    let content = json!({"integration":"google-drive","account":account,"operation":"read_content","id":"original-file"});
+    assert!(!permitted(&tools, content.clone()));
+    tools.persona["_personal_drive_recovery_mode"] = Value::Null;
+    assert!(permitted(&tools, content));
+    assert!(!permitted(&tools, json!({"integration":"google-drive","account":account,"operation":"read_content","id":"unrelated-file"})));
+}
+
+#[test]
+fn booking_receipt_recovery_blocks_dispatch_outside_the_original_errand() {
+    let fixture = Fixture::new();
+    let mut tools = fixture.tools();
+    tools.persona["_personal_connector_recovery"] = json!("booking-receipt");
+    tools.persona["_personal_booking_reconciliation"] = json!({"errand":17,"revision":4});
+    let control = kageha_contracts::execution::Control { cancelled: tools.cancel, deadline: None };
+    let call = |name: &str, arguments: Value| ToolCall { id: "receipt-check".into(), name: name.into(), arguments };
+
+    for (name, arguments) in [
+        ("browser_open", json!({"url":"https://vendor.test"})),
+        ("browser_click", json!({"target":"Submit"})),
+        ("browser_press", json!({"key":"Enter"})),
+        ("browser_navigate", json!({"url":"https://vendor.test"})),
+        ("personal_call", json!({"errand":17})),
+        ("ask_human", json!({"question":"Can I retry the booking?"})),
+        ("personal_errand", json!({"op":"submit","errand":17})),
+        ("personal_errand", json!({"op":"confirm","errand":18})),
+        ("personal_errand", json!({"op":"history","errand":18})),
+    ] {
+        let call = call(name, arguments);
+        assert_eq!(error_code(&tools.before_tool(&call, &control).unwrap_err()), "personal_connector_recovery_scope", "{name}");
+        assert_eq!(error_code(&tools.invoke(&serde_json::to_value(&call).unwrap()).unwrap_err()),
+            "personal_connector_recovery_scope", "{name}");
+    }
+    for arguments in [json!({"op":"list"}), json!({"op":"history","errand":17}), json!({"op":"confirm","errand":17})] {
+        assert!(tools.before_tool(&call("personal_errand", arguments), &control).is_ok());
+    }
+    assert!(tools.before_tool(&call("browser_receipts", json!({"request_id":"existing-approval"})), &control).is_ok());
 }
 
 #[test]

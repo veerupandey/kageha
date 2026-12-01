@@ -67,7 +67,7 @@ fn serve_control(
     client: &str,
     socket: Option<&str>,
 ) -> io::Result<()> {
-    use kageha_computer::{control::Controller, NativeBackend};
+    use kageha_computer::{backends::default_backend, control::Controller};
     let path = std::path::Path::new(path);
     if !path.is_absolute() {
         return Err(io::Error::other("journal path must be absolute"));
@@ -86,7 +86,7 @@ fn serve_control(
         )
     };
     let mut controller =
-        Controller::open(NativeBackend::default(), path).map_err(io::Error::other)?;
+        Controller::open(default_backend(), path).map_err(io::Error::other)?;
     if allow_input {
         controller.set_authorizer(|_, _, _| Ok(()));
     }
@@ -233,15 +233,45 @@ fn main() -> io::Result<()> {
             return proxy_app(&args, app);
         }
     }
-    if args.len() == 2 && args[0] == "permissions" {
+    if args == ["sandbox-worker"] {
+        use io::Read as _;
+        let sandbox = kageha_computer::sandbox::enforce_and_probe_os_sandbox()
+            .map_err(io::Error::other)?;
+        let mut raw = String::new();
+        io::stdin().read_to_string(&mut raw)?;
+        let reply = if raw.trim().is_empty() {
+            json!({"ok": true, "sandbox": sandbox})
+        } else {
+            let req: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            let script = req["script"].as_str().unwrap_or("");
+            let compiled = kageha_computer::sandbox::compile_micro_script(
+                script,
+                req.get("vars"),
+            )
+            .map_err(io::Error::other)?;
+            json!({
+                "ok": true,
+                "sha256": compiled.sha256,
+                "steps": compiled.steps,
+                "sandbox": sandbox,
+            })
+        };
+        println!("{}", reply);
+        return Ok(());
+    }
+    if (args.len() == 2 || (args.len() == 3 && args[2] == "--open-settings"))
+        && args[0] == "permissions"
+    {
         let kind = match args[1].as_str() {
             "--request-screen-recording" => "screen_recording",
             "--request-accessibility" => "accessibility",
             "--request-input-monitoring" => "input_monitoring",
             _ => return Err(io::Error::other("Unsupported permission request")),
         };
+        let open_settings = args.len() == 3;
         let mut channel = socket.as_deref().map(accept_socket).transpose()?;
-        let reply = kageha_computer::request_permission(kind).map_err(io::Error::other)?;
+        let reply = kageha_computer::request_permission_with_options(kind, open_settings)
+            .map_err(io::Error::other)?;
         if let Some(stream) = channel.as_mut() {
             writeln!(stream, "{}", reply)?;
         } else {

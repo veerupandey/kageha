@@ -97,7 +97,9 @@ pub fn prepare(input: &Value) -> Result<Value, String> {
                     .transpose()?
                     .unwrap_or("left");
                 let count = number(step, "count", Some(1.0))?;
-                if !["left", "right"].contains(&button) || ![1.0, 2.0, 3.0].contains(&count) {
+                if !["left", "right", "middle"].contains(&button)
+                    || ![1.0, 2.0, 3.0].contains(&count)
+                {
                     return Err("invalid batch click button/count".into());
                 }
                 if !reference.is_empty() && count != 1.0 {

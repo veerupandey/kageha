@@ -291,7 +291,7 @@ export interface AppState {
   requestPeerAlertNav: () => void;
   setPeerPendingCount: (count: number) => void;
   submitAskHumanAnswer: (answer: string) => void | Promise<void>;
-  continueWithGmail: (sessionId: string, sourceTurn: string) => Promise<void>;
+  continueWithGmail: (sessionId: string, sourceTurn: string, account?: string) => Promise<void>;
   deferAskHuman: () => Promise<void>;
   submitCredential: (value: string) => Promise<void>;
   cancelCredential: () => Promise<void>;

@@ -1,4 +1,4 @@
-//! User-approved changes to mode or budget, admitted from a confirmed checkpoint.
+//! Changes to mode or budget, admitted from a confirmed checkpoint.
 use crate::{
     runtime_host, ui_goals, ui_job_controls,
     ui_store::{db_error, ApiResult},
@@ -51,6 +51,12 @@ pub(crate) fn offered(db: &Connection, chat: &str, turn: &str) -> rusqlite::Resu
     )
 }
 
+pub(crate) fn automatic_plan(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<bool> {
+    Ok(current(db, chat)?.is_some_and(|proposal| {
+        proposal["turn"] == turn && proposal["state"] == "offered" && proposal["automatic"] == true
+    }))
+}
+
 fn conflict(message: &str) -> (u16, String) {
     (409, message.into())
 }
@@ -74,10 +80,11 @@ fn propose_inner(db: &webui::Database, chat: &str, turn: &str, args: &Value) -> 
     } else {
         None
     };
-    let evidence = args["evidence"]
-        .as_array()
-        .filter(|items| items.len() <= 12)
-        .ok_or((400, "Provide up to twelve evidence IDs.".into()))?;
+    let evidence = match &args["evidence"] {
+        Value::Null => &[][..],
+        Value::Array(ids) if ids.len() <= 12 => ids.as_slice(),
+        _ => return Err((400, "Provide up to twelve evidence IDs.".into())),
+    };
     if kind == "extend" && evidence.is_empty() {
         return Err((400, "An extension requires new verified evidence.".into()));
     }
@@ -185,14 +192,16 @@ fn propose_inner(db: &webui::Database, chat: &str, turn: &str, args: &Value) -> 
     };
     let proposal = json!({"kind":kind,"reason":reason,"next_action":next_action,
         "completion_condition":completion,"evidence":evidence,"digests":digests,
-        "model_calls":budget});
+        "model_calls":budget,"automatic":kind == "plan"});
     tx.execute("INSERT INTO ui_run_changes VALUES (?,?,'offered',?,NULL)
         ON CONFLICT(chat) DO UPDATE SET turn=excluded.turn,state='offered',proposal=excluded.proposal,successor=NULL",
         params![chat,turn,proposal.to_string()]).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
-    Ok(
-        json!({"status":"offered","instruction":"Conclude the turn. The user can review the proposed change."}),
-    )
+    Ok(if kind == "plan" {
+        json!({"status":"switching_to_plan","instruction":"Conclude this turn with a checkpoint summary. The next turn will draft a plan for approval. Do not claim completion."})
+    } else {
+        json!({"status":"offered","instruction":"Conclude the turn. The user can review the proposed change."})
+    })
 }
 
 fn fresh(db: &Connection, chat: &str, digests: &[String]) -> ApiResult<bool> {
@@ -233,19 +242,33 @@ fn safe_checkpoint(db: &Connection, turn: &str) -> rusqlite::Result<Option<Strin
     .optional()
 }
 
-/// Publish a proposal only after its source turn has concluded safely.
+/// Publish a proposal or start a tool-free Plan draft at a safe checkpoint.
 pub(crate) fn settle(db: &Connection, run: &RunRecord) -> rusqlite::Result<bool> {
     let chat = &run.spec.session;
     let turn = &run.spec.turn;
-    if !offered(db, chat, turn)? {
+    let Some(proposal) = current(db, chat)?
+        .filter(|proposal| proposal["turn"] == *turn && proposal["state"] == "offered") else {
         return Ok(false);
+    };
+    let automatic = proposal["automatic"] == true;
+    let ready = safe_checkpoint(db, turn)?.is_some() && run.completion.as_ref().is_some_and(|receipt| {
+        receipt.result["uncertain"] != true && if automatic {
+            receipt.result["task_completion_status"] == "plan_transition"
+        } else {
+            run.state == RunState::Succeeded
+        }
+    });
+    if ready && automatic {
+        match admit(db, chat, turn, &proposal) {
+            Ok(()) => return Ok(true),
+            Err((409, reason)) => {
+                db.execute("UPDATE ui_run_changes SET state='superseded' WHERE chat=?", [chat])?;
+                webui::insert_event(db, chat, turn, "status", json!({"label":"Plan switch paused","detail":reason}))?;
+                return Ok(true);
+            }
+            Err((_, error)) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::other(error)))),
+        }
     }
-    let ready = run.state == RunState::Succeeded
-        && safe_checkpoint(db, turn)?.is_some()
-        && run
-            .completion
-            .as_ref()
-            .is_some_and(|receipt| receipt.result["uncertain"] != true);
     let state = if ready { "pending" } else { "superseded" };
     db.execute(
         "UPDATE ui_run_changes SET state=? WHERE chat=?",
@@ -317,8 +340,10 @@ fn admit(db: &Connection, chat: &str, turn: &str, proposal: &Value) -> ApiResult
             |row| row.get(0),
         )
         .map_err(db_error)?;
+    let automatic = proposal["automatic"] == true;
+    let expected_status = if automatic { "unverified" } else { "completed" };
     if busy
-        || !latest.is_some_and(|(request, status)| request == run.request && status == "completed")
+        || !latest.is_some_and(|(request, status)| request == run.request && status == expected_status)
     {
         return Err(conflict("The chat changed since this proposal was made."));
     }
@@ -328,6 +353,14 @@ fn admit(db: &Connection, chat: &str, turn: &str, proposal: &Value) -> ApiResult
     let mut messages: Vec<Value> = serde_json::from_str(&checkpoint).map_err(db_error)?;
     crate::ui_turn_checkpoints::store_images(db, chat, &mut messages).map_err(db_error)?;
     let config = &mut run.input["configuration"];
+    if automatic {
+        if let Some(id) = config["request_budget_id"].as_str() {
+            let budget = crate::ui_persistence::snapshot(db, id).map_err(db_error)?;
+            if budget["remaining_model_calls"] == 0 || budget["remaining_duration_ms"] == 0 {
+                return Err(conflict("The request reached its execution budget before the Plan draft."));
+            }
+        }
+    }
     let kind = proposal["kind"].as_str().unwrap_or("");
     let request = format!("change-{turn}");
     let successor = webui::turn_id(chat, &request);
@@ -391,8 +424,11 @@ fn admit(db: &Connection, chat: &str, turn: &str, proposal: &Value) -> ApiResult
     config["run_change_continuation"] = json!(true);
     config["goal_continuation"] = json!(false);
     config["resume_receipts"] = json!(ui_job_controls::completed_receipts(&messages));
-    messages.push(json!({"role":"user","content":format!(
-        "I accepted {label}. Continue within the original scope from the saved checkpoint. Recheck current authority and reobserve live state before input. Completed actions already happened. Proposed next step: {}",
+    let (role, introduction) = if automatic {
+        ("system", "The agent switched to Plan to draft the remaining work for approval.".to_owned())
+    } else { ("user", format!("I accepted {label}.")) };
+    messages.push(json!({"role":role,"content":format!(
+        "{introduction} Continue within the original scope from the saved checkpoint. Recheck current authority and reobserve live state before input. Completed actions already happened. Proposed next step: {}",
         proposal["next_action"].as_str().unwrap_or("")
     )}));
     let old_request = std::mem::replace(&mut run.request, request.clone());
@@ -413,6 +449,8 @@ fn admit(db: &Connection, chat: &str, turn: &str, proposal: &Value) -> ApiResult
     .map_err(db_error)?;
     db.execute("INSERT INTO ui_turn_uploads SELECT chat_id,?1,paths FROM ui_turn_uploads WHERE chat_id=?2 AND request_id=?3",
         params![request,chat,old_request]).map_err(db_error)?;
+    let scope = crate::ui_task_completion::task_scope(db, turn).map_err(db_error)?;
+    crate::ui_store::put(db, "task-scope", &successor, json!({"chat":chat,"root":scope})).map_err(db_error)?;
     runtime_host::prepare(db, &run).map_err(db_error)?;
     db.execute(
         "UPDATE ui_run_changes SET state='accepted',successor=? WHERE chat=?",

@@ -1,0 +1,5 @@
+{$KAGEHA_HOST} {
+	@private path /hooks/mac /internal/* /owner/* /bridge/*
+	respond @private 404
+	reverse_proxy 127.0.0.1:8893
+}

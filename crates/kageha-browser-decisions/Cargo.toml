@@ -9,3 +9,4 @@ kageha-contracts = { path = "../kageha-contracts" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+url = "2"

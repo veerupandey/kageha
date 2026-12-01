@@ -15,3 +15,18 @@ pub(crate) fn read_verified(
         },
     )
 }
+
+pub(crate) fn extract_verified_bytes(
+    bytes: Vec<u8>,
+    suffix: &str,
+    cancel: &AtomicBool,
+) -> io::Result<String> {
+    kageha_workspace::DocumentWorker::new(&std::env::current_exe()?)?.extract(
+        bytes,
+        suffix,
+        &kageha_contracts::execution::Control {
+            cancelled: cancel,
+            deadline: None,
+        },
+    )
+}

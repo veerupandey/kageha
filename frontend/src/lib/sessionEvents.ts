@@ -20,6 +20,7 @@ type Receiver = {
 type Subscriber = {
   receiver: Receiver;
   after: number;
+  replay: boolean;
   ready: boolean;
   pending: SessionFrame[];
   pendingThrough: number;
@@ -41,6 +42,7 @@ class SessionConnection {
   private subscribers = new Set<Subscriber>();
   private cursor: number;
   private floor: number;
+  private fromSnapshot: boolean;
   private cache: SessionFrame[] = [];
   private cacheBytes = 0;
   private snapshot?: SessionSnapshot;
@@ -53,10 +55,11 @@ class SessionConnection {
   private failures = 0;
   private unsupported = false;
   readonly session: string;
-  constructor(session: string, after: number) {
+  constructor(session: string, after?: number) {
     this.session = session;
-    this.cursor = after;
-    this.floor = after;
+    this.cursor = after ?? 0;
+    this.floor = this.cursor;
+    this.fromSnapshot = after === undefined;
     window.addEventListener("online", this.wake);
     window.addEventListener("offline", this.offline);
     window.addEventListener("focus", this.wake);
@@ -135,6 +138,18 @@ class SessionConnection {
         throw new Error("Session snapshot was incomplete");
       }
       this.snapshot = data as SessionSnapshot;
+      if (this.fromSnapshot) {
+        this.fromSnapshot = false;
+        this.cursor = this.floor = this.snapshot.sequence;
+        for (const subscriber of this.subscribers) {
+          // A turn can attach while a snapshot-only connection is opening.
+          // Backfill its requested cursor before delivering newer live events.
+          if (subscriber.replay && subscriber.after < this.floor) {
+            subscriber.ready = false;
+            void this.backfill(subscriber, subscriber.turn);
+          }
+        }
+      }
       for (const subscriber of this.subscribers) {
         try {
           subscriber.receiver.onSnapshot?.(this.snapshot);
@@ -142,8 +157,6 @@ class SessionConnection {
           /* isolate local projections */
         }
       }
-      // The snapshot is newer than replay, but replay may contain a late chat
-      // subscriber's first tool events. Only event records advance the cursor.
     } else if (event === "update") {
       if (!Array.isArray(data.events))
         throw new Error("Session update was incomplete");
@@ -177,8 +190,9 @@ class SessionConnection {
       }
     }, 1000);
     try {
+      const start = this.fromSnapshot ? "from_snapshot=1" : `after_sequence=${this.cursor}`;
       const response = await fetch(
-        `/api/sessions/${encodeURIComponent(this.session)}/live/stream?after_sequence=${this.cursor}`,
+        `/api/sessions/${encodeURIComponent(this.session)}/live/stream?${start}&include_live=0`,
         {
           signal: request.signal,
           headers: { Accept: "text/event-stream" },
@@ -316,6 +330,7 @@ class SessionConnection {
     const subscriber: Subscriber = {
       receiver,
       after: after ?? this.cursor,
+      replay: after !== undefined,
       ready: true,
       pending: [],
       pendingThrough: 0,
@@ -326,7 +341,7 @@ class SessionConnection {
     if (this.snapshot) receiver.onSnapshot?.(this.snapshot);
     if (this.unsupported) receiver.onUnsupported?.();
     if (after !== undefined) {
-      if (after < this.floor && turn) {
+      if (after < this.floor) {
         subscriber.ready = false;
         void this.backfill(subscriber, turn);
       } else for (const event of this.cache) this.deliver(subscriber, event);
@@ -361,7 +376,7 @@ export function subscribeSessionEvents(
 ) {
   let connection = connections.get(session);
   if (!connection) {
-    connection = new SessionConnection(session, options.afterSequence ?? 0);
+    connection = new SessionConnection(session, options.afterSequence);
     connections.set(session, connection);
   }
   return connection.subscribe(receiver, options.afterSequence, options.turnId);

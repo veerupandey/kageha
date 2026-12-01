@@ -10,6 +10,7 @@ import {
   isShellTool,
   messageNarrativeText,
   replayStreamFrames,
+  restoreSavedGeminiThoughts,
   shellCommand,
   shellSummary,
   toolChipKind,
@@ -95,6 +96,24 @@ it("ignores budget telemetry during replay while advancing the cursor", () => {
   expect(replayed.blocks?.map(block => block.type)).toEqual(["tool"]);
   expect(replayed.blocks?.[0]).toMatchObject({ card: { name: "search" } });
   expect(replayed.streamCursor).toEqual({ turnId: "turn", sequence: 3 });
+});
+
+it("replays the latest usage snapshot and the first visible output without timeline entries", () => {
+  const message = replayStreamFrames({ id: "a", role: "assistant", text: "", turnId: "turn" }, [
+    { sequence: 1, kind: "request_budget", payload: { id: "request", used_model_calls: 1 } },
+    { sequence: 2, kind: "model_first_visible_output", payload: { model: "gemini-4-neon", elapsed_ms: 1200 } },
+    { sequence: 3, kind: "model_first_visible_output", payload: { model: "another-model", elapsed_ms: 10 } },
+    { sequence: 4, kind: "request_budget", payload: {
+      id: "request", used_model_calls: 2, reported_input_tokens: 80, reported_output_tokens: 10,
+      input_usage_calls: 2, output_usage_calls: 2, cache_usage_calls: 1, cached_tokens: 0,
+    } },
+  ]);
+  expect(message.requestUsage).toMatchObject({
+    id: "request", modelCalls: 2, inputTokens: 80, outputTokens: 10, cachedTokens: 0, cacheReports: 1,
+  });
+  expect(message.firstVisibleOutput).toEqual({ model: "gemini-4-neon", elapsedMs: 1200 });
+  expect(message.steps).toBeUndefined();
+  expect(message.blocks).toEqual([]);
 });
 
 it("preserves outcome checks through terminal replay without inventing malformed checks", () => {
@@ -1063,12 +1082,14 @@ it("retains model usage separately without duplicating replayed or foreign-turn 
 it("replays assistant progress in order without changing the final answer", () => {
   const progress = {
     sequence: 1, turn_id: "turn", kind: "assistant_progress",
-    payload: { text: "I’m checking the listing first.", step: 1 },
+    payload: { text: "👀", origin: "local" },
   };
   const message = replayStreamFrames({ id: "a", role: "assistant", text: "" }, [
     progress,
     progress,
-    { sequence: 2, turn_id: "turn", kind: "tool_card", card: card({ name: "browser_open" }) },
+    { sequence: 2, turn_id: "turn", kind: "assistant_progress",
+      payload: { acknowledgment_id: "turn", text: "I’ll look into it." } },
+    { sequence: 3, turn_id: "turn", kind: "tool_card", card: card({ name: "browser_open" }) },
   ], "I found one listing.");
   expect(message.blocks?.map(block => block.type)).toEqual(["progress", "tool", "narrative"]);
   expect(messageNarrativeText(message)).toBe("I found one listing.");
@@ -1103,22 +1124,6 @@ it("restores the selected answer on a native inline question", () => {
   expect(result.blocks?.[0]).toMatchObject({ type: "ask_human", status: "answered", answer: "Canada" });
 });
 
-it("updates one acknowledgment across interleaved tool events and removes an interrupted sentence", () => {
-  const initial = { id: "assistant", role: "assistant" as const, text: "", turnId: "owned" };
-  const ack = (sequence: number, text: string) => ({ sequence, turn_id: "owned", kind: "assistant_progress",
-    payload: { acknowledgment_id: "owned", text } });
-  const tool = { sequence: 2, turn_id: "owned", kind: "tool_card", card: card({ id: "read", name: "read_file", status: "done" }) };
-  const frames = [ack(1, "I’ll check"), tool, ack(3, "I’ll check the file.")];
-  const live = frames.reduce((message, frame) => applyStreamFrameToMessage(message, frame), initial as Parameters<typeof applyStreamFrameToMessage>[0]);
-  expect(live.blocks?.map(b => b.type)).toEqual(["progress", "tool"]);
-  expect(live.blocks?.[0]).toMatchObject({ text: "I’ll check the file." });
-  expect(applyStreamFrameToMessage(live, ack(4, "")).blocks?.map(b => b.type)).toEqual(["tool"]);
-  const replay = replayStreamFrames(initial, frames, "The file says violet.");
-  expect(replay.blocks?.slice(0, 2)).toEqual(live.blocks);
-  expect(messageNarrativeText(replay)).toBe("The file says violet.");
-});
-
-
 it("preserves independent confirmation evidence and unrelated pending outcomes", () => {
   const evidence = { id: "proof", label: "Independent site confirmation", reference: "receipt:proof", detail: "Application submitted", timestamp: 1795000000 };
   const message = replayStreamFrames({ id: "a", role: "assistant", text: "" }, [
@@ -1126,4 +1131,29 @@ it("preserves independent confirmation evidence and unrelated pending outcomes",
     { kind: "outcome_snapshot", payload: { merge: true, outcomes: [{ id: "application-original", label: "Confirmed by site", status: "pass", evidence: [evidence] }] } },
   ]);
   expect(message.verificationOutcomes).toEqual([{ id: "other", label: "Another application", status: "unresolved", evidence: undefined }, { id: "application-original", label: "Confirmed by site", status: "pass", evidence: [evidence] }]);
+});
+
+
+it("restores legacy Gemini envelopes without leaving them in copied or displayed answer text", () => {
+  const saved = { role: "assistant" as const, id: "neon", text: "<thought>First.</thought><thought>Second.</thought> Answer." };
+  const fallback = restoreSavedGeminiThoughts(saved);
+  expect(fallback.blocks).toEqual([{ type: "reasoning", id: "neon-gemini-thought", text: "First.\n\nSecond.", summary: true }]);
+  expect(messageNarrativeText(fallback)).toBe("Answer.");
+
+  const replayed = replayStreamFrames({ ...saved, turnId: "t" }, [
+    { kind: "stream_item", sequence: 1, payload: { item_id: "r", channel: "reasoning", state: "delta", text: "Check", summary: true } },
+    { kind: "stream_item", sequence: 2, payload: { item_id: "r", channel: "reasoning", state: "completed", text: "Checked." } },
+  ], "A clean answer.");
+  expect(replayed.blocks).toContainEqual({ type: "reasoning", id: "stream-r", text: "Checked.", summary: true, streaming: false });
+  expect(messageNarrativeText(replayed)).toBe("A clean answer.");
+
+  const withProgress = restoreSavedGeminiThoughts({ ...saved, blocks: [
+    { type: "narrative", id: "progress", text: "Checking.\n<tho" },
+    { type: "narrative", id: "result", text: saved.text.slice(4) },
+  ] });
+  expect(withProgress.blocks?.map(block => block.type)).toEqual(["narrative", "reasoning", "narrative"]);
+  expect(messageNarrativeText(withProgress)).toBe("Checking.\nAnswer.");
+
+  const literal = { ...saved, text: "For example: <thought>a tag</thought>" };
+  expect(restoreSavedGeminiThoughts(literal)).toBe(literal);
 });

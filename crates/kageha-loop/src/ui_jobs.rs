@@ -9,6 +9,17 @@ use serde_json::{json, Value};
 use std::path::Path;
 use tiny_http::{Method, Request};
 
+const DEFAULT_PERSONAL_RESEARCH_WORKERS: usize = 2;
+pub(crate) const MAX_PERSONAL_RESEARCH_WORKERS: usize = 8;
+
+pub(crate) fn personal_research_worker_limit(context: &Value) -> Option<usize> {
+    match context.get("research_worker_limit") {
+        None => Some(DEFAULT_PERSONAL_RESEARCH_WORKERS),
+        Some(limit) => limit.as_u64().and_then(|limit| usize::try_from(limit).ok())
+            .filter(|limit| (1..=MAX_PERSONAL_RESEARCH_WORKERS).contains(limit)),
+    }
+}
+
 /// Optional presentation title; the objective remains the authoritative task.
 fn worker_title(options: &Value) -> ApiResult<Option<String>> {
     let Some(value) = options.get("title").filter(|v| !v.is_null()) else { return Ok(None) };
@@ -119,12 +130,29 @@ pub(crate) fn spawn_configured(
     let mut inherited_hooks=None;
     let mut inherited_persistence=None;
     let mut inherited_review_patch=false;
+    let mut scheduled_local_time = None;
+    let mut personal_research = None;
     // The parent's Run_Journal request, so the worker's entries join it even when request
     // persistence is off and there is no budget id to inherit.
     let parent_request=parent_turn.map(|turn|crate::ui_learning::request_key(db,turn));
     if let Some(turn)=parent_turn {
         let run=runtime.supervisor.store.find_turn(turn).map_err(|e|(409,e.message))?
             .filter(|r|r.spec.session==parent).ok_or((409,"Parent policy scope not found".into()))?;
+        let configuration = &run.spec.input["configuration"];
+        if configuration["scheduled_occurrence"] == true {
+            scheduled_local_time = Some(configuration["scheduled_local_time"].clone());
+            options["team_read_only"] = json!(true);
+        }
+        if crate::ui_tools::personal_research_scope(configuration) {
+            if run.spec.depth != 0 || configuration["inherited_personal_research"] == true {
+                return Err((403, "A Personal research worker must investigate its assignment directly".into()));
+            }
+            let request = configuration["personal_research_request"].as_str()
+                .or_else(|| configuration["request_budget_id"].as_str()).unwrap_or(turn);
+            let limit = personal_research_worker_limit(&configuration["personal_context"])
+                .ok_or((409, "The pinned Personal research worker limit is invalid".into()))?;
+            personal_research = Some((request.to_owned(), limit));
+        }
         inherited_review_patch = run.spec.input["configuration"]["review_patch"] == true;
         let parent_workspace=kageha_workspace::worker::Options::parse(&run.spec.input["configuration"]["worker_workspace"]).map_err(db_error)?;
         if parent_workspace.isolated(){
@@ -138,10 +166,7 @@ pub(crate) fn spawn_configured(
         inherited_knowledge=Some(parent_scope.delegate(agent_id,&kageha_knowledge::scope::Config::parse(&persona["knowledge"]).map_err(db_error)?));
         kageha_policy::specialist::inherit(&mut persona,&run.spec.input["configuration"]["persona"])
             .map_err(|e|(409,e.to_string()))?;
-        // A deterministic team fan-out gives each member the same user request.
-        // Restrict these workers at the policy boundary so parallel or sequential
-        // members cannot repeat an external mutation. The coordinator remains
-        // responsible for any authorized writes after reviewing the reports.
+        // Team research workers report findings. Only the coordinator can take action.
         if options["team_read_only"] == true {
             let inherited = persona["_inherited_tool_policies"].as_array_mut()
                 .ok_or((409, "Could not apply team worker policy".into()))?;
@@ -151,6 +176,11 @@ pub(crate) fn spawn_configured(
         }
     }
     let review_patch = review_patch_options(&mut options, inherited_review_patch)?;
+    if personal_research.is_some() && kageha_workspace::worker::Options::parse(&options)
+        .map_err(|error| (400, error.to_string()))?.isolated()
+    {
+        return Err((409, "Personal research workers use the shared read-only project view".into()));
+    }
     let id = webui::turn_id(parent, &format!("worker:{request_id}"));
     let child = format!("job-{}", &id[..24]);
     let mut connection = db.lock().map_err(db_error)?;
@@ -163,6 +193,9 @@ pub(crate) fn spawn_configured(
         }
         let old: String=connection.query_row("SELECT spec FROM ui_run_specs WHERE chat_id=? AND request_id='job'",[&child],|r|r.get(0)).map_err(db_error)?;
         let old:Value=serde_json::from_str(&old).map_err(db_error)?;
+        if crate::ui_tools::personal_research_scope(&old) != personal_research.is_some() {
+            return Err((409, "Worker request ID was reused with a different research scope".into()));
+        }
         if old["worker_title"].as_str()!=title.as_deref(){return Err((409,"Worker request ID was reused with a different title".into()));}
         if (old["review_patch"] == true) != review_patch {return Err((409,"Worker request ID was reused with a different review requirement".into()));}
         let old_options=kageha_workspace::worker::Options::parse(&old["worker_workspace"]).map_err(db_error)?;
@@ -217,6 +250,19 @@ pub(crate) fn spawn_configured(
         .map_err(db_error)?
         .unwrap_or(json!({"mode":"off"}));
     let tx = connection.transaction().map_err(db_error)?;
+    if let Some((request, limit)) = &personal_research {
+        // A new admission spends a slot for the whole request, including resume.
+        // The existing job check above handles a replay without spending a slot.
+        let workers: usize = tx.query_row(
+            "SELECT count(*) FROM ui_jobs j JOIN ui_run_specs s ON s.chat_id=j.child_chat AND s.request_id='job'
+             WHERE j.parent_chat=?1 AND json_extract(s.spec,'$.inherited_personal_research')=1
+             AND coalesce(json_extract(s.spec,'$.personal_research_request'),json_extract(s.spec,'$.parent_request_id'))=?2",
+            params![parent, request], |row| row.get(0),
+        ).map_err(db_error)?;
+        if workers >= *limit {
+            return Err((409, format!("This Personal research request already has its {limit} workers. Use their reports to finish the research.")));
+        }
+    }
     tx.execute(
         "INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)",
         params![
@@ -247,6 +293,17 @@ pub(crate) fn spawn_configured(
     let project_instructions=match inherited_project{Some(v)=>v,None=>crate::ui_projects::instructions(workspace,"").map_err(db_error)?};
     let project_hooks=match inherited_hooks{Some(v)=>v,None=>crate::ui_hooks::capture_connection(&tx,workspace).map_err(db_error)?};
     let mut configuration = json!({"worker_workspace":worker_workspace,"project_hooks":project_hooks,"project_instructions":project_instructions,"agent_id":agent_id,"persona":persona,"knowledge_scope":knowledge_scope,"model":kageha_agents::model_roles::chain(&persona["model_preferences"]["executor"]).unwrap_or_default().first(),"agent_mode":"normal","depth":depth,"parent_session":parent,"delegation_source":if parent_turn.is_none(){"operator"}else{"agent"},"remote":remote,"browser_decisions":browser_decisions});
+    if let Some((request, _)) = personal_research {
+        configuration["inherited_personal_research"] = json!(true);
+        configuration["personal_research_request"] = json!(request);
+    }
+    if let Some(local_time) = scheduled_local_time {
+        configuration["scheduled_occurrence"] = json!(true);
+        configuration["scheduled_local_time"] = local_time;
+    }
+    if parent_turn.is_some() && options["team_preflight"] == true {
+        configuration["team_preflight"] = json!(true);
+    }
     if review_patch {configuration["review_patch"]=json!(true);}
     if let Some(title)=&title {configuration["worker_title"]=json!(title);}
     if let Some(request)=&parent_request {configuration["parent_request_id"]=json!(request);}
@@ -370,13 +427,37 @@ pub(crate) fn handle(
     controls: &Controls,
     workspace: &Path,
 ) -> std::io::Result<()> {
+    let url = request.url().to_owned();
+    let path = url.split('?').next().unwrap_or("");
+    let method = request.method().clone();
+    let limit = webui::query(&url, "limit").parse::<i64>().unwrap_or(1000).clamp(1, 1000);
+    if path == "/api/jobs" && method == Method::Get && webui::query(&url, "view") == "summary"
+        && webui::query(&url, "session_id").is_empty()
+    {
+        // The notification poll only needs the last published lifecycle state.
+        // Reading it directly avoids rebuilding worker traces or flushing publications.
+        let result = (|| -> ApiResult<Value> {
+            let connection = db.lock().map_err(db_error)?;
+            let mut query = connection.prepare(
+                "SELECT id, objective, state FROM ui_jobs ORDER BY created DESC, id LIMIT ?",
+            ).map_err(db_error)?;
+            let jobs = query.query_map([limit], |row| Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "objective": row.get::<_, String>(1)?,
+                "state": row.get::<_, String>(2)?,
+            }))).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+            Ok(json!({"jobs": jobs}))
+        })();
+        match result {
+            Ok(value) => server::response(request, 200, value),
+            Err((code, error)) => server::response(request, code, json!({"error":error})),
+        }
+        return Ok(());
+    }
     crate::runtime_host::get(db)
         .and_then(|host| host.supervisor.flush().map_err(|e| (500, e.message)))
         .map_err(|(_, e)| std::io::Error::other(e))?;
-    let url = request.url().to_owned();
-    let path = url.split('?').next().unwrap_or("");
     let parts: Vec<_> = path.split('/').collect();
-    let method = request.method().clone();
     let payload = if method == Method::Post {
         webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))
     } else {
@@ -387,8 +468,8 @@ pub(crate) fn handle(
   if parts.len()==3&&method==Method::Get {
    let parent=webui::form_decode(&webui::query(&url,"session_id")).unwrap_or_default();let connection=db.lock().map_err(db_error)?;
    if !parent.is_empty(){return Ok(json!({"jobs":crate::ui_session_events::workers(&connection,&parent).map_err(db_error)?}))}
-   let mut q=connection.prepare("SELECT id FROM ui_jobs ORDER BY created DESC LIMIT 1000").map_err(db_error)?;
-   let ids=q.query_map([],|r|r.get::<_,String>(0)).map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
+   let mut q=connection.prepare("SELECT id FROM ui_jobs ORDER BY created DESC, id LIMIT ?").map_err(db_error)?;
+   let ids=q.query_map([limit],|r|r.get::<_,String>(0)).map_err(db_error)?.collect::<Result<Vec<_>,_>>().map_err(db_error)?;
    let rows=ids.iter().map(|id|job(&connection,id)).collect::<Result<Vec<_>,_>>().map_err(db_error)?.into_iter().flatten().collect::<Vec<_>>();return Ok(json!({"jobs":rows}));
   }
   let id=parts.get(3).copied().unwrap_or("");

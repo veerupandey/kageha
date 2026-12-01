@@ -31,11 +31,7 @@ final class HumanInputMonitor {
         guard let self,
           let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         else { return }
-        self.lock.lock()
-        if self.backgroundTarget?.pid == Int(app.processIdentifier) {
-          self.backgroundSequence &+= 1
-        }
-        self.lock.unlock()
+        self.windowFocusChanged(pid: Int(app.processIdentifier))
       }
       Thread.detachNewThread { [self] in
         let types: [CGEventType] = [.keyDown,.keyUp,.flagsChanged,.mouseMoved,
@@ -76,16 +72,11 @@ final class HumanInputMonitor {
     defer { lock.unlock() }
     sequence &+= 1
     guard let target = backgroundTarget else { return }
-    if event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(target.pid) {
-      backgroundSequence &+= 1
-      lastTargetActivity = ProcessInfo.processInfo.systemUptime
-      return
-    }
     switch type {
     case .leftMouseDown, .rightMouseDown, .otherMouseDown,
          .leftMouseUp, .rightMouseUp, .otherMouseUp, .scrollWheel,
          .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .tabletPointer:
-      if pointerMayReachTarget(event.location, pid: target.pid) {
+      if pointerMayReachTarget(event, target: target) {
         backgroundSequence &+= 1
         lastTargetActivity = ProcessInfo.processInfo.systemUptime
       }
@@ -96,7 +87,10 @@ final class HumanInputMonitor {
 
   // WindowServer returns the visible windows in front-to-back order. A
   // window with ambiguous ownership or geometry cannot clear the guard.
-  private func pointerMayReachTarget(_ point: CGPoint, pid: Int) -> Bool {
+  private func pointerMayReachTarget(_ event: CGEvent, target: (pid: Int, window: Int)) -> Bool {
+    let routedWindow = event.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent)
+    if routedWindow > 0 { return routedWindow == Int64(target.window) }
+    let point = event.location
     guard let rows = CGWindowListCopyWindowInfo(
       [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
     ) as? [[String: Any]] else { return true }
@@ -105,10 +99,24 @@ final class HumanInputMonitor {
         let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary)
       else { return true }
       if !rect.contains(point) || (row[kCGWindowAlpha as String] as? Double) == 0 { continue }
-      guard let owner = row[kCGWindowOwnerPID as String] as? Int else { return true }
-      return owner == pid
+      guard let owner = row[kCGWindowOwnerPID as String] as? Int,
+        let window = row[kCGWindowNumber as String] as? Int else { return true }
+      return owner == target.pid && window == target.window
     }
     return false
+  }
+
+  // Resolve keyboard focus off the event-tap thread so AX IPC cannot block input.
+  func windowFocusChanged(pid: Int) {
+    lock.lock()
+    let target = backgroundTarget
+    lock.unlock()
+    guard let target, target.pid == pid, operatorMayUseWindow(pid: pid, window: target.window) else { return }
+    lock.lock()
+    if backgroundTarget?.pid == pid && backgroundTarget?.window == target.window {
+      backgroundSequence &+= 1
+    }
+    lock.unlock()
   }
 
   func clearBackgroundTarget() {
@@ -123,9 +131,12 @@ final class HumanInputMonitor {
     start()
     let permitted=CGPreflightListenEventAccess()
     let secureInput=IsSecureEventInputEnabled()
-    let focusedPID = target == nil ? nil : axPID(focusedApplication())
+    let focusedTarget = target.map { operatorMayUseWindow(pid: $0.pid, window: $0.window) } ?? false
+    if let target, bind { WindowEventObserver.shared.ensureObserving(pid: target.pid) }
+    let sessionInfo = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let screenLocked = (sessionInfo?["CGSSessionScreenIsLocked"] as? Bool) == true
     lock.lock()
-    let healthy = permitted && !secureInput && available
+    let healthy = permitted && !secureInput && !screenLocked && available
       && tap.map { CFMachPortIsValid($0) && CGEvent.tapIsEnabled(tap: $0) } == true
     var backgroundBound = false
     if let target {
@@ -144,17 +155,25 @@ final class HumanInputMonitor {
     let coverage = coverageSequence
     let recentTargetActivity = lastTargetActivity.map { ProcessInfo.processInfo.systemUptime - $0 < 0.35 } ?? false
     lock.unlock()
-    // Only a boolean is retained; no key identity is exposed or stored.
-    let heldKey=(0..<128).contains { code in code != 57 && code != 71 && CGEventSource.keyState(.hidSystemState,key:CGKeyCode(code)) }
-    let heldMouse=[CGMouseButton.left,.right,.center].contains{CGEventSource.buttonState(.hidSystemState,button:$0)}
-    let active = target.map { !backgroundBound || recentTargetActivity || focusedPID == nil || focusedPID == $0.pid }
-      ?? (heldKey || heldMouse)
+    let active: Bool
+    if target != nil {
+      active = !backgroundBound || recentTargetActivity || focusedTarget
+    } else {
+      // Only a boolean is retained; no key identity is exposed or stored.
+      let heldKey = (0..<128).contains { code in code != 57 && code != 71 && CGEventSource.keyState(.hidSystemState,key:CGKeyCode(code)) }
+      let heldMouse = [CGMouseButton.left,.right,.center].contains{CGEventSource.buttonState(.hidSystemState,button:$0)}
+      active = heldKey || heldMouse
+    }
     return ["available":healthy,"revision":revision,"active":active,"coverage_revision":coverage,
+      "screen_locked":screenLocked,
       "method":"listen_only_metadata","captures_key_content":false,
-      "unavailable_reason":permitted ? (secureInput ? "secure_input" : (healthy ? "" : "tap_unavailable")) : "permission_denied"]
+      "unavailable_reason":!permitted ? "permission_denied" : (screenLocked ? "screen_locked" : (secureInput ? "secure_input" : (healthy ? "" : "tap_unavailable")))]
   }
   func require(_ expected: String, target: (pid: Int, window: Int)? = nil) throws {
     let current = snapshot(target: target, bind: false)
+    if current["screen_locked"] as? Bool == true {
+      throw NativeFailure(message:"macOS screen is locked",executionPhase:"not_dispatched")
+    }
     guard current["available"] as? Bool == true,
       target == nil || current["active"] as? Bool == false,
       current["revision"] as? String == expected else {

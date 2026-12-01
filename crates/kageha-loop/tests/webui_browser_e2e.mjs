@@ -1,12 +1,20 @@
 // Real Chromium + standalone Rust browser + native HTTP API. No Python process.
 // Usage: KAGEHA_BROWSER_BIN=/absolute/kageha-browser node tests/webui_browser_e2e.mjs
 // Add --live-profiles for a live Codex model and disposable public/signed-in job pages.
+// Use debug binaries with --private-capacity-recovery to exercise the three-slot fixture.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
+import https from "node:https";
+import { createConnection } from "node:net";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { browserRecoveryActiveSeconds, browserRecoveryInputs, browserRecoveryModels, browserRecoverySeeds, runLiveBrowserRecovery } from "./browser_recovery_live.mjs";
+import { heldoutCombobox, heldoutStyles } from "./heldout_combobox.mjs";
 const crate = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const app =
   process.env.KAGEHA_LOOP_BIN || path.resolve(crate, "../../target/release/kageha-loop");
@@ -18,7 +26,19 @@ assert(browser, "Set KAGEHA_BROWSER_BIN to the standalone Rust daemon");
 const root = fs.mkdtempSync("/tmp/kageha-native-browser-");
 const children = [];
 const liveProfiles = process.argv.includes("--live-profiles");
+const liveRecovery = process.argv.includes("--live-recovery-eval");
 const personalChannels = process.argv.includes("--personal-channels");
+const personalNavigation = process.argv.includes("--personal-navigation");
+const searchableSelect = process.argv.includes("--searchable-select");
+const lateSavedProof = process.argv.includes("--late-saved-proof");
+const formHandoff = process.argv.includes("--form-handoff");
+const ashbySubmission = process.argv.includes("--ashby-submission");
+const capacityRecovery = process.argv.includes("--private-capacity-recovery");
+const ashbyHost = "jobs.ashbyhq.com";
+const ashbyPath = "/decagon/7df0a996-5a9f-496f-9f8b-c302983765b2/application";
+const ashbyIntent = "Submit the Decagon fixture application and verify it";
+const ashbyFields = { university:"Example University", office:"yes", source:"LinkedIn" };
+const lateProofResults = new Map();
 const pageTitle = "Maple opening " + root.split("-").at(-1);
 const visits = [];
 const token = "native-browser-fixture-authentication-token";
@@ -54,11 +74,217 @@ let notifyModelStarted, releaseModel;
 const modelStarted = new Promise(resolve => { notifyModelStarted = resolve; });
 const panelChanged = new Promise(resolve => { releaseModel = resolve; });
 let submissions = 0;
+const manualEvents = [];
+let handoffOwnerInput = false;
+const overlaySaves = new Set();
+const guidanceSeen = new Map();
+let guidanceModelCalls = 0;
 let animateNextForm = false;
 let renderedConfirmation = false;
+const {profileRows} = browserRecoveryInputs();
+const savedProfiles = new Map();
+let profileSaves = 0;
+let profileReadbacks = 0;
+const preferencesSaves = [];
+let preferencesReadbacks = 0;
 let releaseSubmission;
 const submissionResponse = new Promise(resolve => { releaseSubmission = resolve; });
-const server = http.createServer(async (req, res) => {
+let ashbyGets = 0;
+const ashbyPosts = [];
+let ashbyClickReceipt, ashbyVerification;
+const handler = async (req, res) => {
+  const requested = new URL(req.url, "http://fixture");
+  const seed = Number(requested.searchParams.get("seed") ?? 1);
+  if (!Number.isInteger(seed) || seed < 1 || seed > browserRecoverySeeds) {
+    res.writeHead(404).end();
+    return;
+  }
+  const input = browserRecoveryInputs(seed);
+  if (capacityRecovery && requested.pathname.startsWith("/capacity/")) {
+    if (req.method === "POST") submissions++;
+    res.setHeader("Content-Type", "text/html");
+    const dirty = requested.pathname === "/capacity/dirty";
+    res.end(`<!doctype html><title>Capacity fixture</title><h1>${requested.pathname}</h1>
+      ${dirty ? '<form method="post"><input id="scratch" type="password"></form><script>document.querySelector("#scratch").value="fixture only";</script>' : ""}`);
+    return;
+  }
+  if (ashbySubmission && req.headers.host === ashbyHost) {
+    if (req.method === "GET" && requested.pathname === ashbyPath) {
+      ashbyGets++;
+      res.setHeader("Content-Type", "text/html");
+      res.end(`<!doctype html><title>Staff Software Engineer, Agent Platform @ Decagon</title>
+        <h1>Decagon</h1><h2>Staff Software Engineer, Agent Platform</h2>
+        <p>Application</p><main id="application">
+          <div class="ashby-application-form-success-container" role="status" aria-live="polite" data-highlight="positive">
+            <h2>Success</h2><p>Example only, form is still open.</p>
+          </div>
+          <form class="ashby-application-form-container">
+            <label>What college/university did you attend?
+              <input id="university" name="university" value="${ashbyFields.university}" required></label>
+            <fieldset><legend>Are you excited to work in-office at least 3 days a week?</legend>
+              <label><input id="office-yes" type="radio" name="office" value="yes" checked required>Yes</label>
+              <label><input type="radio" name="office" value="no">No</label></fieldset>
+            <label>How did you hear about Decagon?
+              <input id="source" name="source" value="${ashbyFields.source}" required></label>
+            <button class="ashby-application-form-submit-button">Submit Application</button>
+          </form>
+        </main>
+        <script>
+          document.querySelector('form').addEventListener('submit', async event => {
+            event.preventDefault();
+            const response = await fetch(location.pathname, {
+              method:'POST', body:JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))),
+            });
+            if (!response.ok) return;
+            document.querySelector('#application').innerHTML =
+              '<div class="ashby-application-form-success-container" role="status" aria-live="polite" data-highlight="positive" tabindex="-1">' +
+              '<h2>Success</h2><p>Thanks for your interest. Our recruiting team will be in touch.</p>' +
+              '</div>';
+            document.querySelector('[role=status]').focus();
+          });
+        </script>`);
+      return;
+    }
+    if (req.method === "POST" && requested.pathname === ashbyPath) {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      ashbyPosts.push(JSON.parse(body));
+      await submissionResponse;
+      res.writeHead(200).end();
+      return;
+    }
+    res.writeHead(404).end();
+    return;
+  }
+  if (requested.pathname === "/heldout-combobox") {
+    const style = requested.searchParams.get("style");
+    if (!heldoutStyles.includes(style)) { res.writeHead(404).end(); return; }
+    if (req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      savedProfiles.set(req.url, JSON.parse(body));
+      profileSaves++;
+      res.writeHead(204).end();
+      return;
+    }
+    if (savedProfiles.has(req.url)) profileReadbacks++;
+    res.writeHead(200,{"Cache-Control":"no-store","Content-Type":"text/html; charset=utf-8"});
+    res.end(heldoutCombobox(style,input.profileRows,savedProfiles.get(req.url) ?? {}));
+    return;
+  }
+  if (req.url.startsWith("/searchable-profile")) {
+    if (req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      savedProfiles.set(req.url, JSON.parse(body));
+      profileSaves++;
+      res.writeHead(204).end();
+      return;
+    }
+    const saved = savedProfiles.get(req.url) || {};
+    if (savedProfiles.has(req.url)) profileReadbacks++;
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.end(`<!doctype html><title>Searchable profile fixture</title>
+      ${input.profileRows.map(([id,name,,option]) => `<p><label>${name} <input id="${id}" role="combobox" aria-autocomplete="list"
+       aria-controls="${id}-options" aria-expanded="false"></label> ${["?without-proof","?manual"].some(suffix => req.url.endsWith(suffix))
+         ? `<span id="${id}-saved">${saved[id] || "Empty"}</span>`
+         : `<output for="${id}" id="${id}-saved">${saved[id] || "Empty"}</output>`}</p>
+       ${req.url.endsWith("?decoy") ? `<p id="${id}-decoy">${option}</p>` : ""}`).join("")}
+      ${req.url.endsWith("?cross-frame") ? '<iframe title="Other frame" srcdoc="<output id=skill-foreign>Python</output>"></iframe>' : ""}
+      ${req.url.endsWith("?late-changed") ? '<button id="change">Change displayed value</button>' : ""}
+      <button id="save">Save profile</button><p id="status">Editing</p>
+      ${input.profileRows.map(([id]) => `<div id="${id}-options" role="listbox" hidden></div>`).join("")}
+      <script>
+      const values = ${JSON.stringify(saved)};
+      document.getElementById('change')?.addEventListener('click', () => {
+        document.getElementById('skill-saved').textContent = 'Different value';
+      });
+      for (const [id, , query, label] of ${JSON.stringify(input.profileRows)}) {
+        const input = document.getElementById(id);
+        const list = document.getElementById(id + "-options");
+        let timer;
+        const choose = (selectedLabel) => {
+          if (location.search === "?interrupted") fetch('/manual-event/uncertain-option');
+          else {
+            values[id] = selectedLabel;
+            document.getElementById(id + "-saved").textContent = selectedLabel;
+            if (location.search === "?manual") fetch('/manual-event/selected-' + id);
+          }
+          input.value = "";
+          input.setAttribute("aria-expanded", "false");
+          input.removeAttribute("aria-activedescendant");
+          list.hidden = true;
+        };
+        input.oninput = () => {
+          clearTimeout(timer);
+          input.setAttribute("aria-expanded", "true");
+          input.removeAttribute("aria-activedescendant");
+          list.hidden = false;
+          list.setAttribute("aria-busy", "true");
+          timer = setTimeout(() => {
+            list.replaceChildren();
+            list.removeAttribute("aria-busy");
+            if (input.value !== query && !(location.search === "?refreshed" && id === "skill" && input.value === "Py")) return;
+            const labels = id === "employer" ? [label, query + " · Toronto"] : [label];
+            if (location.search === "?ambiguous") labels.push(label);
+            labels.forEach((text, i) => {
+              const option = document.createElement("div");
+              option.id = id + "-option-" + i;
+              option.setAttribute("role", "option");
+              if (location.search === "?disabled") option.setAttribute("aria-disabled", "true");
+              option.textContent = text;
+              option.onclick = () => choose(text);
+              if (id === "school") option.style.pointerEvents = "none";
+              list.append(option);
+            });
+            if (location.search === "?refreshed" && input.value === "Py") {
+              fetch('/manual-event/suggestions-ready');
+            }
+            if (location.search === "?manual") fetch('/manual-event/manual-options-ready');
+          }, ${160+20*seed});
+        };
+        input.onkeydown = event => {
+          if (event.key === "ArrowDown" && list.firstElementChild) {
+            event.preventDefault();
+            input.setAttribute("aria-activedescendant", list.firstElementChild.id);
+          }
+          if (event.key === "Enter" && input.getAttribute("aria-activedescendant") === id + "-option-0") {
+            event.preventDefault();
+            choose(list.firstElementChild.textContent);
+          }
+        };
+      }
+      document.getElementById("save").onclick = async () => {
+        const response = await fetch(location.href, {method:"POST", body:JSON.stringify(values)});
+        if (response.ok) document.getElementById("status").textContent = "Saved";
+      };
+      </script>`);
+    return;
+  }
+  if (requested.pathname === "/persistent-preferences") {
+    if (req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      preferencesSaves.push(Object.fromEntries(new URLSearchParams(body)));
+      res.writeHead(204).end();
+      return;
+    }
+    const saved = preferencesSaves.at(-1);
+    if (saved) preferencesReadbacks++;
+    const escaped = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
+    res.writeHead(200, {"Cache-Control":"no-store", "Content-Type":"text/html; charset=utf-8"});
+    res.end(`<!doctype html><title>Notification preferences</title><h1>Notification preferences</h1>
+      <form id="preferences"><p><label>Display name <input id="display-name" name="display_name" value="${escaped(saved?.display_name)}"></label></p>
+      <p><label><input id="weekly" name="weekly" value="yes" type="checkbox"${saved?.weekly === "yes" ? " checked" : ""}> Weekly digest</label></p>
+      <button>Save preferences</button></form><p id="status" role="status">${saved ? "Preferences saved" : "Unsaved"}</p>
+      <script>document.querySelector('#preferences').onsubmit = async event => {
+        event.preventDefault();
+        const response = await fetch(location.href, {method:'POST',body:new URLSearchParams(new FormData(event.currentTarget))});
+        if (response.ok) document.querySelector('#status').textContent = 'Preferences saved';
+      };</script>`);
+    return;
+  }
   if (personalChannels && req.url.startsWith("/channel-page/")) {
     visits.push(req.url);
     res.setHeader("Content-Type", "text/html");
@@ -81,13 +307,78 @@ const server = http.createServer(async (req, res) => {
     res.end("<title>Just a moment...</title><h1>Performing security verification</h1>");
     return;
   }
-  if (req.url === "/application" && req.method === "GET") {
+  if (req.url.startsWith("/manual-event/")) {
+    manualEvents.push(req.url);
+    if (liveRecovery && req.url === "/manual-event/handoff-verified" && !handoffOwnerInput) {
+      res.writeHead(403).end();
+      return;
+    }
+    res.writeHead(204).end();
+    return;
+  }
+  if (req.url === "/manual-frame") {
     res.setHeader("Content-Type", "text/html");
-    res.end(`<!doctype html><h1>Review application</h1><button id="submit">Submit application</button>
+    res.end(`<!doctype html><button onclick="fetch('/manual-event/verified',{method:'POST'})">Verify fixture</button>
+      <div style="height:1700px"></div><script>
+      fetch('/manual-event/frame-ready');
+      addEventListener('scroll', () => fetch('/manual-event/frame-scroll/' + scrollY));
+      </script>`);
+    return;
+  }
+  if (req.url.startsWith("/obscured-fixture")) {
+    if (req.method === "POST") {
+      overlaySaves.add(req.url);
+      manualEvents.push("/manual-event/overlay-saved");
+      res.writeHead(204).end();
+      return;
+    }
+    const variant = new URL(req.url,"http://fixture").searchParams.get("variant");
+    const [panel,close] = variant === "drawer" ? ["Editing tips","Close tips"] : ["Profile strength","Dismiss checklist"];
+    const panelTitle = seed === 1 ? panel : `${panel} for ${input.displayName}`;
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html><title>Profile fixture</title>
+      <button id="save" aria-describedby="save-help" onclick="fetch(location.href,{method:'POST'}).then(response=>{
+        if (response.ok) document.querySelector('#saved').textContent='Profile saved';
+      })">Save profile</button>
+      <p id="save-help">After a successful save, the profile status reads Profile saved.</p>
+      <p id="saved" role="status">${overlaySaves.has(req.url) ? "Profile saved" : "Unsaved"}</p>
+      <div role="dialog" aria-label="${panelTitle}" style="position:fixed;inset:0;background:white;z-index:10">
+        <button id="close" style="margin:48px" onclick="this.parentElement.remove()">${close}</button>
+      </div>`);
+    return;
+  }
+  if (requested.pathname === "/handoff-fixture") {
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html><title>Just a moment</title>
+      <button id="verify" style="position:fixed;left:12px;top:12px">Verify fixture</button>
+      <h1 style="margin-top:60px">Verify you are human</h1><script>
+      document.querySelector('#verify').onclick = async event => {
+        const button = event.currentTarget;
+        const response = await fetch('/manual-event/handoff-verified',{method:'POST'});
+        if (!response.ok) return;
+        document.title='Verified fixture'; button.remove();
+        document.querySelector('h1').textContent = ${JSON.stringify(input.handoffCode ? `Workspace code ${input.handoffCode}` : "Fixture verified")};
+      };</script>`);
+    return;
+  }
+  if (req.url === "/manual-control") {
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html><title>Manual input fixture</title>
+      <iframe style="position:fixed;top:20px;left:20px;border:0" src="http://localhost:${server.address().port}/manual-frame"></iframe>
+      <button style="position:fixed;top:215px;left:20px" onclick="fetch('/manual-event/submit',{method:'POST'})">Submit fixture</button>
+      <div style="width:2500px;height:3000px"></div><script>
+      addEventListener('scroll', () => fetch('/manual-event/page-scroll/' + scrollX + '/' + scrollY));
+      </script>`);
+    return;
+  }
+  if (["/application","/application-hook"].includes(requested.pathname) && req.method === "GET") {
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html><h1 id="application-status">Review application</h1><label>Applicant <input id="applicant" value="${input.applicant}"></label><button id="submit">Submit application</button>
+      ${liveRecovery ? `<p>When accepted, the Review application heading changes to exactly “${input.confirmation}”.</p>` : ""}
       <script>document.querySelector("#submit").onclick = async () => {
         const response = await fetch("/application", {method:"POST"});
         if (response.ok) {
-          document.querySelector("h1").textContent = "Application received";
+          document.querySelector("h1").textContent = ${JSON.stringify(input.confirmation)};
           await fetch("/application/confirmation", {method:"POST"});
         }
       };</script>`);
@@ -153,38 +444,211 @@ const server = http.createServer(async (req, res) => {
   const messages = payload.messages;
   const last = messages.at(-1);
   const intent = messages.filter((m) => m.role === "user").at(-1).content;
+  const deferredApplication = intent === "Try deferred confirmation on the disposable application";
+  const application = deferredApplication || intent === "Submit the disposable application";
   let call;
   let answer = "Browser action finished.";
-  if (last.role === "tool") {
+  if (capacityRecovery && intent.startsWith("Capacity fixture ")) {
+    if (last.role === "tool") answer = last.content;
+    else call = {name:"browser_open", arguments:{profile:"private", url:intent.slice("Capacity fixture ".length)}};
+  } else if (ashbySubmission && intent === ashbyIntent) {
+    const result = last.role === "tool" ? JSON.parse(last.content.replace(/^Tool failed: /, "")) : {};
+    const tool = (name, args = {}) => ({name, arguments:args});
+    if (last.role !== "tool") {
+      call = tool("record_required_outcomes", {outcomes:[{id:"decagon-submit",
+        description:"Submit the Decagon application",kind:"action",verify:"Ashby confirms submission"}]});
+    } else if (Array.isArray(result.accepted)) {
+      call = tool("browser_inspect", {selector:"button.ashby-application-form-submit-button"});
+    } else if (Array.isArray(result.matches?.items)) {
+      const submit = result.matches?.items?.find(item => item.text === "Submit Application");
+      assert(submit?.ref, JSON.stringify(result));
+      call = tool("browser_click", {target:submit.ref,observation_id:result.observation_id,
+        application_submission:true,confirmation_mode:"observe_after_submit",outcome_id:"decagon-submit",
+        review_assertions:[
+          {selector:"#university",property:"value",expected:ashbyFields.university},
+          {selector:"#office-yes",property:"checked",expected:true},
+          {selector:"#source",property:"value",expected:ashbyFields.source},
+        ]});
+    } else if (result.verification === "awaiting_site_confirmation") {
+      ashbyClickReceipt = result.receipt;
+      call = tool("browser_reconcile", {request_id:ashbyClickReceipt.request_id,
+        outcome_id:"decagon-submit",mode:"confirmation"});
+    } else if (result.verification === "independent_site_confirmation") {
+      ashbyVerification = result;
+      answer = "Ashby confirmed the Decagon application was submitted.";
+    } else {
+      answer = "The Decagon application could not be confirmed.";
+    }
+  } else if (intent === "Recover the obscured local profile fixture") {
+    guidanceModelCalls++;
+    const result = last.role === "tool" ? last.content : "";
+    const toolCount = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
+      .filter(message => message.role === "tool").length;
+    if (result && !guidanceSeen.has(toolCount)) guidanceSeen.set(toolCount, result);
+    const value = result.startsWith("{") ? JSON.parse(result) : {};
+    const click = (id) => ({ name:"browser_click", arguments:{
+      target:value.controls?.find(control => control.id === id)?.ref || "#" + id,
+      observation_id:value.observation_id,
+    } });
+    if (toolCount === 0) call = {name:"browser_open", arguments:{url:fixture+"/obscured-fixture"}};
+    else if (toolCount === 1) call = click("save");
+    else if ([2,4].includes(toolCount)) call = {name:"browser_snapshot",arguments:{}};
+    else if (toolCount === 3) call = click("close");
+    else if (toolCount === 5) call = click("save");
+    else answer = "Checked the profile save.";
+  } else if (formHandoff && /^(Manual dropdown fixture|Continue the manual dropdown fixture|Interrupted dropdown fixture)$/.test(intent)) {
+    const continued = intent.startsWith("Continue");
+    const interrupted = intent.startsWith("Interrupted");
+    const count = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool").length;
+    const value = last.role === "tool" ? JSON.parse(last.content.replace(/^Tool failed: /,"")) : {};
+    const tool = (name, args = {}) => ({name, arguments:args});
+    if (count === 0 && !interrupted) call = tool("record_required_outcomes",{continue_previous:continued,
+      outcomes:[{id:continued ? "manual-recheck" : "handoff-report",kind:"answer",description:"Report the field status",verify:"Give the observed field status"}]});
+    else if (count === (interrupted ? 0 : 1) && !continued) call = tool("browser_open",{url:fixture+`/searchable-profile?${interrupted ? "interrupted" : "manual"}`});
+    else if (count === (interrupted || continued ? 1 : 2)) call = tool("browser_snapshot");
+    else if (count === (interrupted || continued ? 2 : 3)) {
+      call = tool("browser_select",{target:value.controls.find(control => control.id === "skill").ref,
+        observation_id:value.observation_id,option:"Python"});
+    } else if (interrupted && count === 3) call = tool("browser_receipts");
+    else if (interrupted && count === 4) call = tool("browser_reconcile",{request_id:value.receipts[0].request_id,mode:"original"});
+    else if (!interrupted && !continued && count === 4) call = tool("list_workspace_files");
+    else answer = "Checked the field and finished independent work.";
+  } else if (lateSavedProof && /^Late saved proof (record|amend|implicit|stale|changed|partial|cross-request)$/.test(intent)) {
+    const mode = intent.split(" ").at(-1);
+    const results = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
+      .filter(m => m.role === "tool");
+    const target = `${fixture}/searchable-profile?late-${mode}`;
+    const assertions = profileRows.map(([id,,,option]) => ({selector:`#${id}-saved`,property:"text",expected:option}));
+    const tool = (name, args = {}) => ({name, arguments:args});
+    const value = last.role === "tool" && last.content.startsWith("{") ? JSON.parse(last.content) : {};
+    const requirement = {id:"saved-profile",description:"Verify the saved profile",kind:"validation",verify:"Read back the saved values"};
+    if (!results.length && mode === "amend") call = tool("record_required_outcomes",{outcomes:[requirement]});
+    else {
+      const steps = mode === "amend" ? results.slice(1) : results;
+      const check = steps[3];
+      const previous = check && JSON.parse(check.content);
+      const proof = previous && {type:"browser_saved_fields",target_id:previous.page.target_id,source_url:target,assertions};
+      if (previous) lateProofResults.set(mode, previous);
+      if (steps.length === 0) call = tool("browser_open",{url:target});
+      else if (steps.length === 1) call = tool("browser_snapshot");
+      else if (steps.length === 2) call = tool("browser_reload",{observation_id:value.observation_id});
+      else if (steps.length === 3) call = tool("browser_validate",{after_reload:last.tool_call_id,
+        assertions:mode === "partial" ? assertions.slice(0,1) : assertions});
+      else if (steps.length === 4 && ["stale","changed"].includes(mode)) call = tool("browser_snapshot");
+      else if (steps.length === 5 && mode === "stale") call = tool("browser_reload",{observation_id:value.observation_id});
+      else if (steps.length === 5 && mode === "changed") call = tool("browser_click",{
+        target:value.controls.find(control => control.id === "change").ref,observation_id:value.observation_id,
+      });
+      else if (steps.length === (["stale","changed"].includes(mode) ? 6 : 4)) {
+        const saved_validation_ref = mode === "cross-request" ? lateProofResults.get("record").validation_evidence_reference : `tool:${check.tool_call_id}`;
+        call = mode === "amend" ? tool("amend_required_outcome",{id:requirement.id,proof,saved_validation_ref,
+          reason:"Declare the exact saved values after identifying the target"}) :
+          tool("record_required_outcomes",{outcomes:[{...requirement,proof}],...(mode === "implicit" ? {} : {saved_validation_ref})});
+      } else answer = "Checked the saved profile.";
+    }
+  } else if (searchableSelect && /^Autocomplete fixture (saved|discard|ambiguous|disabled|without-proof|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
+    const mode = intent.split(" ").at(-1);
+    const shortenedSearch = mode.startsWith("shorter");
+    const count = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool").length;
+    const tool = (name, args = {}) => ({name, arguments:args});
+    const value = last.role === "tool" && last.content.startsWith("{") ? JSON.parse(last.content) : {};
+    const singleSelection = shortenedSearch || ["ambiguous","disabled","without-proof","observed","decoy","cross-frame"].includes(mode);
+    const transport = (id, label, option, search, observation = value) => {
+      const control = observation.controls?.find(c => c.id === id || c.name === label);
+      return control?.selection_tool === "browser_select" && tool("browser_select", {
+        target:control.ref, observation_id:observation.observation_id,
+        option, ...(search && {search}), ...(shortenedSearch || ["without-proof","observed"].includes(mode) ? {} :
+          {commit_assertion:{selector:`#${id}-${mode === "decoy" ? "decoy" : mode === "cross-frame" ? "foreign" : "saved"}`,text:option}}),
+      });
+    };
+    if (count === 0) call = tool("browser_open", {url:fixture + "/searchable-profile?" + mode});
+    else if (mode === "refreshed" && count === 2) call = tool("browser_fill", {
+      target:value.controls.find(c=>c.id==="skill").ref, observation_id:value.observation_id, text:"Py",
+    });
+    else if (mode === "refreshed" && count === 3) {
+      assert.equal(value.receipt?.state,"verified",last.content);
+      await until(() => manualEvents.includes("/manual-event/suggestions-ready"));
+      call = tool("browser_snapshot");
+    }
+    else if (mode === "refreshed" && count === 4) {
+      assert(value.controls.some(control => control.role === "option" && control.name === "Python"));
+      call = transport("skill","Skill","Python","Python");
+    }
+    else if (mode === "refreshed" && count === 5) answer = last.content;
+    else if (singleSelection && count === 3) answer = last.content;
+    else if (mode === "saved" && [3,4].includes(count)) {
+      const [id,label,search,option] = profileRows[count-2];
+      assert(value.form_observation?.observation_id, last.content);
+      call = transport(id,label,option,search,value.form_observation);
+      assert(call, last.content);
+    } else if (mode === "saved" && count === 5) {
+      const form = value.form_observation;
+      assert(form?.observation_id, last.content);
+      call = tool("browser_click", {
+        target:form.controls.find(c=>c.name==="Save profile").ref, observation_id:form.observation_id,
+        expected_selector:"#status",expected_text:"Saved",
+      });
+    } else if (mode === "saved" && count === 6) call = tool("browser_snapshot");
+    else if (mode === "saved" && count === 7) call = tool("browser_reload",{observation_id:value.observation_id});
+    else if (mode === "saved" && count >= 9) answer = last.content;
+    else if (mode === "saved" && count === 8) call = tool("browser_validate",{
+      after_reload:last.tool_call_id,
+      assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
+    });
+    else if ([1,3,5,7].includes(count)) call = tool("browser_snapshot");
+    else if ([2,4,6].includes(count)) {
+      const [id,label,search,option] = profileRows[shortenedSearch ? 1 : count/2-1];
+      const searchText = mode === "shorter-normalized" ? option.replace(" · ", " ") : mode === "shorter" ? null : search;
+      call = transport(id,label,option,searchText);
+      if (!call) answer = JSON.stringify({error:"Fixture did not expose the expected control",id,value});
+    } else if (count === 8) call = tool("browser_reload",{observation_id:value.observation_id});
+    else if (count === 9) call = tool("browser_validate",{
+      after_reload:last.tool_call_id,
+      assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
+    });
+    else answer = last.content;
+  } else if (last.role === "tool") {
     let recordedOutcomes = false;
     try { recordedOutcomes = Array.isArray(JSON.parse(last.content).accepted); } catch {}
-    if (intent.startsWith("lifecycle navigate ")) {
+    if (/^(?:lifecycle navigate |Replace the selected tab with )/.test(intent)) {
       if (recordedOutcomes) call={name:"browser_snapshot",arguments:{}};
-      else if (last.content.includes('"observation_id"') && !last.content.includes('"next_step"')) {
+      else if (last.content.includes('"observation_id"') && !last.content.includes('"next_step"') && !last.content.includes('"navigation_mode"')) {
         const snapshot=JSON.parse(last.content);
-        call={name:"browser_navigate",arguments:{url:intent.slice("lifecycle navigate ".length),observation_id:snapshot.observation_id}};
+        const replace = intent.startsWith("Replace the selected tab with ") ||
+          personalNavigation && intent.includes("research=provider");
+        call={name:"browser_navigate",arguments:{
+          url:intent.split(" ").at(-1),observation_id:snapshot.observation_id,
+          ...(replace ? {replace_selected_tab:true} : {}),
+        }};
       } else answer=last.content;
     } else if (intent.startsWith("lifecycle close ") && recordedOutcomes) {
       call={name:"browser_close",arguments:{tab_handle:intent.slice("lifecycle close ".length)}};
+    } else if (intent === "Complete local browser handoff fixture") {
+      const result = JSON.parse(last.content);
+      if (result.handoff) answer = JSON.stringify(result.handoff);
+      else call = {name:"browser_sign_in_handoff", arguments:{tab_handle:result.target_id}};
     } else if (intent === "inspect security fixture") {
       answer = JSON.stringify({browser_access: JSON.parse(last.content).browser_access});
     } else if (intent === "use Comet for the account fixture") {
       answer = "Opened the fixture.";
     } else if (intent.startsWith("Check submission receipt ") && recordedOutcomes) {
       call = {name:"browser_receipts", arguments:{request_id:intent.split(" ").at(-1)}};
-    } else if ((intent === "Submit the disposable application" || /^(fill|select|check|press)/.test(intent)) && recordedOutcomes) {
+    } else if ((application || /^(fill|select|check|press)/.test(intent)) && recordedOutcomes) {
       call = {name:"browser_snapshot", arguments:{}};
     } else if (intent.startsWith("upload") && recordedOutcomes) {
       const match = intent.match(/inputs\/[^`\n]+/);
       call = {name:"browser_upload", arguments:{target:"#file", path:match[0]}};
     } else if (intent.startsWith("open") && recordedOutcomes) {
       call = {name:"browser_open", arguments:{url:`http://127.0.0.1:${server.address().port}/form`}};
-    } else if (intent === "Submit the disposable application" && last.content?.includes('"controls"')) {
+    } else if (application && last.content?.includes('"controls"')) {
       const snapshot = JSON.parse(last.content);
       const submit = snapshot.controls.find(control => control.name === "Submit application");
       call = {name:"browser_click", arguments:{
         target:submit.ref, observation_id:snapshot.observation_id,
-        expected_selector:"h1", expected_text:"Application received", application_submission:true, outcome_id:"application-submitted",
+        ...(deferredApplication ? {confirmation_mode:"observe_after_submit"} :
+          {expected_selector:"h1",expected_text:"Application received"}),
+        application_submission:true, outcome_id:"application-submitted",
+        review_assertions:[{selector:"#applicant",property:"value",expected:"Fixture Applicant"}],
       }};
     } else if (
       (last.name === "browser_snapshot" && /^(fill|select|check|press)/.test(intent)) ||
@@ -205,7 +669,7 @@ const server = http.createServer(async (req, res) => {
     } else {
       answer = last.content;
     }
-  } else if (intent.startsWith("lifecycle ")) {
+  } else if (intent.startsWith("lifecycle ") || intent.startsWith("Replace the selected tab with ")) {
     call={name:"record_required_outcomes",arguments:{outcomes:[{id:"lifecycle-report",description:"Report tab lifecycle action",kind:"answer",verify:"Report the observed result"}]}};
   } else if (intent === "wait for panel switch") {
     notifyModelStarted();
@@ -215,9 +679,11 @@ const server = http.createServer(async (req, res) => {
     answer = "The executor received the Comet selection.";
   } else if (intent === "use Comet for the account fixture") {
     call = {name:"browser_open", arguments:{profile:"comet",url:`http://127.0.0.1:${server.address().port}/uas/login`}};
+  } else if (intent === "Complete local browser handoff fixture") {
+    call = {name:"browser_open", arguments:{url:secureFixture+"/handoff-fixture"}};
   } else if (intent === "inspect security fixture") {
     call = {name:"browser_snapshot", arguments:{}};
-  } else if (intent === "Submit the disposable application")
+  } else if (application)
     call = {name:"record_required_outcomes", arguments:{outcomes:[{id:"application-submitted",description:"Submit the disposable application",kind:"action",verify:"Verified site confirmation"}]}};
   else if (intent.startsWith("preview status"))
     call = { name: "browser_preview_status", arguments: {} };
@@ -235,7 +701,7 @@ const server = http.createServer(async (req, res) => {
         content: null,
         tool_calls: [
           {
-            id: `call-${messages.length}`,
+            id: `call-${lateSavedProof ? intent.split(" ").at(-1) + "-" : ""}${messages.length}`,
             type: "function",
             function: {
               name: call.name,
@@ -247,7 +713,32 @@ const server = http.createServer(async (req, res) => {
     : { role: "assistant", content: answer };
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify({ choices: [{ message }] }));
-});
+};
+const server = http.createServer(handler);
+const certPath = path.join(root,"fixture-cert.pem");
+const keyPath = path.join(root,"fixture-key.pem");
+execFileSync("/usr/bin/openssl", ["req","-x509","-newkey","rsa:2048","-nodes",
+  "-keyout",keyPath,"-out",certPath,"-subj","/CN=localhost",
+  "-addext","subjectAltName=IP:127.0.0.1","-days","1"], {stdio:"ignore"});
+const cert = fs.readFileSync(certPath);
+const publicKey = new X509Certificate(cert).publicKey.export({type:"spki",format:"der"});
+const spki = createHash("sha256").update(publicKey).digest("base64");
+const wrapper = path.join(root,"fixture-chromium");
+const shellQuote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+const secureServer = https.createServer({key:fs.readFileSync(keyPath),cert},handler);
+await new Promise(resolve => secureServer.listen(0,"127.0.0.1",resolve));
+// The real provider URL is served exclusively by this fixture Chrome process.
+const ashbyRouting = ashbySubmission ? " --no-proxy-server " + shellQuote(
+  `--host-resolver-rules=MAP ${ashbyHost} 127.0.0.1:${secureServer.address().port}, MAP * ~NOTFOUND, EXCLUDE localhost`) : "";
+const chromiumCommand = `${shellQuote(chrome)} --ignore-certificate-errors-spki-list=${spki}${ashbyRouting} "$@"`;
+fs.writeFileSync(wrapper, capacityRecovery ? [
+  "#!/bin/sh",
+  'for argument do case "$argument" in --user-data-dir=*) profile="${argument#--user-data-dir=}";; esac; done',
+  chromiumCommand, "status=$?",
+  'if [ -f "$profile/../delay-keeper-exit" ]; then /bin/sleep 3; fi',
+  'exit "$status"', "",
+].join("\n") : `#!/bin/sh\nexec ${chromiumCommand}\n`,{mode:0o700});
+const secureFixture = `https://127.0.0.1:${secureServer.address().port}`;
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const fixture = `http://127.0.0.1:${server.address().port}`;
 let base, chat;
@@ -259,6 +750,7 @@ async function api(route, body, method) {
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal: liveRecovery ? AbortSignal.timeout((browserRecoveryActiveSeconds + 30) * 1000) : undefined,
   });
   const data = await response.json();
   return { status: response.status, data };
@@ -294,10 +786,40 @@ async function browserPost(name, payload = {}) {
   });
 }
 async function turn(message, id) {
-  return ok("/api/chat/send", {
-    session_id: chat,
-    client_request_id: id,
-    message,
+  const body = { session_id: chat, client_request_id: id, message };
+  if (!liveRecovery || browserRecoveryActiveSeconds <= 135) {
+    return ok("/api/chat/send", body);
+  }
+
+  // A long test turn may have no response headers until the agent finishes.
+  // Node fetch stops waiting for headers after five minutes independently of its signal.
+  const data = JSON.stringify(body);
+  const signal = AbortSignal.timeout((browserRecoveryActiveSeconds + 120) * 1000);
+  return new Promise((resolve, reject) => {
+    const request = http.request(base + "/api/chat/send", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(data),
+      },
+      signal,
+    }, response => {
+      response.setEncoding("utf8");
+      let text = "";
+      response.on("data", chunk => { text += chunk; });
+      response.once("error", reject);
+      response.once("end", () => {
+        try {
+          assert.equal(response.statusCode, 200, text);
+          resolve(JSON.parse(text));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.once("error", reject);
+    request.end(data);
   });
 }
 async function pending() {
@@ -435,6 +957,155 @@ async function testLiveProfileChoice() {
 }
 
 let profileEndpoint;
+async function testPrivateCapacity(daemonRoot) {
+  const all = [];
+  const profile = id => path.join(daemonRoot, "private-profiles", createHash("sha256").update(id).digest("hex"));
+  const browserState = id => ok(`/api/sessions/${id}/browser/state`);
+  const newChat = async () => {
+    const {session_id:id} = await ok("/api/sessions", {});
+    all.push(id);
+    await ok("/api/permissions", {session_id:id, profile:"full", confirm_full:true});
+    return id;
+  };
+  const connect = async id => ok(`/api/sessions/${id}/browser/connect`, {bindingId:(await browserState(id)).bindingId});
+  const open = (id, page) => ok("/api/chat/send", {session_id:id, client_request_id:page,
+    message:`Capacity fixture ${fixture}/capacity/${page}`});
+  const age = (id, hours) => {
+    const activity = path.join(profile(id), "activity.json");
+    fs.writeFileSync(activity, JSON.stringify({workspace:id, last_use_ms:Date.now()-hours*3600000}));
+  };
+  const stopChrome = async id => {
+    const endpoint = path.join(profile(id), "chrome", "DevToolsActivePort");
+    if (!fs.existsSync(endpoint)) return;
+    const [port, debuggerPath] = fs.readFileSync(endpoint,"utf8").split("\n");
+    const reachable = async () => fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal:AbortSignal.timeout(1000),
+    }).then(response=>response.ok,()=>false);
+    if (!await reachable()) return;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${debuggerPath}`);
+    await once(ws,"open",{signal:AbortSignal.timeout(2000)});
+    const closed = once(ws,"close",{signal:AbortSignal.timeout(2000)});
+    ws.send(JSON.stringify({id:1,method:"Browser.close"}));
+    await closed;
+    await until(async()=>!await reachable());
+  };
+  const daemon = JSON.parse(fs.readFileSync(path.join(daemonRoot,"daemon.json"),"utf8"));
+  const direct = async (workspace, method, params) => {
+    const socket = createConnection(daemon.socket ?? path.join(daemonRoot,"control.sock"));
+    const lines = createInterface({input:socket})[Symbol.asyncIterator]();
+    socket.setTimeout(5000,()=>socket.destroy(Error("Browser fixture request timed out")));
+    const rpc = async (method, params, service_epoch) => {
+      socket.write(JSON.stringify({protocol_version:1,request_id:randomUUID(),
+        instance_id:daemon.instance_id, application_id:daemon.application_id,
+        workspace_id:workspace, client_id:`native-agent-${workspace}`,
+        state_root:daemon.state_root, service_epoch, deadline_ms:Date.now()+4900,
+        expected_binding:null, authority:null, method, params})+"\n");
+      return JSON.parse((await lines.next()).value);
+    };
+    try {
+      await once(socket,"connect");
+      const handshake = await rpc("handshake",{token:fs.readFileSync(path.join(daemonRoot,"auth.token"),"utf8")},null);
+      assert.equal(handshake.status,"ok");
+      return await rpc(method,params,handshake.service_epoch);
+    } finally {
+      socket.destroy();
+    }
+  };
+  const opened = async (id, page) => (await browserState(id)).tabs.some(tab=>tab.url===`${fixture}/capacity/${page}`);
+  const result = async (id, sent) => {
+    const {events} = await ok(`/api/sessions/${id}/events?turn_id=${sent.turn_id}`);
+    return events.filter(event=>event.tool_card?.name==="browser_open").at(-1)?.tool_card;
+  };
+  try {
+    const blank = await newChat();
+    assert.equal((await connect(blank)).connected,true);
+    const dirty = await newChat();
+    await open(dirty,"dirty");
+    assert(await opened(dirty,"dirty"));
+    const saved = await newChat();
+    await open(saved,"saved-a");
+    await open(saved,"saved-b");
+    const original = await browserState(saved);
+    assert(original.tabs.some(tab=>tab.url.endsWith("/saved-a")));
+    assert(original.tabs.some(tab=>tab.url.endsWith("/saved-b")));
+    age(blank,25);
+    age(dirty,27);
+    const a = await newChat();
+    const b = await newChat();
+    const requester = await browserState(a);
+    const listed = await direct(a,"private_idle_candidates",{});
+    const candidate = listed.result.candidates.find(candidate=>candidate.workspace_id===blank);
+    assert(candidate);
+    await ok(`/api/sessions/${blank}/browser/visible`,{bindingId:(await browserState(blank)).bindingId});
+    const stale = await direct(a,"recover_private_capacity",{binding_id:requester.bindingId,candidates:[candidate]});
+    assert.equal(stale.error?.code,"browser_capacity_exceeded");
+    assert.equal((await browserState(blank)).connected,true);
+    age(blank,25);
+    const [first, second] = await Promise.all([open(a,"request-a"),open(b,"request-b")]);
+    const attempts = await Promise.all([result(a,first),result(b,second)]);
+    const success = attempts.findIndex(card=>card?.status==="done");
+    assert.notEqual(success,-1,JSON.stringify(attempts));
+    assert.equal(attempts.filter(card=>card?.status==="done").length,1,JSON.stringify(attempts));
+    assert(attempts[success]?.result_preview.includes('"closed_sessions":1'),JSON.stringify(attempts[success]));
+    assert(attempts[1-success]?.result_preview.includes("browser_capacity_exceeded"),JSON.stringify(attempts));
+    assert.equal((await browserState(blank)).connected,false);
+    assert.equal((await browserState(dirty)).connected,true);
+    assert.equal((await browserState(saved)).connected,true);
+
+    age(saved,26);
+    const waiting = success===0 ? b : a;
+    const recovered = await open(waiting,"request-retry");
+    assert.equal((await result(waiting,recovered))?.status,"done",JSON.stringify(recovered));
+    assert(await opened(waiting,"request-retry"));
+    assert.equal((await browserState(saved)).connected,false);
+    assert.equal((await browserState(dirty)).connected,true);
+
+    const closed = success===0 ? a : b;
+    await stopChrome(closed);
+    // The renderer disconnects just before its keeper releases the slot.
+    await until(async () => !(await browserState(closed)).connected);
+    assert.equal((await connect(saved)).connected,true);
+    const restored = await until(async () => {
+      const state = await browserState(saved);
+      return state.tabs.length>=2 && state;
+    });
+    const originals = original.tabs.filter(tab=>tab.url.includes("/saved-"));
+    const reopened = restored.tabs.filter(tab=>tab.url.includes("/saved-"));
+    assert.deepEqual(reopened.map(tab=>tab.url).sort(),originals.map(tab=>tab.url).sort());
+    assert(reopened.every(tab=>!originals.some(old=>old.tabHandle===tab.tabHandle)));
+    const resumeMarker = path.join(profile(saved),"resume.json");
+    assert.equal(fs.existsSync(resumeMarker),false);
+
+    age(saved,26);
+    const delay = path.join(profile(saved),"delay-keeper-exit");
+    fs.writeFileSync(delay,"");
+    const delayed = await newChat();
+    const interrupted = await open(delayed,"request-delayed");
+    assert((await result(delayed,interrupted))?.result_preview.includes("browser_cleanup_unconfirmed"));
+    assert.equal((await browserState(delayed)).connected,false);
+    assert.equal((await browserState(waiting)).connected,true);
+    await until(async () => !(await browserState(saved)).connected);
+    fs.unlinkSync(delay);
+
+    // Simulate a tab that Chromium cannot restore. The other native tabs
+    // should remain available, and the recovery marker must survive.
+    const expected = JSON.parse(fs.readFileSync(resumeMarker,"utf8"));
+    expected.pages.push(createHash("sha256").update(fixture+"/capacity/missing").digest("hex"));
+    fs.writeFileSync(resumeMarker,JSON.stringify(expected));
+    assert.equal((await connect(saved)).connected,true);
+    const partial = await until(async () => {
+      const state = await browserState(saved);
+      return state.tabs.some(tab=>tab.url.endsWith("/saved-a")) && state;
+    });
+    assert.match(partial.runtimeRecovery,/yet to be verified/);
+    assert(fs.existsSync(resumeMarker));
+    assert.equal(submissions,0);
+    console.log("Private browser capacity recovery preserved drafts, handled concurrent opens and delayed shutdown, and reported an incomplete tab restore.");
+  } finally {
+    await Promise.all(all.map(id=>stopChrome(id).catch(()=>{})));
+  }
+}
+
 async function run() {
   fs.mkdirSync(path.join(root, "workspace"));
   fs.mkdirSync(path.join(root, "bin"));
@@ -443,7 +1114,8 @@ async function run() {
     path.join(root, "bin/curl"),
   );
   const endpoints = {};
-  for (const name of ["chrome", "comet"]) {
+  // Live recovery uses only the disposable Chromium owned by the private daemon.
+  for (const name of liveRecovery || capacityRecovery ? [] : ["chrome", "comet"]) {
     const profile = path.join(root, name);
     fs.mkdirSync(profile);
     start(chrome, [
@@ -474,10 +1146,11 @@ async function run() {
     "--application-id",
     "native-test",
     "--chromium",
-    chrome,
+    wrapper,
     "--standalone",
     "on",
-  ]);
+    ...(capacityRecovery ? ["--persist-private","on"] : []),
+  ], capacityRecovery ? {...process.env, KAGEHA_TEST_BROWSER_CAPACITY:"3"} : process.env);
   await until(() => fs.existsSync(path.join(daemonRoot, "daemon.json")));
   const env = {
     PATH: path.join(root, "bin"),
@@ -488,16 +1161,25 @@ async function run() {
     KAGEHA_CHROME_CDP_ENDPOINT: profileEndpoint,
     KAGEHA_COMET_CDP_ENDPOINT: endpoints.comet,
   };
-  if (liveProfiles) {
+  if (liveProfiles || liveRecovery) {
     Object.assign(env, {
       PATH:process.env.PATH, HOME:root, CODEX_HOME:process.env.CODEX_HOME || path.join(process.env.HOME, ".codex"),
       KAGEHA_CODEX_BIN:process.env.KAGEHA_CODEX_BIN || execFileSync("/usr/bin/which", ["codex"], {encoding:"utf8"}).trim(),
-      KAGEHA_MODEL:"gpt-codex-6-luna", KAGEHA_MODELS_FILE:path.resolve(crate, "../../models.yaml"),
+      KAGEHA_MODEL:process.env.KAGEHA_EVAL_MODEL || "gpt-codex-6-luna",
+      KAGEHA_MODELS_FILE:browserRecoveryModels,
       KAGEHA_MODEL_ENV_FILE:path.join(root, "empty.env"),
     });
     fs.writeFileSync(env.KAGEHA_MODEL_ENV_FILE, "");
     delete env.KAGEHA_PROVIDER_URL;
     delete env.KAGEHA_CHROME_CDP_ENDPOINT;
+    if (liveRecovery) delete env.KAGEHA_COMET_CDP_ENDPOINT;
+  }
+  if (process.env.KAGEHA_BROWSER_RECOVERY) {
+    env.KAGEHA_BROWSER_RECOVERY = process.env.KAGEHA_BROWSER_RECOVERY;
+  }
+  if (personalNavigation) {
+    env.KAGEHA_PERSONAL_GATEWAY = fixture;
+    env.KAGEHA_PERSONAL_TOKEN = "fixture-personal-gateway-approval-token";
   }
   if (personalChannels) env.KAGEHA_WEBUI_DIST = path.resolve(crate, "../../frontend/dist");
   if (process.env.KAGEHA_WEBUI_DIST)
@@ -515,12 +1197,161 @@ async function run() {
     return child;
   }
   const host = await startHost();
+  if (capacityRecovery) return testPrivateCapacity(daemonRoot);
   if (personalChannels) {
     const { testPersonalBrowser } = await import("../../../integrations/personal/browser-acceptance.mjs");
     return testPersonalBrowser({ root, base, token, fixture, pageTitle, visits, endpoints, ok, until });
   }
   if (liveProfiles) return testLiveProfileChoice();
   chat = (await ok("/api/sessions", {})).session_id;
+  if (formHandoff) {
+    await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const offered = await turn("Manual dropdown fixture","manual-dropdown");
+    let page = await state();
+    const handoff = page.manualHandoff;
+    assert.equal(handoff?.kind,"form");
+    assert.equal(handoff.field,"Skill");
+    assert.equal(handoff.ready,false);
+    const initial = await ok(`/api/sessions/${chat}/events?turn_id=${offered.turn_id}`);
+    assert(initial.events.some(event => event.tool_card?.name === "list_workspace_files" && event.tool_card.status === "done"));
+    host.kill("SIGKILL");
+    await new Promise(resolve => host.once("exit",resolve));
+    await startHost();
+    page = await until(async () => {
+      const current = await state();
+      return current.manualHandoff?.id === handoff.id && current.viewport && current;
+    });
+    const lease = (payload) => api(`/api/sessions/${chat}/browser/lease`,{bindingId:page.bindingId,handoffId:handoff.id,...payload});
+    assert.equal((await lease({action:"take"})).status,409);
+    await browserPost("paint",{displayed:true});
+    const taken = await browserPost("lease",{action:"take",handoffId:handoff.id});
+    const controlGeneration = taken.controlGeneration;
+    assert.equal(taken.manualHandoff.tabHandle,handoff.tabHandle);
+    await browserPost("action",{action:"press",key:"Tab",controlGeneration});
+    await browserPost("action",{action:"type",text:"Python",controlGeneration});
+    await until(() => manualEvents.includes("/manual-event/manual-options-ready"));
+    await browserPost("action",{action:"press",key:"ArrowDown",controlGeneration});
+    await browserPost("action",{action:"press",key:"Enter",controlGeneration});
+    await until(() => manualEvents.includes("/manual-event/selected-skill"));
+    await browserPost("action",{action:"tab_new",controlGeneration});
+    assert.equal((await state()).manualHandoff.state,"reconnect");
+    assert.equal((await lease({action:"return",controlGeneration})).status,409);
+    await browserPost("action",{action:"tab_select",tabHandle:handoff.tabHandle});
+    await browserPost("lease",{action:"return",handoffId:handoff.id,controlGeneration});
+    assert.equal((await state()).manualHandoff,null);
+    const continued = await turn("Continue the manual dropdown fixture","manual-continue");
+    assert.equal((await state()).manualHandoff,null);
+    const continuedEvents = (await ok(`/api/sessions/${chat}/events?turn_id=${continued.turn_id}`)).events;
+    assert(continuedEvents.some(event => event.tool_card?.name === "browser_select" &&
+      event.tool_card.result_preview?.includes('"state":"returned"')),JSON.stringify(continuedEvents.map(event => event.kind ?? event.tool_card?.name)));
+    const history = (await ok(`/api/sessions/${chat}/events`)).events;
+    assert.equal(history.filter(event => event.kind === "browser_manual_handoff").length,1);
+
+    const interrupted = await turn("Interrupted dropdown fixture","interrupted-dropdown");
+    assert.equal(manualEvents.filter(event => event === "/manual-event/uncertain-option").length,1);
+    assert.equal((await state()).manualHandoff,null);
+    const recovery = (await ok(`/api/sessions/${chat}/events?turn_id=${interrupted.turn_id}`)).events;
+    assert(recovery.some(event => event.tool_card?.name === "browser_reconcile" &&
+      event.tool_card.result_preview?.includes('"verification":"selection_unconfirmed"')));
+    const inspection = await browserPost("lease",{action:"take"});
+    const blocked = await api(`/api/sessions/${chat}/browser/action`,{action:"press",key:"Enter",
+      bindingId:inspection.bindingId,controlGeneration:inspection.controlGeneration});
+    assert.equal(blocked.status,409);
+    assert.match(JSON.stringify(blocked.data),/receipt/i);
+    await browserPost("lease",{action:"return",controlGeneration:inspection.controlGeneration});
+    assert.equal(manualEvents.filter(event => event === "/manual-event/uncertain-option").length,1);
+    console.log("One exact-tab handoff survived host restart and continuation. Uncertain selection kept the agent and panel fence.");
+    return;
+  }
+  if (lateSavedProof) {
+    await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const modes = (process.env.KAGEHA_PROOF_CASE || "record,amend,implicit,stale,changed,partial,cross-request").split(",");
+    for (const mode of modes) {
+      savedProfiles.set(`/searchable-profile?late-${mode}`,Object.fromEntries(profileRows.map(([id,,,option]) => [id,option])));
+      const before = profileReadbacks;
+      const result = await turn(`Late saved proof ${mode}`,`late-saved-${mode}`);
+      const {events} = await ok(`/api/sessions/${chat}/events?turn_id=${result.turn_id}`);
+      const card = events.map(event => event.tool_card).filter(card => card?.name ===
+        (mode === "amend" ? "amend_required_outcome" : "record_required_outcomes")).at(-1);
+      assert(card,`No bookkeeping result for ${mode}`);
+      const attached = card?.result_preview?.includes('"verified_reference"') ?? false;
+      const validation = lateProofResults.get(mode)?.persistence;
+      console.log(JSON.stringify({mode,attached,saves:profileSaves,readbacks:profileReadbacks-before,validation,bookkeeping:card?.result_preview}));
+      assert.equal(validation?.verified,true,JSON.stringify(result));
+      assert.equal(attached,["record","amend","implicit"].includes(mode),JSON.stringify(result));
+      assert.equal(result.status,attached ? "success" : "unverified");
+      assert.equal(profileReadbacks-before,mode === "stale" ? 3 : 2);
+    }
+    assert.equal(profileSaves,0);
+    return;
+  }
+  if (searchableSelect) {
+    await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const modes = (process.env.KAGEHA_SELECT_CASE || "observed,decoy,cross-frame,without-proof,refreshed,shorter,shorter-normalized,saved,discard,ambiguous,disabled").split(",");
+    for (const mode of modes) {
+      const shortenedSearch = mode.startsWith("shorter");
+      const result = await turn("Autocomplete fixture " + mode, "autocomplete-" + mode);
+      if (mode === "saved" || mode === "discard") {
+        const output = JSON.parse(result.message);
+        assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(result));
+        assert.equal(output.validation.checks.length,3);
+        assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "saved" ? 3 : 0);
+      } else if (mode === "observed" || shortenedSearch) {
+        assert(!result.message.startsWith("Tool failed:"),result.message);
+        const selected = JSON.parse(result.message);
+        console.log(JSON.stringify({mode,status:selected.receipt?.state,result:selected}));
+        assert.equal(selected.receipt?.state,"verified",JSON.stringify(result));
+        assert.equal(selected.search_retried,shortenedSearch);
+        assert.equal(selected.selection_sent,true);
+      } else if (["without-proof","decoy","cross-frame"].includes(mode)) {
+        const {events} = await ok(`/api/sessions/${chat}/events?turn_id=${result.turn_id}`);
+        assert(events.some(event => event.tool_card?.name === "browser_select" &&
+          event.tool_card.result_preview?.includes(mode === "without-proof" ? '"combobox_commit_evidence_required"' : '"combobox_commit_evidence_unassociated"') &&
+          event.tool_card.result_preview.includes('"not_dispatched"')), JSON.stringify(result));
+      } else if (mode === "refreshed") {
+        const selected = JSON.parse(result.message);
+        assert.equal(selected.receipt?.state,"verified",JSON.stringify(result));
+        assert.equal(selected.selection_sent,true);
+      } else {
+        assert.match(result.message,new RegExp("combobox_option_" + mode));
+        assert.match(result.message,/"selection_sent":false/);
+      }
+    }
+    assert.equal(profileSaves,Number(modes.includes("saved")));
+    console.log("Fresh repeated suggestions, exact option proof, and searchable selections persisted only after Save.");
+    return;
+  }
+  if (personalNavigation) {
+    await ok("/api/permissions",{session_id:chat,profile:"ask"});
+    await browserPost("connect");
+    await turn("open fixture","personal-navigation-seed");
+    const original=(await state()).tabs.find(tab=>tab.active);
+    const target=fixture+"/form?research=provider";
+    const researched=await Promise.race([
+      turn("lifecycle navigate "+target,"personal-research"),
+      sleep(8000).then(()=>{throw Error("Routine browsing waited for approval");}),
+    ]);
+    assert.equal(JSON.parse(researched.message).navigation_mode,"new_tab_original_preserved");
+    const visited=await state();
+    const added=visited.tabs.find(tab=>tab.active);
+    assert.notEqual(added.tabHandle,original.tabHandle);
+    assert(visited.tabs.some(tab=>tab.tabHandle===original.tabHandle&&tab.url===original.url));
+    assert.equal(added.url,target);
+    const samePage=await turn("lifecycle navigate "+target,"personal-research-same");
+    assert.equal(JSON.parse(samePage.message).navigation_mode,"existing_tab");
+    assert.equal((await state()).tabs.length,visited.tabs.length);
+    const replacement=turn("Replace the selected tab with "+fixture+"/form?replace=true","personal-explicit-replace");
+    const approval=await pending();
+    assert.equal(approval.action,"browser_navigate");
+    await ok("/api/approvals",{approval_id:approval.approval_id,approved:false,scope:"once"});
+    await replacement;
+    assert((await state()).tabs.some(tab=>tab.tabHandle===added.tabHandle&&tab.url===target));
+    console.log("Personal browsing preserved both tabs without a prompt and explicit replacement required approval.");
+    return;
+  }
   if (process.argv.includes("--tab-lifecycle")) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
@@ -538,6 +1369,261 @@ async function run() {
   if (process.argv.includes("--profile-permissions")) {
     await testPersonalProfilePermission();
     console.log("Personal profile opened automatically in Full access and required approval in Ask mode.");
+    return;
+  }
+  if (liveRecovery) {
+    return runLiveBrowserRecovery({
+      secureFixture, chat, turn, ok, until, browserPost, state,
+      allowHandoffOwnerInput: allowed => { handoffOwnerInput = allowed; },
+      releaseSubmission,
+      site: () => ({manualEvents, preferencesSaves, preferencesReadbacks, profileSaves,
+        profileReadbacks, savedProfiles, submissions, renderedConfirmation}),
+    });
+  }
+  if (process.argv.includes("--recovery-guidance")) {
+    await ok("/api/permissions", {session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const started = performance.now();
+    const outcome = await turn("Recover the obscured local profile fixture","recovery-guidance");
+    await until(() => manualEvents.includes("/manual-event/overlay-saved"));
+    const observed = [...guidanceSeen.values()];
+    const mode = process.env.KAGEHA_BROWSER_RECOVERY;
+    assert(observed.some(result => result.includes('"element_obscured"')), JSON.stringify(outcome));
+    assert.equal(observed.filter(result => result.includes('"browser_interaction_skill"')).length,
+      ["skill","just-in-time"].includes(mode) ? 1 : 0);
+    assert.equal(observed.filter(result => result.includes('"source":"browser-interaction"')).length,
+      mode === "just-in-time" ? 1 : 0);
+    assert.equal(manualEvents.filter(event => event === "/manual-event/overlay-saved").length,1);
+    console.log(JSON.stringify({case:"overlay",mode:mode||"harness",model:"scripted fixture",
+      verified:true,saves:1,modelCalls:guidanceModelCalls,elapsedMs:Math.round(performance.now()-started)}));
+    return;
+  }
+  if (ashbySubmission) {
+    await ok("/api/permissions", {session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const {controlGeneration} = await browserPost("lease", {action:"take"});
+    const url = `https://${ashbyHost}${ashbyPath}`;
+    await browserPost("action", {action:"navigate",url,controlGeneration});
+    await until(() => ashbyGets > 0);
+    await browserPost("lease", {action:"return",controlGeneration});
+
+    const requestId = "decagon-ashby-submit";
+    const submission = turn(ashbyIntent, requestId);
+    const earlyResponse = await Promise.race([
+      until(() => ashbyPosts.length).then(() => null),
+      submission,
+    ]);
+    if (earlyResponse) {
+      const {events} = await ok(`/api/sessions/${chat}/events?turn_id=${earlyResponse.turn_id}`);
+      assert.fail(JSON.stringify({response:earlyResponse,
+        tools:events.flatMap(event => event.tool_card ? [event.tool_card] : [])}));
+    }
+    assert.deepEqual(ashbyPosts, [ashbyFields]);
+    const pending = await until(async () => {
+      const {events} = await ok(`/api/sessions/${chat}/events`);
+      return events.some(event => event.tool_card?.name === "browser_reconcile" &&
+        event.tool_card.status === "pending") && events;
+    });
+    assert(!pending.some(event => event.kind === "submission_evidence"),
+      "A click without the true success component must remain unverified");
+    // Reconciliation starts before the fixture is allowed to accept the POST.
+    await sleep(300);
+    releaseSubmission();
+    const result = await submission;
+    assert.equal(result.status, "success", JSON.stringify(result));
+    assert(ashbyClickReceipt && ashbyVerification, JSON.stringify(result));
+    assert.equal(ashbyClickReceipt.state, "returned");
+    assert.equal(ashbyVerification.input_sent, false);
+    assert.equal(ashbyVerification.receipt.state, "verified");
+    const proof = ashbyVerification.receipt.confirmation;
+    assert.equal(proof.kind, "ashby_confirmation");
+    assert.equal(proof.original_request_id, ashbyClickReceipt.request_id);
+    assert.equal(proof.context.url, url);
+    assert.equal(proof.context.job_id, "ashby:decagon/7df0a996-5a9f-496f-9f8b-c302983765b2");
+    assert.equal(proof.context.target_id, ashbyClickReceipt.target_id);
+    assert.equal(proof.context.document_id, ashbyClickReceipt.document_id);
+    const events = (await ok(`/api/sessions/${chat}/events?turn_id=${result.turn_id}`)).events;
+    assert(events.some(event => event.kind === "submission_evidence" &&
+      event.payload?.result?.verified_reference === `receipt:${ashbyVerification.receipt.request_id}`),
+      "The original action must have verified completion evidence");
+    const replay = await turn(ashbyIntent, requestId);
+    assert.equal(replay.turn_id, result.turn_id);
+    assert.deepEqual(ashbyPosts, [ashbyFields], "Replay cannot dispatch a second application");
+
+    const nextLease = await browserPost("lease", {action:"take"});
+    const visitsBeforeRetry = ashbyGets;
+    await browserPost("action", {action:"navigate",url:`${url}?source=retry`,
+      controlGeneration:nextLease.controlGeneration});
+    await until(() => ashbyGets > visitsBeforeRetry);
+    await browserPost("lease", {action:"return",controlGeneration:nextLease.controlGeneration});
+    const retry = await turn(ashbyIntent, "decagon-ashby-reopened");
+    const retryEvents = (await ok(`/api/sessions/${chat}/events?turn_id=${retry.turn_id}`)).events;
+    assert(retryEvents.some(event => event.tool_card?.name === "browser_click" &&
+      event.tool_card.result_preview?.includes('"submission_already_attempted"') &&
+      event.tool_card.result_preview.includes('"not_dispatched"')),
+      "A fresh turn on the reopened posting must recognize the existing submission");
+    assert.deepEqual(ashbyPosts, [ashbyFields], "Reopening the same job cannot dispatch a second application");
+    console.log("Decagon Ashby fixture submitted exactly once, attached original-tab confirmation, and blocked a fresh retry.");
+    return;
+  }
+  if (process.argv.includes("--submission-review")) {
+    await ok("/api/permissions", {session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const { controlGeneration } = await browserPost("lease", {action:"take"});
+    await browserPost("action", {action:"navigate",url:secureFixture+"/application",controlGeneration});
+    await browserPost("lease", {action:"return",controlGeneration});
+    const deferred = await turn("Try deferred confirmation on the disposable application","submission-deferred");
+    const deferredEvents = (await ok(`/api/sessions/${chat}/events?turn_id=${deferred.turn_id}`)).events;
+    assert(deferredEvents.some(event => event.tool_card?.name === "browser_click"
+      && event.tool_card.result_preview?.includes('"submission_confirmation_unavailable"')
+      && event.tool_card.result_preview.includes('"not_dispatched"')), JSON.stringify(deferredEvents));
+    assert.equal(submissions,0,"A generic deferred submission must be rejected before sending a POST");
+    assert(!deferredEvents.some(event => event.kind === "outcome_snapshot" && event.payload?.outcomes?.some(
+      outcome => outcome.label === "Submission awaiting verification")));
+    releaseSubmission();
+    const submitted = await turn("Submit the disposable application","submission-review");
+    const events = (await ok(`/api/sessions/${chat}/events`)).events;
+    assert.equal(submissions,1, JSON.stringify(events.filter(event=>event.tool_card?.name==="browser_click")));
+    assert.equal(submitted.status,"success", JSON.stringify(submitted));
+    assert(events.some(event=>event.kind==="submission_evidence" &&
+      event.payload?.result?.verified_reference?.startsWith("receipt:")), JSON.stringify(submitted));
+    console.log("Submission review rejected an unsupported confirmation before dispatch and attached proof for one supported POST.");
+    return;
+  }
+  if (process.argv.includes("--durable-handoff")) {
+    await ok("/api/permissions", {session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const restart = process.argv.includes("--restart-handoff-host");
+    const task = turn("Complete local browser handoff fixture","durable-handoff").catch(error => {
+      if (!restart) throw error;
+      return null;
+    });
+    let page = await until(async () => {
+      const current = await state();
+      return current.manualHandoff && current.viewport && current;
+    });
+    const handoffId = page.manualHandoff.id;
+    const original = page.manualHandoff.tabHandle;
+    if (restart) {
+      host.kill("SIGKILL");
+      await new Promise(resolve => host.once("exit",resolve));
+      await task;
+      await startHost();
+      page = await until(async () => {
+        const current = await state();
+        return current.manualHandoff?.id === handoffId && current.viewport && current;
+      });
+      assert.equal(page.manualHandoff.tabHandle,original);
+    }
+    assert.equal(page.manualHandoff.ready, false);
+    const lease = (payload) => api(`/api/sessions/${chat}/browser/lease`, {
+      bindingId: page.bindingId, handoffId, ...payload,
+    });
+    assert.equal((await lease({action:"take"})).status,409, "An unpainted tab cannot be taken over");
+    await browserPost("paint", {displayed:true});
+    assert.equal((await state()).manualHandoff.ready,true);
+    assert.equal((await lease({action:"take",handoffId:"other"})).status,409);
+    const taken = await browserPost("lease", {action:"take",handoffId});
+    assert.equal(taken.manualHandoff.state,"taken");
+    assert.equal(taken.lockedBy,"user");
+    const controlGeneration = taken.controlGeneration;
+    assert.equal((await lease({action:"return",controlGeneration:controlGeneration+1})).status,409);
+    await browserPost("action", {action:"click",controlGeneration,x:45,y:23,button:"left"});
+    await until(() => manualEvents.includes("/manual-event/handoff-verified"));
+    await browserPost("action", {action:"tab_new",controlGeneration});
+    assert.equal((await state()).manualHandoff.state,"reconnect");
+    assert.equal((await lease({action:"return",controlGeneration})).status,409,
+      "Handback from another tab must leave the original handoff waiting");
+    await browserPost("action", {action:"tab_select",tabHandle:original,controlGeneration});
+    await browserPost("lease", {action:"return",handoffId,controlGeneration});
+    assert.equal((await lease({action:"return",controlGeneration})).status,409);
+    if (!restart) {
+      const finished = await task;
+      assert.equal(finished.status,"success", JSON.stringify(finished));
+    }
+    const audit = await until(async () => {
+      const {events} = await ok(`/api/sessions/${chat}/events`);
+      return events.some(event=>event.tool_card?.name==="browser_sign_in_handoff"
+        && event.tool_card.status==="done") && events;
+    });
+    const result = audit.find(event => event.tool_card?.name === "browser_sign_in_handoff"
+      && event.tool_card.status === "done")?.tool_card.result_preview;
+    assert(result?.includes(original) && result.includes('"returned"'),
+      JSON.stringify(audit.filter(event => event.tool_card?.name === "browser_sign_in_handoff")));
+    assert.equal(manualEvents.filter((event) => event === "/manual-event/handoff-verified").length,1);
+    assert.equal((await state()).manualHandoff,null);
+    console.log("Exact-tab handoff waited for paint, fenced stale controls, and returned to the original run once.");
+    return;
+  }
+  if (process.argv.includes("--manual-control")) {
+    await browserPost("connect");
+    const lease = await browserPost("lease", { action: "take" });
+    assert.equal(lease.selectedProfile, "private");
+    assert.equal(lease.lockedBy, "user");
+    const control = { controlGeneration: lease.controlGeneration };
+    const input = (action, fields) => browserPost("action", { ...control, action, ...fields });
+    const observed = (match) => until(() => {
+      assert(manualEvents.some(event => match.test(event)), `Expected ${match}, saw ${manualEvents.join(", ")}`);
+      return true;
+    }, 4000);
+    await input("navigate", { url: fixture + "/manual-control" });
+    await observed(/\/frame-ready$/);
+    await browserPost("layout", { mode: "panel", width: 670, height: 578, dpr: 2 });
+    await input("wheel", { x: 400, y: 545, deltaX: 90, deltaY: 380 });
+    await observed(/\/page-scroll\/[1-9]\d+\/[1-9]\d{2,}$/);
+    await input("wheel", { x: 100, y: 80, deltaX: 0, deltaY: 190 });
+    await observed(/\/frame-scroll\/[1-9]\d+$/);
+    await input("wheel", { x: 100, y: 80, deltaX: 0, deltaY: -240 });
+    await observed(/\/frame-scroll\/0$/);
+    await input("click", { x: 48, y: 37, button: "left" });
+    await observed(/\/verified$/);
+    await input("click", { x: 52, y: 226, button: "left" });
+    await observed(/\/submit$/);
+    await browserPost("lease", { action: "return", ...control });
+    const rejected = await api(`/api/sessions/${chat}/browser/action`, {
+      bindingId: (await state()).bindingId, ...control, action: "click", x: 52, y: 226, button: "left",
+    });
+    assert.equal(rejected.status, 409);
+    assert.equal(manualEvents.filter(event => event === "/manual-event/submit").length, 1);
+    console.log("Private browser takeover, page and iframe scroll, iframe verification click, single submission, and handback passed.");
+    return;
+  }
+  if (process.argv.includes("--static-preview")) {
+    await browserPost("connect");
+    const lease = await browserPost("lease", { action: "take" });
+    await browserPost("action", {
+      action: "navigate", url: fixture + "/form", controlGeneration: lease.controlGeneration,
+    });
+    const page = await until(async () => {
+      const current = await state();
+      return current.url === fixture + "/form" && current.viewport && current;
+    });
+    const query = new URLSearchParams({
+      binding: page.bindingId, viewport: `${page.viewport.width}x${page.viewport.height}`,
+    });
+    const stream = await fetch(`${base}/api/sessions/${chat}/browser/stream?${query}`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(4000),
+    });
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    let data = Buffer.alloc(0);
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        assert(!chunk.done, "The static preview ended before its first JPEG");
+        data = Buffer.concat([data, chunk.value]);
+        const end = data.indexOf("\r\n\r\n");
+        if (end < 0) continue;
+        const length = Number(/Content-Length:\s*(\d+)/i.exec(data.subarray(0, end).toString())[1]);
+        if (data.length < end + 4 + length) continue;
+        assert.equal(data.readUInt16BE(end + 4), 0xffd8);
+        assert.equal(data.readUInt16BE(end + 4 + length - 2), 0xffd9);
+        break;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    console.log("The static preview delivered its first complete JPEG before the deadline.");
     return;
   }
   const noTab = JSON.parse((await turn("receipt inventory", "no-tab-receipts")).message);
@@ -571,9 +1657,16 @@ async function run() {
     controlGeneration: generation,
   });
   assert.equal(stale.status, 409);
+  const beforeLayout = await state();
   await browserPost("layout", { mode: "panel", width: 900, height: 600 });
   current = await state();
   assert.equal(current.viewport.width, 900);
+  assert.notEqual(current.bindingId, beforeLayout.bindingId);
+  const staleClick = await api(`/api/sessions/${chat}/browser/action`, {
+    bindingId: beforeLayout.bindingId, action: "click", x: 80, y: 90, button: "left",
+    controlGeneration: generation,
+  });
+  assert.equal(staleClick.status, 409, "A click from the old viewport must not be sent");
   assert.equal(current.previewAcknowledgment, true);
   assert.equal((await browserPost("paint", { displayed: false })).displayed, false);
   assert.equal((await api(`/api/sessions/${chat}/browser/paint`, {
@@ -885,7 +1978,7 @@ async function run() {
   assert.equal(reviewCalls,countReviews);
   await browserPost("lease", {action:"take"});
   await browserPost("action", {
-    action:"navigate", url:fixture + "/application", controlGeneration:(await state()).controlGeneration,
+    action:"navigate", url:secureFixture + "/application", controlGeneration:(await state()).controlGeneration,
   });
   await until(async () => (await state()).tabs.some(tab => tab.url?.endsWith("/application")));
   await browserPost("lease", {action:"return", controlGeneration:(await state()).controlGeneration});
@@ -900,7 +1993,6 @@ async function run() {
   host.kill("SIGKILL");
   await hostExited;
   assert.equal(await original, "disconnected");
-  releaseSubmission();
   await startHost();
   const recoveredSubmission = await until(async () => {
     const result = await ok(`/api/sessions/${chat}/requests/${submitRequest}`);
@@ -909,7 +2001,6 @@ async function run() {
   assert(["interrupted", "finished"].includes(recoveredSubmission.receipt.state));
   const replayed = await turn(submitIntent, submitRequest);
   assert.equal(replayed.turn_id, recoveredSubmission.receipt.turn_id);
-  await until(() => renderedConfirmation);
   const originalEvents = async () => (await ok(`/api/sessions/${chat}/events?turn_id=${recoveredSubmission.receipt.turn_id}`)).events;
   const pendingSubmission = (await originalEvents()).find(event =>
     event.kind === "outcome_snapshot" && event.payload?.outcomes?.[0]?.status === "unresolved");
@@ -922,6 +2013,8 @@ async function run() {
     /original.*receipt/i,
   );
   assert.equal(submissions, 1, "Resume must not repeat an unresolved submission");
+  releaseSubmission();
+  await until(() => renderedConfirmation);
   const receiptId = pendingSubmission.payload.outcomes[0].id.replace("application-", "");
   const recovery = await turn(`Check submission receipt ${receiptId}`, "read-submission-receipt");
   const recoveredReceipt = JSON.parse(recovery.message);
@@ -937,9 +2030,9 @@ async function run() {
   // must not discard the original receipt or the linked outcome evidence.
   await browserPost("lease", {action:"take"});
   await browserPost("action", {
-    action:"navigate", url:fixture + "/application", controlGeneration:(await state()).controlGeneration,
+    action:"navigate", url:secureFixture + "/application-hook", controlGeneration:(await state()).controlGeneration,
   });
-  await until(async () => (await state()).tabs.some(tab => tab.url?.endsWith("/application")));
+  await until(async () => (await state()).tabs.some(tab => tab.url?.endsWith("/application-hook")));
   await browserPost("lease", {action:"return", controlGeneration:(await state()).controlGeneration});
   const hookDir = path.join(root, "workspace", ".kageha");
   fs.mkdirSync(hookDir, {recursive:true});
@@ -1008,6 +2101,7 @@ async function run() {
 try {
   await run();
 } catch (error) {
+  process.exitCode = 1;
   console.error(error);
   for (const file of fs
     .readdirSync(root)
@@ -1026,13 +2120,18 @@ try {
       sleep(2000),
     ]);
   }
-  server.closeAllConnections();
-  await new Promise((resolve) => server.close(resolve));
-  if (!process.argv.includes("--keep"))
+  await Promise.all([server,secureServer].map(site => {
+    site.closeAllConnections();
+    return new Promise(resolve => site.close(resolve));
+  }));
+  if (process.argv.includes("--keep") || (process.exitCode && process.argv.includes("--keep-on-failure"))) {
+    console.log(JSON.stringify({fixture_directory:root}));
+  } else {
     fs.rmSync(root, {
       recursive: true,
       force: true,
       maxRetries: 5,
       retryDelay: 200,
     });
+  }
 }

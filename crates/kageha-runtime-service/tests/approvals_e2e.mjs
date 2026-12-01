@@ -8,6 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 const binary =
   process.env.KAGEHA_RUNTIME_BIN ||
   path.resolve("target/debug/kageha-runtime-service");
+const unchangedDenial = process.argv.includes("--unchanged-denial");
+const denialCase = process.env.KAGEHA_DENIAL_CASE || "independent";
 const root = fs.mkdtempSync("/tmp/kageha-remote-approval-");
 const token = "remote-policy-fixture-authentication-token";
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -23,9 +25,12 @@ let child,
   base,
   models = 0,
   toolReplies = 0;
+let reviewedRetryPath;
 const children = [],
   logs = [];
 let releaseParent;
+let releaseRedirect;
+let restartComplete = false;
 let loopDenials = false,
   repeatedCalls = 0;
 let reviewVerdict = "allow",
@@ -51,7 +56,7 @@ const model = http.createServer(async (req, res) => {
                       input_digest: request.authority.input_digest,
                       verdict: context.explicit_user_retry
                         ? "allow"
-                        : reviewVerdict,
+                        : unchangedDenial && request.detail.includes("independent.txt") ? "allow" : reviewVerdict,
                       rationale: "Fixture review for exact request",
                     }),
             },
@@ -62,6 +67,23 @@ const model = http.createServer(async (req, res) => {
     return;
   }
   models++;
+  if (unchangedDenial) {
+    const tools = body.messages.filter(message => message.role === "tool");
+    const tool = (id, name, args) => ({id,type:"function",function:{name,arguments:JSON.stringify(args)}});
+    const read = id => tool(`denied-${id}`,"read_file",{path:"notes.txt"});
+    const redirect = tools.some(result => result.content.includes("unchanged_approval_denial"));
+    if (denialCase === "restart" && redirect && !restartComplete) {
+      await new Promise(resolve => {releaseRedirect = resolve;});
+    }
+    const independent = denialCase === "independent" && (redirect || tools.length >= 6);
+    const message = tools.some(result => result.content.includes("independent fixture"))
+      ? {role:"assistant",content:"Independent work completed."}
+      : {role:"assistant",content:null,tool_calls:independent
+          ? [tool("independent", "read_file", {path:"independent.txt"})]
+          : tools.length ? [read(`${restartComplete ? "resumed-" : ""}${tools.length}`)] : [read("first"),read("same-batch")]};
+    res.end(JSON.stringify({choices:[{message}]}));
+    return;
+  }
   if (body.messages.at(-1)?.content === "parent-hold") {
     await new Promise((resolve) => {
       releaseParent = resolve;
@@ -86,21 +108,25 @@ const model = http.createServer(async (req, res) => {
         ? "Read completed."
         : "Read denied.",
     };
-  } else
+  } else {
+    // Exercise the review limit across distinct decisions. The runtime can
+    // suppress a repeated tool call with unchanged arguments before review.
+    const number = loopDenials ? ++repeatedCalls : null;
     message = {
       role: "assistant",
       content: null,
       tool_calls: [
         {
-          id: loopDenials ? `denied-${++repeatedCalls}` : "read-one",
+          id: number ? `denied-${number}` : "read-one",
           type: "function",
           function: {
             name: "read_file",
-            arguments: JSON.stringify({ path: "notes.txt" }),
+            arguments: JSON.stringify({ path:number ? `notes-${number}.txt` : reviewedRetryPath ?? "notes.txt" }),
           },
         },
       ],
     };
+  }
   res.end(JSON.stringify({ choices: [{ message }] }));
 });
 await new Promise((r) => model.listen(0, "127.0.0.1", r));
@@ -132,7 +158,7 @@ async function start(requirements) {
   children.push(child);
   base = await until(() => {
     if (child.exitCode !== null) throw Error(fs.readFileSync(log, "utf8"));
-    const m = fs.readFileSync(log, "utf8").match(/listening on (\S+)/);
+    const m = fs.readFileSync(log, "utf8").match(/^runtime listening on (127\.0\.0\.1:[1-9]\d*)\r?\n/m);
     return m && "http://" + m[1];
   });
 }
@@ -196,6 +222,9 @@ try {
   fs.mkdirSync(path.join(root, "workspace"));
   fs.mkdirSync(path.join(root, "empty"));
   fs.writeFileSync(path.join(root, "workspace/notes.txt"), "approved fixture");
+  for (const number of [1,2,3]) {
+    fs.writeFileSync(path.join(root, `workspace/notes-${number}.txt`), "approved fixture");
+  }
   fs.writeFileSync(path.join(root, "token"), token, { mode: 0o600 });
   fs.writeFileSync(
     path.join(root, "config.json"),
@@ -211,6 +240,40 @@ try {
     }),
   );
   await start();
+  if (unchangedDenial) {
+    fs.writeFileSync(path.join(root,"workspace/independent.txt"),"independent fixture");
+    await api("/v1/permissions",{session:"chat",profile:"auto_review"});
+    reviewVerdict = "deny";
+    await api("/v1/runs",{...spec("unchanged-denial"),input:{...spec("unchanged-denial").input,max_model_calls:8}});
+    let runId = "unchanged-denial";
+    if (denialCase === "restart") {
+      await until(() => releaseRedirect);
+      await stop(child);
+      releaseRedirect();
+      restartComplete = true;
+      await start();
+      assert.equal((await done(runId)).state,"interrupted");
+      runId = (await api(`/v1/runs/${runId}/resume`,{command_id:"continue-denial",confirmed:true})).spec.id;
+    }
+    const run = await done(runId);
+    const journal = new DatabaseSync(path.join(root,"state/policy.sqlite"));
+    const reviewRows = journal.prepare("SELECT body FROM policy_events WHERE json_extract(body,'$.kind')='approval_review'").all()
+      .map(row => JSON.parse(row.body));
+    journal.close();
+    const denialCount = reviewRows.filter(row => row.review.verdict === "deny").length;
+    const runtime = new DatabaseSync(path.join(root,"state/runtime.sqlite"));
+    const deniedEffects = runtime.prepare("SELECT count(*) AS n FROM effects WHERE id LIKE 'tool:denied-%'").get().n;
+    runtime.close();
+    console.log(JSON.stringify({denialCount,reviews,models,deniedEffects,state:run.state,message:run.completion?.result?.message}));
+    assert.equal(denialCount,1,"One definitive review for unchanged input, including the same batch");
+    assert.equal(deniedEffects,0);
+    assert(models <= 4,"The model must be redirected without cycling through the same denial");
+    if (denialCase === "independent") assert.equal(run.completion.result.message,"Independent work completed.");
+    else {
+      assert.equal(run.state,"failed");
+      assert.match(run.completion.result.message,/only remaining calls repeat an unchanged approval denial/i);
+    }
+  } else {
   assert.equal((await api("/v1/info")).remote_approvals, true);
   assert.equal((await fetch(base + "/v1/approvals")).status, 401);
   await api("/v1/runs", spec("accept"));
@@ -389,11 +452,13 @@ try {
   });
   assert.equal(retry.input_dispatched, false);
   loopDenials = false;
+  reviewedRetryPath = `notes-${repeatedCalls}.txt`;
   await api("/v1/runs", spec("reviewed-retry"));
   assert.equal(
     (await done("reviewed-retry")).completion.result.message,
     "Read completed.",
   );
+  reviewedRetryPath = undefined;
   await stop(child);
   const managed = path.join(root, "requirements.json");
   fs.writeFileSync(
@@ -451,6 +516,7 @@ try {
       fixture: root,
     }),
   );
+  }
 } catch (error) {
   console.error(error);
   for (const log of logs) console.error(fs.readFileSync(log, "utf8"));

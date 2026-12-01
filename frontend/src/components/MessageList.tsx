@@ -25,7 +25,7 @@ import { chatArtifactFromClick, shouldLightboxArtifact } from "../lib/chatArtifa
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../store";
 import { resolveAskHumanMessageId } from "../lib/askHumanApproval";
-import { messageNarrativeText } from "../lib/transcript";
+import { messageNarrativeText, restoreSavedGeminiThoughts } from "../lib/transcript";
 import { orderSteeringMessages } from "../lib/steering";
 import { ComputerFrames, MessageArtifacts } from "./MessageRenderers";
 import { TerminalActivity } from "./TerminalActivity";
@@ -154,15 +154,17 @@ const MessageRow = memo(function MessageRow({
       return cause && ["unverified", "invalid_output"].includes(rawMessage.resultStatus || "") && text.endsWith(footer)
         ? text.slice(0, -footer.length) : text;
     };
+    const message = restoreSavedGeminiThoughts(rawMessage);
     return {
-      ...rawMessage,
-      text: displayBody(rawMessage.text || ""),
+      ...message,
+      text: displayBody(message.text || ""),
       failureCause: cause,
-      blocks: rawMessage.blocks?.map((block) => block.type === "narrative"
+      blocks: message.blocks?.map((block) => block.type === "narrative"
         ? { ...block, text: displayBody(block.text) } : block),
     };
   }, [rawMessage]);
   const streaming = Boolean(m.streaming);
+  const unverified = m.resultStatus === "unverified" || m.resultStatus === "invalid_output";
   const copyableText = messageNarrativeText(m);
   const failureOnly = m.role === "assistant" && isLocalStorageFailure(m.failureCause || "") &&
     ((m.text || "").trim() === (m.failureCause || "").trim() || (m.text || "").startsWith("I couldn't complete that request"));
@@ -182,20 +184,21 @@ const MessageRow = memo(function MessageRow({
   const currentSessionProject = useAppStore(
     useShallow((s) => s.sessions?.find((sess) => sess.session_id === s.sessionId)?.project),
   );
-  const isTurnTagged = useAppStore((s) => {
-    const cur = s.sessions?.find((sess) => sess.session_id === s.sessionId);
-    return Array.isArray(cur?.tagged_turns) && cur.tagged_turns.includes(index);
-  });
-  const currentProjectId = useAppStore((s) => {
-    const cur = s.sessions?.find((sess) => sess.session_id === s.sessionId);
-    return cur?.project_id || cur?.project?.id;
-  });
+  const isTurnTagged = useAppStore(
+    useCallback((s) => {
+      const cur = s.sessions?.find((sess) => sess.session_id === s.sessionId);
+      return Array.isArray(cur?.tagged_turns) && cur.tagged_turns.includes(index);
+    }, [index]),
+  );
   const artifactPaths = useMemo(() => {
     const paths = canvasItemPaths ? canvasItemPaths.map((item) => item.path) : [];
     return messageBubbleArtifactPaths(m, paths);
   }, [m, canvasItemPaths]);
-  const delivery = deliveredPaths(m, (canvasItemPaths || []).filter(item => item.available !== false).map(item => item.path));
-  const sources = observedSources(m);
+  const delivery = useMemo(
+    () => deliveredPaths(m, (canvasItemPaths || []).filter(item => item.available !== false).map(item => item.path)),
+    [m, canvasItemPaths],
+  );
+  const sources = useMemo(() => observedSources(m), [m]);
 
   useEffect(() => {
     if (!m.streaming || m.role !== "assistant") return;
@@ -224,17 +227,17 @@ const MessageRow = memo(function MessageRow({
   const authorInitial = author.trim().charAt(0).toUpperCase() || "K";
   const showActivity =
     !isUser && (streaming || stepList.length > 0);
-  const openBrowserActivity = (_url?: string, target?: BrowserActivityTarget) => {
+  const openBrowserActivity = useCallback((_url?: string, target?: BrowserActivityTarget) => {
     if (sessionId) requestBrowserTarget(sessionId, target);
     setPrefs({ rightPanelCollapsed: false });
     pinLiveSurface("browser");
     setBrowserPanelMode("expanded");
-  };
-  const openComputerActivity = () => {
+  }, [sessionId, setPrefs, pinLiveSurface, setBrowserPanelMode]);
+  const openComputerActivity = useCallback(() => {
     setPrefs({ rightPanelCollapsed: false });
     pinLiveSurface("computer");
     setComputerPanelMode("expanded");
-  };
+  }, [setPrefs, pinLiveSurface, setComputerPanelMode]);
 
   return (
     <article
@@ -373,11 +376,11 @@ const MessageRow = memo(function MessageRow({
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
-            {sessionId && (
+            {sessionId && projectSelectorOpen && (
               <ProjectSelectorPopover
                 open={projectSelectorOpen}
                 onOpenChange={setProjectSelectorOpen}
-                currentProjectId={currentProjectId}
+                currentProjectId={currentSessionProject?.id || useAppStore.getState().sessions?.find((sess) => sess.session_id === sessionId)?.project_id}
                 onSelectProject={(proj) => {
                   if (proj) {
                     void tagTurnProject(sessionId, index, proj.id);
@@ -432,10 +435,8 @@ const MessageRow = memo(function MessageRow({
               <ComputerFrames frames={m.computerFrames} />
             ) : null}
 
-            {!isUser && !streaming && (m.resultStatus === "unverified" || m.resultStatus === "invalid_output") && (
-              <div role="status" data-testid="unverified-status" className="mb-3 rounded-md border border-warn/30 bg-warn-soft px-3 py-2 text-sm text-warn">
-                Task incomplete: some outcomes remain unverified. The saved response below does not establish completion.
-              </div>
+            {!isUser && !streaming && unverified && (
+              <FailureBanner cause={m.failureCause || ""} detail={m.failureDetail} answer={m.text} outcomes={m.verificationOutcomes} resultStatus={m.resultStatus} statusLabel={m.statusLabel} completionStop={m.completionStop} onResume={showContinue && !m.resume ? onContinue : undefined} onRecover={showContinue ? onRecover : undefined} resuming={resuming} />
             )}
 
             {isUser || !hasTranscript || !hasNarrative ? (
@@ -537,12 +538,15 @@ const MessageRow = memo(function MessageRow({
               })}
             </div>}
             {sources.length > 0 && <SourceCards sources={sources} />}
+            {!isUser && m.personalDelivery && (
+              <PersonalDeliveryStatus delivery={m.personalDelivery} />
+            )}
             {!isUser && !streaming && showContinue && m.resume ? (
               <div className="mt-2 flex items-center gap-2 rounded-md border border-line px-3 py-2 text-xs text-muted" role="status">
                 <span className="flex-1">{m.resume.reason || "A checkpoint is ready. Completed steps are saved."}</span>
                 {m.resume.allowed && <button type="button" className="ka-icon-btn px-2" onClick={onContinue} disabled={resuming} aria-busy={resuming || undefined}>{resuming ? "Resuming…" : "Resume task"}</button>}
               </div>
-            ) : !isUser && !streaming && (m.failureCause || m.verificationOutcomes?.length) && !isEarlyStopLabel(m.statusLabel) ? (
+            ) : !isUser && !streaming && !unverified && (m.failureCause || m.verificationOutcomes?.length) && !isEarlyStopLabel(m.statusLabel) ? (
               <FailureBanner cause={m.failureCause || ""} detail={m.failureDetail} outcomeOnly={!m.failureCause} answer={m.text} outcomes={m.verificationOutcomes} resultStatus={m.resultStatus} statusLabel={m.statusLabel} onResume={showContinue ? onContinue : undefined} onRecover={showContinue ? onRecover : undefined} resuming={resuming} />
             ) : null}
             {!isUser && !streaming && showContinue && !m.resume && isEarlyStopLabel(m.statusLabel) ? (
@@ -572,6 +576,20 @@ const MessageRow = memo(function MessageRow({
   );
 });
 
+function PersonalDeliveryStatus({ delivery }: { delivery: NonNullable<ChatMessage["personalDelivery"]> }) {
+  const channel = delivery.channel === "whatsapp" ? "WhatsApp" : "iMessage";
+  const text = {
+    waiting: `Waiting to send on ${channel}`,
+    pending: `Sending on ${channel}`,
+    sent: `Sent on ${channel}`,
+    delivered: `Delivered on ${channel}`,
+    failed: `${channel} delivery failed`,
+    partial: `Part of the result was sent on ${channel}`,
+    uncertain: `${channel} delivery could not be confirmed`,
+  }[delivery.state];
+  return <p className="mt-2 text-xs text-muted" role="status">{text}</p>;
+}
+
 /**
  * Distinct, accessible banner shown when a run ends in a terminal failure
  * (model/provider unavailable, watchdog kill, budget/step limit). It makes a
@@ -582,16 +600,23 @@ function isLocalStorageFailure(text: string) {
   return /no such column:|table resume_grants has \d+ columns|database (?:is locked|disk image is malformed)|sqlite/i.test(text);
 }
 
-function FailureBanner({ cause, detail, answer, outcomes, outcomeOnly, resultStatus, statusLabel, onResume, onRecover, resuming }: { cause: string; detail?: string; answer?: string; outcomes?: ChatMessage["verificationOutcomes"]; outcomeOnly?: boolean; resultStatus?: string; statusLabel?: string; onResume?: () => void; onRecover?: RecoverOutcome; resuming?: boolean }) {
+function FailureBanner({ cause, detail, answer, outcomes, outcomeOnly, resultStatus, statusLabel, completionStop, onResume, onRecover, resuming }: { cause: string; detail?: string; answer?: string; outcomes?: ChatMessage["verificationOutcomes"]; outcomeOnly?: boolean; resultStatus?: string; statusLabel?: string; completionStop?: ChatMessage["completionStop"]; onResume?: () => void; onRecover?: RecoverOutcome; resuming?: boolean }) {
   const deliveryUnconfirmed = isDeliveryUnconfirmed(resultStatus, statusLabel);
   const unresolved = outcomeOnly || resultStatus === "invalid_output" || resultStatus === "unverified";
   const paused = deliveryUnconfirmed || terminalRunState(resultStatus || "error").status === "interrupted";
   const openSettings = useAppStore((s) => s.openSettings);
   const repeatsAnswer = unresolved && (cause || "").trim() === (answer || "").trim();
+  const blockerText = [...new Set(completionStop?.blockers)].join("\n\n");
+  const goalProgress = completionStop?.reason === "goal_checkpoint";
+  const incompleteTitle = goalProgress ? "Goal checkpoint saved"
+    : blockerText || completionStop?.reason === "blocked" ? "Task blocked"
+    : "Task incomplete";
   const text = outcomeOnly ? (outcomes?.some(o => o.status !== "pass")
-    ? "This check finished. Other saved outcomes still need attention." : "All listed outcomes are confirmed.") : repeatsAnswer
-    ? "The response is saved, but some outcomes remain unverified. Review the reported results before continuing."
-    : (cause || "").trim() || "The run failed.";
+    ? "This check finished. Other saved outcomes still need attention." : "All listed outcomes are confirmed.")
+    : blockerText || (goalProgress ? "Verified progress and the remaining work are saved."
+    : (!repeatsAnswer && cause.trim()) || (completionStop?.reason === "budget" ? "The run reached its work limit with outcomes still open."
+    : completionStop?.reason === "stalled" ? "The browser stopped making verified progress."
+    : unresolved ? "Some outcomes remain unverified." : "The run failed."));
   const isBudgetCause = /spending allocation is exhausted|root task allocation exhausted/i.test(text);
   const isLocalCause = isLocalStorageFailure(text);
   // A model/provider-availability cause points the user at Settings → Models.
@@ -607,12 +632,13 @@ function FailureBanner({ cause, detail, answer, outcomes, outcomeOnly, resultSta
 
   return (
     <div
-      role={outcomeOnly || paused ? "status" : "alert"}
+      role={outcomeOnly || paused || unresolved ? "status" : "alert"}
+      data-testid={unresolved && !outcomeOnly ? "unverified-status" : undefined}
       className={cn(
-        "mt-3 flex items-start gap-3 rounded-xl border p-4 text-sm shadow-xs backdrop-blur-xs transition-all",
+        "my-3 flex items-start gap-3 rounded-xl border p-4 text-sm shadow-xs backdrop-blur-xs transition-all",
         outcomeOnly ? "border-line bg-surface text-ink" : isBudgetCause
           ? "border-amber-500/30 bg-amber-500/[0.06] text-ink"
-          : paused
+          : paused || unresolved
             ? "border-warn/25 bg-warn-soft text-warn"
             : "border-danger/30 bg-danger-soft text-danger",
       )}
@@ -621,7 +647,7 @@ function FailureBanner({ cause, detail, answer, outcomes, outcomeOnly, resultSta
         : <Icon.Alert size={18} className={cn("mt-0.5 shrink-0", isBudgetCause && "text-amber-500")} />}
       <div className="min-w-0 flex-1">
         <div className={cn("font-semibold text-sm", isBudgetCause && "text-amber-500")}>
-          {outcomeOnly ? "Saved outcome checks" : deliveryUnconfirmed ? statusLabel || "Delivery unconfirmed" : unresolved ? "Some results need checking" : isBudgetCause ? "Spending allocation reached" : paused ? "Task paused" : "Run failed"}
+          {outcomeOnly ? "Saved outcome checks" : deliveryUnconfirmed ? statusLabel || "Delivery unconfirmed" : unresolved ? incompleteTitle : isBudgetCause ? "Spending allocation reached" : paused ? "Task paused" : "Run failed"}
         </div>
         <div className="mt-1 whitespace-pre-wrap break-words opacity-90 leading-relaxed text-xs sm:text-sm">
           {isLocalCause ? "Something interrupted this task. Your progress is saved. Resume to continue." : text}
@@ -819,11 +845,25 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
   const gestureStartScrollTop = useRef<number | null>(null);
   const lastScrollHeight = useRef<number | null>(null);
 
+  const hasMessages = messages.length > 0;
+  const hasMessagesRef = useRef(hasMessages);
+  hasMessagesRef.current = hasMessages;
+
+  const sourceIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < sourceMessages.length; i++) {
+      const id = sourceMessages[i].id;
+      if (!map.has(id)) map.set(id, i);
+    }
+    return map;
+  }, [sourceMessages]);
+
   const getScroller = () =>
     document.getElementById("conversation") as HTMLElement | null;
 
   const scrollToBottom = (el: HTMLElement | null) => {
     if (!el || !stickToBottom.current) return;
+    const needsScroll = el.scrollHeight - el.scrollTop - el.clientHeight > 1;
     // A scheduled stream/resize frame must respect a swipe that began since
     // it was queued. Never write scrollTop while the user is reading history.
     // Mark a short window during which scroll events are treated as our own,
@@ -833,14 +873,19 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
     // In WebKit (Safari on macOS and all iOS browsers), active trackpad/touch
     // momentum scroll continues decelerating on the compositor thread and can
     // overwrite programmatic scrollTop on subsequent frames.
-    // Toggling overflow:hidden cancels any active momentum scrolling in WebKit.
-    const prevOverflow = el.style.overflow;
-    el.style.overflow = "hidden";
-    el.scrollTop = el.scrollHeight;
-    el.style.overflow = prevOverflow;
-    try {
-      el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-    } catch {
+    // Toggling overflow:hidden cancels any active momentum scrolling in WebKit;
+    // skip that style toggle when already within 1px of the bottom.
+    if (needsScroll) {
+      const prevOverflow = el.style.overflow;
+      el.style.overflow = "hidden";
+      el.scrollTop = el.scrollHeight;
+      el.style.overflow = prevOverflow;
+      try {
+        el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+      } catch {
+        el.scrollTop = el.scrollHeight;
+      }
+    } else if (el.scrollTop !== el.scrollHeight) {
       el.scrollTop = el.scrollHeight;
     }
     gestureStartScrollTop.current = null;
@@ -933,7 +978,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
     let touchOrigin: { x: number; y: number } | null = null;
     const detach = () => {
       stickToBottom.current = false;
-      setShowJump(messages.length > 0);
+      setShowJump(hasMessagesRef.current);
     };
     const onTouchStart = (event: TouchEvent) => {
       markUserGesture();
@@ -1006,7 +1051,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
         if (stickToBottom.current) {
           setShowJump(false);
         } else {
-          setShowJump(!stuck && messages.length > 0);
+          setShowJump(!stuck && hasMessagesRef.current);
         }
         setShowScrollTop(el.scrollTop > 300);
         return;
@@ -1016,7 +1061,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
       } else if (!shrunk && realUserScroll) {
         stickToBottom.current = false;
       }
-      setShowJump(!stuck && messages.length > 0);
+      setShowJump(!stuck && hasMessagesRef.current);
       setShowScrollTop(el.scrollTop > 300);
     };
     const clearGestureStart = () => {
@@ -1044,7 +1089,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
       el.removeEventListener("touchend", clearGestureStart);
       el.removeEventListener("pointerup", clearGestureStart);
     };
-  }, [messages.length]);
+  }, [sessionId, sessionLoading, hasMessages]);
 
   useEffect(() => {
     const el = getScroller();
@@ -1058,7 +1103,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
     observer.observe(content);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [sessionId, sessionLoading, messages.length]);
+  }, [sessionId, sessionLoading, hasMessages]);
 
   // Scroll to bottom on initial session load. A single requestAnimationFrame
   // is not enough on mobile: markdown/mermaid/image content can keep growing
@@ -1206,7 +1251,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
             key={m.id}
             message={m}
             steeringActive={sending && Boolean(activeTurnId) && m.turnId === activeTurnId}
-            index={sourceMessages.findIndex((source) => source.id === (m.sourceMessageId || m.id))}
+            index={sourceIndexById.get(m.sourceMessageId || m.id) ?? -1}
             showRetry={canRetry && offset + visibleStart === lastIndex}
             showContinue={!sending && offset + visibleStart === lastIndex}
             resuming={Boolean(sessionId) && resumingSessionId === sessionId}

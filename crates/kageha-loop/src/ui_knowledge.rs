@@ -330,6 +330,37 @@ fn source_value(s: Source) -> ApiResult<Value> {
     )
 }
 
+pub(crate) fn resolve_scheduled(
+    db: &rusqlite::Connection,
+    workspace: &Path,
+    persona: &Value,
+    selected: &[String],
+) -> io::Result<Scope> {
+    let owner = workspace_id(workspace)?;
+    let agent = persona["id"].as_str().unwrap_or("main");
+    if selected.is_empty() {
+        return Ok(Scope {
+            workspace: owner,
+            agent: agent.into(),
+            shared: Vec::new(),
+        });
+    }
+    let mut config = Config::parse(&persona["knowledge"])?;
+    if !config.inherit {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The scheduled coordinator does not inherit workspace knowledge",
+        ));
+    }
+    // A scheduled job uses only the workspace sources selected on that job.
+    config.extras.clear();
+    let path = Path::new(db.path().ok_or_else(|| io::Error::other("Persistent state required"))?)
+        .parent().ok_or_else(|| io::Error::other("State directory required"))?
+        .join("components/knowledge/knowledge.sqlite");
+    let store = Store::open(&path)?;
+    Scope::resolve(&owner, agent, &config, selected, |id| store.binding(&owner, id))
+}
+
 pub(crate) fn resolve_connection(
     db: &rusqlite::Connection,
     workspace: &Path,

@@ -12,9 +12,14 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+static READ_CONNS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Connection>>>>> = OnceLock::new();
+fn read_conns() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<Connection>>>> {
+    READ_CONNS.get_or_init(Default::default)
+}
 
 static ERRORS: OnceLock<Mutex<HashMap<PathBuf, (&'static str, Instant)>>> = OnceLock::new();
 fn errors() -> &'static Mutex<HashMap<PathBuf, (&'static str, Instant)>> {
@@ -22,6 +27,7 @@ fn errors() -> &'static Mutex<HashMap<PathBuf, (&'static str, Instant)>> {
 }
 pub fn failure(root: &Path, code: &'static str) -> &'static str {
     if code != "action_control_busy" {
+        read_conns().lock().unwrap().remove(root);
         errors()
             .lock()
             .unwrap()
@@ -95,10 +101,25 @@ impl<'de> DeserializeSeed<'de> for &mut Import<'_> {
 }
 
 pub struct Store {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     pub root: PathBuf,
 }
 impl Store {
+    pub fn read_cached(root: &Path) -> Result<Self> {
+        if let Some(conn) = read_conns().lock().unwrap().get(root).cloned() {
+            return Ok(Self {
+                db: conn,
+                root: root.to_owned(),
+            });
+        }
+        let store = Self::read(root)?;
+        read_conns()
+            .lock()
+            .unwrap()
+            .insert(root.to_owned(), Arc::clone(&store.db));
+        Ok(store)
+    }
+
     pub fn read(root: &Path) -> Result<Self> {
         let path = fs::canonicalize(root)
             .map_err(|_| "journal_storage_unavailable")?
@@ -126,7 +147,7 @@ impl Store {
             return Err("journal_migration_failed");
         }
         Ok(Self {
-            db: Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
             root: root.to_owned(),
         })
     }
@@ -155,37 +176,38 @@ impl Store {
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS receipts(workspace_id TEXT NOT NULL,request_id TEXT NOT NULL,browser_id TEXT NOT NULL,target_id TEXT NOT NULL,service_epoch TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(workspace_id,request_id));
             CREATE INDEX IF NOT EXISTS receipt_pending ON receipts(workspace_id,target_id,state);
+            CREATE INDEX IF NOT EXISTS receipt_browser_pending ON receipts(browser_id,state);
             CREATE TABLE IF NOT EXISTS grants(workspace_id TEXT PRIMARY KEY,payload TEXT NOT NULL);") .map_err(|e|sql_error(root,e))?;
         let mut store = Self {
-            db: Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
             root: root.to_owned(),
         };
         store.migrate().map_err(|code| failure(root, code))?;
         store.fence().map_err(|code| failure(root, code))?;
         // A real durable write proves writable readiness, including after disk recovery.
         let recovering = errors().lock().unwrap().contains_key(root);
-        let tx = store
-            .db
-            .get_mut()
-            .unwrap()
-            .transaction()
-            .map_err(|e| sql_error(root, e))?;
-        tx.execute("INSERT INTO meta VALUES('writer_probe',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[crate::protocol::now_ms().to_string()]).map_err(|e|sql_error(root,e))?;
-        if recovering {
-            tx.execute(
-                "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
-                [],
-            )
-            .map_err(|e| sql_error(root, e))?;
+        {
+            let guard = store.db.lock().unwrap();
+            let tx = guard
+                .unchecked_transaction()
+                .map_err(|e| sql_error(root, e))?;
+            tx.execute("INSERT INTO meta VALUES('writer_probe',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[crate::protocol::now_ms().to_string()]).map_err(|e|sql_error(root,e))?;
+            if recovering {
+                tx.execute(
+                    "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
+                    [],
+                )
+                .map_err(|e| sql_error(root, e))?;
+            }
+            tx.commit().map_err(|e| sql_error(root, e))?;
         }
-        tx.commit().map_err(|e| sql_error(root, e))?;
         errors().lock().unwrap().remove(root);
         Ok(store)
     }
     fn migrate(&mut self) -> Result<()> {
         let done: Option<String> = self
             .db
-            .get_mut()
+            .lock()
             .unwrap()
             .query_row(
                 "SELECT value FROM meta WHERE key='legacy_import'",
@@ -197,11 +219,9 @@ impl Store {
         if done.is_some() {
             return Ok(());
         }
-        let tx = self
-            .db
-            .get_mut()
-            .unwrap()
-            .transaction()
+        let guard = self.db.lock().unwrap();
+        let tx = guard
+            .unchecked_transaction()
             .map_err(|e| sql_error(&self.root, e))?;
         let mut sources = json!({});
         let path = self.root.join("action-receipts.json");

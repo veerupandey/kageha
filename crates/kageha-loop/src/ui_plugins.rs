@@ -287,7 +287,7 @@ pub(crate) fn preview(db: &Database, chat: &str, name: &str, cancel: &AtomicBool
                 // into the preview; the pinned source is reread during installation.
                 let fields=config.as_object().ok_or_else(||err("Invalid plugin MCP server"))?;
                 let transport=config["type"].as_str().unwrap_or(if config["command"].is_string(){"stdio"}else{""});
-                let (staged,mut details)=if transport=="http" {
+                let (mut staged,mut details)=if transport=="http" {
                     if fields.keys().any(|k| !matches!(k.as_str(),"type"|"url"|"oauth")) {
                         unsupported.push(format!("MCP server {server} requires unsupported authentication or transport")); continue;
                     }
@@ -306,7 +306,7 @@ pub(crate) fn preview(db: &Database, chat: &str, name: &str, cancel: &AtomicBool
                     }
                     (staged,details)
                 } else if transport=="stdio" {
-                    if fields.keys().any(|k| !matches!(k.as_str(),"type"|"command"|"args")) {
+                    if fields.keys().any(|k| !matches!(k.as_str(),"type"|"command"|"args"|"env")) {
                         unsupported.push(format!("MCP server {server} requires unsupported environment, credentials or options")); continue;
                     }
                     let command=config["command"].as_str().filter(|c|!c.is_empty() && c.len()<=128 && c.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.')) && !matches!(*c,"sh"|"bash"|"zsh"|"fish"|"dash"))
@@ -322,6 +322,16 @@ pub(crate) fn preview(db: &Database, chat: &str, name: &str, cancel: &AtomicBool
                     (json!({"id":id,"name":id,"transport":"stdio","command":command,"args":args,"sandbox":{"read_roots":[],"write_roots":[],"hidden_roots":[],"network":true},"enabled":false,"connected":false,"tools":[],"origin":"plugin","plugin":name,"editable":true,"runtime_available":true,"read_only_tools":[]}),
                         json!({"name":id,"transport":"stdio","command":command,"args":args,"enabled":false,"setup_required":true}))
                 } else { unsupported.push(format!("MCP server {server} requires unsupported authentication or transport")); continue; };
+                if transport == "stdio" {
+                    let settings = match crate::ui_extension_settings::declaration(&manifest["userConfig"],&config["env"]) {
+                        Ok(settings) => settings,
+                        Err(error) => { unsupported.push(format!("MCP server {server}: {error}")); continue; }
+                    };
+                    if !settings.is_empty() {
+                        staged["extension_fields"] = json!(settings);
+                        details["settings_fields"] = json!(settings);
+                    }
+                }
                 kageha_mcp::Config::from_legacy(&staged)?;
                 details["config_sha256"]=json!(digest(&staged));
                 mcp.push(details);

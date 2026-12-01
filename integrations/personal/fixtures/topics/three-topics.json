@@ -1,0 +1,21 @@
+[
+  ["Cedar picnic", "I’m planning a fictional Cedar picnic for six people, Saturday at 6 PM, with a total budget of $90. Keep the menu dairy-free and peanut-free. What simple menu would you pick?"],
+  ["Cedar picnic", "Could we do it without chicken? What would you put in the wraps instead?"],
+  ["Cedar picnic", "How much can we spend per person if everyone comes?"],
+  ["Lantern Lab", "Switching topics. For a mock web game called Lantern Lab, I’m making a Friday demo for a grade 8 class. It must work in the browser with no accounts. What should the welcome screen say?"],
+  ["Lantern Lab", "Could the first screen be just two buttons? What would you call them?"],
+  ["Lantern Lab", "What can we leave out for the demo? Keep it short."],
+  ["Cedar picnic", "Back to the Cedar picnic. Two more people are coming. Same budget and food rules. What’s the new cap per person, and which ingredients should we rule out?"],
+  ["Cedar picnic", "Same headcount. If we put $18 toward drinks first, how much is left per person for food?"],
+  ["Fog Bell", "New topic. I’m outlining a fictional lighthouse mystery called Fog Bell. Noor is the main character, Pip is her robot companion, and the missing object is a brass key. The explanation should be grounded. What’s a good opening beat?"],
+  ["Fog Bell", "What else could her companion notice on the door?"],
+  ["Fog Bell", "How could the mystery end without using magic? Keep the same characters and missing object."],
+  ["Lantern Lab", "Back to Lantern Lab. What day is the demo, and could the students save progress without making an account?"],
+  ["Lantern Lab", "Move the demo one day earlier. What day should I put on the welcome screen, and can it still work on a shared tablet?"],
+  ["Fog Bell", "Back to Fog Bell. What went missing, who were the two leads, and what could the opening plant to pay off the reveal?"],
+  ["Fog Bell", "Keep your earlier ending instead. Can you plant a subtler clue in the opening?"],
+  ["Cedar picnic", "Back to the Cedar picnic. What time did we set, how many are coming now, and what’s left for food per person after drinks?"],
+  ["Lantern Lab", "Back to Lantern Lab. What’s the revised demo day, and are student accounts allowed?"],
+  ["Fog Bell", "For Fog Bell, stick with the first ending we discussed. Where does the key turn up?"],
+  ["Cedar picnic", "For the picnic, give me just the event note: day and time, current headcount, food budget per person after drinks, and the dietary restrictions."]
+]

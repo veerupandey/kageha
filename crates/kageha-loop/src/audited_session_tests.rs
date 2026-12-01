@@ -100,7 +100,6 @@ impl Fixture {
             turn: &self.turn,
             workspace: &self.project,
             cancel: &self.cancel,
-            acknowledgment: None,
             news_synthesis: AtomicBool::new(false),
             capability_discoveries: Default::default(),
             observations: std::sync::Mutex::new(ObservationCache::default()),
@@ -109,6 +108,7 @@ impl Fixture {
             controls: &self.controls,
             persona,
             knowledge_scope: Value::Null,
+            team_log: None,
             providers: Vec::new(),
             role_providers: Default::default(),
             depth: 0,
@@ -116,7 +116,12 @@ impl Fixture {
             machine: None,
             media_preferences: Value::Null,
             browser_constraints: Value::Null,
+            personal_research: false,
+            scheduled: false,
+            unattended_email: false,
+            scheduled_team_coordinator: false,
             workflow: Value::Null,
+            storefront_lookup: None,
             resume_receipts: Vec::new(),
             browser_decisions: crate::ui_browser_decisions::BrowserDecisions::new(&self.db, self.chat, &self.turn, &Value::Null),
             spilled_outputs: Default::default(),
@@ -228,9 +233,13 @@ fn audited_outcomes() -> Value {
 #[test]
 fn without_file_tools_artifact_outcomes_are_unsatisfiable_and_the_answer_is_delivered() {
     let fixture = Fixture::new();
-    let host = fixture.tools(main_persona(json!({"deny":["write_file","edit_file","generate_image","text_to_speech","shell"]})));
+    let no_artifact_tools = [
+        "write_file", "edit_file", "generate_image", "place_image", "text_to_speech", "shell",
+        "gmail_download_attachment", "remote_verify_file", "remote_download", "agent_handoff_apply",
+    ];
+    let host = fixture.tools(main_persona(json!({"deny":no_artifact_tools})));
     let offered: Vec<String> = host.specs().iter().filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)).collect();
-    for denied in ["write_file", "edit_file", "generate_image", "text_to_speech"] {
+    for denied in no_artifact_tools {
         assert!(!offered.iter().any(|name| name == denied), "{denied} must not be offered: {offered:?}");
     }
     for unavailable in ["agent_handoff_preview", "agent_handoff_apply"] {

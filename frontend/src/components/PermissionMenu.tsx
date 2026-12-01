@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Dialog from "@radix-ui/react-dialog";
 import { api } from "../api/client";
@@ -50,7 +50,7 @@ const choices = [
       "Skip individual approval prompts within this chat’s tool limits.",
   },
 ] as const;
-export function PermissionMenu({
+export const PermissionMenu = memo(function PermissionMenu({
   sessionId,
   ensureSession,
 }: {
@@ -386,4 +386,4 @@ export function PermissionMenu({
       </Dialog.Root>
     </>
   );
-}
+});

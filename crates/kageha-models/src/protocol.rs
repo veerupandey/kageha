@@ -11,12 +11,14 @@ pub(crate) fn request_bytes(mut body: Value, limit: usize) -> io::Result<Vec<u8>
     }
     let mut size = bytes.len();
     drop(bytes);
-    let omitted = json!({"type":"text","text":"[Image omitted from this model call to fit the request. Inspect its source separately if needed.]"});
+    let (field, text_type) = if body.get("input").is_some() { ("input", "input_text") } else { ("messages", "text") };
+    let omitted = json!({"type":text_type,"text":"[Image omitted from this model call to fit the request. Inspect its source separately if needed.]"});
     let marker_size = serde_json::to_vec(&omitted)?.len();
-    for message in body.get_mut("messages").and_then(Value::as_array_mut).into_iter().flatten() {
+    for message in body.get_mut(field).and_then(Value::as_array_mut).into_iter().flatten() {
         for part in message.get_mut("content").and_then(Value::as_array_mut).into_iter().flatten() {
             let inline = match part["type"].as_str() {
                 Some("image_url") => part["image_url"]["url"].as_str().is_some_and(|s| s.starts_with("data:image/")),
+                Some("input_image") => part["image_url"].as_str().is_some_and(|s| s.starts_with("data:image/")),
                 Some("image") => part["source"]["type"] == "base64",
                 _ => false,
             };
@@ -33,6 +35,96 @@ pub(crate) fn request_bytes(mut body: Value, limit: usize) -> io::Result<Vec<u8>
         }
     }
     Err(failure(ModelFailureKind::ContextLimit, "Model request exceeds limit"))
+}
+
+pub(crate) fn responses_request(model: &str, request: &kageha_contracts::execution::ModelRequest) -> io::Result<Value> {
+    let mut input = Vec::new();
+    for message in &request.messages {
+        let role = message["role"].as_str().unwrap_or_default();
+        if role == "tool" {
+            let output = &message["content"];
+            input.push(json!({"type":"function_call_output","call_id":message["tool_call_id"],
+                "output":output.as_str().map(str::to_owned).unwrap_or_else(|| output.to_string())}));
+            continue;
+        }
+        if !matches!(role, "system" | "developer" | "user" | "assistant") {
+            return Err(io::Error::other("Unsupported Responses message role"));
+        }
+        let content = &message["content"];
+        if let Some(text) = content.as_str().filter(|s| !s.is_empty()) {
+            input.push(json!({"role":role,"content":text}));
+        } else if let Some(parts) = content.as_array() {
+            let mut blocks = Vec::new();
+            for part in parts {
+                let block = match part["type"].as_str() {
+                    Some("text") if role == "assistant" => json!({"type":"output_text","text":part["text"],"annotations":[]}),
+                    Some("text") => json!({"type":"input_text","text":part["text"]}),
+                    Some("image_url") if role != "assistant" => json!({"type":"input_image",
+                        "image_url":part["image_url"]["url"],"detail":part["image_url"]["detail"].as_str().unwrap_or("auto")}),
+                    _ => return Err(io::Error::other("Unsupported Responses content block")),
+                };
+                blocks.push(block);
+            }
+            if !blocks.is_empty() {
+                input.push(json!({"role":role,"content":blocks}));
+            }
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            input.push(json!({"type":"function_call","call_id":call["id"],"name":call["name"],
+                "arguments":call["arguments"].to_string()}));
+        }
+    }
+    let mut body = json!({"model":model,"input":input,"store":false,"reasoning":{"effort":"low"}});
+    if !request.tools.is_empty() {
+        body["tools"] = json!(request.tools.iter().map(|tool| {
+            let function = &tool["function"];
+            json!({"type":"function","name":function["name"],"description":function["description"],
+                "parameters":function["parameters"],"strict":false})
+        }).collect::<Vec<_>>());
+    }
+    Ok(body)
+}
+
+pub(crate) fn responses_response(response: &Value) -> io::Result<Value> {
+    let output = response["output"].as_array()
+        .ok_or_else(|| failure(ModelFailureKind::InvalidResponse, "Responses output missing"))?;
+    if response["status"] == "incomplete" && response["incomplete_details"]["reason"] == "max_output_tokens" {
+        let mut error = ModelFailure::new(ModelFailureKind::OutputLimit, "Model output limit reached before the response completed");
+        error.partial_tool_calls = output.iter().any(|item| item["type"] == "function_call");
+        return Err(io::Error::other(error));
+    }
+    if response["status"] != "completed" {
+        return Err(failure(ModelFailureKind::InvalidResponse, "Responses call did not complete"));
+    }
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    for item in output {
+        match item["type"].as_str() {
+            Some("message") if item["role"] == "assistant" => {
+                for block in item["content"].as_array().into_iter().flatten() {
+                    let value = match block["type"].as_str() {
+                        Some("output_text") => block["text"].as_str(),
+                        Some("refusal") => block["refusal"].as_str(),
+                        _ => None,
+                    };
+                    if let Some(value) = value {
+                        text.push_str(value);
+                    }
+                }
+            }
+            Some("function_call") => {
+                let args = item["arguments"].as_str()
+                    .ok_or_else(|| failure(ModelFailureKind::InvalidResponse, "Invalid Responses tool arguments"))?;
+                let arguments = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!(args));
+                calls.push(json!({"id":item["call_id"],"name":item["name"],"arguments":arguments}));
+            }
+            _ => {}
+        }
+    }
+    if (text.trim().is_empty() && calls.is_empty()) || text.len() > 262_144 || calls.len() > 16 {
+        return Err(failure(ModelFailureKind::InvalidResponse, "Responses output was empty or exceeded turn limits"));
+    }
+    Ok(json!({"message":{"role":"assistant","content":text,"tool_calls":calls}}))
 }
 
 fn blocks(content: &Value) -> io::Result<Value> {
@@ -141,13 +233,48 @@ pub fn model_usage(response: &Value) -> Option<kageha_contracts::execution::Mode
         output_tokens: first(&["completion_tokens", "output_tokens"]),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
+            .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
             .or_else(|| usage["cache_read_input_tokens"].as_u64()),
     })
+}
+
+pub(crate) fn anthropic_usage(response: &Value) -> Option<kageha_contracts::execution::ModelUsage> {
+    let mut usage = model_usage(response)?;
+    // The Messages API reports ordinary input, cache writes and cache reads separately.
+    let writes = response["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    usage.input_tokens = usage.input_tokens.map(|input|
+        input.saturating_add(writes).saturating_add(usage.cached_tokens.unwrap_or(0)));
+    Some(usage)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kageha_contracts::execution::ModelUsage;
+    use kageha_contracts::execution::{ModelRequest, ModelUsage, Role};
+
+    #[test]
+    fn responses_replays_tool_history_and_converts_vision_input() {
+        let request = ModelRequest {
+            role: Role::Executor,
+            messages: vec![
+                json!({"role":"system","content":"Use tools for evidence."}),
+                json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
+                json!({"role":"assistant","content":null,"tool_calls":[{"id":"call_one","name":"lookup","arguments":{"name":"pine"}}]}),
+                json!({"role":"tool","tool_call_id":"call_one","content":"Tree found"}),
+            ],
+            tools: vec![json!({"type":"function","function":{"name":"lookup","description":"Look up a tree","parameters":{"type":"object"}}})],
+        };
+        let body = responses_request("gpt-6.1-terra", &request).unwrap();
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"][1]["content"][0]["type"], "input_image");
+        assert_eq!(body["input"][2]["arguments"], "{\"name\":\"pine\"}");
+        assert_eq!(body["input"][3], json!({"type":"function_call_output","call_id":"call_one","output":"Tree found"}));
+        assert_eq!(body["tools"][0]["name"], "lookup");
+        let output = responses_response(&json!({"status":"completed","output":[
+            {"type":"function_call","call_id":"call_two","name":"lookup","arguments":"{\"name\":\"fir\"}"},
+            {"type":"reasoning","summary":[]}
+        ]})).unwrap();
+        assert_eq!(output["message"]["tool_calls"][0]["arguments"], json!({"name":"fir"}));
+    }
     #[test]
     fn older_anthropic_frames_yield_space_without_losing_receipts_or_newer_frames() {
         let older = json!({"type":"image","source":{"type":"base64","data":"A".repeat(800)}});
@@ -174,6 +301,7 @@ mod tests {
             "cache_creation_input_tokens":0,"cache_read_input_tokens":2048}});
         assert_eq!(model_usage(&anthropic), Some(ModelUsage {
             input_tokens: Some(30), output_tokens: Some(12), cached_tokens: Some(2048) }));
+        assert_eq!(anthropic_usage(&anthropic).unwrap().input_tokens, Some(2078));
         let unreported = json!({"usage":{"prompt_tokens":5,"completion_tokens":1}});
         assert_eq!(model_usage(&unreported).unwrap().cached_tokens, None);
         assert_eq!(model_usage(&json!({"usage":null})), None);

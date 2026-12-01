@@ -5,7 +5,7 @@ use crate::{
 };
 use kageha_contracts::{execution::Control, policy::*};
 use kageha_policy::journal::Journal;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -53,6 +53,7 @@ fn class(action: &str) -> ActionClass {
         "browser_fill" => ActionClass::RoutineFill,
         "browser_upload" | "remote_upload" => ActionClass::Upload,
         "approve_plan" => ActionClass::Plan,
+        "generate_video" => ActionClass::Restricted,
         _ => ActionClass::Mutation,
     }
 }
@@ -85,10 +86,41 @@ fn approval(
             input_digest: kageha_policy::input_digest(context),
         },
         action: action.into(),
-        class: class(action),
+        class: if action == "browser_click" && context["personal_checkout_review"].is_object() {
+            ActionClass::Restricted
+        } else {
+            class(action)
+        },
         detail: detail.into(),
     }
 }
+
+pub(crate) fn past_file_copy_context(files: &Value, call_id: &Value) -> Value {
+    json!({"files":files,"class":"external_write","call_id":call_id})
+}
+
+/// Match the exact call, scope and selected file versions saved before the crash.
+pub(crate) fn matches_past_file_copy(record: &ApprovalRecord, chat: &str, turn: &str, call: &Value) -> bool {
+    if call["name"] != "attach_past_files"
+        || call["id"].as_str().is_none_or(str::is_empty)
+        || !call["arguments"]["files"].is_array()
+    {
+        return false;
+    }
+    let context = past_file_copy_context(&call["arguments"]["files"], &call["id"]);
+    let request = approval(chat, turn, "attach_past_files", "", &context);
+    record.request.action == request.action
+        && record.request.class == request.class
+        && record.request.authority == request.authority
+        && record.scope == GrantScope::Once
+        && !record.automatic
+}
+
+pub(crate) fn reopened_file_copy_can_wait(record: &ApprovalRecord) -> bool {
+    matches!((record.state, record.decision),
+        (ApprovalState::Pending, None) | (ApprovalState::Approved, Some(true)) | (ApprovalState::Denied, Some(false)))
+}
+
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     // Retained source tables are an import source only, never a shared journal.
     db.execute_batch("CREATE TABLE IF NOT EXISTS ui_approvals(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL,context TEXT NOT NULL,decision TEXT NOT NULL);
@@ -168,7 +200,9 @@ pub(crate) fn main_default(db: &Connection, chat: &str, agent: &str) -> rusqlite
     let journal = owned(db).map_err(sql)?;
     // Delegated chats inherit their owning chat's profile; they cannot seed an
     // independent default, including when imported sessions lack a persona row.
-    if journal.owner(chat).map_err(sql)? != chat { return Ok(()); }
+    if journal.session_erased(chat).map_err(sql)? || journal.owner(chat).map_err(sql)? != chat {
+        return Ok(());
+    }
     journal.set_profile(chat, PermissionProfile::Full).map_err(sql)?;
     crate::ui_store::put(db, "main-access-initialized", chat, json!({"version":1}))?;
     Ok(())
@@ -179,7 +213,7 @@ fn risk(request: &ApprovalRequest) -> &str {
     let action = request.action.as_str();
     if action == "approve_plan" {
         "plan"
-    } else if matches!(action, "host_import_files" | "attach_past_file") {
+    } else if matches!(action, "host_import_files" | "attach_past_file" | "attach_past_files") {
         "host_files"
     } else if action.starts_with("computer_") {
         "computer"
@@ -218,6 +252,7 @@ struct UiApproval<'a> {
     db: &'a Database,
     journal: Arc<Journal>,
     automatic: bool,
+    checkout_review: Option<&'a Value>,
     /// The id of the record `authorize_once` created, if it ran.
     created: Mutex<Option<String>>,
 }
@@ -232,16 +267,24 @@ impl ApprovalPort for UiApproval<'_> {
             *created = Some(record.id.clone());
         }
         if !self.automatic {
+            let mut payload = json!({"approval_id":record.id,"action":request.action,"detail":request.detail,
+                "risk_class":risk(request)});
+            if let Some(review) = self.checkout_review {
+                payload["personal_checkout_review"] = review.clone();
+                payload["profile_scoped"] = json!(true);
+            }
             webui::emit(
                 self.db,
                 &request.authority.session,
                 &request.authority.turn,
                 "event",
-                json!({"kind":"approval_required","payload":{"approval_id":record.id,"action":request.action,"detail":request.detail,"risk_class":risk(request)}}),
+                json!({"kind":"approval_required","payload":payload}),
             )?;
         }
         let allowed = if self.automatic {self.journal.wait(&record.id, &request.authority, control)?}
-            else {kageha_contracts::request_budget::waiting(||self.journal.wait(&record.id, &request.authority, control))?};
+            else {kageha_contracts::request_budget::waiting(|| {
+                kageha_runtime::lifecycle::while_waiting(|| self.journal.wait(&record.id, &request.authority, control))
+            })?};
         if !self.automatic {
             let reason = if allowed {
                 "approved"
@@ -295,7 +338,7 @@ pub(crate) fn require_operator(
     };
     let mut request = approval(chat, turn, action, detail, context);
     request.class = ActionClass::Restricted;
-    let adapter = UiApproval { db, journal, automatic: false, created: Mutex::new(None) };
+    let adapter = UiApproval { db, journal, automatic: false, checkout_review: None, created: Mutex::new(None) };
     adapter.authorize_once(&request, &Control { cancelled: cancel, deadline: None })
 }
 pub(crate) fn require(
@@ -347,15 +390,33 @@ pub(crate) fn require_control(db:&Database,chat:&str,turn:&str,action:&str,detai
 }
 #[allow(clippy::too_many_arguments)]
 fn require_recorded_control(db:&Database,chat:&str,turn:&str,action:&str,detail:&str,context:&Value,control:&Control<'_>,browser_reviewer:Option<(&dyn ReviewPort,bool)>)->io::Result<Approval> {
-    let journal = {
+    let (journal, reopened_approval) = {
         let c = db
             .lock()
             .map_err(|_| io::Error::other("Database unavailable"))?;
-        owned(&c)?
+        let reopened = if action == "attach_past_files" {
+            crate::ui_turn_resume::file_copy_approval(&c, turn)?
+        } else {
+            None
+        };
+        (owned(&c)?, reopened)
     };
     let request = approval(chat, turn, action, detail, context);
     journal.check_request(&request)?;
-    if journal.profile(chat).map_err(io::Error::other)?.is_some() {
+    if let Some(id) = reopened_approval {
+        let record = journal.get(&id).map_err(io::Error::other)?;
+        if !record.as_ref().is_some_and(|record| record.request == request && reopened_file_copy_can_wait(record)) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The original file-copy approval is no longer usable."));
+        }
+        let allowed = kageha_contracts::request_budget::waiting(|| {
+            kageha_runtime::lifecycle::while_waiting(|| journal.wait(&id, &request.authority, control))
+        })?;
+        webui::emit(db, chat, turn, "event", json!({"kind":"approval_resolved","payload":{"approval_id":id,"approved":allowed}}))?;
+        let state = journal.get(&id).map_err(io::Error::other)?.map(|current| current.state);
+        return Ok(Approval { allowed, id: Some(id), state, review_denial: None });
+    }
+    let checkout_review = context.get("personal_checkout_review").filter(|proof| proof.is_object());
+    if checkout_review.is_none() && journal.profile(chat).map_err(io::Error::other)?.is_some() {
         let model = crate::ui_settings::configured(db, "", "reviewer")
             .ok()
             .and_then(|p| crate::ui_credentials::model(vec![p]).ok());
@@ -392,16 +453,19 @@ fn require_recorded_control(db:&Database,chat:&str,turn:&str,action:&str,detail:
             &control,
         )?;
         if record.state == ApprovalState::Pending {
-            webui::emit(
-                db,
-                chat,
-                turn,
-                "event",
-                json!({"kind":"approval_required","payload":{"approval_id":record.id,"action":action,"detail":detail,"risk_class":risk(&request),"profile_scoped":true}}),
-            )?;
+            let mut payload = json!({"approval_id":record.id,"action":action,"detail":detail,"risk_class":risk(&request),"profile_scoped":true});
+            if let Some(tag) = context["personal_contact_tag"].as_str() {
+                payload["personal_contact_tag"] = json!(tag);
+                payload["personal_contact_field"] = context["personal_contact_field"].clone();
+            }
+            if context["checking_on"] == true { payload["checking_on"] = json!(true); }
+            if context["page_scroll"] == true { payload["page_scroll"] = json!(true); }
+            webui::emit(db, chat, turn, "event", json!({"kind":"approval_required","payload":payload}))?;
         }
         let allowed = if record.state==ApprovalState::Pending {
-            kageha_contracts::request_budget::waiting(||journal.wait(&record.id, &request.authority, &control))?
+            kageha_contracts::request_budget::waiting(|| {
+                kageha_runtime::lifecycle::while_waiting(|| journal.wait(&record.id, &request.authority, &control))
+            })?
         } else {journal.wait(&record.id, &request.authority, &control)?};
         webui::emit(
             db,
@@ -417,15 +481,16 @@ fn require_recorded_control(db:&Database,chat:&str,turn:&str,action:&str,detail:
         return Ok(Approval { allowed, id: Some(record.id), state, review_denial });
     }
     let mode = journal.mode().map_err(io::Error::other)?;
-    let automatic = !journal.requires_manual(action)
+    let automatic = checkout_review.is_none() && !journal.requires_manual(action)
         && kageha_policy::DefaultPolicy.evaluate(&request, mode)? == Authorization::Allow;
     let adapter = UiApproval {
         db,
         journal: journal.clone(),
         automatic,
+        checkout_review,
         created: Mutex::new(None),
     };
-    let allowed = if journal.requires_manual(action) {
+    let allowed = if checkout_review.is_some() || journal.requires_manual(action) {
         adapter.authorize_once(&request, &control)?
     } else if automatic {
         let allowed = adapter.authorize_once(&request, &control)?;
@@ -447,6 +512,22 @@ fn require_recorded_control(db:&Database,chat:&str,turn:&str,action:&str,detail:
     };
     Ok(Approval { allowed, id, state, review_denial: None })
 }
+
+fn checkout_authorization_valid(token: &str, signature: &str, id: &str, authority: &Authority, review: &Value) -> bool {
+    use hmac::{Hmac, Mac};
+    let Ok(signature) = data_encoding::HEXLOWER.decode(signature.as_bytes()) else { return false };
+    let Some(checked) = review["checked"].as_array() else { return false };
+    let mut checked: Vec<&str> = match checked.iter().map(Value::as_str).collect::<Option<_>>() {
+        Some(checked) => checked,
+        None => return false,
+    };
+    checked.sort_unstable();
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(token.as_bytes()) else { return false };
+    mac.update(json!(["personal-checkout-v1", id, authority.session, authority.turn, review["url"],
+        review["tab"], review["document"], review["digest"], checked]).to_string().as_bytes());
+    mac.verify_slice(&signature).is_ok()
+}
+
 pub(crate) fn decide(db: &Database, payload: &Value) -> crate::ui_store::ApiResult<Value> {
     use crate::ui_store::db_error;
     let scope = match payload["scope"].as_str().unwrap_or("once") {
@@ -465,6 +546,11 @@ pub(crate) fn decide(db: &Database, payload: &Value) -> crate::ui_store::ApiResu
         .get(id)
         .map_err(db_error)?
         .ok_or((404, "Approval not found".into()))?;
+    let checkout = record.request.class == ActionClass::Restricted && record.request.action == "browser_click"
+        && crate::ui_tools::personal_checkout_url(&record.request.authority.resource);
+    let scheduled = crate::ui_schedules::is_scheduled(&connection, &record.request.authority.session)
+        .map_err(db_error)?;
+    let scope = if scheduled || checkout || matches!(record.request.action.as_str(), "attach_past_files" | "generate_video") { GrantScope::Once } else { scope };
     let mut q = connection
         .prepare("SELECT request_id FROM native_chat_turns WHERE chat_id=? AND status='running'")
         .map_err(db_error)?;
@@ -483,6 +569,26 @@ pub(crate) fn decide(db: &Database, payload: &Value) -> crate::ui_store::ApiResu
         return Ok(
             json!({"ok":true,"approval_id":id,"approved":record.decision==Some(true),"scope":"once","expired":!active}),
         );
+    }
+    if approved && checkout {
+        let denied = || (403, "The Personal desk must verify the approved checkout terms before this action can proceed.".into());
+        let signed = payload["personal_checkout_authorization"].as_str()
+            .filter(|value| value.len() == 64).ok_or_else(denied)?;
+        let (_, token) = crate::ui_tools::personal_gateway().ok_or_else(denied)?;
+        let authority = &record.request.authority;
+        // Approval records are visible before the event commits. A missing
+        // immutable proof must never permit a generic approval during that gap.
+        let saved: Option<String> = connection.query_row(
+            "SELECT json_extract(payload,'$.payload.personal_checkout_review') FROM ui_events
+             WHERE chat_id=? AND turn_id=? AND event='event' AND json_extract(payload,'$.kind')='approval_required'
+               AND json_extract(payload,'$.payload.approval_id')=? AND json_type(payload,'$.payload.personal_checkout_review')='object'
+             ORDER BY sequence LIMIT 1",
+            rusqlite::params![authority.session, authority.turn, id], |row| row.get(0))
+            .optional().map_err(db_error)?;
+        let review: Value = saved.and_then(|text| serde_json::from_str(&text).ok()).ok_or_else(denied)?;
+        if review["url"] != authority.resource || !checkout_authorization_valid(&token, signed, id, authority, &review) {
+            return Err(denied());
+        }
     }
     let decided = journal
         .decide(
@@ -611,6 +717,13 @@ pub(crate) fn permissions(mut request: Request, db: &Database) -> io::Result<()>
                 );
                 return Ok(());
             };
+            if profile != PermissionProfile::Ask {
+                let c = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+                if crate::ui_schedules::is_scheduled(&c, chat).map_err(io::Error::other)? {
+                    server::response(request, 409, json!({"error":"Scheduled runs require approval for each outside action"}));
+                    return Ok(());
+                }
+            }
             if profile == PermissionProfile::Full && payload["confirm_full"] != true {
                 server::response(
                     request,
@@ -741,6 +854,42 @@ fn always_allow_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn personal_checkout_approval_is_one_use_and_requires_bound_gateway_signature() {
+        let chat = "checkout-test";
+        let request_id = "checkout-fixture";
+        let running_turn = webui::turn_id(chat, request_id);
+        let url = "https://www.tbdine.com/book/restaurant/test?date=2030-01-07&time=17%3A20&people=4";
+        let mut review = json!({"url":url,"tab":"tab","document":"doc","digest":"a".repeat(64),
+            "checked":["terms","privacy"]});
+        let context = json!({"url":url,"personal_checkout_review":review});
+        let fixture = crate::audited_session_tests::Fixture::for_chat(chat);
+        let journal = {
+            let connection = fixture.db.lock().unwrap();
+            connection.execute(
+                "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES(?,?,?,'running')",
+                rusqlite::params![chat,request_id,"Fixture request"],
+            ).unwrap();
+            owned(&connection).unwrap()
+        };
+        let request = approval(chat, &running_turn, "browser_click", "Complete reservation", &context);
+        assert_eq!(request.class, ActionClass::Restricted);
+        assert!(!journal.create("native-checkout", &request, false).unwrap().automatic);
+        // No positive decision is possible before the native proof event is visible.
+        assert_eq!(decide(&fixture.db, &json!({"approval_id":"native-checkout","approved":true})).unwrap_err().0, 403);
+        let denial = decide(&fixture.db, &json!({"approval_id":"native-checkout","approved":false,"scope":"full"})).unwrap();
+        assert_eq!(denial["scope"], "once");
+
+        // This fixed vector was produced by the gateway's JSON.stringify/HMAC contract.
+        let vector = approval("chat", "turn", "browser_click", "Complete reservation", &context);
+        let token = "fixture-checkout-key-32-characters";
+        let signature = "41c29f5a70a53574ddcefdd12e43b303a02702d81325465dbd5d9253da6f6bec";
+        assert!(checkout_authorization_valid(token, signature, "approval", &vector.authority, &review));
+        assert!(!checkout_authorization_valid(token, signature, "other-approval", &vector.authority, &review));
+        review["checked"] = json!(["terms"]);
+        assert!(!checkout_authorization_valid(token, signature, "approval", &vector.authority, &review));
+    }
+
     #[test]
     fn always_allow_is_refused_for_delegated_workers() {
         use kageha_policy::classes::{ActionClass, AllowEntry, Allowlist, Scope};

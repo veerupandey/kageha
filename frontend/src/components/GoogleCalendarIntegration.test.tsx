@@ -58,3 +58,51 @@ it("connects Google Drive with a separate metadata-only setup", async () => {
   expect(api).toHaveBeenCalledWith(drive + "/connect", { method: "POST" });
   popup.mockRestore();
 });
+
+it("starts an explicit read-only Drive content grant for the selected account", async () => {
+  const drive = "/api/integrations/google-drive";
+  const account = "google-drive-f3522d824e5449639f24ec6436954b7f";
+  const selected = { ...disconnected, connected: true, email: "work@example.test", content_access: false };
+  vi.mocked(api).mockImplementation(async (path) => {
+    if (path === "/api/agents") return { agents: [] } as never;
+    if (path === drive) return { ...disconnected,accounts:[{ ...selected,id:account }] } as never;
+    if (path === drive + "/setup") return { client_id: "drive-client", configured: true } as never;
+    if (path === `${drive}/accounts/${account}/connect`) return { authorization_url: "https://accounts.google.com/?state=contents" } as never;
+    throw new Error(`Unexpected route: ${path}`);
+  });
+  const popup = vi.spyOn(window, "open").mockReturnValue(null);
+  render(<GoogleDriveIntegration />);
+  fireEvent.click(screen.getByRole("button", { name: "Google Drive integration" }));
+  expect(await screen.findByText(/assigned agents can read files this Google account can download/)).toBeInTheDocument();
+  expect(api).not.toHaveBeenCalledWith(expect.stringMatching(/\/connect$/),expect.anything());
+  fireEvent.click(screen.getByRole("button", { name: "Allow read-only file contents" }));
+  expect(await screen.findByRole("link", { name: "Open Google sign-in" })).toHaveAttribute("href", "https://accounts.google.com/?state=contents");
+  expect(api).toHaveBeenCalledWith(`${drive}/accounts/${account}/connect`, { method: "POST", body: JSON.stringify({enable_drive_content: true}) });
+  popup.mockRestore();
+});
+
+it.each([
+  ["Google Calendar", "google-calendar", GoogleCalendarIntegration],
+  ["Google Drive", "google-drive", GoogleDriveIntegration],
+] as const)("starts another %s account and cancels it independently", async (name, id, Integration) => {
+  const base = `/api/integrations/${id}`;
+  const account = `${id}-f3522d824e5449639f24ec6436954b7f`;
+  const popup = vi.spyOn(window, "open").mockReturnValue(null);
+  vi.mocked(api).mockImplementation(async path => {
+    if (path === "/api/agents") return { agents: [] } as never;
+    if (path === base + "/setup") return { client_id: "client", configured: true } as never;
+    if (path === base) return { ...disconnected, connected: true, email: "first@example.test" } as never;
+    if (path === base + "/accounts") return { account, authorization_url: "https://accounts.google.com/?state=another" } as never;
+    if (path === `${base}/accounts/${account}/cancel`) return disconnected as never;
+    throw new Error(`Unexpected route ${path}`);
+  });
+  render(<Integration />);
+  fireEvent.click(screen.getByRole("button", { name: `${name} integration` }));
+  fireEvent.click(await screen.findByRole("button", { name: `Add ${name} account` }));
+  expect(await screen.findByLabelText(`${name} account`)).toHaveValue(account);
+  fireEvent.click(screen.getByRole("button", { name: "Cancel sign-in" }));
+  await screen.findByText("Connected as first@example.test.");
+  expect(api).toHaveBeenCalledWith(`${base}/accounts/${account}/cancel`, { method: "POST" });
+  expect(screen.queryByLabelText(`${name} account`)).not.toBeInTheDocument();
+  popup.mockRestore();
+});

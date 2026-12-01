@@ -1,5 +1,6 @@
 //! A local, read-only chat host that does not require the Python application.
 use crate::turn::Start;
+use crate::ui_prompt_budget::{self, Profile};
 use kageha_runtime::execution::{
     execute_turn, Control, DispatchAccess, ModelPort, ModelRequest, ToolCall, ToolPort, ToolReply,
 };
@@ -10,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub(crate) trait ToolHost: Sync {
+    fn record_prompt_sizes(&self, _request: &ModelRequest, _profile: Profile) {}
     fn persistence_policy(&self)->io::Result<Option<kageha_contracts::execution::PersistencePolicy>> {Ok(None)}
     fn recovery_checkpoint(&self)->io::Result<Value> {Ok(Value::Null)}
     fn save_recovery(&self,_state:&Value)->io::Result<()> {Ok(())}
@@ -31,6 +33,9 @@ pub(crate) trait ToolHost: Sync {
     fn model_activity(&self) -> Option<kageha_models::ModelActivityObserver> {
         None
     }
+    fn storefront_step(&self, _request: &ModelRequest, _control: &Control<'_>) -> io::Result<Option<kageha_contracts::execution::AssistantMessage>> {
+        Ok(None)
+    }
     fn browser_decision(&self,_request:&ModelRequest,_control:&Control<'_>)->io::Result<Option<kageha_contracts::execution::AssistantMessage>>{Ok(None)}
     fn browser_decision_failure(&self, _call: &ToolCall, _error: &io::Error) {}
     fn workflow(&self)->Option<&dyn kageha_workflow::Port>{None}
@@ -42,6 +47,9 @@ pub(crate) trait ToolHost: Sync {
     /// How the read cache handles this call (Requirement 12). Asked after `before_tool`;
     /// a hit is returned without calling `invoke`.
     fn read_cache(&self,_call:&ToolCall)->crate::ui_read_cache::Plan {crate::ui_read_cache::Plan::Dispatch}
+    fn read_cache_for_search(&self, call: &ToolCall, _route: &str) -> crate::ui_read_cache::Plan {
+        self.read_cache(call)
+    }
     fn tool_outcome(&self,_call:&ToolCall,_result:&io::Result<String>)->Option<kageha_contracts::execution::ToolOutcome> {None}
     /// Whether a transient failure of this call is retried by the Host before it returns
     /// (Requirement 9.3, `ui_tool_errors::retry_read`). Only replay-safe reads; never actions.
@@ -62,6 +70,11 @@ pub(crate) trait ToolHost: Sync {
     }
     fn specs(&self) -> Vec<Value>;
     fn invoke(&self, call: &Value) -> io::Result<String>;
+    fn invoke_with_search(
+        &self, call: &Value, _control: &Control<'_>, _search: Option<&kageha_models::native_search::Call>,
+    ) -> io::Result<String> {
+        self.invoke(call)
+    }
     fn providers(&self) -> Vec<crate::ui_settings::Provider> {
         Vec::new()
     }
@@ -114,7 +127,7 @@ pub(crate) fn converse_budgeted(
     max_model_calls: u32,
     observe: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<String> {
-    converse_hosted(workspace, messages, cancel, max_model_calls, observe, None)
+    converse_hosted(workspace, messages, cancel, max_model_calls, observe, None, Profile::Full)
 }
 
 pub(crate) fn converse_hosted(
@@ -124,6 +137,7 @@ pub(crate) fn converse_hosted(
     max_model_calls: u32,
     mut observe: impl FnMut(&Value) -> io::Result<()>,
     host: Option<&dyn ToolHost>,
+    profile: Profile,
 ) -> io::Result<String> {
     let workspace = workspace.canonicalize()?;
     if !workspace.is_dir() {
@@ -142,15 +156,40 @@ pub(crate) fn converse_hosted(
             context_window: None,
         });
     }
-    let activity = host.and_then(ToolHost::model_activity);
-    let model = crate::ui_credentials::model(providers)?.with_activity(activity.clone());
+    use std::sync::{Arc, atomic::Ordering};
+    let browser_progress = Arc::new(AtomicBool::new(false));
+    let activity = host.and_then(ToolHost::model_activity).map(|observer| {
+        use kageha_models::ModelActivity;
+        let browser_progress = browser_progress.clone();
+        Arc::new(move |event| {
+            if browser_progress.load(Ordering::Relaxed)
+                && matches!(event, ModelActivity::Text { .. } | ModelActivity::DiscardText { .. })
+            {
+                return;
+            }
+            observer(event);
+        }) as kageha_models::ModelActivityObserver
+    });
+    let mut observe = |frame: &Value| {
+        if frame["kind"] == "buffer_browser_progress" {
+            browser_progress.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        observe(frame)
+    };
+    let search_routes = std::sync::Arc::new(kageha_models::native_search::Routes::default());
+    let model = crate::ui_credentials::model(providers)?
+        .with_activity(activity.clone()).with_native_search_routes(search_routes.clone());
     // Model_Router: requests go to their role's model (design section 10).
-    let roles = host.map(ToolHost::role_providers).unwrap_or_default();
+    let roles = if profile == Profile::Direct { Default::default() } else {
+        host.map(ToolHost::role_providers).unwrap_or_default()
+    };
     let role_model = |providers: Vec<crate::ui_settings::Provider>| -> io::Result<Option<kageha_models::HttpModel>> {
         if providers.is_empty() {
             return Ok(None);
         }
-        Ok(Some(crate::ui_credentials::model(providers)?.with_activity(activity.clone())))
+        Ok(Some(crate::ui_credentials::model(providers)?
+            .with_activity(activity.clone()).with_native_search_routes(search_routes.clone())))
     };
     let (planner, reviewer) = (role_model(roles.planner)?, role_model(roles.reviewer)?);
     let by_role = crate::model_router::RoutedModel {
@@ -160,12 +199,14 @@ pub(crate) fn converse_hosted(
         images_to_planner: roles.images_to_planner,
         images_to_executor: roles.images_to_executor,
     };
-    let routed=BrowserModel{model:&by_role,host};
+    let routed = BrowserModel { model: &by_role, host, profile };
     let guarded = host.and_then(|h|h.workflow()).map(|workflow|kageha_workflow::GuardedModel{model:&routed,workflow});
     let selected_model:&(dyn ModelPort+Sync)=guarded.as_ref().map(|v|v as &(dyn ModelPort+Sync)).unwrap_or(&routed);
     let tools = HostedTools {
         workspace: &workspace,
         host,
+        search_routes: Some(&search_routes),
+        profile,
     };
     let start=Start { version:1,max_model_calls,messages };
     if let Some(client)=kageha_runtime_service::bridge_client::Client::from_env()? {
@@ -206,10 +247,10 @@ pub(crate) fn execute_hosted_with_model(
     observe: impl FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<String> {
     let workspace = workspace.canonicalize()?;
-    let routed = BrowserModel { model, host: Some(host) };
+    let routed = BrowserModel { model, host: Some(host), profile: Profile::Full };
     let guarded = host.workflow().map(|workflow| kageha_workflow::GuardedModel { model: &routed, workflow });
     let selected_model: &(dyn ModelPort + Sync) = guarded.as_ref().map(|v| v as &(dyn ModelPort + Sync)).unwrap_or(&routed);
-    let tools = HostedTools { workspace: &workspace, host: Some(host) };
+    let tools = HostedTools { workspace: &workspace, host: Some(host), search_routes: None, profile: Profile::Full };
     execute_turn(start, selected_model, &tools, &Control { cancelled: cancel, deadline: None }, observe)
 }
 
@@ -217,16 +258,50 @@ pub(crate) fn execute_hosted_with_model(
 /// read cache, transient-read retry, outcome, spill). Used to re-dispatch an in-flight read
 /// after a restart (`ui_turn_resume`).
 pub(crate) fn dispatch_one(workspace: &Path, host: &dyn ToolHost, call: &ToolCall, cancel: &AtomicBool) -> io::Result<ToolReply> {
-    HostedTools { workspace, host: Some(host) }.execute(call, &Control { cancelled: cancel, deadline: None })
+    HostedTools { workspace, host: Some(host), search_routes: None, profile: Profile::Full }.execute(call, &Control { cancelled: cancel, deadline: None })
 }
 
 // Browser routing stays outside the generic runtime and uses the same ToolPort.
-struct BrowserModel<'a>{model:&'a (dyn ModelPort+Sync),host:Option<&'a dyn ToolHost>}
+struct BrowserModel<'a> {
+    model: &'a (dyn ModelPort + Sync),
+    host: Option<&'a dyn ToolHost>,
+    profile: Profile,
+}
 impl ModelPort for BrowserModel<'_>{
     fn accounts_invocations(&self)->bool {true}
-    fn context_window(&self)->Option<u64> {self.model.context_window()}
+    fn context_window(&self) -> Option<u64> {
+        let window = self.model.context_window();
+        if self.profile == Profile::Research {
+            // Bound accumulated research evidence even on million-token models.
+            // The runtime retains the latest batch and compacts older results.
+            return Some(window.filter(|tokens| *tokens > 0).unwrap_or(48_000).min(48_000));
+        }
+        window
+    }
     fn complete(&self,mut request:ModelRequest,control:&Control<'_>)->io::Result<kageha_contracts::execution::AssistantMessage>{
         control.check()?;
+        if let Some(host) = self.host {
+            if let Some(reply) = host.storefront_step(&request, control)? {
+                return Ok(reply);
+            }
+        }
+        if self.profile == Profile::Research && request.role == kageha_runtime::execution::Role::Executor {
+            // The runtime retains the authorized catalog for dispatch. The model first
+            // sees the research subset, and can request more through discovery.
+            let discovered = ui_prompt_budget::discovered_tools(&request.messages);
+            let mut expanded = false;
+            request.tools.retain(|tool| {
+                let additional = !ui_prompt_budget::research_tool(tool)
+                    && tool["function"]["name"].as_str().is_some_and(|name| discovered.contains(name));
+                expanded |= additional;
+                ui_prompt_budget::research_tool(tool) || additional
+            });
+            if expanded {
+                if let Some(content) = crate::ui_prompt::guidance(&request.tools) {
+                    request.messages.insert(0, json!({"role":"system","content":content}));
+                }
+            }
+        }
         if !request.tools.is_empty() {
             if let Some(host) = self.host {
                 if let Some(reply) = host.browser_decision(&request, control)? {
@@ -246,7 +321,13 @@ impl ModelPort for BrowserModel<'_>{
             }
         }
         control.check()?;
+        if let Some(host) = self.host {
+            host.record_prompt_sizes(&request, self.profile);
+        }
         let reply = self.model.complete(request, control)?;
+        if self.profile == Profile::Direct && !reply.tool_calls.is_empty() {
+            return Err(io::Error::other("A tool-free answer returned a tool call"));
+        }
         if let Some(host) = self.host { host.prepare_browser_inputs(&reply.tool_calls); }
         Ok(reply)
     }
@@ -255,6 +336,8 @@ impl ModelPort for BrowserModel<'_>{
 struct HostedTools<'a> {
     workspace: &'a Path,
     host: Option<&'a dyn ToolHost>,
+    search_routes: Option<&'a kageha_models::native_search::Routes>,
+    profile: Profile,
 }
 impl ToolPort for HostedTools<'_> {
     fn persistence_policy(&self)->io::Result<Option<kageha_contracts::execution::PersistencePolicy>> {self.host.map(|h|h.persistence_policy()).unwrap_or(Ok(None))}
@@ -263,7 +346,10 @@ impl ToolPort for HostedTools<'_> {
     fn objective_revision(&self)->io::Result<Option<String>> {self.host.map(|h|h.objective_revision()).unwrap_or(Ok(None))}
     fn progress_inputs(&self)->io::Result<kageha_contracts::execution::ProgressInputs> {self.host.map(|h|h.progress_inputs()).unwrap_or_else(||Ok(Default::default()))}
     fn on_compaction(&self,summary:&kageha_contracts::execution::CompactionSummary)->io::Result<()> {self.host.map_or(Ok(()),|h|h.on_compaction(summary))}
-    fn plan_snapshot(&self)->io::Result<Option<String>> {self.host.map_or(Ok(None),|h|h.plan_snapshot())}
+    fn plan_snapshot(&self)->io::Result<Option<String>> {
+        if self.profile == Profile::Direct { return Ok(None); }
+        self.host.map_or(Ok(None),|h|h.plan_snapshot())
+    }
     fn take_attachments(&self)->io::Result<Vec<Value>> {self.host.map_or(Ok(Vec::new()),|h|h.take_attachments())}
     fn accepts_unlisted(&self,name:&str)->Option<bool> {self.host.and_then(|h|h.accepts_unlisted(name))}
     fn execute_batch(
@@ -277,7 +363,13 @@ impl ToolPort for HostedTools<'_> {
                 control.check()?;
                 if stopped {replies.push(ToolReply::failure(json!({"error_code":"decision_batch_stopped","retryable":false,
                     "summary":"decision_batch_stopped: an earlier input in this batch failed. Inspect fresh state before further input."})));continue;}
-                let reply=match self.execute(call,control){Ok(reply)=>reply,Err(error) if kageha_contracts::policy::is_stop(&error)||kageha_contracts::execution::is_uncertain(&error)=>return Err(error),Err(error)=>ToolReply::failure(crate::ui_tool_errors::normalize_call(call,error))};
+                let reply = match self.execute(call, control) {
+                    Ok(reply) => reply,
+                    Err(error) if kageha_contracts::policy::is_stop(&error)
+                        || kageha_contracts::execution::is_uncertain(&error)
+                        || kageha_contracts::request_budget::is_exceeded(&error) => return Err(error),
+                    Err(error) => ToolReply::failure(crate::ui_tool_errors::normalize_call(call, error)),
+                };
                 stopped=reply.is_error && !self.host.is_some_and(|host| host.form_input_held(call));
                 replies.push(reply);
             }
@@ -298,6 +390,7 @@ impl ToolPort for HostedTools<'_> {
     }
 
     fn discover(&self) -> io::Result<Vec<Value>> {
+        if self.profile == Profile::Direct { return Ok(Vec::new()); }
         Ok(self.host.map(|h|h.specs()).unwrap_or_else(||vec![json!({"type":"function","function":{"name":"read_file","description":"Read a UTF-8 file inside the bound workspace","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})]))
     }
     fn completion_check(&self, candidate:&str, control:&Control<'_>) -> io::Result<kageha_contracts::execution::CompletionCheck> {
@@ -315,17 +408,23 @@ impl ToolPort for HostedTools<'_> {
                 Ok(())=>{
                     // Read cache (design section 11): a hit still gets its result and tool
                     // card, marked cached, but is not dispatched.
-                    let cache=host.read_cache(call);
+                    let search = self.search_routes.and_then(|routes| routes.for_call(call));
+                    let cache = match &search {
+                        Some(search) => host.read_cache_for_search(call, &search.route_key()),
+                        None => host.read_cache(call),
+                    };
                     match cache.hit() {
                         Some(hit)=>Ok(hit),
                         None=>{
                             let dispatch=cache.dispatch_call(&serde_json::to_value(call)?);
                             // Transient read failures are retried here, so the runtime's
                             // RetryRead never sees them (see ui_tool_errors).
+                            let mut search = search.as_ref();
+                            let mut invoke = || host.invoke_with_search(&dispatch, control, search.take());
                             let result=if host.retries_transient(call) {
                                 crate::ui_tool_errors::retry_read(control,&|delay,control|host.retry_pause(delay,control),
-                                    &crate::ui_tool_errors::random_jitter,||host.invoke(&dispatch))
-                            } else {host.invoke(&dispatch)};
+                                    &crate::ui_tool_errors::random_jitter, invoke)
+                            } else {invoke()};
                             cache.finish(&result);
                             result
                         }
@@ -442,7 +541,7 @@ mod browser_model_tests {
         ] {
             let main = Main(AtomicUsize::new(0));
             let host = Browser(confident);
-            let routed = BrowserModel { model: &main, host: Some(&host) };
+            let routed = BrowserModel { model: &main, host: Some(&host), profile: Profile::Full };
             let tools = if has_tools {
                 vec![json!({"function":{"name":"browser_click"}})]
             } else {
@@ -465,7 +564,7 @@ mod decision_batch_tests {
         fn invoke(&self,_call:&Value)->io::Result<String>{let index=self.0.fetch_add(1,Ordering::SeqCst);if index==1{Err(io::Error::other("observed control changed"))}else{Ok("verified".into())}}
     }
     #[test] fn typed_batch_stops_after_first_error_without_replaying_or_dispatching_tail(){
-        let root=std::env::temp_dir();let host=Host(AtomicUsize::new(0));let tools=HostedTools{workspace:&root,host:Some(&host)};
+        let root=std::env::temp_dir();let host=Host(AtomicUsize::new(0));let tools=HostedTools{workspace:&root,host:Some(&host),search_routes:None,profile:Profile::Full};
         let calls=(0..3).map(|i|ToolCall{id:format!("browser-decision-{i}"),name:"browser_fill".into(),arguments:json!({"target":format!("e{i}"),"observation_id":"obs","text":"known"})}).collect::<Vec<_>>();
         let flag=AtomicBool::new(false);let result=tools.execute_batch(&calls,&Control{cancelled:&flag,deadline:None}).unwrap();
         assert_eq!(host.0.load(Ordering::SeqCst),2);assert_eq!(result.len(),3);assert!(!result[0].is_error);assert!(result[1].is_error);assert!(result[2].content.contains("decision_batch_stopped"));
@@ -496,7 +595,7 @@ mod read_cache_tests {
         crate::ui_read_cache::initialize(&connection).unwrap();
         let host=Host{db:crate::agent_host::DatabaseState::open(connection).unwrap(),dispatched:Mutex::default()};
         let root=dir.path().to_path_buf();
-        let tools=HostedTools{workspace:&root,host:Some(&host)};
+        let tools=HostedTools{workspace:&root,host:Some(&host),search_routes:None,profile:Profile::Full};
         let flag=AtomicBool::new(false);let control=Control{cancelled:&flag,deadline:None};
         let run=|name:&str,arguments:Value|tools.execute(&ToolCall{id:"c".into(),name:name.into(),arguments},&control).unwrap();
         let first=run("web_search",json!({"query":"seequent"}));
@@ -536,7 +635,7 @@ mod spill_tests {
         let workspace = kageha_workspace::task::TaskWorkspace::open(&dir.path().join("chat")).unwrap();
         let host = Host { workspace, output, evidence: Mutex::default(), outcomes: Mutex::default() };
         let root = dir.path().to_path_buf();
-        let reply = HostedTools { workspace: &root, host: Some(&host) }
+        let reply = HostedTools { workspace: &root, host: Some(&host), search_routes: None, profile: Profile::Full }
             .execute(&ToolCall { id: "call-9".into(), name: "remote_exec".into(), arguments: json!({}) },
                 &Control { cancelled: &AtomicBool::new(false), deadline: None })
             .unwrap();
@@ -586,7 +685,7 @@ mod tool_error_tests {
     }
     fn execute(host: &Host, name: &str, cancel: &AtomicBool) -> io::Result<ToolReply> {
         let root = std::env::temp_dir();
-        HostedTools { workspace: &root, host: Some(host) }
+        HostedTools { workspace: &root, host: Some(host), search_routes: None, profile: Profile::Full }
             .execute(&ToolCall { id: "c1".into(), name: name.into(), arguments: json!({}) }, &Control { cancelled: cancel, deadline: None })
     }
     fn envelope(reply: &ToolReply) -> Value {

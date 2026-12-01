@@ -55,7 +55,7 @@ fn an_image_capable_executor_gets_a_resized_photo_under_the_limit() {
     let photo = noisy_png(2000, 1000);
     assert!(photo.len() > 5_800_000, "fixture is {} bytes", photo.len());
     let mut messages = user();
-    add_images(&db(), vec![("inputs/photo.png".into(), "image/png".into(), photo)], &mut messages, &Vision::Inline).unwrap();
+    add_images(&db(), vec![("inputs/photo.png".into(), "image/png".into(), photo, None)], &mut messages, &Vision::Inline).unwrap();
     let parts = messages[0]["content"].as_array().unwrap();
     assert_eq!(parts[0]["text"], "what is this?");
     let url = parts[1]["image_url"]["url"].as_str().unwrap();
@@ -68,6 +68,21 @@ fn an_image_capable_executor_gets_a_resized_photo_under_the_limit() {
 }
 
 #[test]
+fn inline_video_frames_keep_their_timestamps_and_order() {
+    let mut messages = user();
+    let frames = ["0.0s", "2.6s"].map(|time| {
+        ("clip.mov".into(), "image/jpeg".into(), small_jpeg(), Some(format!("Frame at {time}")))
+    });
+    add_images(&db(), frames.into(), &mut messages, &Vision::Inline).unwrap();
+    let parts = messages[0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[1]["text"], "Frame at 0.0s");
+    assert_eq!(parts[2]["type"], "image_url");
+    assert_eq!(parts[3]["text"], "Frame at 2.6s");
+    assert_eq!(parts[4]["type"], "image_url");
+}
+
+#[test]
 fn a_text_only_turn_gets_a_cached_description_from_the_vision_model() {
     let db = db();
     let model = Seeing { requests: Mutex::new(Vec::new()) };
@@ -75,7 +90,7 @@ fn a_text_only_turn_gets_a_cached_description_from_the_vision_model() {
     let vision = Vision::Describe(Describer { model: &model, name: "cf-glm-5.3".into(), cancel: &cancel });
     for _ in 0..2 {
         let mut messages = user();
-        add_images(&db, vec![("inputs/jobs.jpg".into(), "image/jpeg".into(), small_jpeg())], &mut messages, &vision).unwrap();
+        add_images(&db, vec![("inputs/jobs.jpg".into(), "image/jpeg".into(), small_jpeg(), None)], &mut messages, &vision).unwrap();
         let text = messages[0]["content"].as_str().unwrap();
         assert!(text.contains("[Image inputs/jobs.jpg — description by cf-glm-5.3]: Software Engineer, Acme, Berlin"), "{text}");
         assert!(!has_images(&messages));
@@ -89,7 +104,7 @@ fn a_text_only_turn_gets_a_cached_description_from_the_vision_model() {
 #[test]
 fn without_a_vision_model_the_message_says_so_plainly() {
     let mut messages = user();
-    add_images(&db(), vec![("inputs/jobs.jpg".into(), "image/jpeg".into(), small_jpeg())], &mut messages,
+    add_images(&db(), vec![("inputs/jobs.jpg".into(), "image/jpeg".into(), small_jpeg(), None)], &mut messages,
         &Vision::Unavailable(NO_VISION_MODEL.into())).unwrap();
     let text = messages[0]["content"].as_str().unwrap();
     assert!(text.contains("image could not be analysed: no vision-capable model is configured"), "{text}");

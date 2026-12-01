@@ -22,19 +22,25 @@ release_dir="${CARGO_TARGET_DIR:-target}${target:+/$target}/release"
 name="kageha-$platform-$arch"
 root="$stage/$name"
 mkdir -p "$root/bin" "$root/share/kageha/webui"
-cargo build --locked --release -p kageha-harness -p kageha-loop -p kageha-workspace -p kageha-browser \
-  --bin kageha --bin kageha-loop --bin kageha-shell-service --bin kageha-browser
+cargo build --locked --release -p kageha-harness -p kageha-loop -p kageha-workspace -p kageha-browser -p kageha-runtime-service \
+  --bin kageha --bin kageha-loop --bin kageha-shell-service --bin kageha-browser --bin kageha-runtime-service
 npm --prefix frontend ci
 npm --prefix frontend run build -- --outDir "$root/share/kageha/webui" --sourcemap false
-for bin in kageha kageha-loop kageha-shell-service kageha-browser; do
+for bin in kageha kageha-loop kageha-shell-service kageha-browser kageha-runtime-service; do
   install -m 755 "$release_dir/$bin" "$root/bin/$bin"
 done
+if [[ "$os" == Linux ]]; then
+  cargo build --locked --release -p kageha-computer --bin kageha-computer
+  install -m 755 "$release_dir/kageha-computer" "$root/bin/"
+fi
 # Only version-controlled resources belong in the distribution.
 git archive HEAD:resources models.yaml skills | tar -x -C "$root/share/kageha"
 install -m 755 packaging/start "$root/start"
 install -m 644 LICENSE README.md "$root/"
+install -m 644 crates/kageha-loop/assets/carousel/OFL-Source*.txt "$root/"
 mkdir -p "$root/docs/assets"
-install -m 644 docs/assets/kageha-browser-demo.png "$root/docs/assets/"
+install -m 644 docs/assets/kageha-browser-demo.png docs/assets/kageha-personal-demo.png \
+  docs/assets/kageha-system-map.svg docs/assets/kageha-system-map.excalidraw "$root/docs/assets/"
 install -m 644 docs/LINUX_DEPLOYMENT.md "$root/docs/"
 if [[ "$os" == Darwin ]]; then
   cargo build --locked --release -p kageha-computer --bin kageha-computer

@@ -33,6 +33,8 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS ui_read_cache_scope ON ui_read_cache(scope,tool);",
     )?;
     db.execute("DELETE FROM ui_read_cache WHERE created<?", [crate::ui_store::now() - TTL_SECONDS])?;
+    // Older releases stored draft copies of private notes in this request cache.
+    db.execute("DELETE FROM ui_read_cache WHERE tool IN ('memory_get','memory_search')", [])?;
     Ok(())
 }
 
@@ -105,15 +107,39 @@ pub(crate) fn mark(content: &str, created: f64) -> String {
 /// The connector revision of an integration: access status, OAuth generation and agent
 /// assignment for Gmail (the same value as the Host's `recovery_revision`), and the OAuth
 /// generation with the stored integration record for the others.
-pub(crate) fn connector_revision(db: &Database, agent: &str, integration: &str) -> io::Result<String> {
-    if integration == "gmail" {
-        let access = crate::native_auth::gmail_access(db, agent).map_err(|(_, error)| io::Error::other(error))?;
-        return Ok(json!([access["status"], access["revision"], access["agents"]]).to_string());
+pub(crate) fn connector_revision(db: &Database, agent: &str, args: &Value) -> io::Result<String> {
+    let integration = args["integration"].as_str().unwrap_or("");
+    // Label reads are live. Recovery tracks changes to the accessible labels.
+    if crate::native_auth::account_label_argument(args).is_some() {
+        return crate::native_auth::read_account_status(db, agent, integration, &json!({}))
+            .map(|status| status.to_string()).map_err(|(_, error)| io::Error::other(error));
     }
+    if integration == "gmail" {
+        let account = crate::native_auth::gmail_account(args).map_err(|(_, error)| io::Error::other(error))?;
+        let access = crate::native_auth::gmail_access_for(db, agent, account).map_err(|(_, error)| io::Error::other(error))?;
+        let accounts = if args["operation"] == "status" && args.get("account").is_none() {
+            crate::native_auth::gmail_read_accounts(db, agent).map_err(|(_, error)| io::Error::other(error))?
+        } else if crate::native_auth::account_search::unscoped(args) {
+            let status = crate::native_auth::read_account_status(db, agent, integration, args)
+                .map_err(|(_, error)| io::Error::other(error))?;
+            status["accounts"].as_array().cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        return Ok(json!([access["status"], access["revision"], access["agents"], accounts]).to_string());
+    }
+    if crate::native_auth::multi_account(integration) && args["operation"] == "status" {
+        return crate::native_auth::read_account_status(db, agent, integration, args)
+            .map(|status| status.to_string()).map_err(|(_, error)| io::Error::other(error));
+    }
+    let account = crate::native_auth::account_for(integration, args).map_err(|(_, error)| io::Error::other(error))?;
     let connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
-    let generation = crate::ui_credentials::oauth_generation(&connection, integration).map_err(|(_, error)| io::Error::other(error))?;
-    let record = crate::ui_store::get(&connection, "integration", integration).map_err(io::Error::other)?;
-    Ok(json!([generation, record]).to_string())
+    let grant = crate::ui_credentials::oauth_metadata(&connection, account).map_err(|(_, error)| io::Error::other(error))?;
+    let generation = grant.as_ref().map_or(0, |grant| grant.revision);
+    let expired = grant.is_some_and(|grant| !grant.refreshable
+        && grant.expires_at_ms.is_some_and(|expiry| expiry <= kageha_credentials::crypto::now_ms()));
+    let record = crate::ui_store::get(&connection, "integration", account).map_err(io::Error::other)?;
+    Ok(json!([generation, record, expired]).to_string())
 }
 
 /// One cacheable read.
@@ -429,13 +455,15 @@ mod tests {
             fn tools(&self) -> Tools<'_> {
                 Tools {
                     db: &self.db, chat: CHAT, turn: &self.turn, workspace: &self.project, cancel: &self.cancel,
-                    acknowledgment: None,
                     news_synthesis: AtomicBool::new(false), capability_discoveries: Default::default(),
                     observations: std::sync::Mutex::new(ObservationCache::default()),
                     unavailable_sources: Default::default(), read_blockers: Default::default(), controls: &self.controls,
-                    persona: json!({"id":"main","name":"Kageha"}), knowledge_scope: Value::Null, providers: Vec::new(), role_providers: Default::default(),
+                    persona: json!({"id":"main","name":"Kageha"}), knowledge_scope: Value::Null, team_log: None, providers: Vec::new(), role_providers: Default::default(),
                     depth: 0, remote: Value::Null, machine: None, media_preferences: Value::Null, browser_constraints: Value::Null,
-                    workflow: Value::Null, resume_receipts: Vec::new(),
+                    personal_research: false, workflow: Value::Null, storefront_lookup: None, resume_receipts: Vec::new(),
+                    scheduled: false,
+                    unattended_email: false,
+                    scheduled_team_coordinator: false,
                     browser_decisions: crate::ui_browser_decisions::BrowserDecisions::new(&self.db, CHAT, &self.turn, &Value::Null),
                     spilled_outputs: Default::default(),
                     attachments: Default::default(),
@@ -454,13 +482,34 @@ mod tests {
             let arguments = json!({"path":"README.md","query":"q","integration":"gmail","operation":"status","name":"s","id":"m1","url":"https://example.com"});
             for spec in CAPABILITIES {
                 let plan = tools.read_cache(&call(spec.name, arguments.clone()));
-                if spec.effect != Effect::Read || !spec.cacheable {
+                if matches!(spec.name, "memory_get" | "memory_search") {
+                    assert!(matches!(plan, Plan::Live), "{} must use the current private store", spec.name);
+                } else if spec.effect != Effect::Read || !spec.cacheable {
                     assert!(matches!(plan, Plan::Dispatch | Plan::Invalidate { .. }), "{} must not be cached", spec.name);
                 } else {
                     assert!(matches!(plan, Plan::Read(_)), "{} should be a cacheable read", spec.name);
                 }
             }
             assert!(matches!(tools.read_cache(&call("mcp_call", json!({"server":"s","tool":"t","arguments":{}}))), Plan::Dispatch));
+        }
+
+        #[test]
+        fn private_note_recall_ignores_and_purges_legacy_request_cache_entries() {
+            let fixture = Fixture::new();
+            let tools = fixture.tools();
+            let query = call("memory_search", json!({"query":"appointment","refresh":false}));
+            let scope = crate::ui_task_completion::scope(&fixture.db, &fixture.turn).unwrap();
+            let stale = Lookup::new(&fixture.db, &scope, &query.name, &query.arguments, "");
+            stale.store(r#"{"value":[{"body":"An appointment to forget"}]}"#);
+            Lookup::new(&fixture.db, &scope, "web_search", &json!({"query":"appointment"}), "").store("{}");
+            assert!(stale.hit().is_some());
+            let plan = tools.read_cache(&query);
+            assert!(matches!(plan, Plan::Live));
+            assert!(plan.hit().is_none());
+            assert_eq!(plan.dispatch_call(&serde_json::to_value(&query).unwrap())["arguments"], json!({"query":"appointment"}));
+            initialize(&fixture.db.lock().unwrap()).unwrap();
+            assert!(stale.hit().is_none());
+            assert_eq!(entries(&fixture.db), 1);
         }
 
         #[test]

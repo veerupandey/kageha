@@ -1,6 +1,6 @@
 import { BrowserDecisionRoute } from "./BrowserDecisionRoute";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MouseEvent, WheelEvent } from "react";
+import type { MouseEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { api } from "../api/client";
 import type { BrowserState } from "../api/types";
@@ -59,10 +59,40 @@ const EMPTY: BrowserState = {
   canControl: true,
 };
 
+interface PreviewWheel {
+  x: number;
+  y: number;
+  deltaX: number;
+  deltaY: number;
+}
+
 interface BrowserPanelProps {
   onCollapse?: () => void;
   embeddedInWorkspace?: boolean;
   visible?: boolean;
+}
+
+async function downloadBrowserDrafts(sessionId: string) {
+  try {
+    const result = await api<{ drafts: Array<{ page: string; saved_at_ms: number; fields: { label: string; value: string; truncated?: boolean }[] }> }>(
+      "/api/sessions/" + encodeURIComponent(sessionId) + "/browser/drafts");
+    if (!result.drafts.length) {
+      window.alert("No saved private-browser drafts in this chat.");
+      return;
+    }
+    const text = result.drafts.map(draft => [
+      draft.page, new Date(draft.saved_at_ms).toISOString(),
+      ...draft.fields.map(field => field.label + "\n" + field.value + (field.truncated ? "\n[Truncated]" : "")),
+    ].join("\n\n")).join("\n\n---\n\n");
+    const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "kageha-browser-drafts.txt";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : "Browser draft recovery failed.");
+  }
 }
 
 export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible }: BrowserPanelProps) {
@@ -99,6 +129,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     try { accountTab = String(JSON.parse(pendingApproval.detail).rust_tab || ""); }
     catch { /* The approval card handles incomplete details. */ }
   }
+  const manualHandoff = state.manualHandoff;
   const onAccountTab = Boolean(accountTab && state.tabs.some(tab => tab.active && tab.tabHandle === accountTab));
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -111,13 +142,38 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   const [error, setError] = useState("");
   const operationError = useRef("");
   const previewRef = useRef<HTMLImageElement | HTMLCanvasElement | null>(null);
-  const setPreviewElement = useCallback((node: HTMLImageElement | HTMLCanvasElement | null) => { previewRef.current = node; }, []);
+  const previewWheelHandler = useRef<(event: WheelEvent) => void>(() => {});
+  const handleNativeWheel = useCallback<EventListener>(event => previewWheelHandler.current(event as WheelEvent), []);
+  const setPreviewElement = useCallback((node: HTMLImageElement | HTMLCanvasElement | null) => {
+    const previous = previewRef.current;
+    previous?.removeEventListener("wheel", handleNativeWheel);
+    previewRef.current = node;
+    node?.addEventListener("wheel", handleNativeWheel, { passive: false });
+  }, [handleNativeWheel]);
   const previewBoxRef = useRef<HTMLDivElement | null>(null);
   const addressRef = useRef<HTMLInputElement | null>(null);
   const tabListRef = useRef<HTMLDivElement | null>(null);
   const pointerDown = useRef(false);
-  const heldPointer = useRef<{ session: string; binding: string; button: string; x: number; y: number } | null>(null);
+  const heldPointer = useRef<{
+    session: string;
+    binding: string;
+    button: string;
+    x: number;
+    y: number;
+    controlGeneration?: number;
+  } | null>(null);
+  const wsRef = useRef<{
+    socket: WebSocket;
+    sessionId: string;
+    bindingId: string;
+    pending: Map<number, { resolve: () => void; reject: (err: Error) => void; timer: number }>;
+  } | null>(null);
+  const wsSeq = useRef(0);
   const inputQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingWheel = useRef<PreviewWheel | null>(null);
+  const pendingType = useRef<{ text: string; binding: string; controlGeneration?: number } | null>(null);
+  const scrollRecovery = useRef<{ source: string } | null>(null);
+  const scrollFailure = useRef(0);
   const moveSequence = useRef(0);
   const lastMoveAt = useRef(0);
   const lastMovePt = useRef({ x: 0, y: 0 });
@@ -154,17 +210,21 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   const [tabCandidates, setTabCandidates] = useState<BrowserState | undefined>();
   const [previewBoxSize, setPreviewBoxSize] = useState({ width: 0, height: 0 });
   const lastNovncRef = useRef("");
-  const rustClick = useRef<{ binding: string; generation: number; x: number; y: number; button: string } | null>(null);
   const releasePointer = useCallback(() => {
-    rustClick.current = null;
     const held = heldPointer.current;
     if (!held) return;
     heldPointer.current = null;
     pointerDown.current = false;
     inputQueue.current = inputQueue.current.catch(() => {}).then(() => api(
       `/api/sessions/${encodeURIComponent(held.session)}/browser/action`, {
-        method: "POST", body: JSON.stringify({ action: "mouseup", x: held.x, y: held.y,
-          button: held.button, bindingId: held.binding }),
+        method: "POST", body: JSON.stringify({
+          action: "mouseup",
+          x: held.x,
+          y: held.y,
+          button: held.button,
+          bindingId: held.binding,
+          ...(held.controlGeneration !== undefined ? { controlGeneration: held.controlGeneration } : {}),
+        }),
       },
     )).catch(() => {});
   }, []);
@@ -184,6 +244,11 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         && (next.revision ?? 0) < (prev.revision ?? 0)) return false;
     appliedSequence.current = sequence;
     const sameBinding = prev.bindingId === next.bindingId;
+    if (!sameBinding || prev.controlGeneration !== next.controlGeneration || next.lockedBy !== "user") {
+      pendingWheel.current = null;
+      pendingType.current = null;
+      scrollRecovery.current = null;
+    }
     if (!sameBinding) {
       operationError.current = "";
       releasePointer();
@@ -196,8 +261,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     if (!sameBinding) {
       setPanelFit(0);
       setPaintedUrl("");
-    setPaintedTarget(undefined);
-    setPaintedBinding(undefined);
+      setPaintedTarget(undefined);
       setPaintedBinding(undefined);
       setPreviewMetrics(null);
       setReloading(false);
@@ -233,7 +297,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     measurePreview();
   }, [deviceMode, measurePreview]);
 
-  const previewPoint = (event: MouseEvent<HTMLElement>) => {
+  const previewPoint = (event: { clientX: number; clientY: number }) => {
     const image = previewRef.current;
     const viewport = screencastViewport(state);
     if (!image) return { x: 0, y: 0 };
@@ -249,9 +313,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     });
   };
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     if (!sessionId || promoting) return;
-    if (stateRead.current?.sessionId === sessionId) return;
+    if (!force && stateRead.current?.sessionId === sessionId) return;
     stateRead.current?.controller.abort();
     const controller = new AbortController();
     const request = { sessionId, controller };
@@ -293,6 +357,10 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     setReloading(false);
     setControlChanging(false);
     controlTransfer.current = false;
+    pendingWheel.current = null;
+    pendingType.current = null;
+    scrollRecovery.current = null;
+    inputQueue.current = Promise.resolve();
     pointerDown.current = false;
     setPaintedStream("");
     setPreviewMetrics(null);
@@ -306,7 +374,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
 
   const agentDriving = state.lockedBy === "agent" || Boolean(state.agentLocked);
   const actionNeedsReview = browserActionNeedsReview(state.pendingBrowserActions, state.browserActionHold);
-  const agentRunning = !actionNeedsReview && !rustAccountHandoff && state.connected && agentDriving && runStatus === "running";
+  const agentRunning = !actionNeedsReview && !rustAccountHandoff && !manualHandoff && state.connected && agentDriving && runStatus === "running";
   const artifactUrl = getArtifactUrl(address || state.url || "", sessionId);
   const showIframe = Boolean(artifactUrl && viewMode !== "stream");
   const blankPage = isBlankBrowserUrl(state.url || "");
@@ -326,19 +394,43 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   activeStreamUrl.current = liveStreamUrl;
   const streamReady = Boolean(liveStreamUrl && paintedStream === liveStreamUrl);
 
+  const latestBindingRef = useRef<string | undefined>(undefined);
+  latestBindingRef.current = state.bindingId;
+
+  useEffect(() => {
+    if (!sessionId || !panelVisible || state.backend !== "rust" || state.selectedProfile !== "private"
+      || !state.connected || !state.bindingId) return;
+    const bindingId = state.bindingId;
+    const noteVisible = () => {
+      if (document.visibilityState === "hidden") return;
+      void api(`/api/sessions/${encodeURIComponent(sessionId)}/browser/visible`, {
+        method: "POST", body: JSON.stringify({ bindingId }),
+      }).catch(() => {});
+    };
+    noteVisible();
+    const timer = window.setInterval(noteVisible, 60000);
+    document.addEventListener("visibilitychange", noteVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", noteVisible);
+    };
+  }, [sessionId, panelVisible, state.backend, state.selectedProfile, state.connected, state.bindingId]);
+
   useEffect(() => {
     if (!sessionId || !state.previewAcknowledgment || !state.bindingId || !panelVisible) return;
+    const bound = state.bindingId;
     const withdraw = () => {
       lastPaintReport.current = { binding: "", at: 0 };
       void api(`/api/sessions/${encodeURIComponent(sessionId)}/browser/paint`, {
-        method: "POST", body: JSON.stringify({ bindingId: state.bindingId, displayed: false }),
+        method: "POST", body: JSON.stringify({ bindingId: bound, displayed: false }),
       }).catch(() => {});
     };
     const visibility = () => { if (document.visibilityState === "hidden") withdraw(); };
     document.addEventListener("visibilitychange", visibility);
     return () => {
       document.removeEventListener("visibilitychange", visibility);
-      withdraw();
+      // Only withdraw when hiding/closing the active binding; binding rotation already supersedes it.
+      if (latestBindingRef.current === bound) withdraw();
     };
   }, [sessionId, state.previewAcknowledgment, state.bindingId, panelVisible]);
 
@@ -420,8 +512,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     };
   }, [panelMode, setPanelMode]);
 
-  const call = useCallback(async (path: string, body: Record<string, unknown>) => {
+  const call = useCallback(async (path: string, body: Record<string, unknown>, keepOperationError = false) => {
     if (!sessionId || stateRef.current.stateUnavailable) return;
+    if (path === "action" || path === "promote") pendingWheel.current = null;
     const requestedSession = sessionId;
     const generation = sessionGeneration.current;
     const sequence = ++requestSequence.current;
@@ -437,8 +530,8 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       if (currentSessionRef.current !== requestedSession) return;
       if (!applyState(next, sequence, generation)) return;
       const result = String(next.result || "");
-      operationError.current = "";
-      setError(next.error || (result.startsWith("ERROR") ? result : "") || "");
+      if (!keepOperationError) operationError.current = "";
+      setError(next.error || (result.startsWith("ERROR") ? result : "") || operationError.current);
       return next;
     } catch (err) {
       if (currentSessionRef.current === requestedSession && generation === sessionGeneration.current && sequence >= appliedSequence.current) {
@@ -487,18 +580,29 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     if (state.backend === "rust" && (state.selectedProfile === "chrome" || state.selectedProfile === "comet")) return;
     if (!panelVisible) return;
 
+    const privateBrowser = state.backend === "rust" && state.selectedProfile === "private";
     let cancelled = false;
+    let pending = false;
     let tries = 0;
     const tick = async () => {
-      if (cancelled || tries >= 8) return;
+      if (cancelled || pending || tries >= 8 || (privateBrowser && document.visibilityState === "hidden")) return;
       tries += 1;
+      pending = true;
       await call("connect", {});
+      pending = false;
       if (!cancelled) timer = window.setTimeout(() => void tick(), 1500);
     };
     let timer = window.setTimeout(() => void tick(), 0);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden" || pending) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void tick(), 0);
+    };
+    if (privateBrowser) document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      if (privateBrowser) document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [sessionId, hydrated, state.bindingId, state.connected, state.connectionStatus, state.backend, state.selectedProfile,
     state.previewOnly, panelVisible, call, promoting]);
@@ -539,27 +643,100 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       setError(operationError.current);
     }
   };
-  const sendInput = useCallback((name: string, extra: Record<string, unknown> = {}) => {
-    const { bindingId: binding, controlGeneration } = stateRef.current;
+  const sendInput = useCallback((name: string, extra: Record<string, unknown> = {}, wheel?: PreviewWheel) => {
+    const { bindingId: binding, controlGeneration, backend } = stateRef.current;
     if (!sessionId || !binding || promoting || controlTransfer.current) return;
-    const move = name === "mousemove" ? ++moveSequence.current : 0;
+    if (!wheel) pendingWheel.current = null;
+    if (name !== "type") pendingType.current = null;
+    let typedBatch: { text: string; binding: string; controlGeneration?: number } | null = null;
+    if (name === "type" && typeof extra.text === "string") {
+      const existing = pendingType.current;
+      if (existing && existing.binding === binding && existing.controlGeneration === controlGeneration
+          && existing.text.length + extra.text.length <= 512) {
+        existing.text += extra.text;
+        return;
+      }
+      typedBatch = { text: extra.text, binding, controlGeneration };
+      pendingType.current = typedBatch;
+    }
+    const move = (name === "mousemove" || name === "move") ? ++moveSequence.current : 0;
     const generation = sessionGeneration.current;
+    const failure = scrollFailure.current;
+    const isCurrent = () => generation === sessionGeneration.current && currentSessionRef.current === sessionId
+      && stateRef.current.bindingId === binding && stateRef.current.lockedBy === "user"
+      && stateRef.current.controlGeneration === controlGeneration && !controlTransfer.current;
     inputQueue.current = inputQueue.current.catch(() => {}).then(() => {
-      if (generation !== sessionGeneration.current || currentSessionRef.current !== sessionId || stateRef.current.bindingId !== binding
-          || stateRef.current.lockedBy !== "user" || stateRef.current.controlGeneration !== controlGeneration
+      if (wheel) {
+        if (pendingWheel.current !== wheel) return;
+        pendingWheel.current = null;
+      }
+      let payloadExtra = extra;
+      if (typedBatch) {
+        if (pendingType.current !== typedBatch) return;
+        pendingType.current = null;
+        payloadExtra = { text: typedBatch.text };
+      }
+      if (!isCurrent()
           || (stateRef.current.stateUnavailable && name !== "mouseup")
+          || ((name === "click" || name === "mousedown" || name === "mouseup")
+              && (scrollRecovery.current || failure !== scrollFailure.current))
           || (move && move !== moveSequence.current)) return;
+      const body = {
+        action: name,
+        ...(wheel || payloadExtra),
+        bindingId: binding,
+        controlGeneration,
+        ...(backend === "rust" ? { fast: true } : {}),
+      };
+      const ws = wsRef.current;
+      if (
+        backend === "rust"
+        && ws
+        && ws.sessionId === sessionId
+        && ws.bindingId === binding
+        && ws.socket.readyState === WebSocket.OPEN
+      ) {
+        return new Promise<void>((resolve, reject) => {
+          const id = ++wsSeq.current;
+          const timeoutMs = wheel ? 3000 : 5000;
+          const timer = window.setTimeout(() => {
+            ws.pending.delete(id);
+            reject(new Error("action_outcome_uncertain"));
+          }, timeoutMs);
+          ws.pending.set(id, { resolve, reject, timer });
+          try {
+            ws.socket.send(JSON.stringify({ id, ...body }));
+          } catch (err) {
+            window.clearTimeout(timer);
+            ws.pending.delete(id);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      }
       return api(`/api/sessions/${encodeURIComponent(sessionId)}/browser/action`, {
-      method: "POST",
-      body: JSON.stringify({ action: name, ...extra, bindingId: binding, controlGeneration }),
-      });
+        method: "POST",
+        body: JSON.stringify(body),
+        ...(wheel ? { signal: AbortSignal.timeout(3000) } : {}),
+      }).then(() => undefined);
     }).catch((err) => {
-      if (useAppStore.getState().sessionId === sessionId && stateRef.current.bindingId === binding) {
-        operationError.current = err instanceof Error ? err.message : String(err);
-        setError(operationError.current);
+      if (wheel) {
+        if (!isCurrent()) return;
+        pendingWheel.current = null;
+        scrollFailure.current += 1;
+        scrollRecovery.current = { source: activeStreamUrl.current };
+        setStreamAttempt(attempt => attempt + 1);
+        return;
+      }
+      if (isCurrent()) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!/browser_binding_changed|view changed/i.test(message)) {
+          operationError.current = message;
+          setError(operationError.current);
+        }
+        void refresh(true);
       }
     });
-  }, [sessionId, promoting]);
+  }, [sessionId, promoting, refresh]);
   const promote = (target: string) => {
     if (promoting || stateRef.current.stateUnavailable) return;
     const userBackend = ["comet", "chrome", "cdp"].includes(target.replace(/^profile:/, ""));
@@ -576,14 +753,14 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
           const heldByAgent = stateRef.current.lockedBy === "agent";
           const taken = heldByAgent ? await call("lease", { action: "take" }) : undefined;
           if (heldByAgent && (taken?.lockedBy !== "user" || generation !== sessionGeneration.current)) return;
-          await call("promote", request);
+          const switched = await call("promote", request);
           // A profile choice borrows control for this switch. An explicit user
           // takeover or a newer lease stays with its owner.
           const current = stateRef.current;
           if (taken?.backend === "rust" && taken.controlGeneration != null &&
               generation === sessionGeneration.current && current.lockedBy === "user" &&
               current.controlGeneration === taken.controlGeneration) {
-            await call("lease", { action: "return" });
+            await call("lease", { action: "return" }, !switched);
           }
           return;
         }
@@ -628,6 +805,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   const setDriver = async (who: "agent" | "you") => {
     if (promoting || controlTransfer.current) return;
 
+    pendingWheel.current = null;
     if (who === "you") pinWorkspaceSurface("live");
     const generation = sessionGeneration.current;
     controlTransfer.current = true;
@@ -635,12 +813,27 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     try {
       // Transfer ownership without changing the external page's viewport.
       // Always send an explicit return: local state can lag a server restart.
-      await call("lease", { action: who === "you" ? "take" : "return" });
+      await call("lease", {
+        action: who === "you" ? "take" : "return",
+        ...(stateRef.current.manualHandoff ? { handoffId: stateRef.current.manualHandoff.id } : {}),
+      });
     } finally {
       if (generation === sessionGeneration.current) {
         controlTransfer.current = false;
         setControlChanging(false);
       }
+    }
+  };
+  const deferManualHandoff = async () => {
+    if (!sessionId || !manualHandoff) return;
+    try {
+      await api(`/api/sessions/${encodeURIComponent(sessionId)}/browser/lease`, {
+        method: "POST",
+        body: JSON.stringify({ action: "defer-handoff", handoffId: manualHandoff.id }),
+      });
+      await refresh();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
     }
   };
   const fitPageToPanel = () => {
@@ -680,7 +873,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     if (layoutRequest.current === key || (!responsive && !layoutRequest.current)) return;
     const timer = window.setTimeout(() => {
       layoutRequest.current = key;
-      void call("layout", { mode: responsive ? "panel" : "native", ...(responsive ? size : {}), ...(dpr > 1 ? { dpr } : {}) });
+      void call("layout", { mode: responsive ? "panel" : "native", ...(responsive ? size : {}), ...(dpr > 1 ? { dpr } : {}) }, true);
     }, 280);
     return () => window.clearTimeout(timer);
   }, [panelVisible, state.connected, state.bindingId, state.novncUrl, state.backend, state.selectedProfile,
@@ -696,13 +889,72 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   );
 
   const canDrivePage = state.connected && !state.previewOnly && !state.stateUnavailable && !controlChanging && !promoting && state.lockedBy === "user" && !state.agentLocked
-    && !streamFailed && (!liveStreamUrl || streamReady)
+    && state.inputStatus?.ready !== false && !streamFailed && (!liveStreamUrl || streamReady)
     && (state.backend !== "rust" || Boolean(state.viewport && state.controlGeneration && streamReady))
     && Boolean(state.bindingId && !targetChanged);
   const pointerButton = (event: MouseEvent<HTMLElement>) =>
     event.button === 2 ? "right" : event.button === 1 ? "middle" : "left";
   const withinViewport = ({ x, y }: { x: number; y: number }) =>
     x >= 0 && y >= 0 && x < (state.viewport?.width ?? 0) && y < (state.viewport?.height ?? 0);
+
+  useEffect(() => {
+    const binding = state.bindingId;
+    if (
+      !sessionId
+      || !binding
+      || state.backend !== "rust"
+      || !canDrivePage
+      || import.meta.env.MODE === "test"
+      || typeof window === "undefined"
+      || !/^https?:$/.test(window.location?.protocol ?? "")
+      || typeof WebSocket !== "function"
+    ) {
+      return;
+    }
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(sessionId)}/browser/ws`;
+    const socket = new WebSocket(url);
+    const entry = {
+      socket,
+      sessionId,
+      bindingId: binding,
+      pending: new Map<number, { resolve: () => void; reject: (err: Error) => void; timer: number }>(),
+    };
+    wsRef.current = entry;
+    const rejectAll = (reason: string) => {
+      for (const item of entry.pending.values()) {
+        window.clearTimeout(item.timer);
+        item.reject(new Error(reason));
+      }
+      entry.pending.clear();
+    };
+    socket.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as { id?: number; ok?: boolean; error?: string };
+        if (typeof msg.id !== "number") return;
+        const pending = entry.pending.get(msg.id);
+        if (!pending) return;
+        entry.pending.delete(msg.id);
+        window.clearTimeout(pending.timer);
+        if (msg.ok) pending.resolve();
+        else pending.reject(new Error(msg.error || "Browser input failed"));
+      } catch {
+        // Ignore malformed messages
+      }
+    };
+    socket.onerror = () => rejectAll("WebSocket connection error");
+    socket.onclose = () => {
+      if (wsRef.current === entry) wsRef.current = null;
+      rejectAll("WebSocket closed");
+    };
+    return () => {
+      if (wsRef.current === entry) wsRef.current = null;
+      rejectAll("WebSocket closed");
+      if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.close();
+      }
+    };
+  }, [sessionId, state.backend, state.bindingId, canDrivePage]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -742,38 +994,58 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [action, canDrivePage, liveStreamUrl, panelMode, sendInput, sessionId, state.connected, state.frame]);
 
+  const emitClickWave = (event: MouseEvent<HTMLElement>) => {
+    const boxRect = previewBoxRef.current?.getBoundingClientRect();
+    if (!boxRect) return;
+    const clickX = event.clientX - boxRect.left;
+    const clickY = event.clientY - boxRect.top;
+    const id = Date.now() + Math.random();
+    setUserClicks((prev) => [...prev.slice(-3), { id, x: clickX, y: clickY }]);
+    window.setTimeout(() => {
+      setUserClicks((prev) => prev.filter((c) => c.id !== id));
+    }, 550);
+  };
+
+  const clampRustPoint = ({ x, y }: { x: number; y: number }) => {
+    const width = Math.max(1, stateRef.current.viewport?.width ?? 1);
+    const height = Math.max(1, stateRef.current.viewport?.height ?? 1);
+    return {
+      x: Math.max(0, Math.min(width - 0.01, x)),
+      y: Math.max(0, Math.min(height - 0.01, y)),
+    };
+  };
+
   const onPreviewMouseDown = (event: MouseEvent<HTMLElement>) => {
-    if (!canDrivePage) return;
+    if (!canDrivePage || scrollRecovery.current) return;
+    pendingWheel.current = null;
     event.preventDefault();
     previewRef.current?.focus();
-    const { x, y } = previewPoint(event);
-    if (state.backend === "rust") {
-      if (!withinViewport({ x, y })) return;
-      rustClick.current = { binding: state.bindingId!, generation: state.controlGeneration!, x, y, button: pointerButton(event) };
-      return;
-    }
+    const point = previewPoint(event);
+    if (state.backend === "rust" && !withinViewport(point)) return;
+    const { x, y } = point;
     pointerDown.current = true;
-    if (sessionId && stateRef.current.bindingId)
-      heldPointer.current = { session: sessionId, binding: stateRef.current.bindingId, button: pointerButton(event), x, y };
+    const button = pointerButton(event);
+    if (sessionId && stateRef.current.bindingId) {
+      heldPointer.current = {
+        session: sessionId,
+        binding: stateRef.current.bindingId,
+        button,
+        x,
+        y,
+        controlGeneration: stateRef.current.controlGeneration,
+      };
+    }
     lastMoveAt.current = performance.now();
     lastMovePt.current = { x, y };
-    sendInput("mousedown", { x, y, button: pointerButton(event) });
-
-    const boxRect = previewBoxRef.current?.getBoundingClientRect();
-    if (boxRect) {
-      const clickX = event.clientX - boxRect.left;
-      const clickY = event.clientY - boxRect.top;
-      const id = Date.now() + Math.random();
-      setUserClicks((prev) => [...prev.slice(-3), { id, x: clickX, y: clickY }]);
-      window.setTimeout(() => {
-        setUserClicks((prev) => prev.filter((c) => c.id !== id));
-      }, 550);
-    }
+    sendInput("mousedown", { x, y, button });
+    emitClickWave(event);
   };
 
   const onPreviewMouseMove = (event: MouseEvent<HTMLElement>) => {
-    if (!canDrivePage || state.backend === "rust") return;
-    const { x, y } = previewPoint(event);
+    if (!canDrivePage) return;
+    const raw = previewPoint(event);
+    if (state.backend === "rust" && !pointerDown.current && !withinViewport(raw)) return;
+    const { x, y } = state.backend === "rust" ? clampRustPoint(raw) : raw;
     if (
       !shouldSamplePointer({
         now: performance.now(),
@@ -789,22 +1061,18 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     lastMoveAt.current = performance.now();
     lastMovePt.current = { x, y };
     if (heldPointer.current) Object.assign(heldPointer.current, { x, y });
-    sendInput("mousemove", { x, y });
+    if (state.backend === "rust") {
+      sendInput("move", { x, y, buttons: event.buttons });
+    } else {
+      sendInput("mousemove", { x, y });
+    }
   };
 
   const onPreviewMouseUp = (event: MouseEvent<HTMLElement>) => {
-    if (state.backend === "rust") {
-      const click = rustClick.current;
-      rustClick.current = null;
-      if (!canDrivePage || !click || click.binding !== state.bindingId || click.generation !== state.controlGeneration) return;
-      const { x, y } = previewPoint(event);
-      if (withinViewport({ x, y }) && Math.hypot(click.x - x, click.y - y) <= 8 && click.button === pointerButton(event)) {
-        sendInput("click", { x, y, button: click.button });
-      }
-      return;
-    }
     if (!canDrivePage && !pointerDown.current) return;
-    const { x, y } = previewPoint(event);
+    const raw = previewPoint(event);
+    if (state.backend === "rust" && !pointerDown.current && !withinViewport(raw)) return;
+    const { x, y } = state.backend === "rust" ? clampRustPoint(raw) : raw;
     pointerDown.current = false;
     heldPointer.current = null;
     sendInput("mouseup", { x, y, button: pointerButton(event) });
@@ -823,12 +1091,34 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     };
   }, [releasePointer]);
 
-  const onPreviewWheel = (event: WheelEvent<HTMLElement>) => {
-    if (!state.connected || !canDrivePage) return;
-    event.preventDefault();
+  previewWheelHandler.current = (event: WheelEvent) => {
+    if (!canDrivePage || stateRef.current.bindingId !== state.bindingId
+        || stateRef.current.controlGeneration !== state.controlGeneration) return;
     const { x, y } = previewPoint(event);
     if (state.backend === "rust" && !withinViewport({ x, y })) return;
-    sendInput("wheel", { x, y, deltaX: event.deltaX, deltaY: event.deltaY });
+    event.preventDefault();
+    if (scrollRecovery.current) return;
+    if (state.backend !== "rust") {
+      sendInput("wheel", { x, y, deltaX: event.deltaX, deltaY: event.deltaY });
+      return;
+    }
+    const deltaMode = event.deltaMode;
+    const { width, height } = screencastViewport(state);
+    const deltaX = event.deltaX * (deltaMode === 2 ? width : deltaMode === 1 ? 16 : 1);
+    const deltaY = event.deltaY * (deltaMode === 2 ? height : deltaMode === 1 ? 16 : 1);
+    if (!deltaX && !deltaY) return;
+    const pending = pendingWheel.current;
+    const wheel = {
+      x, y,
+      deltaX: Math.max(-2000, Math.min(2000, (pending?.deltaX ?? 0) + deltaX)),
+      deltaY: Math.max(-2000, Math.min(2000, (pending?.deltaY ?? 0) + deltaY)),
+    };
+    if (pending) {
+      Object.assign(pending, wheel);
+    } else {
+      pendingWheel.current = wheel;
+      sendInput("wheel", {}, wheel);
+    }
   };
 
   useEffect(() => {
@@ -988,6 +1278,8 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   const pageViewport = screencastViewport(state);
   const retainedStream = panelVisible && !targetChanged && Boolean(paintedStream);
   const rasterCanvas = !showIframe && !embeddedGuest && !novncEmbedSrc && !blankPage && Boolean(liveStreamUrl || retainedStream || frameUrl);
+  const waitingForManualPreview = controlling && state.backend === "rust" && !blankPage
+    && !showIframe && !embeddedGuest && !novncEmbedSrc && !canDrivePage;
   const canvasSize = previewZoom === "responsive" ? previewBoxSize : previewZoom === "fit-width" && previewBoxSize.width > 0
     ? {
         width: previewBoxSize.width,
@@ -1023,7 +1315,8 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       <header className={cn("browser-control-bar", blankPage && !state.connected && "sr-only")} aria-label="Browser control">
           <div className="browser-control-status" role="status">
             <span className="browser-status-dot" aria-hidden="true" />
-            <span>{promoting ? "Switching browser…" : state.stateUnavailable ? "Waiting for browser…" : !state.connected ? "Browser disconnected" : state.layout?.pending ? "Layout update queued" : retainedStream && !streamReady ? "Reconnecting preview…" : state.inputStatus?.ready === false ? "Browser input unavailable" : controlling ? "You have control" : rustAccountHandoff ? "Waiting for you" : actionNeedsReview ? "Action needs review" : blankPage ? "No page open" : "Browser ready"}</span>
+            {scrollRecovery.current && <span>Scroll didn’t finish. Refreshing the preview…</span>}
+            <span>{promoting ? "Switching browser…" : state.stateUnavailable ? "Waiting for browser…" : !state.connected ? "Browser disconnected" : state.layout?.pending ? "Layout update queued" : state.inputStatus?.ready === false ? "Browser input unavailable" : retainedStream && !streamReady ? "Reconnecting preview…" : waitingForManualPreview ? "Waiting for live preview…" : controlling ? "You have control" : rustAccountHandoff || manualHandoff ? "Waiting for you" : actionNeedsReview ? "Action needs review" : blankPage ? "No page open" : "Browser ready"}</span>
             {panelVisible && state.backend === "rust" && state.connected && !state.stateUnavailable
               && !blankPage && !streamFailed && state.bindingId && !targetChanged
               && (!liveStreamUrl || streamReady) && <span>Live preview</span>}
@@ -1037,7 +1330,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
               <BrowserActionNotice actions={state.pendingBrowserActions!} hold={state.browserActionHold} defaultExpanded />
             </Popover.Content></Popover.Portal>
           </Popover.Root>}
-          {state.previewOnly ? <span className="text-xs text-muted">Preview only</span> : <button type="button" className="browser-control-button" aria-busy={controlChanging} disabled={controlChanging || Boolean(promoting) || !state.connected || state.stateUnavailable || state.canControl === false}
+          {state.previewOnly ? <span className="text-xs text-muted">Preview only</span> : !manualHandoff && <button type="button" className="browser-control-button" aria-busy={controlChanging} disabled={controlChanging || Boolean(promoting) || !state.connected || state.stateUnavailable || state.canControl === false}
             onClick={() => setDriver(controlling ? "agent" : "you")}>
             {controlChanging ? "Transferring…" : controlling ? "Return control to agent" : "Take control"}
           </button>}
@@ -1082,6 +1375,25 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         </p>
       )}
       {promoting && <p role="status" className="shrink-0 border-b border-line bg-surface px-3 py-2 text-xs text-muted">{promoting === "recovery-tab" ? "Opening a new tab…" : "Switching browser session…"}</p>}
+      {manualHandoff && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
+          <span role="status">{manualHandoff.state === "reconnect" ? "Reconnect or select the original browser tab to continue" :
+            manualHandoff.kind === "form" ? (manualHandoff.ready ? `Select the value for ${manualHandoff.field} in this tab` : `Waiting for the live preview to select ${manualHandoff.field}`) :
+            manualHandoff.state === "taken" && controlling ? "Finish the verification in this tab" :
+            manualHandoff.ready ? "This tab needs your input" : "Waiting for the live preview of the verification tab"}</span>
+          <div className="flex items-center gap-2">
+            {manualHandoff.state === "taken" && controlling ? (
+              <button type="button" className="browser-control-button" disabled={controlsBusy}
+                onClick={() => void setDriver("agent")}>{manualHandoff.kind === "form" ? "Return control" : "Return control and resume"}</button>
+            ) : manualHandoff.ready && streamReady && (
+              <button type="button" className="browser-control-button" disabled={controlsBusy}
+                onClick={() => void setDriver("you")}>Take over this tab</button>
+            )}
+            <button type="button" className="browser-control-button" disabled={controlsBusy}
+              onClick={() => void deferManualHandoff()}>Defer</button>
+          </div>
+        </div>
+      )}
       {rustAccountHandoff ? (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
           <span role="status" className="flex items-center gap-2"><Icon.Shield size={13} className="shrink-0" />{onAccountTab ? "Complete the account step here" : "Return to the account tab"}</span>
@@ -1344,6 +1656,12 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
             </StageIdentity>
 
             <div className="stage-actions">
+              {sessionId && !machineActive && (
+                <button type="button" className="stage-icon-btn" aria-label="Recover browser drafts" title="Download saved browser drafts"
+                  onClick={() => void downloadBrowserDrafts(sessionId)}>
+                  <Icon.File size={14} />
+                </button>
+              )}
               {artifactUrl && (
                 <div className="flex items-center rounded-md border border-line bg-surface/80 p-0.5 shadow-2xs mr-1 text-xs">
                   <button
@@ -1711,7 +2029,6 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
               onMouseDown={onPreviewMouseDown}
               onMouseMove={onPreviewMouseMove}
               onMouseUp={onPreviewMouseUp}
-              onWheel={onPreviewWheel}
               onContextMenu={(event) => event.preventDefault()}
               onFailure={() => {
                 if (activeStreamUrl.current !== liveStreamUrl) return;
@@ -1719,8 +2036,20 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
                 setStreamFailures((count) => count + 1);
                 setStreamAttempt((count) => count + 1);
               }}
+              onStreamEnd={() => {
+                if (activeStreamUrl.current !== liveStreamUrl) return;
+                const previousBinding = stateRef.current.bindingId;
+                void refresh(true).then(() => {
+                  if (activeStreamUrl.current === liveStreamUrl && stateRef.current.bindingId === previousBinding) {
+                    setStreamAttempt((count) => count + 1);
+                  }
+                });
+              }}
               onFrame={() => {
-                if (stateRef.current.bindingId?.split(":")[0] !== state.bindingId?.split(":")[0] || activeStreamUrl.current !== liveStreamUrl) return;
+                if (stateRef.current.bindingId !== state.bindingId || activeStreamUrl.current !== liveStreamUrl) return;
+                if (scrollRecovery.current && liveStreamUrl && scrollRecovery.current.source !== liveStreamUrl) {
+                  scrollRecovery.current = null;
+                }
                 setPaintedStream(liveStreamUrl);
                 setPaintedBinding(state.bindingId);
                 setPaintedTarget(state.targetIdentity || undefined);
@@ -1769,7 +2098,6 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
               onMouseDown={onPreviewMouseDown}
               onMouseMove={onPreviewMouseMove}
               onMouseUp={onPreviewMouseUp}
-              onWheel={onPreviewWheel}
               onContextMenu={(event) => event.preventDefault()}
               onLoad={() => {
                 if (stateRef.current.bindingId !== state.bindingId) return;
@@ -1817,7 +2145,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         </div>
         </div>
         {error && !consentOpen && <div role="alert" className="absolute bottom-2 left-2 right-2 z-30 flex items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-950/90 px-3 py-1.5 text-xs text-red-200 shadow-md backdrop-blur-xs">
-          <span className="truncate">{error.replace(/^[{"\s]+/, "").replace(/["}\s]+$/, "")}</span>
+          <span className="min-w-0 break-words">{error.replace(/^[{"\s]+/, "").replace(/["}\s]+$/, "")}</span>
           <button type="button" className="shrink-0 rounded px-2 py-0.5 bg-red-900/60 hover:bg-red-800 text-red-100 transition-colors text-[0.68rem]" aria-label="Dismiss action error"
             onClick={() => { operationError.current = ""; setError(""); }}>Dismiss</button>
         </div>}

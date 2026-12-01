@@ -233,6 +233,29 @@ impl Journal {
     pub fn get(&self, id: &str) -> Result<Option<ApprovalRecord>> {
         row(&*self.db.lock().map_err(error)?, id)
     }
+
+    /// Restore a manual local file-copy prompt whose owning runtime proved that its
+    /// exact call was interrupted before the user decided. Approved or consumed
+    /// authority never crosses a process restart.
+    pub fn reopen_undecided_file_copy(&self, id: &str, request: &ApprovalRequest) -> Result<bool> {
+        self.check_request(request).map_err(error)?;
+        if request.action != "attach_past_files" || request.class != ActionClass::Mutation {
+            return Ok(false);
+        }
+        let mut db = self.db.lock().map_err(error)?;
+        let tx = db.transaction().map_err(error)?;
+        let Some(mut record) = row(&tx, id)? else { return Ok(false) };
+        if record.request != *request || record.state != ApprovalState::Interrupted || record.decision.is_some()
+            || record.automatic || record.scope != GrantScope::Once {
+            return Ok(false);
+        }
+        record.state = ApprovalState::Pending;
+        record.revision += 1;
+        save(&tx, &record)?;
+        tx.commit().map_err(error)?;
+        Ok(true)
+    }
+
     pub fn list(
         &self,
         session: Option<&str>,
@@ -608,16 +631,35 @@ impl Journal {
         tx.commit().map_err(io::Error::other)?;
         Ok(false)
     }
+    fn erased(db: &Connection, session: &str, owner: &str) -> Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM policy_tombstones WHERE session IN (?,?))",
+            params![session, owner],
+            |r| r.get(0),
+        )
+        .map_err(error)
+    }
+    /// Whether a chat or its owning policy scope has been erased.
+    pub fn session_erased(&self, session: &str) -> Result<bool> {
+        let db = self.db.lock().map_err(error)?;
+        Self::erased(&db, session, &Self::owner_db(&db, session)?)
+    }
+    /// Snapshot erased identities so hosts can exclude stale chat rows before pagination.
+    pub fn erased_sessions(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().map_err(error)?;
+        let mut query = db
+            .prepare(
+                "SELECT session FROM policy_tombstones
+                 UNION SELECT d.child FROM policy_delegations d
+                 JOIN policy_tombstones t ON t.session=d.parent",
+            )
+            .map_err(error)?;
+        let rows = query.query_map([], |row| row.get(0)).map_err(error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(error)
+    }
     fn profile_db(&self, db: &Connection, session: &str) -> Result<Option<PermissionProfile>> {
         let owner = Self::owner_db(db, session)?;
-        if db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM policy_tombstones WHERE session IN (?,?))",
-                params![session, owner],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(error)?
-        {
+        if Self::erased(db, session, &owner)? {
             return Err(conflict("Session was erased"));
         }
         let stored = db
@@ -730,9 +772,65 @@ impl Journal {
         reviewer: Option<&dyn ReviewPort>,
         control: &Control<'_>,
     ) -> io::Result<ApprovalRecord> {
+        self.prepare_profile_inner(request, reviewer, control, None).map(|(record, _)| record)
+    }
+
+    /// Reuse only an automatic denial of this exact request in the active profile epoch.
+    pub fn prepare_profile_reusing_denial(
+        &self,
+        request: &ApprovalRequest,
+        continued_turns: &[String],
+        reviewer: Option<&dyn ReviewPort>,
+        control: &Control<'_>,
+    ) -> io::Result<(ApprovalRecord, bool)> {
+        self.prepare_profile_inner(request, reviewer, control, Some(continued_turns))
+    }
+
+    fn unchanged_denial(&self, request: &ApprovalRequest, continued_turns: &[String]) -> io::Result<Option<ApprovalRecord>> {
+        let db = self.db.lock().map_err(|_| io::Error::other("Policy journal unavailable"))?;
+        let authority = &request.authority;
+        if self.profile_db(&db, &authority.session).map_err(io::Error::other)? != Some(PermissionProfile::AutoReview) {
+            return Ok(None);
+        }
+        let owner = Self::owner_db(&db, &authority.session).map_err(io::Error::other)?;
+        let mut query = db.prepare(
+            "SELECT a.body FROM approvals a JOIN policy_events e ON json_extract(e.body,'$.approval_id')=a.id
+             WHERE a.session=?1 AND a.turn=?2 AND a.state='denied'
+               AND json_extract(e.body,'$.kind')='approval_review' AND json_extract(e.body,'$.review.verdict')='deny'
+               AND e.sequence > COALESCE((SELECT max(sequence) FROM policy_events WHERE session=?3
+                   AND json_extract(body,'$.kind')='permission_profile'),0)
+             ORDER BY e.sequence DESC",
+        ).map_err(io::Error::other)?;
+        let mut scoped = authority.clone();
+        for turn in std::iter::once(&authority.turn).chain(continued_turns) {
+            scoped.turn.clone_from(turn);
+            let rows = query.query_map(params![authority.session, turn, owner], |row| row.get::<_, String>(0))
+                .map_err(io::Error::other)?;
+            for row in rows {
+                let record: ApprovalRecord = serde_json::from_str(&row.map_err(io::Error::other)?)?;
+                if record.request.authority == scoped && record.request.action == request.action && record.request.class == request.class {
+                    return Ok(Some(record));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn prepare_profile_inner(
+        &self,
+        request: &ApprovalRequest,
+        reviewer: Option<&dyn ReviewPort>,
+        control: &Control<'_>,
+        continued_turns: Option<&[String]>,
+    ) -> io::Result<(ApprovalRecord, bool)> {
         control.check()?;
         self.check_request(request)?;
         let explicit_retry = self.take_override(request)?;
+        if let Some(continued_turns) = continued_turns.filter(|_| !explicit_retry) {
+            if let Some(record) = self.unchanged_denial(request, continued_turns)? {
+                return Ok((record, true));
+            }
+        }
         if !explicit_retry
             && self
                 .denial_limit(&request.authority.session, &request.authority.turn)
@@ -850,7 +948,7 @@ impl Journal {
         {
             return Err(stop("Automatic review denial limit reached; this turn has stopped. Choose a materially safer alternative or ask the user."));
         }
-        Ok(outcome)
+        Ok((outcome, false))
     }
     pub fn import_cursor(&self, source: &str) -> Result<Option<u64>> {
         self.db

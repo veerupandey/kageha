@@ -13,6 +13,10 @@ pub struct SqliteMemory {
     _lock: std::sync::Arc<std::fs::File>,
     instance: String,
     fence: Option<MemoryFence>,
+    #[cfg(feature = "zvec")]
+    recall_scratch: Option<std::path::PathBuf>,
+    #[cfg(feature = "zvec")]
+    recall_index: std::path::PathBuf,
 }
 fn fail(e: impl std::fmt::Display) -> ServiceError {
     ServiceError::new(ErrorCode::Unavailable, format!("Memory storage: {e}"))
@@ -88,7 +92,31 @@ impl SqliteMemory {
         let db = Connection::open(path).map_err(fail)?;
         db.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(fail)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS memory_records(namespace TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(namespace,id)); CREATE TABLE IF NOT EXISTS memory_operations(namespace TEXT,actor TEXT,request_id TEXT,digest TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(namespace,actor,request_id)); INSERT OR IGNORE INTO memory_meta VALUES ('sequence','0');").map_err(fail)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS memory_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS memory_records(namespace TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(namespace,id)); CREATE TABLE IF NOT EXISTS memory_operations(namespace TEXT,actor TEXT,request_id TEXT,digest TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(namespace,actor,request_id)); INSERT OR IGNORE INTO memory_meta VALUES ('sequence','0');").map_err(fail)?;
+        #[cfg(feature = "zvec")]
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memory_embeddings(
+                namespace TEXT NOT NULL,id TEXT NOT NULL,revision TEXT NOT NULL,
+                profile TEXT NOT NULL,vector BLOB NOT NULL,PRIMARY KEY(namespace,id)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS forget_embedding_on_update
+            AFTER UPDATE OF body ON memory_records BEGIN
+                DELETE FROM memory_embeddings WHERE namespace=OLD.namespace AND id=OLD.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS forget_embedding_on_delete
+            AFTER DELETE ON memory_records BEGIN
+                DELETE FROM memory_embeddings WHERE namespace=OLD.namespace AND id=OLD.id;
+            END;
+            INSERT OR IGNORE INTO memory_meta VALUES ('recall_generation',lower(hex(randomblob(16))));
+            CREATE TRIGGER IF NOT EXISTS renew_recall_generation_on_update
+            AFTER UPDATE OF body ON memory_records WHEN substr(OLD.namespace,1,8)<>'mailbox:' BEGIN
+                UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='recall_generation';
+            END;
+            CREATE TRIGGER IF NOT EXISTS renew_recall_generation_on_delete
+            AFTER DELETE ON memory_records WHEN substr(OLD.namespace,1,8)<>'mailbox:' BEGIN
+                UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='recall_generation';
+            END;",
+        ).map_err(fail)?;
         db.execute(
             "INSERT OR IGNORE INTO memory_meta VALUES ('instance',?)",
             [uuid::Uuid::new_v4().to_string()],
@@ -101,11 +129,24 @@ impl SqliteMemory {
                 |r| r.get(0),
             )
             .map_err(fail)?;
+        #[cfg(feature = "zvec")]
+        let recall_index = {
+            let path = crate::semantic::memory_index_directory(path);
+            let generation: String = db.query_row(
+                "SELECT value FROM memory_meta WHERE key='recall_generation'", [], |row| row.get(0),
+            ).map_err(fail)?;
+            let _ = crate::semantic::clean_memory_index(&path, Some(&generation), None);
+            path
+        };
         Ok(Self {
             db: std::sync::Arc::new(Mutex::new(db)),
             _lock: std::sync::Arc::new(lock),
             instance,
             fence: None,
+            #[cfg(feature = "zvec")]
+            recall_scratch: crate::semantic::memory_scratch(path).ok(),
+            #[cfg(feature = "zvec")]
+            recall_index,
         })
     }
     fn read_fence(db: &Connection) -> Result<Option<MemoryFence>> {
@@ -213,6 +254,149 @@ impl SqliteMemory {
             .map(|r| serde_json::from_str::<MemoryRecord>(&r).map_err(fail))
             .filter(|r| r.as_ref().is_err() || r.as_ref().is_ok_and(|v| v.visible(access)))
             .collect()
+    }
+
+    #[cfg(feature = "zvec")]
+    fn current_recall_record(
+        db: &Connection, access: &MemoryAccess, prior: &MemoryRecord,
+    ) -> Result<Option<MemoryRecord>> {
+        Ok(Self::record(db, &access.namespace, &prior.id)?.filter(|current| {
+            current.visible(access) && current.revision == prior.revision && current.body == prior.body
+        }))
+    }
+
+    #[cfg(feature = "zvec")]
+    fn rank_recall_batch(
+        &self, access: &MemoryAccess, candidates: Vec<(MemoryRecord, Vec<f32>)>,
+        recall: &crate::semantic::MemoryRecall,
+    ) -> Result<Vec<(usize, f64)>> {
+        let scratch = self.recall_scratch.as_ref()
+            .ok_or_else(|| fail("Private recall scratch unavailable"))?;
+        // Keep the writer lock through native sync and query, so an in-flight
+        // search cannot recreate a generation after an owner updates or forgets.
+        let db = self.db.lock().map_err(fail)?;
+        let generation: String = db.query_row(
+            "SELECT value FROM memory_meta WHERE key='recall_generation'", [], |row| row.get(0),
+        ).map_err(fail)?;
+        let mut positions = Vec::new();
+        let mut keys = Vec::new();
+        let mut vectors = Vec::new();
+        for (index, (record, vector)) in candidates.into_iter().enumerate() {
+            if Self::current_recall_record(&db, access, &record)?.is_none() { continue; }
+            let identity = serde_json::to_vec(&(&record.namespace, &record.id, record.revision))
+                .map_err(fail)?;
+            keys.push(format!("{:x}", Sha256::digest(identity)));
+            positions.push(index);
+            vectors.push(vector);
+        }
+        let ranked = recall.rank_batch(vectors, &keys, &generation, &self.recall_index, scratch)
+            .map_err(fail)?;
+        Ok(ranked.into_iter().filter_map(|(index, score)| {
+            positions.get(index).map(|&position| (position, score))
+        }).collect())
+    }
+
+    #[cfg(feature = "zvec")]
+    fn purge_recall_index(&self) {
+        // This is disposable derivative storage. A failed unlink cannot block
+        // owner forget, and the new SQLite generation fences off its old files.
+        let _ = crate::semantic::clean_memory_index(&self.recall_index, None, None);
+    }
+
+    #[cfg(feature = "zvec")]
+    async fn recall_batch<'a>(
+        &self, access: &MemoryAccess, records: &[&'a MemoryRecord],
+        recall: &crate::semantic::MemoryRecall,
+    ) -> Result<Vec<(&'a MemoryRecord, Vec<f32>)>> {
+        let candidates = {
+            let db = self.db.lock().map_err(fail)?;
+            let mut cached = db.prepare(
+                "SELECT vector FROM memory_embeddings WHERE namespace=? AND id=? AND revision=? AND profile=?",
+            ).map_err(fail)?;
+            let mut candidates = Vec::with_capacity(records.len());
+            for &record in records {
+                if Self::current_recall_record(&db, access, record)?.is_some() {
+                    let vector: Option<Vec<u8>> = cached.query_row(
+                        params![record.namespace, record.id, record.revision.to_string(), recall.profile],
+                        |row| row.get(0),
+                    ).optional().map_err(fail)?;
+                    candidates.push((record, vector.and_then(|vector| recall.decode(&vector))));
+                }
+            }
+            candidates
+        };
+        let missing: Vec<_> = candidates.iter().filter_map(|(record, vector)| {
+            vector.is_none().then_some(record.body.as_str())
+        }).collect();
+        let mut embeddings = recall.documents(&missing).await.map_err(fail)?.into_iter();
+        let authorized = {
+            let mut db = self.db.lock().map_err(fail)?;
+            let tx = db.transaction().map_err(fail)?;
+            let mut authorized = Vec::new();
+            {
+                let mut save = tx.prepare(
+                    "INSERT INTO memory_embeddings VALUES(?,?,?,?,?)
+                     ON CONFLICT(namespace,id) DO UPDATE SET revision=excluded.revision,
+                         profile=excluded.profile,vector=excluded.vector",
+                ).map_err(fail)?;
+                for (record, cached) in candidates {
+                    let (vector, generated) = match cached {
+                        Some(vector) => (vector, false),
+                        None => (embeddings.next().ok_or_else(|| fail("Missing document embedding"))?, true),
+                    };
+                    if Self::current_recall_record(&tx, access, record)?.is_none() { continue; }
+                    if generated {
+                        let bytes: Vec<_> = vector.iter().flat_map(|value| value.to_le_bytes()).collect();
+                        save.execute(params![record.namespace, record.id, record.revision.to_string(),
+                            recall.profile, bytes]).map_err(fail)?;
+                    }
+                    authorized.push((record, vector));
+                }
+            }
+            tx.commit().map_err(fail)?;
+            authorized
+        };
+        Ok(authorized)
+    }
+
+    #[cfg(feature = "zvec")]
+    async fn semantic_search(
+        &self, access: &MemoryAccess, records: &[MemoryRecord], limit: usize,
+        recall: crate::semantic::MemoryRecall,
+    ) -> Result<Vec<MemoryRecord>> {
+        use std::sync::Arc;
+        let recall = Arc::new(recall);
+        let mut ordered: Vec<_> = records.iter().collect();
+        ordered.sort_by_key(|record| std::cmp::Reverse((record.updated_ms, record.revision)));
+        let mut ranked = Vec::new();
+        for batch in ordered.chunks(crate::semantic::MAX_CANDIDATES) {
+            let (current, vectors): (Vec<_>, Vec<_>) =
+                self.recall_batch(access, batch, &recall).await?.into_iter().unzip();
+            let candidates = current.iter().map(|&record| record.clone()).zip(vectors).collect();
+            let scores = tokio::task::spawn_blocking({
+                let (memory, access, recall) = (self.clone(), access.clone(), Arc::clone(&recall));
+                move || memory.rank_recall_batch(&access, candidates, &recall)
+            }).await.map_err(fail)??;
+            ranked.extend(scores.into_iter().filter_map(|(index, score)| {
+                current.get(index).map(|&record| (record, score))
+            }));
+        }
+        ranked.sort_unstable_by(|(a, a_score), (b, b_score)| {
+            b_score.total_cmp(a_score)
+                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let db = self.db.lock().map_err(fail)?;
+        let mut result = Vec::with_capacity(limit.min(ranked.len()));
+        for (record, _) in ranked {
+            if let Some(visible) = Self::current_recall_record(&db, access, record)? {
+                result.push(visible);
+                if result.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 }
 #[async_trait::async_trait]
@@ -345,6 +529,10 @@ impl MemoryPort for SqliteMemory {
             tombstone: false,
         };
         validate_record(&record)?;
+        #[cfg(feature = "zvec")]
+        if old.is_some() && !record.namespace.starts_with("mailbox:") {
+            self.purge_recall_index();
+        }
         Self::commit(&tx, &r.access, &r.request_id, &digest, &record)?;
         tx.commit().map_err(fail)?;
         Ok(record)
@@ -387,11 +575,18 @@ impl MemoryPort for SqliteMemory {
         record.tombstone = true;
         record.body.clear();
         record.metadata.clear();
+        #[cfg(feature = "zvec")]
+        if !record.namespace.starts_with("mailbox:") {
+            self.purge_recall_index();
+        }
         Self::commit(&tx, &r.access, &r.request_id, &digest, &record)?;
         // Preserve operation identity/digests for reconciliation without carrying
         // deleted content into a new destination through historical receipts.
         tx.execute("UPDATE memory_operations SET result=json_set(result,'$.body','', '$.metadata',json('{}'), '$.tombstone',json('true')) WHERE namespace=? AND json_extract(result,'$.id')=?", params![r.access.namespace, r.id]).map_err(fail)?;
         tx.commit().map_err(fail)?;
+        // Secure deletion overwrites freed cells. Retire older WAL frames when
+        // no reader pins them, without turning a committed forget into an error.
+        let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0));
         Ok(record)
     }
     async fn search(
@@ -409,20 +604,42 @@ impl MemoryPort for SqliteMemory {
         }
         let records = Self::rows(&*self.db.lock().map_err(fail)?, access)?;
         #[cfg(feature = "zvec")]
-        if crate::semantic::enabled() {
+        let mailbox = access.namespace.starts_with("mailbox:");
+        #[cfg(feature = "zvec")]
+        let records = if mailbox && crate::semantic::mailbox_enabled() && !query.trim().is_empty() {
             let mut recent: Vec<_> = records.iter().collect();
             recent.sort_by_key(|record| std::cmp::Reverse(record.updated_ms));
             recent.truncate(crate::semantic::MAX_CANDIDATES);
             let bodies: Vec<_> = recent.iter().map(|record| record.body.clone()).collect();
-            if let Ok(ranks) = crate::semantic::rank(query, &bodies, limit).await {
+            let ranks = tokio::time::timeout(std::time::Duration::from_secs(7),
+                crate::semantic::rank_mail_notes(query, &bodies, limit))
+                .await.ok().and_then(std::result::Result::ok);
+            if let Some(ranks) = ranks.filter(|ranks| !ranks.is_empty()) {
                 let current = Self::rows(&*self.db.lock().map_err(fail)?, access)?;
                 return Ok(ranks.into_iter().filter_map(|index| {
                     let original = recent.get(index)?;
                     current.iter().find(|record| record.id == original.id &&
-                        record.revision == original.revision).cloned()
+                        record.revision == original.revision && record.body == original.body).cloned()
                 }).collect());
             }
-        }
+            Self::rows(&*self.db.lock().map_err(fail)?, access)?
+        } else if !mailbox && crate::semantic::enabled() && self.recall_scratch.is_some() &&
+            !query.trim().is_empty() && !records.is_empty() {
+            let literal = query.trim().to_lowercase();
+            let phrase = literal.split_whitespace().nth(1).is_some();
+            if records.iter().any(|record| record.id.to_lowercase() == literal ||
+                phrase && record.body.to_lowercase().contains(&literal)) {
+                records
+            } else {
+                if let Ok(recall) = crate::semantic::MemoryRecall::open(query.trim()).await {
+                    if let Ok(matches) = self.semantic_search(access, &records, limit, recall).await {
+                        if !matches.is_empty() { return Ok(matches); }
+                    }
+                }
+                // The model call can overlap a forget or ACL change.
+                Self::rows(&*self.db.lock().map_err(fail)?, access)?
+            }
+        } else { records };
         let query = query.trim().to_lowercase();
         if query.is_empty() {
             return Ok(records.into_iter().take(limit).collect());
@@ -497,25 +714,22 @@ impl MemoryPort for SqliteMemory {
                     })
                     .count();
                 (matched >= min_matches).then(|| {
-                    // Full literal matches rank first, followed by all-term and
-                    // partial actual matches before the residential fallback.
+                    // Exact IDs and literal matches precede all-term and partial
+                    // matches, including the residential fallback.
                     let literal = id.contains(&query) || body.contains(&query);
-                    (literal, actual == terms.len(), actual, matched, record)
+                    ((id == query, literal, actual == terms.len(), actual, matched), record)
                 })
             })
             .collect();
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| b.4.updated_ms.cmp(&a.4.updated_ms))
-                .then_with(|| a.4.id.cmp(&b.4.id))
+                .then_with(|| b.1.updated_ms.cmp(&a.1.updated_ms))
+                .then_with(|| a.1.id.cmp(&b.1.id))
         });
         Ok(scored
             .into_iter()
             .take(limit)
-            .map(|(_, _, _, _, record)| record)
+            .map(|(_, record)| record)
             .collect())
     }
     async fn list(
@@ -606,6 +820,12 @@ impl MemoryPort for SqliteMemory {
         let mut db = self.db.lock().map_err(fail)?;
         let tx = db.transaction().map_err(fail)?;
         self.authorize_write(&tx)?;
+        #[cfg(feature = "zvec")]
+        {
+            self.purge_recall_index();
+            tx.execute("UPDATE memory_meta SET value=lower(hex(randomblob(16))) WHERE key='recall_generation'", [])
+                .map_err(fail)?;
+        }
         tx.execute("DELETE FROM memory_records", []).map_err(fail)?;
         tx.execute("DELETE FROM memory_operations", [])
             .map_err(fail)?;
@@ -680,4 +900,218 @@ pub fn validate_snapshot(snapshot: &MemorySnapshot) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "zvec"))]
+mod recall_tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    async fn put(memory: &SqliteMemory, access: &MemoryAccess, id: &str, body: &str) {
+        memory.put(PutMemory {
+            request_id: format!("put-{id}"), access: access.clone(), id: id.into(), kind: "note".into(),
+            body: body.into(), metadata: Default::default(), acl: Default::default(), expected_revision: None,
+        }).await.unwrap();
+    }
+
+    async fn recall(memory: &SqliteMemory, access: &MemoryAccess, endpoint: reqwest::Url) -> Vec<MemoryRecord> {
+        let records = SqliteMemory::rows(&memory.db.lock().unwrap(), access).unwrap();
+        let model = crate::semantic::MemoryRecall::fixture(endpoint, "clothing for gala").await.unwrap();
+        memory.semantic_search(access, &records, 5, model).await.unwrap()
+    }
+
+    fn native_collection(memory: &SqliteMemory, count: u64) -> std::path::PathBuf {
+        let collections = std::fs::read_dir(&memory.recall_index).unwrap()
+            .map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(collections.len(), 1);
+        let path = &collections[0];
+        let mut options = zvec_rust::CollectionOptions::new().unwrap();
+        options.set_read_only(true).unwrap();
+        let index = zvec_rust::Collection::open(path.to_str().unwrap(), Some(&options)).unwrap();
+        assert_eq!(index.stats().unwrap().doc_count, count);
+        path.clone()
+    }
+
+    #[tokio::test]
+    async fn durable_vectors_reopen_and_forget_racing_embeddings_without_cross_scope_reads() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let blocked = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = reqwest::Url::parse(&format!("http://{}/embeddings", listener.local_addr().unwrap())).unwrap();
+        let app = Router::new().route("/embeddings", post({
+            let (seen, blocked, release) = (seen.clone(), blocked.clone(), release.clone());
+            move |Json(payload): Json<Value>| {
+                let (seen, blocked, release) = (seen.clone(), blocked.clone(), release.clone());
+                async move {
+                    let inputs: Vec<String> = serde_json::from_value(payload["input"].clone()).unwrap();
+                    seen.lock().unwrap().extend(inputs.iter().cloned());
+                    if inputs.iter().any(|text| text.ends_with("Racing red jacket")) {
+                        blocked.notify_one();
+                        release.notified().await;
+                    }
+                    let data: Vec<_> = inputs.iter().enumerate().map(|(index, text)| {
+                        let embedding = if text.contains("Amber overcoat") || text.ends_with("Racing red jacket") ||
+                            text.starts_with("search_query:") {
+                            [1.0, 0.0]
+                        } else {
+                            [0.0, 1.0]
+                        };
+                        json!({"index":index,"embedding":embedding})
+                    }).collect();
+                    Json(json!({"data":data}))
+                }
+            }
+        }));
+        let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let store = tempfile::tempdir().unwrap();
+        let path = store.path().join("memory.sqlite");
+        let owner = MemoryAccess {namespace:"owner-work".into(), actor:"owner".into()};
+        let other = MemoryAccess {namespace:"owner-work".into(), actor:"other".into()};
+        let unrelated = MemoryAccess {namespace:"other-work".into(), actor:"owner".into()};
+        let memory = SqliteMemory::open(&path).unwrap();
+        put(&memory, &owner, "jacket", "Amber overcoat").await;
+        put(&memory, &other, "private", "Other actor secret text").await;
+        put(&memory, &unrelated, "jacket", "Other namespace secret text").await;
+        assert_eq!(recall(&memory, &owner, endpoint.clone()).await[0].id, "jacket");
+        assert_eq!(*seen.lock().unwrap(), ["search_query: clothing for gala", "search_document: Amber overcoat"]);
+        let original_index = native_collection(&memory, 1);
+        let original_inode = std::fs::metadata(&original_index).unwrap().ino();
+        let scratch = memory.recall_scratch.clone().unwrap();
+        assert!(!scratch.exists() || std::fs::read_dir(&scratch).unwrap().count() == 0);
+        if !scratch.exists() {
+            std::fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        }
+        let abandoned = scratch.join("recall-interrupted");
+        std::fs::create_dir(&abandoned).unwrap();
+        std::fs::write(abandoned.join("vector"), [1, 2, 3, 4]).unwrap();
+        drop(memory);
+
+        let memory = SqliteMemory::open(&path).unwrap();
+        assert!(!abandoned.exists());
+        seen.lock().unwrap().clear();
+        assert_eq!(recall(&memory, &owner, endpoint.clone()).await[0].id, "jacket");
+        assert_eq!(*seen.lock().unwrap(), ["search_query: clothing for gala"]);
+        assert_eq!(native_collection(&memory, 1), original_index);
+        assert_eq!(std::fs::metadata(&original_index).unwrap().ino(), original_inode);
+        for corrupt in [false, true] {
+            std::fs::remove_dir_all(&original_index).unwrap();
+            if corrupt { std::fs::create_dir(&original_index).unwrap(); }
+            seen.lock().unwrap().clear();
+            assert_eq!(recall(&memory, &owner, endpoint.clone()).await[0].id, "jacket");
+            assert_eq!(*seen.lock().unwrap(), ["search_query: clothing for gala"]);
+            assert_eq!(native_collection(&memory, 1), original_index);
+        }
+        let count = || memory.db.lock().unwrap().query_row("SELECT count(*) FROM memory_embeddings",
+            [], |row| row.get::<_, u32>(0)).unwrap();
+        assert_eq!(count(), 1);
+        let current = memory.get(&owner, "jacket").await.unwrap().unwrap();
+        memory.put(PutMemory {
+            request_id:"revise-jacket".into(), access:owner.clone(), id:current.id, kind:current.kind,
+            body:"Amber overcoat, revised".into(), metadata:current.metadata, acl:current.acl,
+            expected_revision:Some(current.revision),
+        }).await.unwrap();
+        assert_eq!(count(), 0);
+        assert!(!original_index.exists());
+        seen.lock().unwrap().clear();
+        assert_eq!(recall(&memory, &owner, endpoint.clone()).await[0].body, "Amber overcoat, revised");
+        assert_eq!(*seen.lock().unwrap(), ["search_query: clothing for gala", "search_document: Amber overcoat, revised"]);
+        assert_eq!(count(), 1);
+        let revised_index = native_collection(&memory, 1);
+        assert_ne!(revised_index, original_index);
+        let forget = |id: &str| DeleteMemory {request_id:format!("forget-{id}"), access:owner.clone(),
+            id:id.into(), expected_revision:None};
+        memory.delete(forget("jacket")).await.unwrap();
+        assert_eq!(count(), 0);
+        assert!(!revised_index.exists());
+
+        put(&memory, &owner, "late", "Racing red jacket").await;
+        let in_flight = {
+            let (memory, owner) = (memory.clone(), owner.clone());
+            tokio::spawn(async move { recall(&memory, &owner, endpoint).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), blocked.notified()).await.unwrap();
+        memory.delete(forget("late")).await.unwrap();
+        release.notify_one();
+        assert!(in_flight.await.unwrap().is_empty());
+        assert_eq!(count(), 0);
+        model.abort();
+    }
+
+    #[tokio::test]
+    async fn an_exact_memory_id_beats_a_literal_body_decoy() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = SqliteMemory::open(&dir.path().join("memory.sqlite")).unwrap();
+        let owner = MemoryAccess {namespace:"owner-work".into(), actor:"owner".into()};
+        put(&memory, &owner, "z-pin", "The saved item").await;
+        put(&memory, &owner, "a-decoy", "Related to z-pin").await;
+        let found = memory.search(&owner, "z-pin", 1).await.unwrap();
+        assert_eq!(found[0].id, "z-pin");
+    }
+
+    #[tokio::test]
+    async fn old_semantic_match_beats_newer_matches_beyond_the_first_zvec_batch() {
+        let batches = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = reqwest::Url::parse(&format!("http://{}/embeddings", listener.local_addr().unwrap())).unwrap();
+        let app = Router::new().route("/embeddings", post({
+            let batches = batches.clone();
+            move |Json(payload): Json<Value>| {
+                let batches = batches.clone();
+                async move {
+                    let texts: Vec<String> = serde_json::from_value(payload["input"].clone()).unwrap();
+                    let results: Vec<_> = texts.iter().enumerate().map(|(index, text)| {
+                        let embedding = if text.starts_with("search_query:") || text.ends_with("Cedar trenchcoat") ||
+                            text.ends_with("Other actor text") {
+                            [1.0, 0.0]
+                        } else if text.ends_with("Silk cloak") {
+                            [0.8, 0.6]
+                        } else {
+                            [0.0, 1.0]
+                        };
+                        json!({"index":index,"embedding":embedding})
+                    }).collect();
+                    batches.lock().unwrap().push(texts);
+                    Json(json!({"data":results}))
+                }
+            }
+        }));
+        let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let store = tempfile::tempdir().unwrap();
+        let path = store.path().join("memory.sqlite");
+        let owner = MemoryAccess {namespace:"owner-work".into(), actor:"owner".into()};
+        let other = MemoryAccess {namespace:"owner-work".into(), actor:"different-owner".into()};
+        let memory = SqliteMemory::open(&path).unwrap();
+        put(&memory, &owner, "old-match", "Cedar trenchcoat").await;
+        let distractors = crate::semantic::MAX_CANDIDATES + 4;
+        for index in 0..distractors {
+            put(&memory, &owner, &format!("recent-{index}"), "Garden stippling").await;
+        }
+        put(&memory, &other, "other-secret", "Other actor text").await;
+        put(&memory, &owner, "new-match", "Silk cloak").await;
+
+        let found = recall(&memory, &owner, endpoint.clone()).await;
+        assert_eq!(found.iter().map(|record| record.id.as_str()).collect::<Vec<_>>(), ["old-match", "new-match"]);
+        {
+            let first = batches.lock().unwrap();
+            assert!(first.iter().all(|batch| batch.len() <= 16));
+            assert_eq!(first.iter().flatten().count(), distractors + 3);
+            assert!(first.iter().flatten().all(|text| !text.contains("Other actor text")));
+            assert_eq!(first.last().unwrap().last().unwrap(), "search_document: Cedar trenchcoat");
+        }
+        assert_eq!(recall(&memory, &other, endpoint.clone()).await[0].id, "other-secret");
+        let index = native_collection(&memory, (distractors + 3) as u64);
+        drop(memory);
+
+        let memory = SqliteMemory::open(&path).unwrap();
+        batches.lock().unwrap().clear();
+        assert_eq!(recall(&memory, &owner, endpoint).await, found);
+        assert_eq!(*batches.lock().unwrap(), [vec!["search_query: clothing for gala".to_owned()]]);
+        assert_eq!(native_collection(&memory, (distractors + 3) as u64), index);
+        model.abort();
+    }
 }

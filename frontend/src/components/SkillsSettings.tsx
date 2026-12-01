@@ -162,12 +162,12 @@ export function SkillsSettings({ onOpenPlugin }: { onOpenPlugin?: (name: string)
       <section className="rounded-2xl border border-line bg-canvas/35 p-4">
         <h3 className="text-sm font-semibold text-ink">Install a skill</h3>
         <p className="mt-1 text-[0.7rem] leading-relaxed text-muted">
-          A local folder, GitHub or GitLab repo, raw <code>SKILL.md</code>, or a zip/tar of Anthropic-compatible skills.
+          Enter the absolute path to a local skill folder or its <code>SKILL.md</code>. For a remote skill, ask Kageha in chat to find or preview it for approval.
         </p>
         <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_auto]">
           <input
             className={fieldClass}
-            placeholder="https://github.com/owner/repo or path to SKILL.md"
+            placeholder="/path/to/skill or /path/to/SKILL.md"
             value={source}
             onChange={(event) => setSource(event.target.value)}
             onKeyDown={(event) => {

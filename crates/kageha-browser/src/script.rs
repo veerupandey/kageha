@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 const MAX_CODE: usize = 24 * 1024;
-const MAX_CALLS: usize = 32;
+const MAX_CALLS: usize = 64;
 const MAX_RESULT: usize = 8 * 1024;
 
 #[derive(Deserialize)]
@@ -60,6 +60,48 @@ pub enum Operation {
     },
     Batch {
         actions: Vec<Value>,
+    },
+    Inspect {
+        selector: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        limit: Option<u64>,
+        #[serde(default)]
+        frame_id: Option<String>,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    Mouse {
+        kind: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        to_x: Option<f64>,
+        #[serde(default)]
+        to_y: Option<f64>,
+        #[serde(default)]
+        button: Option<String>,
+    },
+    Type {
+        text: String,
+    },
+    Press {
+        key: String,
+    },
+    Evaluate {
+        expression: String,
+    },
+    Cdp {
+        method: String,
+        #[serde(default)]
+        params: Option<Value>,
     },
     Artifact {
         name: String,
@@ -476,6 +518,34 @@ fn evaluate() -> Result<Value> {
                 batch: actions => call("batch", {actions}),
                 wait: ms => call("wait", {ms}),
                 ...(version === 3 ? {
+                    inspect: (selector, opts = {}) => call("inspect", {
+                        selector,
+                        text: opts?.text ?? null,
+                        offset: opts?.offset ?? 0,
+                        limit: opts?.limit ?? null,
+                        frame_id: opts?.frameId ?? opts?.frame_id ?? null,
+                    }),
+                    scroll: (a = 400, b, c, d) => typeof a === "object" && a !== null
+                        ? call("scroll", {
+                            x: a.x ?? -1,
+                            y: a.y ?? -1,
+                            delta_x: a.deltaX ?? a.delta_x ?? 0,
+                            delta_y: a.deltaY ?? a.delta_y ?? 0,
+                        })
+                        : typeof b === "number" && typeof c === "number"
+                        ? call("scroll", {x: a, y: b, delta_x: c, delta_y: d ?? 0})
+                        : call("scroll", {x: -1, y: -1, delta_x: 0, delta_y: Number(a) || 0}),
+                    mouse: Object.freeze({
+                        click: (x, y, button = "left") => call("mouse", {kind: "click", x, y, button}),
+                        down: (x, y, button = "left") => call("mouse", {kind: "down", x, y, button}),
+                        up: (x, y, button = "left") => call("mouse", {kind: "up", x, y, button}),
+                        move: (x, y) => call("mouse", {kind: "move", x, y}),
+                        drag: (x, y, toX, toY, button = "left") => call("mouse", {kind: "drag", x, y, to_x: toX, to_y: toY, button}),
+                    }),
+                    type: text => call("type", {text}),
+                    press: key => call("press", {key}),
+                    evaluate: expression => call("evaluate", {expression}),
+                    cdp: (method, params = {}) => call("cdp", {method, params}),
                     upload: (target, paths) => call("upload", {target, paths}),
                     attachTab: (tab_handle, url, title) => call("attach_tab", {tab_handle, url, title}),
                     previewReady: () => call("preview_ready"),
@@ -524,4 +594,39 @@ fn evaluate() -> Result<Value> {
             None => Ok(Value::Null),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Operation;
+    use serde_json::json;
+
+    #[test]
+    fn parses_extended_script_operations() {
+        let inspect: Operation = serde_json::from_value(json!({
+            "operation": "inspect",
+            "selector": "button",
+            "limit": 4
+        }))
+        .unwrap();
+        assert!(matches!(inspect, Operation::Inspect { selector, limit: Some(4), .. } if selector == "button"));
+
+        let scroll: Operation = serde_json::from_value(json!({
+            "operation": "scroll",
+            "x": 100.0,
+            "y": 200.0,
+            "delta_x": 0.0,
+            "delta_y": 320.0
+        }))
+        .unwrap();
+        assert!(matches!(scroll, Operation::Scroll { delta_y, .. } if delta_y == 320.0));
+
+        let cdp: Operation = serde_json::from_value(json!({
+            "operation": "cdp",
+            "method": "DOM.getDocument",
+            "params": {"depth": 2}
+        }))
+        .unwrap();
+        assert!(matches!(cdp, Operation::Cdp { method, .. } if method == "DOM.getDocument"));
+    }
 }

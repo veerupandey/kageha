@@ -27,6 +27,24 @@ fn decision(r: &ApprovalRecord, approved: bool) -> ApprovalDecision {
         scope: GrantScope::Once,
     }
 }
+
+fn file_copy_request() -> ApprovalRequest {
+    ApprovalRequest {
+        authority: Authority {
+            session: "chat".into(),
+            turn: "turn".into(),
+            binding: "workspace".into(),
+            generation: 1,
+            resource: "attach_past_files".into(),
+            input_digest: input_digest(
+                &serde_json::json!({"call_id":"copy-1","files":["tin","whisk"]}),
+            ),
+        },
+        action: "attach_past_files".into(),
+        class: ActionClass::Mutation,
+        detail: "Copy tin.png and whisk.png from earlier chats".into(),
+    }
+}
 #[test]
 fn approval_is_exact_durable_and_consumed_once_under_concurrency() {
     let root = tempfile::tempdir().unwrap();
@@ -93,6 +111,88 @@ fn restart_interrupts_unconsumed_decisions_but_preserves_outcomes() {
         assert!(!j.consume(id, &request().authority).unwrap());
     }
     assert_eq!(j.mode().unwrap(), PermissionMode::Ask);
+}
+
+#[test]
+fn restart_reopens_only_the_exact_undecided_file_copy_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.sqlite");
+    let request = file_copy_request();
+    let original = {
+        let journal = Journal::open(&path).unwrap();
+        let record = journal.create("copy", &request, false).unwrap();
+        assert!(!journal
+            .reopen_undecided_file_copy("copy", &request)
+            .unwrap());
+        record
+    };
+    let journal = Journal::open(&path).unwrap();
+    let interrupted = journal.get("copy").unwrap().unwrap();
+    assert_eq!(interrupted.state, ApprovalState::Interrupted);
+
+    let mut wrong_authority = request.clone();
+    wrong_authority.authority.turn = "other-turn".into();
+    let mut wrong_files = request.clone();
+    wrong_files.authority.input_digest =
+        input_digest(&serde_json::json!({"call_id":"copy-1","files":["other"]}));
+    let mut wrong_detail = request.clone();
+    wrong_detail.detail = "Copy other.png from an earlier chat".into();
+    for changed in [&wrong_authority, &wrong_files, &wrong_detail] {
+        assert!(!journal.reopen_undecided_file_copy("copy", changed).unwrap());
+    }
+    assert!(!journal
+        .reopen_undecided_file_copy("other-id", &request)
+        .unwrap());
+    assert_eq!(journal.get("copy").unwrap(), Some(interrupted.clone()));
+
+    assert!(journal
+        .reopen_undecided_file_copy("copy", &request)
+        .unwrap());
+    assert!(!journal
+        .reopen_undecided_file_copy("copy", &request)
+        .unwrap());
+    let pending = journal.get("copy").unwrap().unwrap();
+    assert_eq!(pending.id, original.id);
+    assert_eq!(pending.request, request);
+    assert_eq!(pending.state, ApprovalState::Pending);
+    assert_eq!(pending.revision, interrupted.revision + 1);
+    assert_eq!(pending.decision, None);
+    assert_eq!(pending.scope, GrantScope::Once);
+    assert_eq!(journal.pending_family("chat").unwrap(), [pending.clone()]);
+    assert!(!journal.consume("copy", &request.authority).unwrap());
+    assert!(journal.decide("copy", &decision(&original, true)).is_err());
+    journal.decide("copy", &decision(&pending, true)).unwrap();
+    assert!(journal.consume("copy", &request.authority).unwrap());
+    assert!(!journal.consume("copy", &request.authority).unwrap());
+}
+
+#[test]
+fn restart_keeps_existing_file_copy_decisions_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.sqlite");
+    let request = file_copy_request();
+    {
+        let journal = Journal::open(&path).unwrap();
+        for id in ["approved", "denied", "consumed"] {
+            let record = journal.create(id, &request, false).unwrap();
+            journal
+                .decide(id, &decision(&record, id != "denied"))
+                .unwrap();
+        }
+        assert!(journal.consume("consumed", &request.authority).unwrap());
+    }
+    let journal = Journal::open(&path).unwrap();
+    for (id, state, approved) in [
+        ("approved", ApprovalState::Interrupted, true),
+        ("denied", ApprovalState::Denied, false),
+        ("consumed", ApprovalState::Consumed, true),
+    ] {
+        let saved = journal.get(id).unwrap().unwrap();
+        assert_eq!((saved.state, saved.decision), (state, Some(approved)));
+        assert!(!journal.reopen_undecided_file_copy(id, &request).unwrap());
+        assert_eq!(journal.get(id).unwrap(), Some(saved));
+    }
+    assert!(journal.pending_family("chat").unwrap().is_empty());
 }
 #[test]
 fn cancelled_or_expired_approvals_reject_late_decisions() {

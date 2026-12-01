@@ -256,7 +256,7 @@ pub(crate) fn observe(db: &Database, turn: &str, frame: &Value) {
         }
         Some("tool_results") => {
             let results = frame["results"].as_array().map(|results| {
-                results.iter().map(|result| {
+                results.iter().filter(|result| result["not_dispatched"] != true).map(|result| {
                     let content = result["content"].as_str().unwrap_or("");
                     ToolResult {
                         call_id: result["tool_call_id"].as_str().unwrap_or("").into(),
@@ -377,7 +377,13 @@ fn outcome_evidence_failure(content: &str) -> bool {
             .is_some_and(|inner| inner["error_code"] == "invalid_outcome_evidence")
 }
 pub(crate) fn known_fix(db: &Database, turn: &str, call: &ToolCall, content: &str, is_error: bool) -> Option<Value> {
-    if outcome_evidence_failure(content) || call.name.starts_with("browser_") {return None;}
+    if outcome_evidence_failure(content) || call.name.starts_with("browser_")
+        || matches!(call.name.as_str(), "ask_human" | "report_blocker" | "task_plan_update" | "task_plan_revise" | "lesson_save")
+    {
+        // These failures describe a scoped contract, plan revision or tool argument.
+        // A sequence learned in another task does not repair that current state.
+        return None;
+    }
     let handle = db.learning.handle.get()?;
     let signature = failure_signature(&call.name, content, is_error)?;
     let fix = handle.store.known_fix(&signature);
@@ -880,7 +886,17 @@ impl Worker {
             if tool.starts_with("browser_") {
                 let mut receipt_only = json!({});
                 receipt_only["receipt"]["request_id"] = value["receipt"]["request_id"].clone();
-                produced(&receipt_only)
+                let mut references = produced(&receipt_only);
+                if matches!(tool.as_str(), "browser_receipts" | "browser_sign_in_handoff") {
+                    for confirmation in value["confirmations"].as_array().into_iter().flatten().take(MAX_ITEMS) {
+                        if confirmation["verification"] == "independent_site_confirmation" {
+                            let receipt = json!({"receipt":{"request_id":confirmation["receipt"]["request_id"]}});
+                            references.extend(produced(&receipt));
+                        }
+                    }
+                    references.truncate(MAX_ITEMS);
+                }
+                references
             } else if sensitive_result(&tool) { Vec::new() } else { produced(value) }
         }).filter(|items| !items.is_empty());
         if let Some(produced) = references {

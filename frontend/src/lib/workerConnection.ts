@@ -1,6 +1,6 @@
 import type { DurableJob } from "../components/DurableJobs";
 import { subscribeSessionEvents } from "./sessionEvents";
-import * as legacy from "./legacyWorkerConnection";
+import { LegacyWorkerPoller } from "./legacyWorkerConnection";
 
 type Snapshot = { jobs: DurableJob[]; error: string; loaded: boolean };
 type ReplyReceiver = (
@@ -21,7 +21,7 @@ class WorkerConnection {
   private snapshotFloor = 0;
   private sequence = new Map<string, number>();
   private stopStream?: () => void;
-  private stopLegacy?: () => void;
+  private poller?: LegacyWorkerPoller;
   readonly session: string;
   constructor(session: string) {
     this.session = session;
@@ -60,8 +60,8 @@ class WorkerConnection {
         }
       : job;
   }
-  private merge(jobs: DurableJob[], replace: boolean) {
-    const previous = new Map(this.snapshot.jobs.map((job) => [job.id, job]));
+  private merge(jobs: DurableJob[], replace: boolean, revisions = true) {
+    const previous = revisions ? new Map(this.snapshot.jobs.map((job) => [job.id, job])) : new Map<string, DurableJob>();
     const merged = replace ? new Map<string, DurableJob>() : new Map(previous);
     for (const job of jobs) {
       if (!job?.id || !job.state) continue;
@@ -100,23 +100,16 @@ class WorkerConnection {
       },
       onError: (error) => this.publish({ ...this.snapshot, error }),
       onUnsupported: () => {
-        if (this.stopLegacy || !this.listeners.size) return;
-        this.stopLegacy = legacy.subscribeWorkers(
-          this.session,
-          () => this.publish(legacy.workerSnapshot(this.session)),
-          (session, id, message, attachments, speaker) => {
-            const receive = this.listeners.values().next().value;
-            if (receive && !this.delivered.has(id)) {
-              receive(session, id, message, attachments, speaker);
-              this.delivered.add(id);
-            }
-          },
-        );
+        if (this.poller || !this.listeners.size) return;
+        this.poller = new LegacyWorkerPoller(this.session, (update) => {
+          if ("jobs" in update) this.merge(update.jobs, true, false);
+          else this.publish({ ...this.snapshot, error: update.error });
+        });
       },
     });
   }
   refresh(ids: string[]) {
-    if (this.stopLegacy) legacy.refreshWorkers(this.session, ids);
+    this.poller?.refresh(ids);
   }
   subscribe(listener: () => void, receive: ReplyReceiver) {
     this.listeners.set(listener, receive);
@@ -128,7 +121,7 @@ class WorkerConnection {
       this.listeners.delete(listener);
       if (this.listeners.size) return;
       this.stopStream?.();
-      this.stopLegacy?.();
+      this.poller?.stop();
       if (connections.get(this.session) === this)
         connections.delete(this.session);
     };

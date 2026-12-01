@@ -18,6 +18,15 @@ stdio adapter are described in [STANDALONE.md](STANDALONE.md). They add host-onl
 authorization, desktop ownership and durable action receipts without Python.
 The description below covers the existing protocol-1 compatibility path.
 
+For window-scoped pointer input on a local Xorg session, follow the
+[Linux deployment guide](../../docs/LINUX_DEPLOYMENT.md#enable-native-x11-window-control).
+The native X11 helper uses `KAGEHA_COMPUTER_NATIVE_X11=1`. Run its live regression
+in an isolated X11 display with Openbox and xdotool.
+
+```sh
+KAGEHA_COMPUTER_NATIVE_X11=1 cargo test -p kageha-computer --test x11_live -- --ignored
+```
+
 This is the sole macOS execution backend for Kageha's existing `computer_*`
 tools. Rust owns a persistent JSON-lines service, protocol validation, frame
 limits, snapshot generations, and batch admission. A statically linked Swift
@@ -89,13 +98,8 @@ model call. Explicit active/shadow/off policy remains independent of the backend
 
 ## Operations and limits
 
-Supported protocol operations are advertised by `hello`: running app inventory,
-window inventory, AX/window observation, AX/pixel click, direct native text
-insertion, key, value, scroll, drag, secondary AX actions, app launch by bundle ID,
-text selection, explicit window focus, `prepare_batch` and `execute_batch`. Unavailable functionality fails explicitly. Installed but
-stopped apps are not enumerated; launch accepts an installed app name or bundle identifier.
-Global input, clipboard operations,
-and desktop-wide screenshots are not implemented in this first version.
+Supported protocol-1 (`hello`/`prepare_batch`) and protocol-2 (`control`/MCP/`sdk`) operations include:
+running and installed app inventory (`list_apps`), window inventory (`list_windows`), two-queue Chrome-priority AX/window observation with incremental diffing (`observe`/`inspect`), AX/pixel `click` (left/right/middle, multi-click, bounded `duration_ms`), direct native text insertion (`type_text`), Carbon `UCKeyTranslate` layout-aware `press_key` (`F1`–`F20`, keypad, X11 aliases, bounded `duration_ms`), clipboard-safe rich `paste` (`text`/`md`->RTF+HTML/`html` with `changeCount` restore), `set_value`, element/coordinate `scroll` (`line`/`page`), `drag`, secondary AX actions, `launch_app` (credential denylist, allowlist, Finder `reveal_path`, `activate`), `select_text`, explicit window/element focus, `prepare_batch` (protocol 1), and `execute_batch` (protocol 2). Unavailable functionality fails explicitly. Global desktop-wide capture/input without an owning window lease, and cross-origin DOM writes inside `AXWebArea`, remain blocked by design.
 
 A batch uses one exact window and at most 24 steps. Rust normalizes public tool
 steps and resolves their observed refs in `prepare_batch` before Python applies
@@ -120,9 +124,7 @@ checks it again.
 Generic event dispatch is reported as unverified. Uncertain writes/keys are never
 automatically replayed with another delivery mode. Web-content AX writes are
 refused; use Kageha's browser backend for DOM fields. Model-facing observations use JPEG at quality 0.9 by default; pass
-`image_format="png"` for lossless capture. Geometry and codec are returned for
-benchmark comparisons. Live previews preserve the captured codec. This backend
-does not include AX-notification caching or a continuous screenshot stream.
+`image_format="png"` for lossless capture. Geometry, Quartz display/DPI metadata (`CGGetDisplaysWithRect`), and codec are returned for benchmark comparisons. Live previews preserve the captured codec, and Protocol 2 adds native ScreenCaptureKit `SCStream` live frame streaming (`start_preview_stream`, `poll_preview_frame`, `stop_preview_stream`) alongside incremental AX diffing (`disable_diff` for full snapshots).
 
 ## Validation
 

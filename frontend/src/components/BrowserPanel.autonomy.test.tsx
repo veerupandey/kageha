@@ -283,6 +283,22 @@ it("keeps the painted surface during a transient disconnect and blocks input", a
   expect(inputActions()).not.toContain("mousedown");
 });
 
+it("defers reopening a private browser until the document is visible", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  vi.mocked(api).mockResolvedValue({
+    ...browserState, backend: "rust", selectedProfile: "private", connected: false,
+    connectionStatus: "disconnected", url: "", tabs: [], lockedBy: null, frame: undefined,
+  });
+  const connects = () => vi.mocked(api).mock.calls.some(([path]) => String(path).endsWith("/connect"));
+  render(<BrowserPanel />);
+  await waitFor(() => expect(screen.queryAllByText("Browser disconnected").length).toBeGreaterThan(0));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); });
+  expect(connects()).toBe(false);
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(connects()).toBe(true));
+});
+
 it("reopens resized video geometry and blocks input until the new frame is painted", async () => {
   let state = { ...browserState, layout: { mode: "panel" as const }, viewport: { width: 800, height: 700 } };
   vi.mocked(api).mockImplementation(async () => state);

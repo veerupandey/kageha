@@ -101,16 +101,16 @@ fn openai_stream_requests_usage_and_records_cached_tokens() {
 }
 
 #[test]
-fn anthropic_response_records_cache_read_tokens() {
+fn anthropic_response_records_total_input_and_cache_reads() {
     let body = json!({"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hi"}],
-        "usage":{"input_tokens":12,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":2048}});
+        "usage":{"input_tokens":12,"output_tokens":3,"cache_creation_input_tokens":64,"cache_read_input_tokens":2048}});
     let (url, server) = serve("application/json", body.to_string());
     let recorder = Arc::new(Recorder::default());
     let model = HttpModel::new(vec![provider(url, "anthropic_compat")]).unwrap();
     assert_eq!(complete(model, &recorder), "Hi");
     assert!(server.join().unwrap().get("stream_options").is_none());
     assert_eq!(*recorder.0.lock().unwrap(), vec![ModelUsage {
-        input_tokens: Some(12), output_tokens: Some(3), cached_tokens: Some(2048) }]);
+        input_tokens: Some(2124), output_tokens: Some(3), cached_tokens: Some(2048) }]);
 }
 
 #[test]

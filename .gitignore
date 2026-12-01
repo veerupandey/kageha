@@ -31,6 +31,12 @@ htmlcov/
 client_secret*.json
 credentials.json
 token.json
+capture-device.json
+web.token
+api.token
+server.token
+runtime.token
+runtime-service.token
 **/google-client.json
 *.pem
 *.p12
@@ -127,6 +133,7 @@ scripts/browser_e2e.py
 /components/runtime.sqlite*
 
 # Local runtime state
+/crates/kageha-loop/components/runtime.lock
 /crates/kageha-loop/components/runtime.sqlite*
 
 # Private state created by the personal setup and WhatsApp QR commands

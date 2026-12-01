@@ -1,5 +1,5 @@
 //! Shared execution engine over framework-independent model and tool ports.
-use crate::recovery::{LadderStep, RecoveryState};
+use crate::recovery::{RecoveryState, BROWSER_STALL_LIMIT};
 use crate::turn::{drive_turn_with, ContextBudget, Start};
 pub use kageha_contracts::execution::*;
 use serde_json::{json, Value};
@@ -11,6 +11,51 @@ use std::{
 /// Contains no prompt, response, provider identifier, or credential data.
 fn model_timing_frame(step: u64, elapsed: Duration, success: bool) -> Value {
     json!({"kind":"model_timing","step":step,"elapsed_ms":elapsed.as_secs_f64()*1000.0,"success":success})
+}
+
+/// A short update announcing work that is beginning or still underway.
+pub fn is_progress_only_reply(candidate: &str) -> bool {
+    let text = candidate.trim().trim_end_matches(['.', '!', '…']);
+    if text.len() > 384 || text.contains(['\n', '?']) {
+        return false;
+    }
+    let normalized = text.to_lowercase().replace('’', "'");
+    let tail = normalized.rsplit(['—', '–', '.', ';', ',', ':']).next().unwrap_or("").trim();
+    let action = [
+        "now i'm ", "now i am ", "i'm now ", "i am now ", "i'm still ", "i am still ",
+        "now ", "i'm ", "i am ", "i'll ", "i will ",
+    ]
+    .into_iter()
+    .find_map(|prefix| tail.strip_prefix(prefix));
+    action.and_then(|action| action.split_whitespace().next()).is_some_and(|verb| matches!(verb,
+        "add" | "adding" | "analyze" | "analyzing" | "check" | "checking" | "collect" | "collecting" |
+        "compare" | "comparing" | "continue" | "continuing" | "cross-check" | "cross-checking" |
+        "cross-reference" | "cross-referencing" | "extract" | "extracting" | "fetch" | "fetching" |
+        "finish" | "finishing" | "gather" | "gathering" | "inspect" | "inspecting" | "look" | "looking" |
+        "map" | "mapping" | "open" | "opening" | "pull" | "pulling" | "read" | "reading" | "reconcile" |
+        "reconciling" | "review" | "reviewing" | "run" | "running" | "search" | "searching" |
+        "trying" | "verify" | "verifying" | "work" | "working" | "write" | "writing"))
+}
+
+/// The latest browser batch can leave a repairable read error. Use typed tool
+/// outcomes paired to their calls so browser content cannot request recovery.
+fn browser_repair(messages: &[Value]) -> Option<&str> {
+    let (index, calls) = messages.iter().enumerate().rev()
+        .take_while(|(_, message)| message["role"] != "user" || message["content"].is_array())
+        .filter_map(|(index, message)| Some((index, message["tool_calls"].as_array()?)))
+        .find(|(_, calls)| calls.iter().any(|call| {
+            call["name"].as_str().is_some_and(|name| name.starts_with("browser_"))
+        }))?;
+    messages[index + 1..].iter().rev().filter(|message| message["role"] == "tool").find_map(|result| {
+        let outcome = &result["outcome"];
+        let code = outcome["code"].as_str()?;
+        let recovery = outcome["recovery"].as_str()?;
+        (outcome["kind"] == "recoverable"
+            && matches!(recovery, "change_strategy" | "refresh_observation")
+            && calls.iter().any(|call| call["id"] == result["tool_call_id"]
+                && call["name"].as_str().is_some_and(|name| name.starts_with("browser_"))))
+            .then_some(code)
+    })
 }
 
 /// Shared execution engine. Adapters own authority, evidence and durable effects.
@@ -62,13 +107,21 @@ pub fn execute_turn(
         deadline - (remaining / 5).min(Duration::from_secs(60))
     });
     let mut recovery = RecoveryState::load(tools.recovery_checkpoint()?)?;
+    let mut denial_redirects: std::collections::BTreeSet<(String, String)> = start.messages.iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| serde_json::from_value::<ToolOutcome>(message["outcome"].clone()).ok())
+        .filter(|outcome| outcome.code == "unchanged_approval_denial")
+        .map(|outcome| (outcome.resource, outcome.revision)).collect();
+    if recovery.browser_active {
+        observe(&json!({"kind":"buffer_browser_progress"}))?;
+    }
     // Old checkpoints may contain a heuristic ladder position. Resuming a
     // request must not restrict tools or force a role based on that state.
-    recovery.ladder = LadderStep::Normal;
     let mut offered_budget_review = false;
     let mut answer = None;
     let mut tool_call_message = Value::Null;
     let mut task_status = "not_required";
+    let mut budget_notice_sent = false;
     // The last Completion_Gate decision, for the unmet and changed-requirement
     // lists of a final message. It is current until a tool batch dispatches.
     let mut last_check: Option<CompletionCheck> = None;
@@ -153,6 +206,7 @@ pub fn execute_turn(
                     return Ok(json!({"message":null,"steering":steering}));
                 }
                 let mut messages: Vec<Value> = serde_json::from_value(frame["messages"].clone())?;
+                let repair = browser_repair(&messages).map(str::to_owned);
                 let step = frame["step"].as_u64().unwrap_or(0);
                 // `drive_turn` cannot dispatch tools returned by the final
                 // call. Without fresh progress, the call before it is reserved for Conclude: the
@@ -183,21 +237,29 @@ pub fn execute_turn(
                 } else {
                     None
                 };
-                if budget_reason.is_some() {
+                if let Some(reason) = budget_reason {
                     task_status = "budget_limited";
-                    if let Some((from, to)) = recovery.conclude() {
-                        tools.save_recovery(&serde_json::to_value(&recovery)?)?;
-                        observe(&escalation(from, to, 0, &recovery, "budget"))?;
+                    if !budget_notice_sent {
+                        observe(&json!({"kind":"budget_wrap_up","reason":reason}))?;
+                        budget_notice_sent = true;
                     }
                 }
                 // A blocked branch does not prevent independent work.
+                let browser_stalled = recovery.browser_stall_batches >= BROWSER_STALL_LIMIT;
                 let recovery_wrapup = recovery.blocked_browser_steps >= 2;
-                let answer_now = last_call || recovery.blocked_browser_steps >= 4;
-                if recovery_wrapup && budget_reason.is_none() {task_status="blocked";}
-                let wrapping_up = answer_now || budget_reason.is_some() || recovery_wrapup;
+                let answer_now = last_call || recovery.blocked_browser_steps >= 4 || browser_stalled;
+                if recovery.browser_stall_batches >= 6 && !recovery.browser_redirected && !answer_now && !recovery_wrapup {
+                    recovery.browser_redirected = true;
+                    tools.save_recovery(&serde_json::to_value(&recovery)?)?;
+                    observe(&json!({"kind":"recovery","phase":"browser","status":"redirected","step":step}))?;
+                    messages.push(json!({"role":"system","content":"Six batches have produced no new browser evidence. Change the read method on one unfinished requirement. Refresh the page snapshot before relying on a locator, then inspect a bounded group of rows or use a narrow read-only script when inspection cannot reach the data. Use the existing tab and permissions. Reconcile any uncertain action from its receipt before considering more input."}));
+                    observe(&json!({"kind":"assistant_progress","step":step,"text":"The browser checks haven’t confirmed any new changes. I’ll use what I’ve already observed to address the next unfinished item."}))?;
+                }
+                if (recovery_wrapup || browser_stalled) && budget_reason.is_none() {task_status="blocked";}
+                let wrapping_up = answer_now || budget_reason.is_some();
                 allowed_now = if proposal_only {
                     Some(&PROPOSAL_TOOLS)
-                } else if wrapping_up {
+                } else if answer_now || budget_reason.is_some() {
                     Some(&CONCLUDE_TOOLS)
                 } else {
                     None
@@ -229,14 +291,14 @@ pub fn execute_turn(
                     messages.push(json!({"role":"system","content":"The run is nearing its budget. Conclude with the verified result or use propose_run_change if fresh evidence and a concrete next action justify continuation. Only propose_run_change can run now."}));
                 }
                 if answer_now {
-                    let reason = budget_reason.unwrap_or("Browser actions remain blocked and independent work has stopped progressing.");
+                    let reason = budget_reason.unwrap_or("Browser work has stalled without verified progress.");
                     let tools_now = " This is the final model call, so no tool will run.";
                     let conclusion = "Conclude now with the verified result. Identify any unfinished requirement and its blocker or next action. If a tool confirmed a blocker reason will be listed automatically, do not repeat that reason. Report completion when the evidence covers every requirement.";
                     messages.push(json!({"role":"system","content":format!("{reason}{tools_now} {conclusion}")}));
-                } else if recovery_wrapup {
-                    messages.push(json!({"role":"system","content":format!("Repeated browser actions were suppressed and two steps produced no objective progress. {}",crate::recovery::CONCLUDE_ACTION)}));
                 } else if let Some(reason) = budget_reason {
                     messages.push(json!({"role":"system","content":format!("{reason} {}", crate::recovery::CONCLUDE_ACTION)}));
+                } else if recovery_wrapup {
+                    messages.push(json!({"role":"system","content":"Repeated browser actions were suppressed. Use an authorized alternative now. Refresh the exact tab's observation, inspect a smaller set of controls or rows, or use a connected integration. Verify the alternate result or record the exact remaining blocker. Preserve the draft and earlier receipts."}));
                 }
                 let mut request = ModelRequest {
                     messages,
@@ -278,6 +340,30 @@ pub fn execute_turn(
                         }
                         Err(error) => {
                             let failure = model_failure(&error);
+                            if failure.is_some_and(|failure| failure.kind == ModelFailureKind::InvalidToolProposal && !failure.partial_tool_calls) {
+                                let resend = resent_step != Some(step);
+                                resent_step = Some(step);
+                                observe(&json!({"kind":"recovery","phase":"model","cause":"invalid_tool_call",
+                                    "status":if resend {"retrying"} else {"failed"},
+                                    "result":if resend {"resend_requested"} else {"step_failed"},
+                                    "step":step,"dispatch_count":0}))?;
+                                if !resend { return Err(error); }
+                                let verified = recovery.input_blockers.is_empty() && tools.progress_inputs().is_ok_and(|progress| {
+                                    !progress.verified_evidence.is_empty() && !progress.outcome_statuses.is_empty()
+                                        && progress.outcome_statuses.values().all(|status| status == "verified")
+                                });
+                                let instruction = if verified {
+                                    request.tools.clear();
+                                    "The previous tool proposal was invalid and no tool from it ran. The recorded requirements have verified evidence. Give the user a final text answer based on the recorded results."
+                                } else {
+                                    "The previous tool proposal was invalid and no tool from it ran. Continue from the recorded results. Send a nonempty batch of valid calls if work remains, or answer directly if the task is done."
+                                };
+                                request.messages.push(json!({"role":"system","content":instruction}));
+                                continue;
+                            }
+                            let short_reply = failure.is_some_and(|f| f.kind == ModelFailureKind::OutputLimit)
+                                && request.tools.iter().any(|t| tool_name(t) == "personal_follow_up");
+                            let retry_limit = if short_reply { 1 } else { MODEL_STREAM_RETRIES };
                             if failure.is_some_and(|failure| {
                                 !failure.partial_tool_calls
                                     && matches!(
@@ -285,7 +371,7 @@ pub fn execute_turn(
                                         ModelFailureKind::InterruptedStream
                                             | ModelFailureKind::OutputLimit
                                     )
-                            }) && recovery.model_recoveries < MODEL_STREAM_RETRIES
+                            }) && recovery.model_recoveries < retry_limit
                                 && !wrapping_up
                             {
                                 // Retried from the same context (Requirement
@@ -294,15 +380,20 @@ pub fn execute_turn(
                                 // of an incomplete response.
                                 recovery.model_recoveries += 1;
                                 tools.save_recovery(&serde_json::to_value(&recovery)?)?;
-                                if !stream_note_added {
+                                if !stream_note_added || short_reply {
                                     stream_note_added = true;
-                                    request.messages.push(json!({"role":"system","content":"The preceding model response did not complete and no tool from it was dispatched. Continue from recorded results with one concrete next step. Do not repeat completed actions or reconstruct partial tool arguments."}));
+                                    let instruction = if short_reply {
+                                        "Your reply reached the output limit. Answer the original question in one short phone message using the evidence already recorded. Mention any unfinished work. Do not repeat actions or reconstruct partial tool calls."
+                                    } else {
+                                        "The preceding model response did not complete and no tool from it was dispatched. Continue from recorded results with one concrete next step. Do not repeat completed actions or reconstruct partial tool arguments."
+                                    };
+                                    request.messages.push(json!({"role":"system","content":instruction}));
                                 }
                                 let kind = failure.map(|failure| failure.kind);
                                 observe(
                                     &json!({"kind":"recovery","phase":"model","status":"retrying","category":kind,
                                         "cause":stream_cause(kind),"result":"retrying","attempt":recovery.model_recoveries,
-                                        "max_attempts":MODEL_STREAM_RETRIES}),
+                                        "max_attempts":retry_limit}),
                                 )?;
                                 continue;
                             }
@@ -360,7 +451,7 @@ pub fn execute_turn(
                                 )?;
                                 apply_input_blockers(&mut check, &recovery.input_blockers);
                                 if fresh {
-                                    report_final_check(tools, &check, &recovery, &mut observe)?;
+                                    report_final_check(tools, &check, &recovery, task_status, &mut observe)?;
                                 }
                                 let content = final_message(best.as_deref(), &check, BUDGET_STOP);
                                 return Ok(AssistantMessage {
@@ -390,7 +481,7 @@ pub fn execute_turn(
                                 observe(
                                     &json!({"kind":"recovery","phase":"model","status":"failed","category":failure.kind,
                                         "cause":stream_cause(Some(failure.kind)),"result":"failed","reason":reason,
-                                        "attempt":recovery.model_recoveries,"max_attempts":MODEL_STREAM_RETRIES}),
+                                        "attempt":recovery.model_recoveries,"max_attempts":retry_limit}),
                                 )?;
                             }
                             return Err(error);
@@ -409,11 +500,17 @@ pub fn execute_turn(
                 // instead of failing the turn, so only the envelope (content,
                 // call count, unique call ids) must be valid here.
                 reply.validate_envelope()?;
-                if answer_now && recovery_wrapup && !reply.tool_calls.is_empty() {
-                    let best=reply.content.as_str().filter(|s|!s.trim().is_empty()).or(recovery.best_candidate.as_deref());
+                if answer_now && (recovery_wrapup || browser_stalled) && !reply.tool_calls.is_empty() {
+                    let best = if browser_stalled {
+                        None
+                    } else {
+                        reply.content.as_str()
+                            .filter(|text| !text.trim().is_empty() && !is_progress_only_reply(text))
+                            .or(recovery.best_candidate.as_deref())
+                    };
                     let (mut check,fresh)=final_check(tools,best.unwrap_or(""),last_check.as_ref(),check_is_current,control)?;
                     apply_input_blockers(&mut check,&recovery.input_blockers);
-                    if fresh {report_final_check(tools,&check,&recovery,&mut observe)?;}
+                    if fresh {report_final_check(tools,&check,&recovery,task_status,&mut observe)?;}
                     reply.content=json!(final_message(best,&check,"Browser actions remain blocked. Verified work has been preserved; unfinished actions need their original blocker resolved."));
                     reply.tool_calls.clear();
                 }
@@ -472,15 +569,38 @@ pub fn execute_turn(
                 // `drive_turn` returns them in `budget_exhausted`.
                 if reply.tool_calls.is_empty() {
                     let candidate = reply.content.as_str().unwrap_or("").to_owned();
+                    let progress_only = !turn_tools.is_empty() && is_progress_only_reply(&candidate);
+                    let final_candidate = if progress_only { "" } else { candidate.as_str() };
                     // The most recent non-empty candidate wins. It is saved
                     // with the next checkpoint (below, or by `completed`).
-                    recovery.remember_candidate(&candidate);
+                    recovery.remember_candidate(final_candidate);
                     let mut check = tools.completion_check(&candidate, control)?;
                     apply_input_blockers(&mut check, &recovery.input_blockers);
+                    let repair = repair.filter(|_| check.status == CompletionStatus::Ready && check.evidence.is_empty());
+                    if progress_only && check.status == CompletionStatus::Ready {
+                        check.status = CompletionStatus::Continue;
+                        check.instruction = "Continue the work you just described. Issue the next tool call, or finish with the result or a concrete blocker.".into();
+                    }
+                    if let Some(code) = &repair {
+                        check.status = CompletionStatus::Continue;
+                        check.instruction = format!("The last browser attempt returned {code}. Follow its recovery guidance and try a fresh, bounded read or an authorized alternate before closing the task. Keep the same objective and preserve prior evidence. If an actual prerequisite is unavailable, record the exact blocker.");
+                    }
                     last_check = Some(check.clone());
                     check_is_current = true;
-                    let rejected = check.status == CompletionStatus::Continue;
-                    let rejection = rejected.then(|| (candidate.clone(), serde_json::to_value(&check).expect("completion checks serialize")));
+                    let checkpoint = if check.status == CompletionStatus::Continue
+                        && !check.uncertain_effect && !check.stop_hook_blocked && !check.verification_unavailable
+                    {
+                        match (check.goal_checkpoint, check.plan_checkpoint) {
+                            (true, _) => Some(("goal_checkpoint", "goal_progress", "Verified progress and the remaining goal work are saved.")),
+                            (_, true) => Some(("plan_checkpoint", "plan_transition", "Switching to Plan to draft the remaining work.")),
+                            _ => None,
+                        }
+                    } else { None };
+                    let rejected = check.status == CompletionStatus::Continue && checkpoint.is_none();
+                    let rejection = rejected.then(|| {
+                        let candidate = if repair.is_some() { "" } else { final_candidate };
+                        (candidate.to_owned(), serde_json::to_value(&check).expect("completion checks serialize"))
+                    });
                     let duplicate = rejection.is_some() && rejection == last_rejection;
                     last_rejection = rejection;
                     // Progress is diagnostic; a reporting failure must not block the turn.
@@ -497,7 +617,9 @@ pub fn execute_turn(
                     // A Ready decision is persisted by the `completed` frame.
                     if check.status != CompletionStatus::Ready {
                         tools.save_recovery(&serde_json::to_value(&recovery)?)?;
-                        let stop = (!continues).then(|| if duplicate && !wrapping_up {
+                        let stop = (!continues).then(|| if let Some((reason, _, _)) = checkpoint {
+                            reason
+                        } else if duplicate && !wrapping_up {
                             "duplicate_candidate"
                         } else {
                             stop_reason(&check, task_status, wrapping_up, &recovery)
@@ -512,17 +634,20 @@ pub fn execute_turn(
                             }
                             return Ok(with_compacted(continuation, &recovered));
                         }
-                        task_status = if task_status == "budget_limited" {
+                        task_status = if let Some((_, status, _)) = checkpoint {
+                            status
+                        } else if task_status == "budget_limited" {
                             "budget_limited"
                         } else {
                             "blocked"
                         };
                         // Partial, Blocked and Conclude end with the current
                         // candidate, else the best earlier one (Requirement 8.4).
-                        let best = Some(candidate.as_str())
+                        let best = Some(final_candidate)
                             .filter(|text| !text.trim().is_empty())
                             .or(recovery.best_candidate.as_deref());
                         let no_candidate = match check.status {
+                            _ if checkpoint.is_some() => checkpoint.map(|(_, _, text)| text).unwrap_or(STOPPED),
                             CompletionStatus::Partial => "The task is partially complete.",
                             CompletionStatus::Blocked => "The task remains incomplete.",
                             _ if task_status == "budget_limited" => BUDGET_STOP,
@@ -542,14 +667,12 @@ pub fn execute_turn(
                         observe(&gate_decision(&check, &recovery, &inputs, None))?;
                     }
                     observe(&gate)?;
-                    // A Ready gate means the budget did not limit the result,
-                    // even when the answer came during budget wrap-up.
-                    if matches!(task_status, "not_required" | "budget_limited") {
-                        task_status = if check.evidence.is_empty() {
-                            "not_required"
-                        } else {
-                            "verified"
-                        };
+                    // Verified completion supersedes earlier stall or budget signals.
+                    // A Ready gate without evidence cannot clear a stalled browser task.
+                    if !check.evidence.is_empty() {
+                        task_status = "verified";
+                    } else if task_status == "budget_limited" {
+                        task_status = "not_required";
                     }
                     // A Ready answer still shows weakened user requirements
                     // (Requirement 5.3). Without any it is delivered unchanged.
@@ -559,7 +682,7 @@ pub fn execute_turn(
                         reply.content = json!(content);
                     }
                 }
-                if !reply.tool_calls.is_empty() {
+                if !reply.tool_calls.is_empty() && (!recovery.browser_active || recovery.browser_update_pending) {
                     if let Some(text) = reply
                         .content
                         .as_str()
@@ -570,6 +693,7 @@ pub fn execute_turn(
                         observe(
                             &json!({"kind":"assistant_progress","step":frame["step"],"text":text}),
                         )?;
+                        recovery.browser_update_pending = false;
                     }
                 }
                 let wire = reply.legacy();
@@ -596,6 +720,7 @@ pub fn execute_turn(
                 }
                 let mut browser_suppressed=false;
                 let mut objective_progress=false;
+                let mut browser_milestone = false;
                 let mut replies = vec![None; calls.len()];
                 let mut admitted = Vec::new();
                 let mut indices = Vec::new();
@@ -637,22 +762,45 @@ pub fn execute_turn(
                     last_rejection = None;
                     check_is_current = false;
                 }
-                if !admitted.is_empty() {
-                    // The Host checkpoints the admitted calls before any is
-                    // dispatched (Requirement 13.1).
-                    observe(&json!({"kind":"tools_dispatched","calls":admitted}))?;
-                    let executed = tools.execute_batch(&admitted, control)?;
-                    if executed.len() != admitted.len() {
+                let mut next = 0;
+                let mut saved_checkpoint = None;
+                while next < admitted.len() {
+                    // A successful progress call ends this turn. Keep subsequent
+                    // siblings out of the dispatch journal until its result is known.
+                    let end = admitted[next..].iter().position(goal_progress_call)
+                        .map_or(admitted.len(), |index| next + index + 1);
+                    let batch = &admitted[next..end];
+                    observe(&json!({"kind":"tools_dispatched","calls":batch}))?;
+                    let executed = tools.execute_batch(batch, control)?;
+                    if executed.len() != batch.len() {
                         return Err(io::Error::other("Tool batch result count mismatch"));
                     }
-                    for (index, reply) in indices.into_iter().zip(executed) {
+                    for ((&index, call), reply) in indices[next..end].iter().zip(batch).zip(executed) {
+                        if goal_progress_call(call) && reply.saved_goal_checkpoint() {
+                            saved_checkpoint = Some(index);
+                        }
                         replies[index] = Some(reply);
                     }
+                    if saved_checkpoint.is_some() { break; }
+                    next = end;
                 }
+                let unchanged_denial = |reply: &Option<ToolReply>| reply.as_ref().and_then(|reply| reply.outcome.as_ref())
+                    .filter(|outcome| outcome.kind == ToolOutcomeKind::Blocked && outcome.code == "unchanged_approval_denial")
+                    .map(|outcome| (outcome.resource.clone(), outcome.revision.clone()));
+                if !replies.is_empty() && replies.iter().all(|reply| unchanged_denial(reply).is_some_and(|key| denial_redirects.contains(&key))) {
+                    return Err(kageha_contracts::policy::stop("The only remaining calls repeat an unchanged approval denial. Continue after an explicit user override or report the blocked action."));
+                }
+                denial_redirects.extend(replies.iter().filter_map(unchanged_denial));
                 let mut results = Vec::new();
                 // Preserve failures so repeated operations can be suppressed.
-                for ((call, tracked), reply) in calls.iter().zip(&tracked_calls).zip(replies) {
+                for (index, ((call, tracked), reply)) in calls.iter().zip(&tracked_calls).zip(replies).enumerate() {
                     control.check()?;
+                    if saved_checkpoint.is_some_and(|checkpoint| index > checkpoint) {
+                        results.push(json!({"role":"tool","tool_call_id":call.id,
+                            "content":"This call did not run. The Goal saved a progress checkpoint.",
+                            "is_error":true,"not_dispatched":true}));
+                        continue;
+                    }
                     let mut reply = reply.ok_or_else(|| io::Error::other("Missing tool result"))?;
                     // Clear only the same request, independent of a refreshed
                     // host revision; unrelated work cannot erase this blocker.
@@ -673,7 +821,7 @@ pub fn execute_turn(
                             _ => {}
                         }
                     }
-                    if reply.outcome.as_ref().is_some_and(|outcome| {
+                    if saved_checkpoint.is_none() && reply.outcome.as_ref().is_some_and(|outcome| {
                         outcome.kind == ToolOutcomeKind::Recoverable
                             && outcome.recovery == Some(RecoveryAction::RetryRead)
                     }) {
@@ -725,16 +873,27 @@ pub fn execute_turn(
                         );
                     }
                     let observed=recovery.observe_result(tracked,&reply);
+                    browser_milestone |= recovery.browser_milestone(tracked, &reply);
                     objective_progress |= observed.progress && crate::recovery::objective_result(call,&reply);
                     recent_progress |= observed.progress;
                     results.push(json!({"role":"tool","tool_call_id":call.id,"content":reply.content,"is_error":reply.is_error,"outcome":reply.outcome}));
                 }
                 if let Some(before)=objective_before {
                     let changed=tools.objective_revision().ok().flatten().is_some_and(|after|after!=before);
+                    browser_milestone |= changed;
                     if tracked_calls.iter().any(|c|c.arguments["_runtime_context"]["evidence_scope"]==true) {objective_progress=changed;}
                     else {objective_progress|=changed;}
                 }
-                recovery.browser_batch(browser_suppressed,objective_progress);
+                let browser_progress = objective_progress || browser_milestone;
+                recovery.browser_batch(browser_suppressed, browser_progress);
+                if browser_progress && task_status == "blocked" {
+                    task_status = "not_required";
+                }
+                let browser_batch = calls.iter().any(|call| call.name.starts_with("browser_"));
+                if browser_batch && !recovery.browser_active {
+                    observe(&json!({"kind":"buffer_browser_progress"}))?;
+                }
+                recovery.observe_browser_batch(browser_batch, browser_milestone);
                 if tool_called {
                     recovery.consecutive_rejections = 0;
                 }
@@ -745,13 +904,40 @@ pub fn execute_turn(
                     .into_iter()
                     .filter(|message| message["role"] == "user")
                     .collect();
-                if after.is_empty() {
+                let mut response = if after.is_empty() && saved_checkpoint.is_none() {
                     observe(&json!({"kind":"tool_results","results":results,"assistant":assistant}))?;
-                    Ok(json!(results))
+                    json!(results)
                 } else {
                     observe(&json!({"kind":"tool_results","results":results,"assistant":assistant,"after":after}))?;
-                    Ok(json!({"results":results,"after":after}))
+                    json!({"results":results,"after":after})
+                };
+                if saved_checkpoint.is_some() {
+                    // The tool-results frame persists the exact transcript before
+                    // the host settles the source turn and queues its successor.
+                    let mut check = tools.completion_check("", control)?;
+                    apply_input_blockers(&mut check, &recovery.input_blockers);
+                    if check.uncertain_effect {
+                        return Err(uncertain_stop("The Goal saved progress with an unconfirmed action receipt"));
+                    }
+                    if check.stop_hook_blocked || check.verification_unavailable {
+                        return Err(io::Error::other("The Goal checkpoint could not be confirmed safely"));
+                    }
+                    let (reason, fallback) = if check.goal_checkpoint && check.status == CompletionStatus::Continue {
+                        task_status = "goal_progress";
+                        ("goal_checkpoint", "Verified progress saved. The Goal will continue automatically.")
+                    } else if matches!(check.status, CompletionStatus::Blocked | CompletionStatus::Partial) {
+                        task_status = "blocked";
+                        ("blocked", "Goal progress is saved. A required prerequisite still needs attention.")
+                    } else {
+                        return Err(io::Error::other("The Goal checkpoint changed before handoff"));
+                    };
+                    let inputs = tools.progress_inputs().unwrap_or_default();
+                    recovery.record_progress(&inputs);
+                    observe(&gate_decision(&check, &recovery, &inputs, Some(reason)))?;
+                    observe(&json!({"kind":"gate","status":check.status,"rejections":0}))?;
+                    response["finish"] = json!(final_message(None, &check, fallback));
                 }
+                Ok(response)
             }
             Some("completed") => {
                 let text = frame["message"]["content"]
@@ -773,7 +959,7 @@ pub fn execute_turn(
                 let best = frame["message"]["content"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|text| !text.is_empty())
+                    .filter(|text| !text.is_empty() && !is_progress_only_reply(text))
                     .or_else(|| {
                         recovery
                             .best_candidate
@@ -790,7 +976,7 @@ pub fn execute_turn(
                 )?;
                 apply_input_blockers(&mut check, &recovery.input_blockers);
                 if fresh {
-                    report_final_check(tools, &check, &recovery, &mut observe)?;
+                    report_final_check(tools, &check, &recovery, "budget_limited", &mut observe)?;
                 }
                 let text = final_message(best, &check, BUDGET_STOP);
                 task_status = "budget_limited";
@@ -869,7 +1055,7 @@ fn report_compaction(
 }
 
 /// Tools that may run during budget wrap-up.
-const CONCLUDE_TOOLS: [&str; 4] = ["record_required_outcomes", "record_outcome_evidence", "report_blocker", "write_file"];
+const CONCLUDE_TOOLS: [&str; 5] = ["record_required_outcomes", "record_outcome_evidence", "report_blocker", "write_file", "goal_update"];
 /// Tools that may run during the legacy budget review.
 const PROPOSAL_TOOLS: [&str; 1] = ["propose_run_change"];
 const BUDGET_STOP: &str = "The request reached its execution budget before all outcomes were verified. Completed tool results remain recorded in the conversation. The remaining work is incomplete; continue from the recorded checkpoint.";
@@ -1019,7 +1205,8 @@ fn gate_decision(
     }
     let blocked: Vec<&str> = check.blocked.iter().map(|outcome| outcome.id.as_str()).collect();
     json!({"kind":"completion_check","status":check.status,"unmet":unmet,"blocked":blocked,
-        "fingerprint":recovery.fingerprint,"stop_reason":stop_reason,"ladder":recovery.ladder,
+        "blocked_outcomes":check.blocked,
+        "fingerprint":recovery.fingerprint,"stop_reason":stop_reason,
         "stale_steps":recovery.stale_steps,"rejections":recovery.consecutive_rejections,
         "required":inputs.outcome_statuses.len(),"evidence":check.evidence,"instruction":check.instruction})
 }
@@ -1035,7 +1222,8 @@ fn stop_reason(
     match check.status {
         CompletionStatus::Blocked => "blocked",
         CompletionStatus::Partial => "partial",
-        _ if task_status == "budget_limited" || wrapping_up => "budget",
+        _ if task_status == "budget_limited" => "budget",
+        _ if wrapping_up => "stalled",
         _ => "incomplete",
     }
 }
@@ -1046,10 +1234,11 @@ fn report_final_check(
     tools: &dyn ToolPort,
     check: &CompletionCheck,
     recovery: &RecoveryState,
+    task_status: &str,
     observe: &mut dyn FnMut(&Value) -> io::Result<()>,
 ) -> io::Result<()> {
     let inputs = tools.progress_inputs().unwrap_or_default();
-    let reason = stop_reason(check, "budget_limited", true, recovery);
+    let reason = stop_reason(check, task_status, true, recovery);
     observe(&gate_decision(check, recovery, &inputs, Some(reason)))
 }
 
@@ -1074,21 +1263,14 @@ fn apply_input_blockers(check: &mut CompletionCheck, blockers: &std::collections
     }
 }
 
+fn goal_progress_call(call: &ToolCall) -> bool {
+    call.name == "goal_update" && call.arguments["status"] == "progress"
+}
+
 fn tool_name(spec: &Value) -> &str {
     spec["function"]["name"].as_str().unwrap_or("")
 }
 /// Budget wrap-up is observable without selecting a different model role.
-fn escalation(
-    from: LadderStep,
-    to: LadderStep,
-    stale_steps: u32,
-    recovery: &RecoveryState,
-    reason: &str,
-) -> Value {
-    json!({"kind":"escalation","from":from,"to":to,"stale_steps":stale_steps,
-        "consecutive_rejections":recovery.consecutive_rejections,"reason":reason,"role":Role::Executor})
-}
-
 /// Retries of a model response that ended before it completed (an interrupted
 /// stream or the output limit) with no tool call streamed (Requirement 10.5).
 pub const MODEL_STREAM_RETRIES: u32 = 2;
@@ -1406,10 +1588,6 @@ mod tests {
         })
     }
 
-    fn pairs(steps: &[(&str, &str)]) -> Vec<(String, String)> {
-        steps.iter().map(|(from, to)| (from.to_string(), to.to_string())).collect()
-    }
-
     const CONCLUDE: &str = "Deliver verified work";
 
     #[test]
@@ -1526,6 +1704,132 @@ mod tests {
     }
 
     #[test]
+    fn varied_browser_reads_redirect_then_checkpoint_without_repeated_narration() {
+        let replies = (1..=10).map(|step| {
+            let mut reply = tool_calls_reply([tool_call(
+                &format!("inspect-{step}"), "browser_inspect", json!({"selector":format!("#field-{step}")}),
+            )]);
+            reply.content = json!("The headline is saved. I am adding the rest.");
+            reply
+        });
+        let model = ScriptedModel::new(replies);
+        let tools = FakeTools::new().with_tool("browser_inspect", ToolReply::success("same page".into()));
+        let (answer, events) = run_with(&model, &tools, 32);
+        assert!(answer.unwrap().contains("Verified work has been preserved"));
+        assert_eq!(tools.dispatch_count("browser_inspect"), 9);
+        assert_eq!(events.iter().filter(|event| event["kind"] == "assistant_progress").count(), 2);
+        assert!(events.iter().any(|event| event["status"] == "redirected"));
+        assert_eq!(tools.checkpoint_state()["browser_stall_batches"], 9);
+    }
+
+    #[test]
+    fn browser_review_continues_after_nine_batches_that_find_new_data() {
+        let mut replies = (1..=10).map(|page| {
+            tool_calls_reply([tool_call(&format!("rows-{page}"), "browser_script", json!({
+                "code": format!("return browser.inspect('table', {{offset: {page}}});"),
+            }))])
+        }).collect::<Vec<_>>();
+        replies.push(tool_calls_reply([tool_call("detail", "browser_navigate", json!({
+            "url":"https://example.com/campaigns/1/search-terms",
+        }))]));
+        replies.push(text_reply("Reviewed the campaign rows and search terms."));
+        let model = ScriptedModel::new(replies);
+        let tools = FakeTools::new().with_tool("browser_script", ToolReply::success("{}".into()))
+            .with_tool("browser_navigate", ToolReply::success(json!({
+                "url":"https://example.com/campaigns/1/search-terms",
+                "target_id":"tab", "profile":"private",
+            }).to_string()));
+        for page in 1..=10 {
+            tools.queue_reply("browser_script", ToolReply::success(json!({
+                "status":"completed", "completed_calls":1, "tab_handle":"tab",
+                "result":{"rows":[{"campaign":page,"clicks":page * 2}]},
+            }).to_string()));
+        }
+        let (answer, events) = run_with(&model, &tools, 32);
+        assert_eq!(answer.unwrap(), "Reviewed the campaign rows and search terms.");
+        assert_eq!(tools.dispatch_count("browser_script"), 10);
+        assert_eq!(tools.dispatch_count("browser_navigate"), 1);
+        assert!(!events.iter().any(|event| event["status"] == "redirected"));
+        assert_eq!(tools.checkpoint_state()["browser_stall_batches"], 0);
+    }
+
+    #[test]
+    fn recorded_campaign_updates_continue_into_the_next_browser_action() {
+        let model = ScriptedModel::new([
+            text_reply("I’ll check the live campaign rows first."),
+            tool_calls_reply([tool_call("signature", "browser_snapshot", json!({}))]),
+            text_reply("Your Signature map is done — now pulling Barista’s performance to finish the expert pass."),
+            tool_calls_reply([tool_call("barista", "browser_snapshot", json!({}))]),
+            text_reply("Your Barista grid is narrowed to performance columns — now I'm cross-referencing Target IDs to map spend rows to ASINs for your exact approval numbers."),
+            tool_calls_reply([tool_call("target-rows", "browser_inspect", json!({}))]),
+            text_reply("Both campaign reviews are complete. The target results are in the report."),
+        ]);
+        let tools = FakeTools::new()
+            .with_tool("browser_snapshot", ToolReply::success("campaign data".into()))
+            .with_tool("browser_inspect", ToolReply::success("target rows".into()));
+
+        let (answer, events) = run_with(&model, &tools, 16);
+        assert_eq!(tools.call_ids(), ["signature", "barista", "target-rows"]);
+        assert_eq!(answer.unwrap(), "Both campaign reviews are complete. The target results are in the report.");
+        let gates = gate_events(&events);
+        assert_eq!(gates.len(), 3);
+        assert!(gates.iter().all(|gate| gate["status"] == "continue"));
+    }
+
+    #[test]
+    fn browser_repair_prevents_a_partial_reply_from_closing_the_turn() {
+        let failure = |code: &str, recovery| ToolReply {
+            content: json!({"error_code":code}).to_string(),
+            is_error: true,
+            outcome: Some(ToolOutcome {
+                kind: ToolOutcomeKind::Recoverable,
+                code: code.into(),
+                resource: "campaign-tab".into(),
+                revision: "current".into(),
+                recovery: Some(recovery),
+                evidence: vec![],
+            }),
+        };
+        let model = ScriptedModel::new([
+            tool_calls_reply([tool_call("script", "browser_script", json!({}))]),
+            text_reply("Barista spend by target is still missing."),
+            tool_calls_reply([tool_call("locator", "browser_inspect", json!({}))]),
+            text_reply("The locator did not match. I have the campaign totals."),
+            tool_calls_reply([tool_call("refresh", "browser_snapshot", json!({}))]),
+            text_reply("Both target tables are captured."),
+        ]);
+        let tools = FakeTools::new()
+            .with_tool("browser_script", failure("script_syntax_error", RecoveryAction::ChangeStrategy))
+            .with_tool("browser_inspect", failure("invalid_locator", RecoveryAction::RefreshObservation))
+            .with_tool("browser_snapshot", ToolReply::success("Both tables and source rows".into()));
+
+        let (answer, events) = run_with(&model, &tools, 16);
+        assert_eq!(answer.unwrap(), "Both target tables are captured.");
+        assert_eq!(tools.call_ids(), ["script", "locator", "refresh"]);
+        let gates = gate_events(&events);
+        for (gate, error) in gates.iter().zip(["script_syntax_error", "invalid_locator"]) {
+            assert_eq!(gate["status"], "continue");
+            assert!(gate["instruction"].as_str().unwrap().contains(error));
+        }
+        assert_eq!(gates.len(), 2);
+    }
+
+    #[test]
+    fn repeated_progress_only_replies_preserve_an_incomplete_status() {
+        let model = ScriptedModel::new([
+            tool_calls_reply([tool_call("read", "read", json!({}))]),
+            text_reply("I’m working on the last section."),
+            text_reply("The first section is done — now writing the last section."),
+        ]);
+        let tools = FakeTools::new().with_tool("read", ToolReply::success("data".into()));
+
+        let (answer, events) = run_with(&model, &tools, 16);
+        assert_eq!(model.requests().len(), 3);
+        assert_eq!(final_status(&events), "blocked");
+        assert_eq!(answer.unwrap(), STOPPED);
+    }
+
+    #[test]
     fn repeated_failures_are_suppressed_without_escalation() {
         let mut script = reads(1..=3);
         script.push(text_reply("done"));
@@ -1609,7 +1913,10 @@ mod tests {
         assert_eq!(refused["outcome"]["code"], "tool_unavailable_now");
         assert_eq!(tool_result(&requests[2], "w1")["content"], "written");
         // Budget wrap-up is entered once and remains active.
-        assert_eq!(escalations(&events), pairs(&[("normal", "conclude")]));
+        let notices: Vec<_> = events.iter().filter(|event| event["kind"] == "budget_wrap_up").collect();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0]["reason"].as_str().unwrap().contains("one model call"));
+        assert!(escalations(&events).is_empty());
         // The gate accepted the final answer, so the budget did not limit it.
         let completion = events.iter().find(|e| e["kind"] == "task_completion").unwrap();
         assert_eq!(completion["status"], "not_required");
@@ -1835,6 +2142,42 @@ mod tests {
 
     fn final_status(events: &[Value]) -> Value {
         events.iter().find(|e| e["kind"] == "task_completion").unwrap()["status"].clone()
+    }
+
+    #[test]
+    fn verified_completion_supersedes_browser_stall_but_a_pending_receipt_does_not() {
+        for uncertain_effect in [false, true] {
+            let model = ScriptedModel::new([text_reply("Checked the saved values.")]);
+            let tools = FakeTools::new();
+            tools.set_checkpoint(json!({"version":2,"blocked_browser_steps":2}));
+            tools.queue_gate(CompletionCheck {
+                evidence: vec!["tool:validation".into()], uncertain_effect, ..Default::default()
+            });
+            let (answer, events) = run(&model, &tools);
+            let answer = answer.unwrap();
+            if uncertain_effect {
+                assert_eq!(final_status(&events), "blocked");
+                assert!(answer.contains("unconfirmed"));
+            } else {
+                assert_eq!(final_status(&events), "verified");
+                assert_eq!(answer, "Checked the saved values.");
+            }
+        }
+    }
+
+    #[test]
+    fn browser_stall_keeps_the_alternative_route_available() {
+        let model = ScriptedModel::new([
+            tool_calls_reply([tool_call("alt", "integration_read", json!({}))]),
+            text_reply("The connected source confirmed the result."),
+        ]);
+        let tools = FakeTools::new().with_tool("integration_read", ToolReply::success("confirmed".into()));
+        tools.set_checkpoint(json!({"version":2,"blocked_browser_steps":2}));
+        tools.queue_gate(CompletionCheck { evidence: vec!["tool:alt".into()], ..Default::default() });
+        let (answer, events) = run(&model, &tools);
+        assert_eq!(tools.call_ids(), ["alt"]);
+        assert_eq!(answer.unwrap(), "The connected source confirmed the result.");
+        assert_eq!(final_status(&events), "verified");
     }
 
     #[test]
@@ -2398,6 +2741,46 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!((events[0]["status"].as_str(), events[0]["result"].as_str()), (Some("retrying"), Some("resend_requested")));
         assert_eq!(events[0]["invalid"][0]["tool_call_id"], "r1");
+    }
+
+    #[test]
+    fn invalid_provider_batch_after_verified_proof_retries_for_text_without_tools() {
+        let model = ScriptedModel::new([tool_calls_reply([tool_call("proof", "record_outcome_evidence", json!({}))])]);
+        model.push_failure(ModelFailure::new(ModelFailureKind::InvalidToolProposal, "Invalid local Codex tool batch"));
+        model.push_text("Verified the saved values.");
+        let tools = FakeTools::new().with_tool("record_outcome_evidence", ToolReply::success("verified: original readback".into()));
+        tools.set_progress(ProgressInputs {
+            outcome_statuses: [("saved-profile".into(), "verified".into())].into(),
+            verified_evidence: ["saved-profile:tool:validation".into()].into(),
+            ..Default::default()
+        });
+        tools.queue_gate(CompletionCheck { evidence: vec!["tool:validation".into()], ..Default::default() });
+        let (answer, frames) = run(&model, &tools);
+        assert_eq!(answer.unwrap(), "Verified the saved values.");
+        assert_eq!(tools.call_ids(), ["proof"]);
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(tool_result(&requests[2], "proof"), tool_result(&requests[1], "proof"));
+        assert!(!requests[1].tools.is_empty());
+        assert!(requests[2].tools.is_empty());
+        assert_eq!(recoveries(&frames, "invalid_tool_call")[0]["result"], "resend_requested");
+    }
+
+    #[test]
+    fn invalid_provider_batches_keep_unfinished_tools_available_and_stop_after_one_resend() {
+        let model = ScriptedModel::default();
+        for _ in 0..2 {
+            model.push_failure(ModelFailure::new(ModelFailureKind::InvalidToolProposal, "Invalid local Codex tool batch"));
+        }
+        let tools = read_tool_requiring_path();
+        let (result, frames) = run(&model, &tools);
+        assert_eq!(model_failure(&result.unwrap_err()).unwrap().kind, ModelFailureKind::InvalidToolProposal);
+        assert!(tools.calls().is_empty());
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].tools, requests[0].tools);
+        let results: Vec<_> = recoveries(&frames, "invalid_tool_call").iter().map(|event| event["result"].as_str().unwrap()).collect();
+        assert_eq!(results, ["resend_requested", "step_failed"]);
     }
 
     #[test]

@@ -20,9 +20,10 @@
 //! messages. A checkpoint in phase `dispatching` or `blocked_dispatching` has a tool
 //! batch that was admitted when the process stopped (Requirement 13.3, task 16.3). The
 //! batch's calls are resolved by effect before the model is called again, see
-//! [`resolve`]: no call is sent twice, and an action without a verified receipt stops
-//! the turn as uncertain (Requirement 19.2). Host task-state tools ([`HOST_STATE_TOOLS`])
-//! are dispatched again. A checkpoint in phase `unverified` has an earlier uncertain
+//! [`resolve`]: an action without a verified receipt stops the turn as uncertain
+//! (Requirement 19.2), except when a file copy never passed its manual approval.
+//! Host task-state tools ([`HOST_STATE_TOOLS`]) are dispatched again.
+//! A checkpoint in phase `unverified` has an earlier uncertain
 //! action result and is interrupted, as before.
 //!
 //! "Resume task" (Requirement 13.5): the UI button sends `{"resume": true}`, and the
@@ -50,7 +51,7 @@ pub(crate) const LIVE_STATUSES: &str = "('running','waiting_for_unlock')";
 
 const RESTART_NOTE: &str = "The server restarted. Continue this task from the saved checkpoint. Tool calls that have results above already happened; do not repeat them. Reobserve the browser or device before sending input.";
 /// Appended after the results of an in-flight batch resolved by [`resolve`].
-const IN_FLIGHT_NOTE: &str = "The server restarted while the last tool batch was running. Its results above were resolved after the restart: reads ran again, file and shell results show the current state, and actions show their saved receipts. None of these calls was sent twice. Continue the task from here. Reobserve the browser or device before sending input.";
+const IN_FLIGHT_NOTE: &str = "The server restarted while the last tool batch was running. Its results above were resolved after the restart: reads ran again, file and shell results show the current state, and actions were resolved from saved receipts or continued from an unanswered file approval. No action was performed twice. Continue the task from here. Reobserve the browser or device before sending input.";
 /// Appended after the results of an in-flight batch of an earlier turn that "Resume task"
 /// continues ([`hand_over`]).
 const RESUMED_IN_FLIGHT_NOTE: &str = "The task stopped while the last tool batch was running, and the user asked to resume it. Its results above were resolved now: reads and task-state updates ran again, file and shell results show the current state, and actions show their saved receipts. No action was sent twice. Continue the task from here. Reobserve the browser or device before sending input.";
@@ -180,6 +181,7 @@ pub(crate) fn restart(db: &Database, run: &RunRecord) -> io::Result<Restart> {
             .map_err(io::Error::other)?;
         Restart::Hold
     } else {
+        reopen_file_copy_prompt(&tx, chat, turn)?;
         mark(&tx, turn, &run.spec.id, "resuming")?;
         set_status(&tx, chat, request, "running")?;
         continuing(&tx, chat, turn)?;
@@ -188,6 +190,68 @@ pub(crate) fn restart(db: &Database, run: &RunRecord) -> io::Result<Restart> {
     tx.commit().map_err(io::Error::other)?;
     crate::ui_session_events::notify();
     Ok(decision)
+}
+
+/// Reopen only a previously displayed, undecided private file-copy approval in the
+/// exact same running turn. Do this before exposing the recovered turn to replies.
+fn reopen_file_copy_prompt(db: &Connection, chat: &str, turn: &str) -> io::Result<()> {
+    let state: Option<(String, String)> = db.query_row(
+        "SELECT calls,state FROM ui_turn_checkpoints WHERE turn_id=?
+         AND step='tools_dispatched' AND phase IN ('dispatching','blocked_dispatching')", [turn],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(io::Error::other)?;
+    let Some((calls, state)) = state else { return Ok(()) };
+    let (Ok(calls), Ok(state)) = (serde_json::from_str::<Vec<Value>>(&calls), serde_json::from_str::<Value>(&state))
+        else { return Ok(()) };
+    // An earlier recovery may have stopped before finishing. Only this startup may
+    // mark an approval as reopened, and only while it has never been decided.
+    db.execute(
+        "UPDATE ui_turn_checkpoints SET state=json_remove(state,'$.reopened_file_copy')
+         WHERE turn_id=? AND json_type(state,'$.reopened_file_copy') IS NOT NULL", [turn],
+    ).map_err(io::Error::other)?;
+    if state["receipt_turn"].as_str().is_some_and(|source| source != turn) { return Ok(()); }
+    let Some(sent) = state["dispatched"].as_array() else { return Ok(()) };
+    let mut effects = sent.iter().filter(|call| call["effect"] != "read");
+    let Some(sent) = effects.next() else { return Ok(()) };
+    if sent["name"] != "attach_past_files" || sent["effect"] != "action" || effects.next().is_some() {
+        return Ok(());
+    }
+    let Some(call) = calls.iter().find(|call| call["id"] == sent["id"] && call["name"] == sent["name"])
+        else { return Ok(()) };
+    let mut prompts = db.prepare(
+        "SELECT DISTINCT json_extract(payload,'$.payload.approval_id') FROM ui_events
+         WHERE chat_id=? AND turn_id=? AND event='event'
+           AND json_extract(payload,'$.kind')='approval_required'
+           AND json_extract(payload,'$.payload.action')='attach_past_files'
+           AND json_type(payload,'$.payload.approval_id')='text'",
+    ).map_err(io::Error::other)?;
+    let journal = crate::ui_approvals::owned(db)?;
+    let mut exact = None;
+    for id in prompts.query_map(params![chat, turn], |row| row.get::<_, String>(0)).map_err(io::Error::other)? {
+        let Some(record) = journal.get(&id.map_err(io::Error::other)?).map_err(io::Error::other)? else { continue };
+        if crate::ui_approvals::matches_past_file_copy(&record, chat, turn, call) {
+            if exact.is_some() {
+                // An ambiguous policy history must still use uncertain-outcome handling.
+                return Ok(());
+            }
+            exact = Some(record);
+        }
+    }
+    let Some(record) = exact else { return Ok(()) };
+    if journal.reopen_undecided_file_copy(&record.id, &record.request).map_err(io::Error::other)? {
+        db.execute("UPDATE ui_turn_checkpoints SET state=json_set(state,'$.reopened_file_copy',?) WHERE turn_id=?",
+            params![record.id, turn]).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn file_copy_approval(db: &Connection, turn: &str) -> io::Result<Option<String>> {
+    db.query_row(
+        "SELECT CASE WHEN json_valid(state) THEN json_extract(state,'$.reopened_file_copy') END
+         FROM ui_turn_checkpoints WHERE turn_id=? AND step='tools_dispatched'
+           AND phase IN ('dispatching','blocked_dispatching')", [turn],
+        |row| row.get(0),
+    ).optional().map(Option::flatten).map_err(io::Error::other)
 }
 
 fn mark(db: &Connection, turn: &str, run: &str, state: &str) -> io::Result<()> {
@@ -345,7 +409,8 @@ pub(crate) enum Resolution {
     /// A Host task-state tool ([`HOST_STATE_TOOLS`]): dispatched again through the
     /// normal Host path. These tools change only Host-owned state, in one transaction,
     /// and are idempotent or revision-checked, so a second dispatch cannot apply a change
-    /// twice. They have no external receipt. `ask_human` asks the question again.
+    /// twice. They have no external receipt. On a restart, `ask_human` returns to
+    /// the same question and reads its saved response if one has arrived.
     HostState,
 }
 
@@ -365,6 +430,7 @@ pub(crate) const HOST_STATE_TOOLS: &[&str] = &[
     "memory_put",
     "memory_delete",
     "ask_human",
+    "browser_sign_in_handoff",
 ];
 
 /// The current Capability_Registry effect of a call `(name, arguments)`. On the Host it
@@ -479,8 +545,8 @@ impl Answer {
 /// Resolves the in-flight batch of a turn continuing after a restart (Requirement 13.3,
 /// design section 12). Calls that send nothing are resolved first: receipts, shell state
 /// and file state. If an action has no verified receipt, the turn stops as uncertain
-/// before any call is dispatched. Reads, read-only validations and Host task-state tools
-/// are then dispatched again through the normal Host path. No other call is dispatched.
+/// before any call is dispatched. Reads, read-only validations, Host task-state tools,
+/// and an exact file copy still awaiting its original approval use the normal Host path.
 pub(crate) fn resolve(host: &Tools<'_>, batch: &InFlight) -> io::Result<Resolved> {
     resolve_with(host, batch, &mut |call| redispatch(host, call))
 }
@@ -511,16 +577,21 @@ fn resolve_in(
 ) -> io::Result<Resolved> {
     let plan = plan_batch(batch, &|name, arguments| host.call_capability(name, arguments).effect);
     let mut answers: Vec<Option<Answer>> = Vec::with_capacity(plan.len());
+    let mut reopened_approval = None;
     for (call, resolution) in &plan {
         answers.push(match resolution {
             Resolution::Redispatch | Resolution::HostState => None,
             Resolution::NotDispatched => Some(not_dispatched(call)),
             Resolution::FileState => Some(file_state(host, call)?),
             Resolution::Shell => Some(shell_state(host, source, call)?),
-            Resolution::Receipt => Some(match action_receipt(host, source, call)? {
-                Some(answer) => answer,
+            Resolution::Receipt => match action_receipt(host, source, call)? {
+                Some(answer) => Some(answer),
+                None if source == host.turn && resumable_file_copy(host, call)? => {
+                    reopened_approval = call["id"].as_str();
+                    None
+                }
                 None => return Err(uncertain(host, call)),
-            }),
+            },
         });
     }
     for ((call, _), answer) in plan.iter().zip(answers.iter_mut()) {
@@ -534,12 +605,17 @@ fn resolve_in(
         let answer = answer.expect("every call is resolved");
         let id = &call["id"];
         let card_content = id.as_str().and_then(|id| host.take_full_output(id)).unwrap_or_else(|| answer.content.clone());
+        let resolution = if reopened_approval.is_some() && reopened_approval == id.as_str() {
+            "ReopenedFileApproval".to_owned()
+        } else {
+            format!("{resolution:?}")
+        };
         webui::emit(host.db, host.chat, host.turn, "tool_card", json!({"id":id,"name":call["name"],
             "status":if answer.is_error {"failed"} else {"done"},"result_preview":card_content,
             "resolved_after_restart":true}))?;
         webui::emit(host.db, host.chat, host.turn, "event", json!({"kind":"recovery","interesting":true,
             "payload":{"phase":"restart","status":"resolved","tool_call_id":id,"tool":call["name"],
-                "resolution":format!("{resolution:?}")}}))?;
+                "resolution":resolution}}))?;
         if let Some(receipt) = answer.receipt {
             receipts.push(json!({"call":call,"content":receipt}));
         }
@@ -551,6 +627,20 @@ fn resolve_in(
     }
     messages.push(json!({"role":"user","content":if source == host.turn {IN_FLIGHT_NOTE} else {RESUMED_IN_FLIGHT_NOTE}}));
     Ok(Resolved { messages, receipts })
+}
+
+fn resumable_file_copy(host: &Tools<'_>, call: &Value) -> io::Result<bool> {
+    if name(call) != "attach_past_files" || host.persona["id"] != "main" || host.depth != 0
+        || !host.remote.is_null() || !host.workflow.is_null() {
+        return Ok(false);
+    }
+    let db = host.db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let Some(id) = file_copy_approval(&db, host.turn)? else { return Ok(false) };
+    let journal = crate::ui_approvals::owned(&db)?;
+    Ok(journal.get(&id).map_err(io::Error::other)?.as_ref().is_some_and(|record| {
+        crate::ui_approvals::matches_past_file_copy(record, host.chat, host.turn, call)
+            && crate::ui_approvals::reopened_file_copy_can_wait(record)
+    }))
 }
 
 fn name(call: &Value) -> &str {
@@ -747,8 +837,11 @@ fn action_receipt(host: &Tools<'_>, source: &str, call: &Value) -> io::Result<Op
         return Ok(Some(receipt_answer(host, call, "tool_evidence", serde_json::from_str(&body)?)?));
     }
     let store = crate::runtime_host::store(host.db).map_err(|(_, error)| io::Error::other(error))?;
-    if let Some(effect) = store.effect_get(source, id).map_err(io::Error::other)? {
-        return effect.receipt.map(|receipt| receipt_answer(host, call, "effect_journal", receipt)).transpose();
+    let effect_id = if tool == "generate_video" { crate::ui_tools::SCENE_VIDEO_EFFECT } else { id };
+    if let Some(effect) = store.effect_get(source, effect_id).map_err(io::Error::other)? {
+        return effect.receipt.filter(|receipt| tool != "generate_video" ||
+            receipt["arguments_sha256"] == kageha_policy::input_digest(&call["arguments"]))
+            .map(|receipt| receipt_answer(host, call, "effect_journal", receipt)).transpose();
     }
     if tool.starts_with("mcp_") {
         // A journal that can't be read gives no receipt, which stops the turn.
@@ -847,6 +940,7 @@ pub(crate) fn unlocked(db: &Database) -> ApiResult<Vec<String>> {
             rows
         };
         for (turn, run, chat, request) in &rows {
+            reopen_file_copy_prompt(&tx, chat, turn).map_err(db_error)?;
             mark(&tx, turn, run, "resuming").map_err(db_error)?;
             set_status(&tx, chat, request, "running").map_err(db_error)?;
             continuing(&tx, chat, turn).map_err(db_error)?;
@@ -1067,6 +1161,17 @@ mod tests {
         vec![json!({"role":"system","content":"Saved turn context"}), json!({"role":"user","content":PROMPT})]
     }
 
+    fn assert_saved_provider_context(messages: &[Value]) {
+        // The provider can receive adjacent system instructions in a single message.
+        let saved_contexts = messages.iter().filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .flat_map(str::lines).filter(|line| *line == "Saved turn context").count();
+        let original_requests = messages.iter().filter(|message| {
+            message["role"] == "user" && message["content"] == PROMPT
+        }).count();
+        assert_eq!((saved_contexts, original_requests), (1, 1), "{messages:?}");
+    }
+
     /// Between steps: the model is about to be called again.
     fn ready() -> Vec<Value> {
         vec![json!({"kind":"model","messages":checkpoint_messages()})]
@@ -1122,16 +1227,20 @@ mod tests {
     #[test]
     fn a_ready_checkpoint_continues_the_same_request_and_finishes() {
         let fixture = Fixture::new(&ready());
+        let acknowledgment = json!({"model":"fixture","calls":1,"usage":{"input_tokens":12}});
+        fixture.db.lock().unwrap().execute(
+            "UPDATE ui_run_specs SET spec=json_set(spec,'$.acknowledgment',json(?1)) WHERE chat_id=?2 AND request_id=?3",
+            params![acknowledgment.to_string(),CHAT,REQUEST],
+        ).unwrap();
         let host = fixture.start();
         fixture.wait_for("completed");
         assert_eq!(fixture.status().1.as_deref(), Some(ANSWER));
         assert_eq!(fixture.run_state(), RunState::Succeeded);
 
-        // The model continued from the checkpoint messages, not from a new history.
+        // The model continued from the checkpoint and received the restart instruction.
         let requests = fixture.provider.requests();
         let messages = requests[0]["messages"].as_array().unwrap();
-        let count = |text: &str| messages.iter().filter(|m| m["content"] == text).count();
-        assert_eq!((count("Saved turn context"), count(PROMPT)), (1, 1), "{messages:?}");
+        assert_saved_provider_context(messages);
         assert_eq!(messages.last().unwrap()["content"], RESTART_NOTE);
         assert!(fixture.events("status").iter().any(|e| e["label"] == "Continuing after restart…"));
         assert!(fixture.db.lock().unwrap()
@@ -1140,11 +1249,30 @@ mod tests {
         // The request budget and RecoveryState of the request carry over.
         let budget = fixture.budget.as_deref().expect("request persistence is enabled by default");
         let connection = fixture.db.lock().unwrap();
+        let stored_ack: String = connection.query_row(
+            "SELECT json_extract(spec,'$.acknowledgment') FROM ui_run_specs WHERE chat_id=? AND request_id=?",
+            params![CHAT,REQUEST], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stored_ack).unwrap(), acknowledgment);
         let used: u32 = connection.query_row("SELECT used_model_calls FROM ui_request_budgets WHERE id=?", [budget], |row| row.get(0)).unwrap();
         assert_eq!(used, 3 + requests.len() as u32);
         let recovery = crate::ui_persistence::recovery(&connection, &fixture.configuration, CHAT).unwrap();
         assert!(recovery["evidence"].as_array().unwrap().contains(&json!("pre-restart-evidence")), "{recovery}");
         drop(connection);
+        host.supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_changed_execution_model_still_blocks_restart_dispatch() {
+        let fixture = Fixture::new(&ready());
+        fixture.db.lock().unwrap().execute(
+            "UPDATE ui_run_specs SET spec=json_set(spec,'$.model',?1) WHERE chat_id=?2 AND request_id=?3",
+            params!["changed-model",CHAT,REQUEST],
+        ).unwrap();
+        let host = fixture.start();
+        fixture.wait_for("failed");
+        assert_eq!(fixture.status().1.as_deref(), Some("Pinned execution configuration changed before dispatch"));
+        assert!(fixture.provider.requests().is_empty());
         host.supervisor.shutdown().unwrap();
     }
 
@@ -1179,6 +1307,69 @@ mod tests {
         let messages = requests[0]["messages"].as_array().unwrap();
         assert_eq!(messages.last().unwrap()["content"], IN_FLIGHT_NOTE);
         host.supervisor.shutdown().unwrap();
+    }
+
+    #[test]
+    fn an_answer_saved_before_question_redispatch_reaches_the_same_turn_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let call_id = "ask-region";
+        let arguments = json!({"question":"Which region should I use?","options":["Canada","United States"]});
+        let fixture = Fixture::new(&in_flight(json!([call(call_id, "ask_human", arguments.clone())]), true));
+        let waiting_db = fixture.db.clone();
+        let waiting_turn = fixture.turn.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiting_cancel = cancel.clone();
+        let waiting = std::thread::spawn(move || {
+            crate::ui_questions::ask(&waiting_db, CHAT, &waiting_turn, Some(call_id), &arguments, &waiting_cancel)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let question = loop {
+            let pending = crate::ui_questions::pending(&fixture.db.lock().unwrap(), CHAT).unwrap();
+            if pending.is_some() || Instant::now() >= deadline {
+                break pending;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The original worker stops before it can deliver any answer to the model.
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(waiting.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let question = question.expect("the original question should be visible");
+        let approval_id = question["approval_id"].as_str().unwrap();
+        assert_eq!(question["turn_id"], fixture.turn);
+        let answer = json!({"answer":"Canada"});
+        // The answer handler wins the race against redispatch of the saved call.
+        crate::ui_questions::answer(&fixture.db, CHAT, approval_id, &answer).unwrap();
+        assert!(fixture.provider.requests().is_empty());
+
+        let host = fixture.start();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture.status().0 == "running" {
+            let pending = crate::ui_questions::pending(&fixture.db.lock().unwrap(), CHAT).unwrap();
+            if pending.is_some() || Instant::now() >= deadline {
+                host.cancel_turn(CHAT, &fixture.turn).unwrap();
+                host.supervisor.shutdown().unwrap();
+                panic!("The saved answer did not continue the turn: pending={pending:?}, status={:?}", fixture.status());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host.supervisor.shutdown().unwrap();
+        assert_eq!(fixture.status(), ("completed".into(), Some(ANSWER.into())));
+        assert_eq!(fixture.run_state(), RunState::Succeeded);
+        let (result, content) = fixture.result(call_id);
+        assert_eq!(result["is_error"], false);
+        assert_eq!(content, json!({"status":"answered","answer":"Canada"}));
+        let cards = fixture.cards(call_id);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["resolved_after_restart"], true);
+        let question_events: Vec<_> = fixture.events("event").into_iter()
+            .filter(|event| event["payload"]["action"] == "ask_human")
+            .map(|event| (event["kind"].clone(), event["payload"]["approval_id"].clone()))
+            .collect();
+        assert_eq!(question_events, [
+            (json!("approval_required"), json!(approval_id)),
+            (json!("approval_resolved"), json!(approval_id)),
+        ]);
     }
 
     #[test]
@@ -1219,6 +1410,10 @@ mod tests {
         assert_eq!(result["is_error"], false, "{result}");
         assert_eq!(content["receipt_source"], "tool_evidence");
         assert_eq!(content["result"]["receipt"]["request_id"], "req-1");
+        let requests = fixture.provider.requests();
+        let messages = requests[0]["messages"].as_array().unwrap();
+        assert_saved_provider_context(messages);
+        assert_eq!(messages.last().unwrap()["content"], IN_FLIGHT_NOTE);
         // The card is the resolution's; the browser was never called.
         let cards = fixture.cards("click-1");
         assert_eq!(cards.len(), 1);
@@ -1373,7 +1568,7 @@ mod tests {
         fixture.wait_for("completed");
         assert_eq!(fixture.status().1.as_deref(), Some(ANSWER));
         let requests = fixture.provider.requests();
-        assert!(requests[0]["messages"].as_array().unwrap().iter().any(|m| m["content"] == "Saved turn context"));
+        assert_saved_provider_context(requests[0]["messages"].as_array().unwrap());
         host.supervisor.shutdown().unwrap();
     }
 
@@ -1431,6 +1626,7 @@ mod property_13 {
         "memory_put",
         "memory_delete",
         "ask_human",
+        "browser_sign_in_handoff",
     ];
 
     /// The MCP target the operator tagged read-only in the generated checkpoints.

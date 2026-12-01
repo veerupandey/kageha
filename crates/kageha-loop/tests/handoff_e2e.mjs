@@ -95,7 +95,7 @@ try{
  assert.equal(reviewState.spec.review_patch,true);assert.equal(reviewState.handoff.status,'review_required');
  assert.equal(reviewState.handoff.review_required,true);assert.equal(reviewState.workspace.options.keep_worktree,true);
  const other=(await request('/api/sessions',{})).session_id;
- const denied=await request('/api/chat/send',{session_id:other,client_request_id:'cross',message:'handoff-cross-owner'});assert.equal(denied.status,'success');
+ const denied=await request('/api/chat/send',{session_id:other,client_request_id:'cross',message:'handoff-cross-owner'});assert.equal(denied.status,'error');assert.equal(denied.failure_code,'tools_failed');assert.equal(denied.message,'Cross-owner handoff denied.');
  const stale=await request('/api/chat/send',{session_id:parent,client_request_id:'stale',message:'handoff-stale-parent'});assert.equal(stale.status,'success');assert.equal(fs.readFileSync(path.join(workspace,'src/stale.py'),'utf8'),'USER CHANGE\n');
  await stop();await launch();
  // A fresh call after process restart must return the old receipt, never touch the user-edited target.

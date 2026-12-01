@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 
 interface ParallelStatus {
   enabled: boolean;
@@ -15,6 +15,7 @@ interface ParallelStatus {
 
 export function ParallelControls() {
   const [status, setStatus] = useState<ParallelStatus | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -23,15 +24,22 @@ export function ParallelControls() {
       setStatus(await api<ParallelStatus>("/api/parallelism"));
       setError("");
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 501) {
+        setUnavailable(true);
+        return;
+      }
       setError(cause instanceof Error ? cause.message : "Could not load parallel work settings");
     }
   }, []);
 
   useEffect(() => {
+    if (unavailable) return;
     void refresh();
     const timer = setInterval(() => void refresh(), 5000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, unavailable]);
+
+  if (unavailable) return null;
 
   const update = async (change: Partial<Pick<ParallelStatus, "enabled" | "mode" | "max_agents">>) => {
     setSaving(true);

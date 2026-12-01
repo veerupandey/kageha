@@ -41,18 +41,30 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
   const timer = useRef<number | null>(null);
   useEffect(() => {
     if (!streaming) return;
+    let cancelled = false;
+    const schedule = () => {
+      if (cancelled) return;
+      const len = latest.current.text.length;
+      const delay = len >= 16000 ? 360 : len >= 4000 ? 220 : 120;
+      timer.current = window.setTimeout(() => {
+        timer.current = null;
+        publish();
+        schedule();
+      }, delay);
+    };
     const publish = () => {
       const currentText = latest.current.text;
       const currentSid = latest.current.sessionId;
-      const signature = `${currentSid}:${currentText}`;
+      const signature = `${currentSid}:${currentText.length}:${currentText.slice(-64)}`;
       if (signature === lastPublished.current) return;
       lastPublished.current = signature;
       setStreamingHtml(renderStreamingMarkdownHtml(currentText, currentSid));
     };
     publish();
-    timer.current = window.setInterval(publish, 120);
+    schedule();
     return () => {
-      if (timer.current !== null) window.clearInterval(timer.current);
+      cancelled = true;
+      if (timer.current !== null) window.clearTimeout(timer.current);
       timer.current = null;
     };
   }, [streaming, sessionId, id]);

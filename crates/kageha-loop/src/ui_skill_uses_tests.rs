@@ -2,7 +2,7 @@ use super::*;
 use crate::audited_session_tests::{main_persona, Fixture, CHAT};
 use crate::ui_learning::{finish_turn, install, store, turn_status};
 use kageha_learning::skill_uses::skill_used_body;
-use kageha_learning::{JournalEntry, JournalKind, LearningPort, OutcomeStatus};
+use kageha_learning::{JournalKind, OutcomeStatus};
 use kageha_runtime::test_support::{text_reply, tool_call, tool_calls_reply, ScriptedModel};
 use kageha_contracts::execution::AssistantMessage;
 use kageha_skills::Package;
@@ -90,75 +90,55 @@ fn evidence_produced_before_the_read_does_not_make_the_use_a_success() {
 }
 
 #[test]
-fn a_request_without_outcomes_is_decided_by_its_final_status() {
+fn blocked_work_keeps_verified_artifact_credit_without_workflow_success() {
     let fixture = Fixture::new();
-    let directory = tempfile::tempdir().unwrap();
-    let store = SqliteLearning::open(&directory.path().join("learning.sqlite")).unwrap();
-    for (request, status, expected) in [("r-verified", "verified", true), ("r-none", "not_required", true),
-        ("r-partial", "partial", false), ("r-blocked", "blocked", false)] {
-        store.journal(request, JournalEntry { kind: JournalKind::SkillUsed, at: 1,
-            body: skill_used_body("digest", 1, "s-1", "skill_read") }).unwrap();
-        store.record_skill_use("digest", 1, request, 1).unwrap();
-        let decisions = decide(&fixture.db, &store, request, &summary(status, vec![])).unwrap();
-        assert_eq!((decisions.len(), decisions[0].success), (1, expected), "{status}");
-        assert_eq!(store.skill_use("digest", request).unwrap().unwrap().success, Some(expected));
-    }
+    let (_directory, store) = installed(&fixture);
+    install_skill(&fixture, "Write outputs/digest.md.");
+    let mut contract = outcomes();
+    contract["outcomes"].as_array_mut().unwrap().push(json!({
+        "id":"submit","description":"Submit the finished form","kind":"action","verify":"site confirmation"
+    }));
+    let request = run_and_close(&fixture, vec![
+        tool_calls_reply([tool_call("record-1", "record_required_outcomes", contract)]),
+        tool_calls_reply([tool_call("skill-1", "skill_read", json!({"name":"digest"}))]),
+        tool_calls_reply([tool_call("write-1", "write_file", json!({"path":"outputs/digest.md","content":"# Digest\n"}))]),
+        tool_calls_reply([tool_call("evidence-1", "record_outcome_evidence",
+            json!({"outcome_id":"digest","reference":"workspace/outputs/digest.md"}))]),
+        text_reply("The file is ready. The submission remains open."),
+        text_reply("The file is ready. The submission remains open."),
+        text_reply("The file is ready. The submission remains open."),
+    ]);
+    let summary = summary("blocked", vec![
+        OutcomeStatus { id: "digest".into(), status: "verified".into() },
+        OutcomeStatus { id: "submit".into(), status: "blocked".into() },
+    ]);
+    let decisions = decide(&fixture.db, &store, &request, &summary).unwrap();
+    assert_eq!(decisions[0].success, None);
+    assert_eq!(store.skill_use("digest", &request).unwrap().unwrap().success, None);
+    let events = journal(&store, &request).unwrap();
+    let outcomes = outcome_evidence(&fixture.db, &request, &summary).unwrap();
+    let verified = verified_after_read(&outcomes, &evidence_positions(&events),
+        skill_read_positions(&events).get("digest").copied());
+    assert_eq!(verified.keys().map(String::as_str).collect::<Vec<_>>(), ["digest"]);
 }
 
 #[test]
-fn five_successes_in_ten_uses_degrade_the_skill_and_restore_the_previous_revision() {
-    let fixture = Fixture::new();
-    let directory = tempfile::tempdir().unwrap();
-    let store = SqliteLearning::open(&directory.path().join("learning.sqlite")).unwrap();
-    let first = install_skill(&fixture, "Version one.");
-    let second = install_skill(&fixture, "Version two.");
-    // Nine decided uses of version two, five of them successful.
-    for n in 0..9u64 {
-        let request = format!("r-{n}");
-        store.record_skill_use("digest", second.revision, &request, 1_000 + n).unwrap();
-        store.decide_skill_use("digest", &request, n < 5).unwrap();
-    }
-    // A failed tenth use: five of the last ten succeeded.
-    store.record_skill_use("digest", second.revision, "r-9", now_ms()).unwrap();
-    let decisions = decide(&fixture.db, &store, "r-9", &summary("partial", vec![])).unwrap();
-    let degraded = decisions[0].degraded.as_ref().expect("the skill is degraded");
-    assert!(!decisions[0].success);
-    assert_eq!(degraded.restored_from, Some(first.revision));
-    let registry = ui_skills::owned(&fixture.db).unwrap();
-    let active = registry.get("digest").unwrap().unwrap();
-    assert!(active.degraded);
-    assert_eq!(active.package_sha256, first.package_sha256);
-    assert!(registry.instructions("digest").unwrap().ends_with("Version one."));
-    // A degraded skill is not suggested, but stays listed for the user and readable by name.
-    let persona = main_persona(Value::Null);
-    assert!(ui_skills::model_catalog_for(&fixture.db, &persona, true).unwrap().is_empty());
-    assert!(!ui_skills::context(&fixture.db, &persona, true).unwrap().contains("digest"));
-    assert!(registry.list().unwrap().iter().any(|record| record.skill.name == "digest"));
-    assert!(ui_skills::load_for_model(&fixture.db, &persona, "digest", true).unwrap().text.contains("Version one."));
-    let emitted: i64 = fixture.db.lock().unwrap().query_row(
-        "SELECT COUNT(*) FROM ui_events WHERE chat_id=? AND json_extract(payload,'$.kind')='skill_degraded'", [CHAT],
-        |row| row.get(0)).unwrap();
-    assert_eq!(emitted, 1);
-    // Another failure does not degrade it again.
-    store.record_skill_use("digest", active.revision, "r-10", now_ms() + 1).unwrap();
-    assert!(decide(&fixture.db, &store, "r-10", &summary("partial", vec![])).unwrap()[0].degraded.is_none());
-}
-
-#[test]
-fn six_successes_in_ten_uses_keep_the_skill() {
+fn legacy_and_inconclusive_scores_do_not_degrade_a_skill() {
     let fixture = Fixture::new();
     let directory = tempfile::tempdir().unwrap();
     let store = SqliteLearning::open(&directory.path().join("learning.sqlite")).unwrap();
     let record = install_skill(&fixture, "Version one.");
-    for n in 0..9u64 {
-        let request = format!("r-{n}");
-        store.record_skill_use("digest", record.revision, &request, 1_000 + n).unwrap();
-        store.decide_skill_use("digest", &request, n < 6).unwrap();
+    for n in 0..10 {
+        let request = format!("legacy-{n}");
+        store.record_skill_use("digest", record.revision, &request, n).unwrap();
+        store.decide_skill_use("digest", &request, false).unwrap();
     }
-    store.record_skill_use("digest", record.revision, "r-9", now_ms()).unwrap();
-    let decisions = decide(&fixture.db, &store, "r-9", &summary("partial", vec![])).unwrap();
+    store.record_skill_use("digest", record.revision, "blocked", now_ms()).unwrap();
+    let decisions = decide(&fixture.db, &store, "blocked", &summary("blocked", vec![])).unwrap();
+    assert_eq!(decisions[0].success, None);
     assert!(decisions[0].degraded.is_none());
-    assert!(!ui_skills::owned(&fixture.db).unwrap().get("digest").unwrap().unwrap().degraded);
+    assert_eq!(store.recent_skill_results("digest", record.revision, 10).unwrap().len(), 10);
+    assert!(store.recent_assessed_skill_results("digest", record.revision, 10).unwrap().is_empty());
 }
 
 #[test]

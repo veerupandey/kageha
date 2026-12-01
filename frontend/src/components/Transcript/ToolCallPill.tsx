@@ -3,10 +3,19 @@ import type { ToolCard } from "../../api/types";
 import { activityTarget, activityUrl } from "../../lib/activityUi";
 import { cn } from "../../lib/cn";
 import { Icon } from "../../lib/icons";
-import { browserToolBlocked, formatDuration, isShellTool, isSubagentSpawn, parseSubagentsFromCard, toolChipKind, toolChipSummary } from "../../lib/transcript";
+import { browserToolBlocked, capabilitySearchHasNoMatches, formatDuration, isShellTool, isSubagentSpawn, parseSubagentsFromCard, toolChipKind, toolChipSummary } from "../../lib/transcript";
 import { AgentBriefSummary, LiveAgentBrief, LiveAgentBriefs } from "./LiveAgentBrief";
 import { ToolDetails } from "./ToolDetails";
 import { GmailAccessAction, gmailToolLabel } from "../GmailAccessAction";
+import { useAppStore } from "../../store";
+
+function DriveAccessAction({ account = "google-drive" }: { account?: string }) {
+  const openSettings = useAppStore(s => s.openSettings);
+  return <div className="ka-connector-recovery flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-muted">
+    <span>This Google Drive account has metadata access. Reading file contents requires permission.</span>
+    <button type="button" className="ka-icon-btn px-2" onClick={() => openSettings("integrations", {searchKey: `drive-access:${account}`})}>Manage Drive access</button>
+  </div>;
+}
 
 function isIntegrationTool(name: string): boolean {
   const n = String(name || "").toLowerCase();
@@ -56,7 +65,8 @@ export const ToolCallPill = memo(function ToolCallPill({
   const [open, setOpen] = useState(false);
   const preparing = card.status === "pending" || card.status === "requested";
   const running = !card.status || card.status === "running" || card.status === "pending" || card.status === "requested";
-  const failed = card.status === "error" || card.status === "failed" || card.status === "denied";
+  const noMatches = capabilitySearchHasNoMatches(card);
+  const failed = !noMatches && (card.status === "error" || card.status === "failed" || card.status === "denied");
   const connector = card.connectorOutcome;
   const blocked = card.status === "blocked" || Boolean(connector?.recovery) || browserToolBlocked(card);
   const unconfirmed = card.status === "unconfirmed";
@@ -65,7 +75,7 @@ export const ToolCallPill = memo(function ToolCallPill({
   const subagents = parseSubagentsFromCard(card);
   const jobIds = subagents.flatMap(item => item.job_id ? [item.job_id] : []);
   const delegated = !failed && jobIds.length > 0;
-  const statusLabel = delegated ? "Delegated" : blocked ? "Blocked" : unconfirmed ? "Unconfirmed" : failed ? "Failed" : preparing ? "Preparing" : running ? "Running" : completed && card.researchRecovery?.recovered ? "Recovered" : completed ? "Done" : card.status === "interrupted" ? "Interrupted" : card.status || "Unknown";
+  const statusLabel = noMatches ? "No matches" : delegated ? "Delegated" : blocked ? "Blocked" : unconfirmed ? "Unconfirmed" : failed ? "Failed" : preparing ? "Preparing" : running ? "Running" : completed && card.researchRecovery?.recovered ? "Recovered" : completed ? "Done" : card.status === "interrupted" ? "Interrupted" : card.status || "Unknown";
   const kind = preparing ? "Preparing tool" : running ? toolChipKind(card.name) : toolChipKind(card.name).replace(/^Running |^Using |^Creating /, "").replace(/^./, (letter) => letter.toUpperCase());
   const summary = gmailToolLabel(connector) || toolChipSummary(card);
   const duration = card.durationMs != null ? formatDuration(card.durationMs) : "";
@@ -73,13 +83,13 @@ export const ToolCallPill = memo(function ToolCallPill({
   const url = activityUrl(card.argsPreview, card.resultPreview);
   const Glyph = toolIcon(card.name);
   const isSubagent = subagents.length > 0;
-  const hasBody = Boolean(isSubagent || card.attemptId || card.argsPreview || card.resultPreview || card.outputPreview || card.errorPreview);
+  const hasBody = !noMatches && Boolean(isSubagent || card.attemptId || card.argsPreview || card.resultPreview || card.outputPreview || card.errorPreview);
   const canExpand = hasBody || Boolean(compact && target);
   const errorSummary = failed || attention ? failureSummary(card) : "";
   const structuredFailure = (card.errorPreview || card.resultPreview || "").trim().replace(/^Tool failed:\s*/, "").startsWith("{");
 
   return (
-    <div className={cn("ka-tool-call mb-2", compact && "ka-tool-call--compact")} data-status={delegated ? "delegated" : blocked ? "blocked" : unconfirmed ? "unconfirmed" : failed ? "failed" : running ? "running" : completed ? "complete" : "unknown"}>
+    <div className={cn("ka-tool-call mb-2", compact && "ka-tool-call--compact")} data-status={noMatches ? "no-matches" : delegated ? "delegated" : blocked ? "blocked" : unconfirmed ? "unconfirmed" : failed ? "failed" : running ? "running" : completed ? "complete" : "unknown"}>
       <button
         type="button"
         className={cn(
@@ -123,7 +133,8 @@ export const ToolCallPill = memo(function ToolCallPill({
         ) : null}
       </button>
       {errorSummary && !open && (!compact || attention) ? <p className={cn("ml-8 mr-3 mb-1 line-clamp-2 text-xs", attention ? "text-warn" : "text-danger")}>{errorSummary}</p> : null}
-      {connector?.recovery && connector.showRecovery !== false && <GmailAccessAction outcome={connector} />}
+      {connector?.recovery && connector.showRecovery !== false && (connector.connector === "google-drive"
+        ? <DriveAccessAction account={connector.account} /> : <GmailAccessAction outcome={connector} />)}
       {target && (!compact || open) ? (
         <button
           type="button"

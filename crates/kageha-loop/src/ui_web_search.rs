@@ -2,11 +2,12 @@
 //!
 //! The backend comes from `search.yaml` (`~/.kageha/search.yaml`, then the workspace's
 //! `.kageha/search.yaml`), the turn's search preference and the `KAGEHA_WEB_SEARCH` /
-//! `KAGEHA_WEB_SEARCH_ORDER` environment overrides. Tavily and Brave need an API key from
-//! the credential vault (or `TAVILY_API_KEY` / `BRAVE_API_KEY`); DuckDuckGo's HTML endpoint
+//! `KAGEHA_WEB_SEARCH_ORDER` environment overrides. Tavily, Brave, and Exa need an API key
+//! from the credential vault or environment. DuckDuckGo's HTML endpoint
 //! is the keyless fallback. Keys are only ever sent as request headers and never appear
 //! in results, notes or errors.
 use crate::webui::Database;
+use kageha_contracts::{execution::Control, request_budget};
 use serde_json::{json, Value};
 use std::{io, path::{Path, PathBuf}, sync::atomic::AtomicBool, time::Duration};
 use zeroize::Zeroizing;
@@ -18,29 +19,42 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Same default auto order as the Settings → Search panel. Entries this tool cannot
-/// use (Z.AI, Exa, Perplexity, Gemini) are skipped.
+/// use (Z.AI, Perplexity, Gemini) are skipped.
 const DEFAULT_ORDER: &[&str] = &["zai", "brave", "tavily", "exa", "perplexity", "gemini", "ddg"];
 const NEXT: &str = "Results are leads, not evidence. Read a result URL with web_fetch before citing it.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Backend { Tavily, Brave, Ddg }
+pub(crate) enum Backend { Tavily, Brave, Exa, Ddg }
 impl Backend {
+    pub(crate) const ALL: [Self; 4] = [Self::Brave, Self::Tavily, Self::Exa, Self::Ddg];
+
     fn parse(id: &str) -> Option<Self> {
         match id.trim().to_ascii_lowercase().as_str() {
             "tavily" => Some(Self::Tavily),
             "brave" => Some(Self::Brave),
+            "exa" => Some(Self::Exa),
             "ddg" | "duckduckgo" => Some(Self::Ddg),
             _ => None,
         }
     }
     pub(crate) fn id(self) -> &'static str {
-        match self { Self::Tavily => "tavily", Self::Brave => "brave", Self::Ddg => "ddg" }
+        match self { Self::Tavily => "tavily", Self::Brave => "brave", Self::Exa => "exa", Self::Ddg => "ddg" }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Brave => "Brave Search",
+            Self::Tavily => "Tavily",
+            Self::Exa => "Exa",
+            Self::Ddg => "DuckDuckGo",
+        }
     }
     /// Vault credential name and environment variable holding the API key.
     fn credential(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Tavily => Some(("tavily", "TAVILY_API_KEY")),
             Self::Brave => Some(("brave", "BRAVE_API_KEY")),
+            Self::Exa => Some(("exa", "EXA_API_KEY")),
             Self::Ddg => None,
         }
     }
@@ -77,26 +91,18 @@ impl Config {
         }
         config
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Selection { pub backend: Backend, pub note: Option<String> }
-
-/// Picks the backend: a usable pinned backend, else the first usable entry of the auto
-/// order, else DuckDuckGo. A keyed backend is usable only when `has_key` says so.
-pub(crate) fn select(config: &Config, mut has_key: impl FnMut(Backend) -> bool) -> Selection {
-    let mut usable = |backend: Backend| backend == Backend::Ddg || has_key(backend);
-    let pinned = config.backend.trim().to_ascii_lowercase();
-    let mut note = None;
-    if !matches!(pinned.as_str(), "" | "auto") {
-        match Backend::parse(&pinned) {
-            Some(backend) if usable(backend) => return Selection { backend, note: None },
-            Some(_) => note = Some(format!("The configured {pinned} search has no API key.")),
-            None => note = Some(format!("The configured {pinned} search is not available to web_search.")),
-        }
+    fn prefers_native(&self) -> bool {
+        self.backend.eq_ignore_ascii_case("auto")
     }
-    let backend = config.order.iter().filter_map(|id| Backend::parse(id)).find(|backend| usable(*backend)).unwrap_or(Backend::Ddg);
-    Selection { backend, note: note.map(|note| format!("{note} Using {} instead.", backend.id())) }
+
+    pub(crate) fn cache_revision(&self, route: &str) -> String {
+        json!([self.backend, self.order, if self.prefers_native() { route } else { "" }]).to_string()
+    }
+
+    pub(crate) fn for_workspace(workspace: &Path, preference: Option<&str>) -> Self {
+        Self::resolve(&read_configs(&config_paths(workspace)), preference, crate::ui_settings::model_env)
+    }
 }
 
 pub(crate) fn config_paths(workspace: &Path) -> Vec<PathBuf> {
@@ -202,6 +208,14 @@ pub(crate) fn parse_tavily(body: &Value) -> Vec<Hit> {
         .collect()
 }
 
+fn parse_exa(body: &Value) -> Vec<Hit> {
+    body["results"].as_array().into_iter().flatten().filter_map(|row| {
+        let snippet = row["highlights"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).find(|text| !text.trim().is_empty()).unwrap_or("");
+        hit(row["title"].as_str().unwrap_or(""), row["url"].as_str()?, snippet)
+    }).collect()
+}
+
 /// Brave web search response: `{web: {results: [{title, url, description}]}}`. Titles and
 /// descriptions carry `<strong>` highlighting.
 pub(crate) fn parse_brave(body: &Value) -> Vec<Hit> {
@@ -253,18 +267,37 @@ pub(crate) fn parse_ddg(html: &str) -> Vec<Hit> {
 
 /// The bounded tool result: at most [`MAX_RESULTS`] unique URLs.
 pub(crate) fn response(backend: Backend, query: &str, hits: Vec<Hit>, note: Option<&str>) -> Value {
+    result(backend.id(), query, hits, note)
+}
+
+fn result(backend: &str, query: &str, hits: Vec<Hit>, note: Option<&str>) -> Value {
     let mut seen = std::collections::HashSet::new();
     let results: Vec<Value> = hits.into_iter().filter(|hit| seen.insert(hit.url.clone())).take(MAX_RESULTS)
         .map(|hit| json!({"title":hit.title,"url":hit.url,"snippet":hit.snippet})).collect();
-    let mut value = json!({"backend":backend.id(),"query":query,"results":results,"next":NEXT});
+    let mut value = json!({"backend":backend,"query":query,"results":results,"next":NEXT});
     if let Some(note) = note { value["note"] = json!(note); }
     value
 }
 
+#[derive(Debug)]
+struct DuckDuckGoChallenge(u16);
+
+impl std::fmt::Display for DuckDuckGoChallenge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "DuckDuckGo returned a verification page (HTTP {})", self.0)
+    }
+}
+
+impl std::error::Error for DuckDuckGoChallenge {}
+
 fn checked(backend: Backend, result: io::Result<crate::native_io::Http>) -> io::Result<Vec<u8>> {
     let result = result?;
+    if backend == Backend::Ddg && (result.status == 202 || (result.status == 200 &&
+        [b"id=\"challenge-form\"".as_slice(), b"id=\"anomaly-modal\"".as_slice()]
+            .iter().any(|marker| result.bytes.windows(marker.len()).any(|part| part == *marker)))) {
+        return Err(io::Error::other(DuckDuckGoChallenge(result.status)));
+    }
     if !(200..300).contains(&result.status) || (backend == Backend::Ddg && result.status != 200) {
-        // DuckDuckGo answers 202 with a challenge page instead of results.
         return Err(io::Error::other(format!("{} search returned HTTP {}", backend.id(), result.status)));
     }
     Ok(result.bytes)
@@ -287,6 +320,13 @@ fn fetch(backend: Backend, key: Option<&str>, query: &str, cancel: &AtomicBool) 
             let bytes = checked(backend, crate::native_io::http(&url, "GET", &headers, vec![], cancel, TIMEOUT, RESPONSE_LIMIT))?;
             Ok(parse_brave(&serde_json::from_slice(&bytes).map_err(|_| io::Error::other("brave search returned an unreadable response"))?))
         }
+        Backend::Exa => {
+            let key = key.ok_or_else(|| io::Error::other("exa search has no API key"))?;
+            let headers = [("x-api-key".to_owned(), key.to_owned()), ("Content-Type".to_owned(), "application/json".to_owned())];
+            let body = serde_json::to_vec(&json!({"query":query,"numResults":MAX_RESULTS,"type":"auto","contents":{"highlights":true}}))?;
+            let bytes = checked(backend, crate::native_io::http("https://api.exa.ai/search", "POST", &headers, body, cancel, TIMEOUT, RESPONSE_LIMIT))?;
+            Ok(parse_exa(&serde_json::from_slice(&bytes).map_err(|_| io::Error::other("exa search returned an unreadable response"))?))
+        }
         Backend::Ddg => {
             let headers = [("Content-Type".to_owned(), "application/x-www-form-urlencoded".to_owned()),
                 ("User-Agent".to_owned(), "Mozilla/5.0 (compatible; Kageha/0.1)".to_owned())];
@@ -296,41 +336,115 @@ fn fetch(backend: Backend, key: Option<&str>, query: &str, cancel: &AtomicBool) 
     }
 }
 
-/// Runs one search with the configured backend. A failing keyed backend falls back to
-/// DuckDuckGo once; the result's `note` says so.
-pub(crate) fn search(db: &Database, workspace: &Path, preference: Option<&str>, query: &str, cancel: &AtomicBool) -> io::Result<String> {
+pub(crate) fn config(db: &Database, workspace: &Path, preference: Option<&str>) -> Config {
+    let saved = db.lock().ok()
+        .and_then(|db| crate::ui_store::get(&db, "setting", "search").ok().flatten());
+    let backend = saved.as_ref().and_then(|saved| saved["backend"].as_str());
+    Config::for_workspace(workspace, preference.or(backend))
+}
+
+pub(crate) fn search(
+    db: &Database,
+    workspace: &Path,
+    preference: Option<&str>,
+    query: &str,
+    control: &Control<'_>,
+    native: Option<&kageha_models::native_search::Call>,
+) -> io::Result<String> {
     let env = crate::ui_settings::model_env;
-    let config = Config::resolve(&read_configs(&config_paths(workspace)), preference, env);
-    let (selection, key) = {
+    let config = config(db, workspace, preference);
+    let fallback = || search_with(&config, query, |backend| {
         let connection = db.lock().map_err(|_| io::Error::other("Search settings unavailable"))?;
-        let mut keys = std::collections::HashMap::new();
-        let selection = select(&config, |backend| {
-            let key = api_key(&connection, backend, env);
-            let found = key.is_some();
-            if let Some(key) = key { keys.insert(backend.id(), key); }
-            found
-        });
-        let key = keys.remove(selection.backend.id());
-        (selection, key)
-    };
-    let mut note = selection.note;
-    let hits = match fetch(selection.backend, key.as_deref().map(String::as_str), query, cancel) {
-        Ok(hits) => Ok((selection.backend, hits)),
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
-        Err(error) if selection.backend != Backend::Ddg => {
-            note = Some(format!("{}{error}; used ddg instead.", note.map(|note| format!("{note} ")).unwrap_or_default()));
-            fetch(Backend::Ddg, None, query, cancel).map(|hits| (Backend::Ddg, hits))
+        Ok(api_key(&connection, backend, env))
+    }, |backend, key| {
+        control.check()?;
+        fetch(backend, key, query, control.cancelled)
+    });
+    let run_native = native.map(|native| (native.backend().id(), || {
+        native.execute(query, control).map(|sources| sources.into_iter()
+            .filter_map(|source| hit(&source.title, &source.url, &source.snippet))
+            .collect())
+    }));
+    prefer_native(&config, query, control, run_native, fallback).map(|value| value.to_string())
+}
+
+fn prefer_native(
+    config: &Config,
+    query: &str,
+    control: &Control<'_>,
+    native: Option<(&str, impl FnOnce() -> io::Result<Vec<Hit>>)>,
+    fallback: impl FnOnce() -> io::Result<Value>,
+) -> io::Result<Value> {
+    control.check()?;
+    if let Some((backend, run)) = native.filter(|_| config.prefers_native()) {
+        match run() {
+            Ok(hits) if !hits.is_empty() => {
+                control.check()?;
+                return Ok(result(backend, query, hits, None));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted || request_budget::is_exceeded(&error) => {
+                return Err(error);
+            }
+            _ => {}
         }
-        Err(error) => Err(error),
-    };
-    match hits {
-        Ok((backend, hits)) => Ok(response(backend, query, hits, note.as_deref()).to_string()),
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
-        Err(error) => Err(io::Error::other(json!({
-            "error_code":"web_search_unavailable","retryable":true,
-            "summary":format!("Web search failed: {error}. Retry later, or open a known URL with web_fetch or the browser."),
-        }).to_string())),
     }
+    control.check()?;
+    fallback()
+}
+
+fn search_with(
+    config: &Config,
+    query: &str,
+    mut key_for: impl FnMut(Backend) -> io::Result<Option<Zeroizing<String>>>,
+    mut fetch_backend: impl FnMut(Backend, Option<&str>) -> io::Result<Vec<Hit>>,
+) -> io::Result<Value> {
+    let pinned = Backend::parse(&config.backend);
+    let mut backends = Vec::new();
+    if let Some(backend) = pinned {
+        backends.push(backend);
+    }
+    if pinned != Some(Backend::Ddg) {
+        for backend in config.order.iter().filter_map(|id| Backend::parse(id)).chain([Backend::Ddg]) {
+            if !backends.contains(&backend) {
+                backends.push(backend);
+            }
+        }
+    }
+    let mut issues = Vec::new();
+    let mut pinned_challenge = false;
+    if pinned.is_none() && !config.backend.trim().eq_ignore_ascii_case("auto") {
+        issues.push(format!("The configured {} search is not available to web_search", config.backend));
+    }
+    for backend in backends {
+        let key = if backend == Backend::Ddg { None } else { key_for(backend)? };
+        if backend != Backend::Ddg && key.is_none() {
+            if pinned == Some(backend) {
+                issues.push(format!("{} search has no usable API key", backend.id()));
+            }
+            continue;
+        }
+        match fetch_backend(backend, key.as_deref().map(String::as_str)) {
+            Ok(hits) => {
+                let note = (!issues.is_empty()).then(|| format!("{}; used {} instead.", issues.join("; "), backend.id()));
+                return Ok(response(backend, query, hits, note.as_deref()));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted || request_budget::is_exceeded(&error) => return Err(error),
+            Err(error) => {
+                pinned_challenge |= pinned == Some(Backend::Ddg)
+                    && error.get_ref().is_some_and(|cause| cause.is::<DuckDuckGoChallenge>());
+                issues.push(error.to_string());
+            }
+        }
+    }
+    Err(io::Error::other(json!({
+        "error_code":"web_search_unavailable","retryable":false,
+        "next":"Use web_fetch for a known or previously observed official URL, or try a distinct source for the same objective.",
+        "summary":format!("Web search failed: {}. {}", issues.join("; "), if pinned_challenge {
+            "Search is set to DuckDuckGo. Choose Auto or another search engine, or open a known source directly."
+        } else {
+            "Open a known URL with web_fetch or the browser, or try a distinct source."
+        }),
+    }).to_string()))
 }
 
 #[cfg(test)]
@@ -341,6 +455,48 @@ mod tests {
         move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
     }
     const YAML: &str = "# Search settings\nbackend: auto\norder:\n- zai\n- tavily\n- brave\n- exa\n- ddg\nvision: auto\nimage_generation: auto\n";
+
+    #[test]
+    fn auto_uses_native_results_and_falls_back_only_when_needed() {
+        let cancelled = AtomicBool::new(false);
+        let control = Control { cancelled: &cancelled, deadline: None };
+        let auto = Config::resolve(&[], Some("auto"), env(&[]));
+        let pinned = Config::resolve(&[], Some("ddg"), env(&[]));
+        let source = || Ok(vec![hit("Example", "https://example.com/", "A cited passage").unwrap()]);
+        let fallback = || Ok(json!({"backend":"ddg"}));
+        let value = prefer_native(&auto, "example", &control, Some(("gemini", source)),
+            || panic!("successful native search must not fall back")).unwrap();
+        assert_eq!(value["backend"], "gemini");
+        assert_eq!(value["results"][0]["url"], "https://example.com/");
+        assert_eq!(prefer_native(&pinned, "example", &control,
+            Some(("gemini", || panic!("explicit selection takes precedence"))), fallback).unwrap()["backend"], "ddg");
+        assert_eq!(prefer_native(&auto, "example", &control,
+            Some(("gemini", || Ok(vec![]))), fallback).unwrap()["backend"], "ddg");
+        assert_eq!(prefer_native(&auto, "example", &control,
+            Some(("gemini", || Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")))),
+            fallback).unwrap()["backend"], "ddg");
+        let stopped = prefer_native(&auto, "example", &control,
+            Some(("gemini", || Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")))),
+            || panic!("cancelled search must not fall back")).unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn pinned_duckduckgo_identifies_verification_pages_and_avoids_retries() {
+        let config = Config::resolve(&[], Some("ddg"), env(&[]));
+        for status in [200, 202] {
+            let failure = search_with(&config, "example", |_| panic!("no other backend"),
+                |backend, _| {
+                    checked(backend, Ok(crate::native_io::Http {
+                        status, bytes: br#"<form id="challenge-form"></form>"#.to_vec(),
+                        www_authenticate: vec![],
+                    })).map(|_| Vec::new())
+                }).unwrap_err();
+            let value: Value = serde_json::from_str(&failure.to_string()).unwrap();
+            assert_eq!(value["retryable"], false);
+            assert!(value["summary"].as_str().unwrap().contains("Choose Auto"));
+        }
+    }
 
     #[test]
     fn config_layers_files_preference_and_environment() {
@@ -358,22 +514,44 @@ mod tests {
     }
 
     #[test]
-    fn backend_selection_follows_config_and_keys() {
-        let auto = Config::resolve(&[YAML.into()], None, env(&[]));
-        assert_eq!(select(&auto, |backend| backend == Backend::Tavily), Selection { backend: Backend::Tavily, note: None });
-        assert_eq!(select(&auto, |_| false), Selection { backend: Backend::Ddg, note: None });
-        assert_eq!(select(&auto, |backend| backend == Backend::Brave).backend, Backend::Brave);
-        // The default order prefers Brave over Tavily.
-        assert_eq!(select(&Config::resolve(&[], None, env(&[])), |_| true).backend, Backend::Brave);
-        // A pinned backend without a key falls back and says why; the key is never named.
-        let pinned = Config::resolve(&["backend: tavily".into()], None, env(&[]));
-        let selection = select(&pinned, |_| false);
-        assert_eq!(selection.backend, Backend::Ddg);
-        assert!(selection.note.unwrap().contains("tavily search has no API key"));
-        assert_eq!(select(&pinned, |backend| backend == Backend::Tavily).backend, Backend::Tavily);
-        let unsupported = select(&Config::resolve(&["backend: zai".into()], None, env(&[])), |_| false);
-        assert_eq!(unsupported.backend, Backend::Ddg);
-        assert!(unsupported.note.unwrap().contains("not available"));
+    fn rejected_tavily_credential_falls_back_to_exa() {
+        let config = Config::resolve(&[YAML.into()], Some("tavily"), env(&[]));
+        let mut calls = Vec::new();
+        let value = search_with(&config, "rust", |backend| {
+            Ok(matches!(backend, Backend::Tavily | Backend::Exa)
+                .then(|| Zeroizing::new("fixture".into())))
+        }, |backend, key| {
+            calls.push(backend);
+            assert_eq!(key, Some("fixture"));
+            match backend {
+                Backend::Tavily => Err(io::Error::other("tavily search returned HTTP 401")),
+                Backend::Exa => Ok(parse_exa(&json!({"results":[{
+                    "title":"Rust", "url":"https://rust-lang.org/",
+                    "highlights":["", "Rust documentation"]
+                }]}))),
+                _ => panic!("unexpected provider"),
+            }
+        }).unwrap();
+        assert_eq!(calls, [Backend::Tavily, Backend::Exa]);
+        assert_eq!(value["backend"], "exa");
+        assert_eq!(value["results"][0]["snippet"], "Rust documentation");
+        assert!(value["note"].as_str().unwrap().contains("tavily search returned HTTP 401"));
+    }
+
+    #[test]
+    fn failure_reports_each_provider_and_respects_pinned_duckduckgo() {
+        let config = Config::resolve(&[YAML.into()], Some("tavily"), env(&[]));
+        let key = |backend| Ok((backend == Backend::Tavily).then(|| Zeroizing::new("fixture".into())));
+        let fetch = |backend: Backend, _key: Option<&str>| {
+            Err(io::Error::other(format!("{} unavailable", backend.id())))
+        };
+        let error = search_with(&config, "rust", key, fetch).unwrap_err().to_string();
+        assert!(error.contains("tavily unavailable"));
+        assert!(error.contains("ddg unavailable"));
+        let config = Config::resolve(&[YAML.into()], Some("ddg"), env(&[]));
+        let error = search_with(&config, "rust", |_| panic!("pinned ddg needs no key"), fetch)
+            .unwrap_err().to_string();
+        assert!(error.contains("ddg unavailable"));
     }
 
     #[test]

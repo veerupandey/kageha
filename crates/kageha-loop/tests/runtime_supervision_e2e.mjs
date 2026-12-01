@@ -246,7 +246,7 @@ try {
   const count = requests.length;
   await send("crash", "hold for crash");
   assert.equal(requests.length, count);
-  // An admitted run with no committed outcome is interrupted, never replayed.
+  // An admitted run without a committed outcome or a usable checkpoint is interrupted.
   response = send("unknown", "hold for crash").catch(() => null);
   await until(() => release);
   const unknownRelease = release;
@@ -254,9 +254,19 @@ try {
   await stop();
   await response;
   unknownRelease();
+  native = new DatabaseSync(path.join(root, "state/native-chats.sqlite"));
+  const checkpoint = native.prepare(`DELETE FROM ui_turn_checkpoints WHERE turn_id IN (
+    SELECT json_extract(spec,'$.turn') FROM ui_runtime_runs WHERE json_extract(spec,'$.request')='unknown'
+  )`).run();
+  native.close();
+  native = null;
+  assert.equal(checkpoint.changes, 1, "The fixture must remove the waiting run's saved checkpoint");
   const unknownCalls = requests.length;
   await start();
-  stored = await api(`/api/sessions/${session}`);
+  stored = await until(async () => {
+    const snapshot = await api(`/api/sessions/${session}`);
+    return snapshot.turns.at(-1)?.status !== "running" && snapshot;
+  });
   assert.equal(stored.turns.at(-1).status, "interrupted");
   assert.equal(stored.active, false);
   assert.equal(requests.length, unknownCalls);

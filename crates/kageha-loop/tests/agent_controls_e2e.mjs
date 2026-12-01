@@ -29,6 +29,51 @@ const model=http.createServer(async(req,res)=>{
   modelCalls++;requests.push(body);
   const reply=message=>{if(!res.destroyed){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{message}]}));}};
   const results=body.messages.filter(m=>m.role==='tool');
+  const researchCount=has(body,'Delegate Personal research')?2:has(body,'Delegate Personal research with three workers')?3:0;
+  if(researchCount){
+   const names=body.tools.map(tool=>tool.function.name);
+   for(const name of ['agent_spawn','agent_wait_all','web_search','integration_read','retrieve_storefront_image']) assert(names.includes(name));
+   for(const name of ['browser_script','shell','write_file']) assert(!names.includes(name));
+   const intended=Array.from({length:researchCount},(_,i)=>toolMessage('research-intended-'+i,'agent_spawn',
+    {agent_id:'main',objective:'Personal research worker '+'ABC'[i]}).tool_calls[0]);
+   if(!results.length){
+    const extra=toolMessage('research-extra','agent_spawn',{agent_id:'main',objective:'Personal research redundant worker'});
+    reply({...extra,tool_calls:[...intended,...extra.tool_calls]});
+   } else {
+    const jobs=results.filter(result=>intended.some(call=>call.id===result.tool_call_id))
+     .map(result=>JSON.parse(result.content).id);
+    assert.equal(jobs.length,researchCount);
+    assert(results.find(result=>result.tool_call_id==='research-extra').content.includes(`already has its ${researchCount} workers`));
+    const last=results.at(-1);
+    const report=last.tool_call_id.startsWith('research-wait-')?JSON.parse(last.content):null;
+    if(!report||report.pending_job_ids.length){
+     reply(toolMessage('research-wait-'+results.length,'agent_wait_all',{job_ids:jobs,timeout_ms:4000}));
+    } else {
+     assert.equal(report.jobs.length,researchCount);
+     assert(report.jobs.every(job=>job.state==='succeeded'&&job.result.message.includes('Fixture evidence read')));
+     reply({role:'assistant',content:`${researchCount} research workers read the evidence.`});
+    }
+   }
+   return;
+  }
+  if(['A','B','C'].some(name=>has(body,'Personal research worker '+name))){
+   const names=body.tools.map(tool=>tool.function.name);
+   assert(names.includes('read_file')&&names.includes('integration_read'));
+   for(const name of ['agent_spawn','agent_wait_all','browser_script','shell','write_file']) assert(!names.includes(name));
+   if(!results.length){
+    const nested=toolMessage('research-forbidden-nested','agent_spawn',{agent_id:'main',objective:'Redundant nested research'});
+    const script=toolMessage('research-forbidden-script','browser_script',{code:'return browser.snapshot()'});
+    reply({...nested,tool_calls:[...nested.tool_calls,...script.tool_calls]});
+   } else if(results.length===2){
+    assert.match(results[0].content,/invalid_tool_call|personal_research_worker_leaf|unavailable/i);
+    assert.match(results[1].content,/invalid_tool_call|personal_research_read_only|unavailable/i);
+    reply(toolMessage('research-read','read_file',{path:'notes.txt',refresh:true}));
+   } else {
+    assert.equal(results.at(-1).content,'Confirmed proof before interruption.');
+    reply({role:'assistant',content:'Fixture evidence read'});
+   }
+   return;
+  }
   if(has(body,'Inspect continued child')){
    if(!results.length)reply(toolMessage('wait-continued','agent_wait_any',{job_ids:[resumeWaitId],timeout_ms:1000}));
    else {const value=JSON.parse(results.at(-1).content);assert.equal(value.jobs[0].id,resumeWaitId);assert.equal(value.jobs[0].state,'succeeded');reply({role:'assistant',content:'Continued child inspected with stable identity.'});}return;
@@ -56,7 +101,7 @@ const model=http.createServer(async(req,res)=>{
    else reply({role:'assistant',content:'Exact approval completed.'});return;
   }
   reply({role:'assistant',content:'Fixture task completed.'});
- }catch(error){res.statusCode=500;res.end(JSON.stringify({error:String(error)}));}
+ }catch(error){console.error(error);res.statusCode=500;res.end(JSON.stringify({error:String(error)}));}
 });
 await new Promise(r=>model.listen(0,'127.0.0.1',r));
 async function launch(binary,args,env,name,pattern){const log=root+'/'+name+'-'+logs.length+'.log';logs.push(log);const fd=fs.openSync(log,'a');const child=spawn(binary,args,{env,stdio:['ignore',fd,fd]});fs.closeSync(fd);children.push(child);const url=await until(()=>{if(child.exitCode!==null||child.signalCode!==null)throw Error(fs.readFileSync(log,'utf8'));const output=fs.readFileSync(log,'utf8');const m=output.slice(0,output.lastIndexOf('\n')+1).match(pattern);return m&&'http://'+m[1];},name+' startup');return{child,url};}
@@ -73,6 +118,17 @@ const completed=async id=>until(async()=>{const job=await getJob(id);return ['su
 try{
  await startRuntime();await startApp();assert.notEqual(runtime.pid,app.pid);
  const health=await request('/health');assert.equal(health.agent_runtime.mode,'service');assert.equal(health.agent_runtime.service.pid,runtime.pid);
+ for(const [message,limit] of [['Delegate Personal research',undefined],['Delegate Personal research with three workers',3]]){
+  const researchSession=(await request('/api/sessions',{})).session_id;
+  const researchRequest={session_id:researchSession,client_request_id:'personal-research-fixture',message,
+   personal_context:{read_only_research:true,research_worker_limit:limit}};
+  const research=await request('/api/chat/send',researchRequest);
+  assert.equal(research.message,`${limit??2} research workers read the evidence.`);
+  const researchJobs=(await request('/api/jobs?session_id='+researchSession)).jobs;
+  assert.equal(researchJobs.length,limit??2);
+  assert(researchJobs.every(job=>job.state==='succeeded'&&job.depth===1&&!job.question?.approval_id));
+  await request('/api/chat/send',{...researchRequest,personal_context:{read_only_research:true,research_worker_limit:8}},409);
+ }
  const session=(await request('/api/sessions',{})).session_id;
  const live=await feed(session);await until(()=>live.frames.some(f=>f.event==='snapshot'));
  const parentRequest={session_id:session,agent_id:'main',objective:'tree parent',client_request_id:'tree-parent',title:'Coordinator'};
@@ -132,7 +188,7 @@ try{
  await stopApp();await startApp();const restarted=await feed(session,cursor);const restored=await until(()=>restarted.frames.find(f=>f.event==='snapshot'));assert(restored.data.workers.some(j=>j.id===stopped.id&&j.progress.turn_id===finished.progress.turn_id));
  assert.equal((await getJob(stopped.id)).session_id,originalChild);assert.equal((await getJob(unknown.id)).can_resume,false);assert.equal(modelCalls,beforeReplay,'backend restart and subscription are read-only');
  const history=await request('/api/sessions/'+originalChild);assert(history.messages.some(m=>String(m.text).includes('Continued from the confirmed tool result.')));
- console.log(JSON.stringify({passed:true,python_backend:false,separate_runtime_pid:runtime.pid,model_calls:modelCalls,checks:['nested root session tree and tool attribution','frozen elapsed timestamps','exact-turn steering/cancel guards','POST-only controls','exact approval identity','logical worker continuation with confirmed history','idempotent continuation command','unknown dispatch blocks continuation','read-only reconnect and restart preservation'],root}));
+ console.log(JSON.stringify({passed:true,python_backend:false,separate_runtime_pid:runtime.pid,model_calls:modelCalls,checks:['Personal read-only worker scopes and synthesis','nested root session tree and tool attribution','frozen elapsed timestamps','exact-turn steering/cancel guards','POST-only controls','exact approval identity','logical worker continuation with confirmed history','idempotent continuation command','unknown dispatch blocks continuation','read-only reconnect and restart preservation'],root}));
  if(process.argv.includes('--browser')){
   const continuation=await createJob(session,'resume checkpoint','browser-continuation');await completed(continuation.id);
   const liveWorker=await createJob(session,'steering worker','browser-steering');

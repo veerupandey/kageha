@@ -3,7 +3,27 @@ use kageha_contracts::execution::{CompactionSummary, CompletedStep};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
+
+/// Reconstruct the transcript of a confirmed tool batch before the caller
+/// applies its storage rules. Attachments follow all of the tool results.
+pub fn append_checkpoint_results<'a>(
+    messages: &mut Vec<Value>, calls: &Value, frame: &'a Value,
+) -> io::Result<&'a [Value]> {
+    let results = frame["results"].as_array()
+        .ok_or_else(|| io::Error::other("Checkpoint results missing"))?;
+    let assistant = frame.get("assistant").filter(|message| {
+        message["role"] == "assistant" && message["tool_calls"] == *calls
+    });
+    messages.push(assistant.cloned().unwrap_or_else(|| {
+        json!({"role":"assistant","content":null,"tool_calls":calls})
+    }));
+    messages.extend(results.iter().cloned());
+    if let Some(after) = frame["after"].as_array() {
+        messages.extend(after.iter().cloned());
+    }
+    Ok(results)
+}
 
 /// Mutable image URLs in multimodal messages. Text, detail and other parts stay intact.
 pub fn image_urls_mut(messages: &mut [Value]) -> impl Iterator<Item = &mut Value> {
@@ -262,6 +282,7 @@ pub fn drive_turn_with(
             }
         }
         let reply = exchange(json!({"kind": "tools", "calls": calls}))?;
+        let finish = reply["finish"].as_str().map(str::to_owned);
         // `{"results":[...],"after":[...]}` carries user messages (images a
         // tool shows) appended after all results of the batch.
         let (results, after): (Vec<Value>, Vec<Value>) = if reply.is_object() {
@@ -287,6 +308,12 @@ pub fn drive_turn_with(
         messages.push(message);
         messages.extend(results);
         messages.extend(after);
+        if let Some(summary) = finish {
+            exchange(json!({"kind":"completed","step":step,"message":{
+                "role":"assistant","content":summary,"tool_calls":[]
+            }}))?;
+            return Ok(());
+        }
     }
     exchange(json!({"kind": "budget_exhausted", "message": undispatched}))?;
     Ok(())

@@ -23,6 +23,12 @@ Use a dedicated unprivileged Linux account. Install a Chromium-compatible browse
 
 Start the selected Linux desktop from the Computer panel or let the agent start it by opening the browser or observing the display. The session helper relays Chromium and desktop data without opening a public listener. Chrome follows the ordinary download path under the selected workspace's `outputs` folder. Managed SSH jobs can be queried after Kageha or the WebUI disconnects. A host reboot interrupts jobs still in progress.
 
+## Enable native X11 window control
+
+From an Xorg desktop session, start the release with `KAGEHA_COMPUTER_NATIVE_X11=1 ./start`. Keep `KAGEHA_LINUX_BROWSER` unset or set to `headless` to use the local X11 desktop in place of a dedicated Xvfb desktop. The launcher must inherit the logged-in desktop's `DISPLAY` and X authority. Set `KAGEHA_COMPUTER_BIN` if the helper is installed outside the release's `bin` directory.
+
+The Computer panel can preview one X11 window. After approval, the agent can move, click, scroll or drag inside that window without moving your system pointer or switching keyboard focus. Delivery depends on whether the target app accepts window-directed X11 events. Take over the agent's window by using it directly, or pause the agent from the Computer panel. Use Docker Workstation or a dedicated Xvfb desktop for full keyboard and mouse input.
+
 ## Enable Docker Workstation
 
 The service user needs access to the local Docker daemon. Access to that daemon is an administrative privilege on the Kageha server. Load the release workstation image with `docker load -i kageha-desktop-linux-x64.tar.gz`, or build it from the matching checkout with `docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .`. Run `/machine doctor` in Kageha to check the daemon and image. The workstation uses Linux namespaces for Chromium and needs an engine and kernel that allow its Chromium sandbox to start. `/machine status` shows the current workstation state. For an older chat workstation, select **Upgrade Linux desktop** from the execution menu. The prior container remains available as a stopped backup.

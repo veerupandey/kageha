@@ -1,3 +1,6 @@
+use kageha_browser_decisions::submission::{
+    AshbyApplication, ASHBY_CONFIRMATION_HEADING, ASHBY_CONFIRMATION_KIND,
+};
 use crate::cdp::Result;
 use crate::protocol::{now_ms, Authority, Request};
 use fs2::FileExt;
@@ -9,6 +12,8 @@ use std::fs::{File, OpenOptions};
 
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 const DEFAULT_TTL_MS: u64 = 30_000;
@@ -60,6 +65,8 @@ pub struct Expected {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_control: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
@@ -112,7 +119,26 @@ pub struct Receipt {
     pub resolution:Option<crate::confirmation::Resolution>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub confirmation_source:Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_checkout: Option<PersonalCheckout>,
     pub state: ReceiptState,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct PersonalCheckout {
+    pub approval_id: String,
+    pub source_url: String,
+    pub source_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<PersonalCheckoutConfirmation>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct PersonalCheckoutConfirmation {
+    pub kind: String,
+    pub url: String,
+    pub document_id: String,
+    pub reservation_id: String,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
@@ -136,6 +162,8 @@ pub struct Journal {
     _lock: Option<File>,
     store: Store,
 }
+
+pub(crate) struct CheckoutConfirmationLock(File);
 
 pub(crate) fn private_open(path: &Path, create: bool) -> std::io::Result<File> {
     let file = OpenOptions::new()
@@ -184,6 +212,18 @@ impl Journal {
         FileExt::try_lock_exclusive(&lock).map_err(|_| "action_control_busy")?;
         let store=Store::open(root)?;
         Ok(Self {_lock:Some(lock),store})
+    }
+    pub fn lock_read(root: &Path) -> Result<Self> {
+        if !root.join("action-journal.sqlite").exists() {
+            return Self::lock(root);
+        }
+        let lock = private_open(&root.join("action-control.lock"), true)
+            .map_err(|_| crate::journal_store::failure(root, "journal_storage_unavailable"))?;
+        FileExt::try_lock_exclusive(&lock).map_err(|_| "action_control_busy")?;
+        Ok(Self {
+            _lock: Some(lock),
+            store: Store::read_cached(root)?,
+        })
     }
     pub fn read(root:&Path)->Result<Self> {
         if !root.join("action-journal.sqlite").exists() {return Self::lock(root);}
@@ -235,6 +275,21 @@ impl Journal {
         if !self.pending(workspace,browser,target,epoch)?.is_empty() {return Err("action_receipt_pending");}
         Ok(())
     }
+    pub(crate) fn protects_workspace(&self, workspace: &str, request: &Request) -> Result<bool> {
+        if self.grant(workspace)?.is_some_and(|grant| grant.active(request, now_ms())) {
+            return Ok(true);
+        }
+        self.store.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts r WHERE r.workspace_id=? AND
+             r.state IN ('planned','dispatching','returned') AND NOT EXISTS(
+                SELECT 1 FROM receipts p WHERE p.workspace_id=r.workspace_id
+                AND p.request_id=json_extract(r.payload,'$.resolution.request_id')
+                AND p.state='verified' AND json_extract(p.payload,'$.action')='verify'
+                AND json_extract(p.payload,'$.confirmation.original_request_id')=r.request_id))",
+            [workspace], |row| row.get(0),
+        ).map_err(|error| self.store.error(error))
+    }
+
     pub fn pending(&self,workspace:&str,browser:&str,target:&str,epoch:Option<&str>)->Result<Vec<Receipt>> {
         let connection=self.store.connection();
         let mut statement=connection.prepare("SELECT r.payload FROM receipts r WHERE r.workspace_id=? AND r.target_id=? AND r.state IN ('dispatching','returned') AND (r.browser_id=? OR r.service_epoch!=?) AND NOT EXISTS(SELECT 1 FROM receipts p WHERE p.workspace_id=r.workspace_id AND p.request_id=json_extract(r.payload,'$.resolution.request_id') AND p.state='verified' AND json_extract(p.payload,'$.action')='verify' AND json_extract(p.payload,'$.confirmation.original_request_id')=r.request_id) ORDER BY r.request_id").map_err(|e|self.store.error(e))?;
@@ -245,6 +300,28 @@ impl Journal {
         self.check_new(&receipt)?;
         let state=serde_json::to_value(receipt.state).map_err(|_|"journal_storage_unavailable")?;
         self.store.connection().execute("INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",params![receipt.workspace_id,receipt.request_id,receipt.browser_id,receipt.target_id,receipt.service_epoch,state.as_str(),serde_json::to_string(&receipt).map_err(|_|"journal_storage_unavailable")?]).map_err(|e|self.store.error(e))?;Ok(())
+    }
+
+    /// Only the in-flight combobox adapter can reopen its reconciled search.
+    /// Keep the original receipt ID and fence the second query before sending it.
+    pub fn retry_combobox_search(&mut self, request: &Request, receipt: &Receipt) -> Result<()> {
+        if receipt.state != ReceiptState::Reconciled || receipt.action != Action::Select
+            || receipt.expected.as_ref().and_then(|proof| proof.selection_control).is_none() {
+            return Err("action_receipt_not_reconcilable");
+        }
+        self.authorize(request)?;
+        self.check_navigation(&request.workspace_id, &receipt.browser_id, &receipt.target_id, request.service_epoch.as_deref())?;
+        let mut payload: Value = serde_json::from_str(&self.payload(&request.workspace_id, &receipt.request_id)?
+            .ok_or("action_receipt_missing")?).map_err(|_| "journal_corrupt")?;
+        if payload["first_search_reconciled"] == true { return Err("action_already_recorded"); }
+        payload["state"] = json!(ReceiptState::Dispatching);
+        payload["first_search_reconciled"] = json!(true);
+        let updated = self.store.connection().execute(
+            "UPDATE receipts SET state='dispatching',payload=? WHERE workspace_id=? AND request_id=? AND state='reconciled'",
+            params![payload.to_string(),request.workspace_id,receipt.request_id],
+        ).map_err(|error| self.store.error(error))?;
+        if updated != 1 { return Err("action_receipt_not_reconcilable"); }
+        Ok(())
     }
 
     /// One transaction publishes independent proof and resolves the original hold.
@@ -265,8 +342,18 @@ impl Journal {
                 || source["target_id"]!=original.target_id || source["document_id"]!=original.document_id
                 || !crate::confirmation::same_job_url(source["url"].as_str().unwrap_or(""),&context.url) || source["employer"]!=context.employer || source["profile"].as_str().is_some_and(|profile|profile!=context.profile) || source["call_id"].as_str().is_none_or(str::is_empty) {return Err("confirmation_source_missing");}
         }
-        if !matches!(kind.as_str(),"sent_modal"|"application_status"|"workday_confirmation"|"workday_completion") || text.is_empty() || text.len()>512
+        if !matches!(kind.as_str(),"sent_modal"|"application_status"|"workday_confirmation"|"workday_completion"|ASHBY_CONFIRMATION_KIND) || text.is_empty() || text.len()>512
             || kind=="workday_confirmation" && !crate::confirmation::workday_success_text(&text) {return Err("postcondition_unobserved");}
+        if kind == ASHBY_CONFIRMATION_KIND {
+            let source = original.submission_context.as_ref().ok_or("confirmation_source_missing")?;
+            if text != ASHBY_CONFIRMATION_HEADING
+                || source.target_id != context.target_id || source.document_id != context.document_id
+                || !AshbyApplication::matches(&source.url, &source.job_id, &source.employer)
+                || !AshbyApplication::matches(&context.url, &context.job_id, &context.employer)
+            {
+                return Err("submission_identity_changed");
+            }
+        }
         if kind=="workday_completion" {
             let source=original.submission_context.as_ref().ok_or("confirmation_source_missing")?;
             let lower=text.to_ascii_lowercase();
@@ -288,6 +375,77 @@ impl Journal {
         tx.execute("INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",params![proof.workspace_id,proof.request_id,proof.browser_id,proof.target_id,proof.service_epoch,"verified",serde_json::to_string(&proof).map_err(|_|"confirmation_receipt_invalid")?]).map_err(|e|self.store.error(e))?;
         tx.execute("UPDATE receipts SET payload=? WHERE workspace_id=? AND request_id=?",params![payload.to_string(),request.workspace_id,original_id]).map_err(|e|self.store.error(e))?;
         tx.commit().map_err(|e|self.store.error(e))?;Ok(proof)
+    }
+
+    pub(crate) fn release_checkout_confirmation_lock(&mut self) -> Result<CheckoutConfirmationLock> {
+        let lock = self._lock.take().ok_or("action_authority_required")?;
+        FileExt::unlock(&lock).map_err(|_| {
+            crate::journal_store::failure(&self.store.root, "journal_storage_unavailable")
+        })?;
+        Ok(CheckoutConfirmationLock(lock))
+    }
+
+    pub(crate) async fn record_personal_checkout_confirmation(
+        &self,
+        fence: CheckoutConfirmationLock,
+        expected: &Receipt,
+        confirmation: PersonalCheckoutConfirmation,
+        deadline: Instant,
+    ) -> Result<Option<Receipt>> {
+        let CheckoutConfirmationLock(lock) = fence;
+        let lock_error = || {
+            crate::journal_store::failure(&self.store.root, "journal_storage_unavailable")
+        };
+        while Instant::now() < deadline {
+            match FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let result = self.append_personal_checkout_confirmation(expected, &confirmation);
+                    if !matches!(result, Err("action_control_busy")) {
+                        return result.map(Some);
+                    }
+                    FileExt::unlock(&lock).map_err(|_| lock_error())?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(lock_error()),
+            }
+            tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(20))).await;
+        }
+        Ok(None)
+    }
+
+    fn append_personal_checkout_confirmation(
+        &self,
+        expected: &Receipt,
+        confirmation: &PersonalCheckoutConfirmation,
+    ) -> Result<Receipt> {
+        let workspace = &expected.workspace_id;
+        let id = &expected.request_id;
+        let raw = self.payload(workspace, id)?.ok_or("action_receipt_missing")?;
+        let mut receipt: Receipt = serde_json::from_str(&raw).map_err(|_| "journal_corrupt")?;
+        if receipt != *expected
+            || receipt.action != Action::Click
+            || receipt.state != ReceiptState::Returned
+        {
+            return Err("personal_checkout_receipt_mismatch");
+        }
+        let checkout = receipt.personal_checkout.as_mut().ok_or("personal_checkout_receipt_missing")?;
+        if checkout.confirmation.is_some() {
+            return Err("action_already_recorded");
+        }
+        let mut payload: Value = serde_json::from_str(&raw).map_err(|_| "journal_corrupt")?;
+        payload["personal_checkout"]["confirmation"] = json!(confirmation);
+        let changed = self.store.connection().execute(
+            "UPDATE receipts SET payload=? WHERE workspace_id=? AND request_id=? AND state='returned' AND payload=?",
+            params![payload.to_string(), workspace, id, raw],
+        ).map_err(|error| self.store.error(error))?;
+        if changed != 1 {
+            return Err("personal_checkout_receipt_mismatch");
+        }
+        checkout.confirmation = Some(confirmation.clone());
+        Ok(receipt)
     }
 
     pub fn finish(
@@ -363,7 +521,7 @@ mod tests {
     #[test]
     fn independent_confirmation_preserves_original_and_is_atomic_durable_and_idempotent() {
         let root=tempfile::tempdir().unwrap();let mut journal=Journal::lock(root.path()).unwrap();
-        let mut original=receipt(Action::Click);original.state=ReceiptState::Returned;original.submission_context=Some(confirmation_context());original.expected=Some(Expected{selector:"#wrong".into(),text:"Application sent".into(),url:None});journal.begin(original.clone()).unwrap();
+        let mut original=receipt(Action::Click);original.state=ReceiptState::Returned;original.submission_context=Some(confirmation_context());original.expected=Some(Expected{selector:"#wrong".into(),text:"Application sent".into(),url:None,selection_control:None});journal.begin(original.clone()).unwrap();
         let mut other=confirmation_context();other.target_id="other-tab".into();other.document_id="other-doc".into();
         let proof=journal.confirm(&confirmation_request(),"input",other.clone(),"application_status".into(),"Application submitted".into(),None).unwrap();
         let saved=journal.receipt("chat","input").unwrap();assert!(saved.state==original.state&&saved.expected==original.expected);assert_eq!(saved.resolution.unwrap().request_id,proof.request_id);assert!(journal.pending("chat","comet","tab",Some("new")).unwrap().is_empty());drop(journal);

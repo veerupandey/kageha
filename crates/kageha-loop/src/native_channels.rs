@@ -88,7 +88,7 @@ fn config(db: &Database, id: &str) -> ApiResult<Value> {
     let mut row = store::get(&c, KIND, id)
         .map_err(db_error)?
         .unwrap_or(json!({"id":id,"enabled":false}));
-    let secret = if id == "whatsapp_qr" {
+    let secret = if id == "whatsapp_qr" && row["protocol"] != "gateway" {
         String::new()
     } else {
         ui_settings::secret(&c, &format!("channel:{id}")).unwrap_or_default()
@@ -104,7 +104,7 @@ fn status(db: &Database, id: &str) -> ApiResult<Value> {
         .remove("secret")
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
-    if id == "whatsapp_qr" {
+    if id == "whatsapp_qr" && row["protocol"] != "gateway" {
         let running = channel_process_is_running();
         let qr = read_qr_state();
         let live = qr.get("status").and_then(Value::as_str).unwrap_or("not_started");
@@ -199,12 +199,14 @@ fn call(cfg: &Value, action: &str, payload: &Value, cancel: &AtomicBool) -> ApiR
     Ok(result)
 }
 fn allowed(cfg: &Value, sender: &str) -> bool {
-    cfg["allow_all_users"] == true
-        || cfg["allowed_users"]
-            .as_str()
-            .unwrap_or("")
-            .split([',', ';'])
-            .any(|v| !v.trim().is_empty() && v.trim() == sender)
+    cfg["allow_all_users"] == true || explicitly_allowed(cfg, sender)
+}
+fn explicitly_allowed(cfg: &Value, sender: &str) -> bool {
+    cfg["allowed_users"]
+        .as_str()
+        .unwrap_or("")
+        .split([',', ';'])
+        .any(|v| !v.trim().is_empty() && v.trim() == sender)
 }
 fn send(cfg: &Value, to: &str, text: &str, cancel: &AtomicBool) -> ApiResult<Value> {
     if to.is_empty() || to.len() > 256 || text.len() > 16000 {
@@ -229,53 +231,15 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> io::Result<()> {
             .trim_start_matches("/api/channels/")
             .trim_end_matches("/qr.svg");
         let result: ApiResult<String> = (|| {
-            if id == "whatsapp_qr" {
-                let state = read_qr_state();
-                let raw = state.get("qr").and_then(Value::as_str).unwrap_or("");
-                if raw.is_empty() {
-                    let mut found: Option<String> = None;
-                    if let Ok(cfg) = config(db, id) {
-                        if cfg["protocol"] == "gateway" && cfg["enabled"] == true {
-                            if let Ok(value) = call(&cfg, "qr", &json!({}), &AtomicBool::new(false)) {
-                                if let Ok(qr_str) = store::text(&value, "qr", 4096) {
-                                    found = Some(qr_str.to_owned());
-                                }
-                            }
-                        }
-                    }
-                    match found {
-                        Some(qr_val) => {
-                            let code = qrcode::QrCode::new(qr_val.as_bytes())
-                                .map_err(|_| (400, "QR payload is invalid or too large".into()))?;
-                            Ok(code
-                                .render::<qrcode::render::svg::Color>()
-                                .min_dimensions(256, 256)
-                                .build())
-                        }
-                        None => Err((404, "No QR code available".into())),
-                    }
-                } else {
-                    let code = qrcode::QrCode::new(raw.as_bytes())
-                        .map_err(|_| (400, "QR payload is invalid or too large".into()))?;
-                    Ok(code
-                        .render::<qrcode::render::svg::Color>()
-                        .min_dimensions(256, 256)
-                        .build())
-                }
-            } else {
-                let cfg = config(db, id)?;
-                if cfg["enabled"] != true {
-                    return Err((409, "Channel is disabled".into()));
-                }
-                let value = call(&cfg, "qr", &json!({}), &AtomicBool::new(false))?;
-                let raw = store::text(&value, "qr", 4096)?;
-                let code = qrcode::QrCode::new(raw.as_bytes())
-                    .map_err(|_| (400, "QR payload is invalid or too large".into()))?;
-                Ok(code
-                    .render::<qrcode::render::svg::Color>()
-                    .min_dimensions(256, 256)
-                    .build())
-            }
+            let qr_path = format!("/api/channels/{id}/qr");
+            let value = operation(db, &qr_path, &qr_path, &Method::Get, json!({}))?;
+            let raw = value["qr"].as_str().filter(|qr| !qr.is_empty())
+                .ok_or((404, "No QR code available".into()))?;
+            let code = qrcode::QrCode::new(raw.as_bytes())
+                .map_err(|_| (400, "QR payload is invalid or too large".into()))?;
+            Ok(code.render::<qrcode::render::svg::Color>()
+                .min_dimensions(256, 256)
+                .build())
         })();
         match result {
             Ok(svg) => {
@@ -434,19 +398,17 @@ fn operation(
         if id != "whatsapp_qr" && ui_settings::secret(&tx, &format!("channel:{id}")).unwrap_or_default().is_empty() {
             return Err((400, "A channel credential is required".into()));
         }
+        let local_whatsapp = id == "whatsapp_qr" && cfg["protocol"] != "gateway" && cfg["enabled"] == true;
         store::put(&tx, KIND, id, cfg).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         drop(c);
-        if id == "whatsapp_qr" {
+        if local_whatsapp {
             ensure_channel_listener();
         }
         return status(db, id);
     }
-    if id == "whatsapp_qr" && action == "qr" && method == &Method::Get {
-        return Ok(read_qr_state());
-    }
     let cfg = config(db, id)?;
-    if id != "whatsapp_qr" && cfg["enabled"] != true {
+    if (id != "whatsapp_qr" || cfg["protocol"] == "gateway") && cfg["enabled"] != true {
         return Err((409, "Configure and enable this channel first".into()));
     }
     match (action, method) {
@@ -587,9 +549,10 @@ fn poll(db: &Database, _controls: &Controls, workspace: &Path, id: &str) -> ApiR
                 if busy || count >= 32 {
                     return Ok(());
                 }
-                let persona = db.profiles.get(cfg["agent_id"].as_str().unwrap_or("main"))
+                let mut persona = db.profiles.get(cfg["agent_id"].as_str().unwrap_or("main"))
                     .map_err(db_error)?.map(|p|p.body().clone())
                     .ok_or((409, "Channel agent not found".into()))?;
+                persona[crate::ui_creative_catalog::READ_ONLY_CHANNEL] = json!(!explicitly_allowed(&cfg, &sender));
                 tx.execute("INSERT OR IGNORE INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)",params![chat,format!("{id}: {destination}"),store::now(),store::now()]).map_err(db_error)?;
                 {
                     let mut history=tx.prepare("SELECT message,COALESCE(answer,'The earlier run was interrupted; inspect current state before repeating it.') FROM (SELECT sequence,message,answer FROM native_chat_turns WHERE chat_id=? ORDER BY sequence DESC LIMIT 16) ORDER BY sequence").map_err(db_error)?;

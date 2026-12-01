@@ -39,6 +39,26 @@ const SHELL_TOOLS = new Set([
 
 const COMPUTER_OBSERVE = /^(?:computer_)?(?:get_state|wait|list_apps)$/i;
 
+export function capabilitySearchHasNoMatches(card: ToolCard): boolean {
+  if (card.name !== "discover_capabilities") return false;
+  const previews = [card.resultPreview, card.errorPreview, card.outputPreview];
+  if (card.status === "failed" || card.status === "error") {
+    // The error code comes first in older responses, even in clipped previews.
+    return previews.some(value => /^\s*(?:Tool failed:\s*)?\{\s*"error_code"\s*:\s*"capability_not_found"\s*[,}]/.test(value ?? ""));
+  }
+  if (!["done", "success", "completed", "ok"].includes(card.status ?? "")) return false;
+  return previews.some(value => {
+    if (!value) return false;
+    try {
+      const result = JSON.parse(value);
+      return Array.isArray(result?.results) && result.results.length === 0 &&
+        result.plugin_catalog_status !== "unavailable";
+    } catch {
+      return false;
+    }
+  });
+}
+
 /** A refused browser input did not execute. Keep actual execution failures distinct. */
 export function browserToolBlocked(card: ToolCard): boolean {
   if (!card.name.startsWith("browser_") || !["error", "failed", "denied"].includes(card.status || "")) return false;
@@ -342,11 +362,41 @@ function applyOwnedStreamFrame(
 ): ChatMessage {
   const payload = frame.payload && typeof frame.payload === "object" ? frame.payload : {};
   const kind = streamSourceKind(String(frame.kind || ""), payload);
-  // Budget snapshots are internal telemetry, even if they carry a label or card.
-  // The outer reducer still advances the journal cursor for these frames.
-  if (frame.kind === "request_budget" || kind === "request_budget") return message;
+  // Telemetry updates Stats without adding timeline entries.
+  const count = (value: unknown) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  if (frame.kind === "request_budget" || kind === "request_budget") {
+    const modelCalls = count(payload.used_model_calls);
+    const id = typeof payload.id === "string" && payload.id.trim() ? payload.id : frame.turn_id || message.turnId;
+    if (!id || modelCalls === undefined) return message;
+    const inputTokens = count(payload.reported_input_tokens);
+    const outputTokens = count(payload.reported_output_tokens);
+    const cachedTokens = count(payload.cached_tokens);
+    return { ...message, requestUsage: {
+      id, sequence: frame.sequence ?? 0, modelCalls, inputTokens, outputTokens, cachedTokens,
+      inputReports: count(payload.input_usage_calls) ?? 0,
+      outputReports: count(payload.output_usage_calls) ?? 0,
+      cacheReports: count(payload.cache_usage_calls) ??
+        (modelCalls === 1 && count(payload.last_call_cached_tokens) !== undefined ? 1 : 0),
+      freshInputTokens: count(payload.reported_fresh_input_tokens),
+      freshInputReports: count(payload.fresh_input_usage_calls),
+    } };
+  }
+  if (frame.kind === "model_first_visible_output" || kind === "model_first_visible_output") {
+    const elapsedMs = count(payload.elapsed_ms);
+    const model = typeof payload.model === "string" ? payload.model.trim() : "";
+    return message.firstVisibleOutput || elapsedMs === undefined || !model
+      ? message : { ...message, firstVisibleOutput: { model, elapsedMs } };
+  }
   const ladderStep = ladderStepFromEvent(kind, payload);
   if (ladderStep && ladderStep !== message.ladderStep) message = { ...message, ladderStep };
+  if (kind === "completion_check") {
+    const reason = typeof payload.stop_reason === "string" ? payload.stop_reason : "";
+    const rows = Array.isArray(payload.blocked_outcomes) ? payload.blocked_outcomes : [];
+    const blockers: string[] = rows.flatMap(row =>
+      typeof row?.reason === "string" && row.reason.trim() ? [row.reason.trim()] : []);
+    message = { ...message, completionStop: reason ? { reason, blockers } : undefined };
+  }
   if (kind === "model") {
     return { ...message, modelUsageSteps: [...(message.modelUsageSteps || []), {
       label: frame.label || "Model usage", detail: frame.detail || [], kind: "model", interesting: false,
@@ -419,16 +469,8 @@ function applyOwnedStreamFrame(
     }
   }
   if (kind === "assistant_progress") {
+    if (typeof payload.acknowledgment_id === "string") return message;
     const text = typeof payload.text === "string" ? payload.text.trim() : "";
-    if (typeof payload.acknowledgment_id === "string") {
-      const id = `ack-${payload.acknowledgment_id}`;
-      const blocks = message.blocks || [];
-      if (!text) return { ...message, blocks: blocks.filter((block) => block.id !== id) };
-      const progress = { type: "progress" as const, id, text };
-      return { ...message, blocks: blocks.some((block) => block.id === id)
-        ? blocks.map((block) => block.id === id ? progress : block)
-        : [...blocks, progress] };
-    }
     const id = `progress-${frame.sequence ?? payload.step}`;
     if (!text || message.blocks?.some((block) => block.id === id)) return message;
     return { ...message, blocks: [...(message.blocks || []), { type: "progress", id, text }] };
@@ -557,14 +599,17 @@ function applyStreamItem(message: ChatMessage, payload: Record<string, unknown>,
     if (index < 0) return message;
     blocks.splice(index, 1);
   } else {
-    const existing = index < 0 ? "" : (blocks[index].type === "narrative" || blocks[index].type === "reasoning")
-      ? blocks[index].text || "" : "";
+    const existingBlock = blocks[index];
+    const existing = existingBlock?.type === "narrative" || existingBlock?.type === "reasoning"
+      ? existingBlock.text || "" : "";
     const chunk = String(payload.text || "");
     if (payload.state !== "completed" && offset > existing.length) return message;
     const text = payload.state === "completed" ? chunk : existing + chunk.slice(Math.max(0, existing.length - offset));
     const block: TranscriptBlock = channel === "text"
       ? { type: "narrative", id, text }
-      : { type: "reasoning", id, text, streaming: payload.state !== "completed" };
+      : { type: "reasoning", id, text, streaming: payload.state !== "completed",
+          ...(payload.summary === true || (existingBlock?.type === "reasoning" && existingBlock.summary)
+            ? { summary: true } : {}) };
     // The empty activity placeholder is replaced by the first real thought.
     if (channel === "reasoning" && index < 0) {
       const empty = blocks.findIndex(b => b.type === "reasoning" && b.streaming && !b.text);
@@ -598,6 +643,71 @@ export function replayStreamFrames(
   const finished = applyTranscriptToMessage(next, { type: "finish", assembled: answer });
   // Keep the canonical answer for persistence; blocks retain delivered narration.
   return { ...finished, text: answer };
+}
+
+function splitSavedGeminiThoughts(text: string) {
+  let answer = text;
+  const parts: string[] = [];
+  // Old Gemini saves start with an explicit thought envelope. A tag inside
+  // the body can be ordinary answer text, including an example of the syntax.
+  while (answer.trimStart().startsWith("<thought>")) {
+    const start = answer.indexOf("<thought>") + "<thought>".length;
+    const end = answer.indexOf("</thought>", start);
+    if (end < 0) break;
+    parts.push(answer.slice(start, end).trim());
+    answer = answer.slice(end + "</thought>".length);
+  }
+  if (!parts.length) return undefined;
+  return {
+    thoughts: parts.filter(Boolean).join("\n\n"),
+    envelope: text.slice(0, text.length - answer.length).trimStart(),
+    answer: answer.trimStart(),
+  };
+}
+
+export function restoreSavedGeminiThoughts(message: ChatMessage): ChatMessage {
+  if (message.role !== "assistant" || message.streaming) return message;
+  const saved = splitSavedGeminiThoughts(message.text || "");
+  const blocks: TranscriptBlock[] = [];
+  for (const block of message.blocks || []) {
+    const previous = blocks.at(-1);
+    if (block.type === "narrative" && previous?.type === "narrative") {
+      blocks[blocks.length - 1] = { ...previous, text: previous.text + block.text };
+    } else {
+      blocks.push(block);
+    }
+  }
+  let restored = false;
+  const projected: TranscriptBlock[] = [];
+  const thoughtBlock = (id: string, text: string): TranscriptBlock =>
+    ({ type: "reasoning", id: `${id}-gemini-thought`, text, summary: true });
+  for (const block of blocks) {
+    if (block.type !== "narrative") {
+      projected.push(block);
+      continue;
+    }
+    let tagged = splitSavedGeminiThoughts(block.text);
+    const embedded = saved && !tagged ? block.text.indexOf(saved.envelope) : -1;
+    if (embedded >= 0) {
+      tagged = splitSavedGeminiThoughts(block.text.slice(embedded));
+    }
+    if (!tagged) {
+      projected.push(block);
+      continue;
+    }
+    restored = true;
+    if (embedded > 0) projected.push({ ...block, text: block.text.slice(0, embedded) });
+    if (tagged.thoughts) projected.push(thoughtBlock(block.id, tagged.thoughts));
+    if (tagged.answer) {
+      projected.push({ ...block, id: embedded > 0 ? `${block.id}-gemini-answer` : block.id, text: tagged.answer });
+    }
+  }
+  if (!saved && !restored) return message;
+  if (saved?.thoughts && !restored && !projected.some(block => block.type === "reasoning" && block.text?.trim())) {
+    const answerIndex = projected.findIndex(block => block.type === "narrative");
+    projected.splice(answerIndex < 0 ? projected.length : answerIndex, 0, thoughtBlock(message.id, saved.thoughts));
+  }
+  return { ...message, text: saved?.answer ?? message.text, blocks: projected };
 }
 
 export function formatDuration(ms: number): string {

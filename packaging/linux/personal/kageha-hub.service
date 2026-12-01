@@ -1,0 +1,15 @@
+[Unit]
+Description=Kageha Personal messaging hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/kageha/hub.env
+ExecStart=/opt/kageha/current/target/release/kageha-personal hub %h/.config/kageha/hub.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

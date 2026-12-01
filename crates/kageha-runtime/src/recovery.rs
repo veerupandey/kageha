@@ -14,6 +14,8 @@ pub const MAX_BEST_CANDIDATE_BYTES: usize = 1 << 20;
 pub const MAX_COMPACTED: usize = 100_000;
 /// Diagnostic novelty cannot buy an unbounded action/validation recovery loop.
 pub const OUTCOME_STALL_LIMIT: u32 = 32;
+/// Consecutive browser batches without a milestone before concluding.
+pub(crate) const BROWSER_STALL_LIMIT: u32 = 9;
 
 /// Position on the Escalation_Ladder, in escalation order. The derived
 /// ordering lets callers check "at least `ChangeMethod`".
@@ -53,8 +55,8 @@ pub const CONCLUDE_ACTION: &str = "Deliver verified work. You can write the deli
 pub struct Observation {
     /// The result added new evidence.
     pub progress: bool,
-    /// The result was the failure that made its operation exhausted (the
-    /// second failure at the same resource and revision).
+    /// The result was the failure that exhausted retries for the same resource
+    /// and revision.
     pub exhausted: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -68,6 +70,11 @@ pub struct DiagnosticRead {
 pub struct RecoveryState {
     pub version: u32,
     pub blocked_browser_steps: u32,
+    pub browser_active: bool,
+    pub browser_stall_batches: u32,
+    pub browser_redirected: bool,
+    pub browser_milestones: BTreeSet<String>,
+    pub browser_update_pending: bool,
     pub failures: BTreeMap<String, Failure>,
     /// Hashed read signatures only; no page text or personal data is persisted.
     pub diagnostic_reads: BTreeMap<String, DiagnosticRead>,
@@ -123,6 +130,16 @@ pub struct Failure {
 }
 fn context(call:&ToolCall)->Option<RecoveryContext> {serde_json::from_value(call.arguments["_runtime_context"].clone()).ok()}
 fn journal_failure(code:&str)->bool {matches!(code,"action_journal_capacity"|"journal_storage_full"|"journal_storage_unavailable"|"journal_corrupt"|"journal_migration_failed")}
+impl Failure {
+    fn matches_journal(&self, current: &RecoveryContext) -> bool {
+        journal_failure(&self.code)
+            && self.context.as_ref().is_some_and(|previous| previous.journal_key == current.journal_key)
+            && (current.journal_unavailable || self.revision == current.journal_revision)
+    }
+}
+fn ineligible_fill(call: &ToolCall, code: &str) -> bool {
+    call.name == "browser_fill" && matches!(code, "element_not_editable" | "input_readonly" | "input_disabled" | "unsupported_input_type")
+}
 fn context_revision<'a>(ctx:&'a RecoveryContext,code:&str)->&'a str {
     if journal_failure(code) {&ctx.journal_revision}
     else if matches!(code,"stale_observation"|"observation_stale"|"observation_expired"|"stale_document"|"stale_binding"|"document_changed"|"browser_binding_changed"|"observation_changed") {&ctx.observation_revision}
@@ -170,16 +187,135 @@ impl RecoveryState {
     /// purchase progress with a fresh observation ID or spilled-output filename.
     pub fn diagnostic_suppression(&mut self,call:&ToolCall)->Option<ToolReply> {
         let (key,scope)=Self::diagnostic_key(call)?;
-        if self.diagnostic_reads.get(&key)?.count<4 {return None;}
+        let read = self.diagnostic_reads.get(&key)?;
+        let journal_blocked = self.blocked_browser_steps >= 2
+            && context(call).is_some_and(|current| {
+                !current.journal_key.is_empty()
+                    && self.failures.values().any(|failure| failure.matches_journal(&current))
+            });
+        let summary = if journal_blocked && read.count >= 1 {
+            "The action journal is still blocked and this browser query already ran in the current document. Use the existing observation or continue independent work."
+        } else if read.count >= 4 {
+            "This same browser query returned unchanged state four times without an intervening verified action or user answer. It was not dispatched again. Use the existing observed field mapping, continue independent work, or ask for the missing fact. Do not remap or repeat this query."
+        } else {
+            return None;
+        };
         self.stalled_read_scope=Some(scope.clone());
         Some(ToolReply {content:json!({"error_code":"observation_loop_exhausted","retryable":false,
-            "summary":"This same browser query returned unchanged state four times without an intervening verified action or user answer. It was not dispatched again. Use the existing observed field mapping, continue independent work, or ask for the missing fact. Do not remap or repeat this query."}).to_string(),is_error:true,
+            "summary":summary}).to_string(),is_error:true,
             outcome:Some(ToolOutcome{kind:ToolOutcomeKind::Blocked,code:"observation_loop_exhausted".into(),resource:scope,
                 revision:String::new(),recovery:Some(RecoveryAction::ChangeStrategy),evidence:vec![]})})
     }
     pub fn browser_batch(&mut self,suppressed:bool,objective:bool) {
         if objective {self.blocked_browser_steps=0;}
         else if suppressed || self.blocked_browser_steps>0 {self.blocked_browser_steps=self.blocked_browser_steps.saturating_add(1);}
+    }
+
+    pub fn browser_milestone(&mut self, call: &ToolCall, reply: &ToolReply) -> bool {
+        if reply.is_error
+            || reply.outcome.as_ref().is_some_and(|outcome| outcome.kind != ToolOutcomeKind::Success)
+        {
+            return false;
+        }
+        let value = body(reply);
+        if call.name == "browser_inspect" {
+            return self.observe_inspection_rows(&value["matches"]["items"]);
+        }
+        if call.name == "browser_read_script" {
+            let mut progress = false;
+            for step in value["results"].as_array().into_iter().flatten().take(8) {
+                if step["operation"] == "query" {
+                    progress |= self.observe_inspection_rows(&step["items"]);
+                }
+            }
+            return progress;
+        }
+        let mut milestone = call.name.as_str();
+        let evidence = if call.name == "ask_human" && value["status"] == "answered" {
+            value
+        } else if call.name == "browser_sign_in_handoff"
+            && value["handoff"]["state"] == "returned"
+            && value["handoff"]["tab_handle"].is_string()
+        {
+            json!([value["profile"], value["handoff"]["tab_handle"], value["document_id"]])
+        } else if matches!(call.name.as_str(), "browser_open" | "browser_navigate")
+            && (value["target_id"].is_string() || value["tab_handle"].is_string())
+            && value["url"].as_str().is_some_and(|url| !url.is_empty())
+        {
+            // Opening and navigating to the same destination are one milestone.
+            milestone = "browser_open";
+            json!([value["profile"], value["url"]])
+        } else if call.name == "browser_script" && value["status"] == "completed"
+            && value["completed_calls"].as_u64().is_some_and(|calls| calls > 0)
+        {
+            // Count new data from the browser, without using script arguments or
+            // transport metadata. This does not prove that a required action ran.
+            let result = stable_evidence(value["result"].clone());
+            if !result.as_object().is_some_and(|object| !object.is_empty())
+                && !result.as_array().is_some_and(|array| !array.is_empty())
+            {
+                return false;
+            }
+            result
+        } else if (objective_result(call, reply)
+            || (call.name == "browser_click"
+                && self.stalled_read_scope.is_none()
+                && value["receipt"]["state"] == "verified"))
+            && (call.name.starts_with("browser_") || call.name == "record_outcome_evidence")
+        {
+            let receipt = &value["receipt"];
+            // Deduplicate effects by their destination and intended result, rather
+            // than the receipt ID, random input digest or refreshed observation.
+            json!([
+                context(call).map(|ctx| (ctx.resource_key, ctx.element_revision)),
+                argument_fingerprint(call),
+                receipt["result_document_id"],
+                receipt["expected"],
+                receipt["confirmation"],
+                value["verified_reference"]
+            ])
+        } else {
+            return false;
+        };
+        self.browser_milestones.len() < 4096 && self.browser_milestones.insert(format!(
+            "{}:{}", milestone, semantic_revision(&evidence)
+        ))
+    }
+
+    fn observe_inspection_rows(&mut self, rows: &Value) -> bool {
+        let mut progress = false;
+        for row in rows.as_array().into_iter().flatten().take(12) {
+            // A new page of rows can advance the task. The same rows with a
+            // changed selector, order, pagination, ref or geometry cannot.
+            let data: BTreeMap<_, _> = ["text", "value", "label", "selected_text", "selected_value", "associated_labels", "labelled_by"]
+                .into_iter()
+                .filter_map(|key| {
+                    let field = &row[key];
+                    (field.as_str().is_some_and(|text| !text.trim().is_empty())
+                        || field.as_array().is_some_and(|items| !items.is_empty()))
+                    .then_some((key, field))
+                })
+                .collect();
+            if !data.is_empty() && self.browser_milestones.len() < 4096 {
+                let revision = fingerprint(&serde_json::to_vec(&data).expect("observed rows serialize"));
+                progress |= self.browser_milestones.insert(format!("browser_inspect:{revision}"));
+            }
+        }
+        progress
+    }
+
+    pub fn observe_browser_batch(&mut self, browser: bool, milestone: bool) {
+        self.browser_active |= browser;
+        if !self.browser_active {
+            return;
+        }
+        if milestone {
+            self.browser_stall_batches = 0;
+            self.browser_redirected = false;
+            self.browser_update_pending = true;
+        } else if browser || self.browser_redirected {
+            self.browser_stall_batches = self.browser_stall_batches.saturating_add(1);
+        }
     }
 }
 pub fn operation(call: &ToolCall) -> String {
@@ -297,8 +433,14 @@ impl RecoveryState {
     /// Original operation failures and evidence remain intact, so this grants no
     /// permission to replay an uncertain or already completed effect.
     pub fn resume_after_stall(&mut self) -> bool {
-        if self.stalled_batches < OUTCOME_STALL_LIMIT && self.blocked_browser_steps < 2 {return false}
+        if self.stalled_batches < OUTCOME_STALL_LIMIT && self.blocked_browser_steps < 2
+            && self.browser_stall_batches < BROWSER_STALL_LIMIT
+        {
+            return false;
+        }
         self.blocked_browser_steps=0;
+        self.browser_stall_batches = 0;
+        self.browser_redirected = false;
         self.stalled_batches=0;
         self.conclude_batches=0;
         self.stale_steps=0;
@@ -306,7 +448,6 @@ impl RecoveryState {
         self.diagnostic_reads.clear();
         self.stalled_read_scope=None;
         self.objective_fingerprint.clear();
-        self.ladder=LadderStep::Repair;
         self.failures.retain(|_,failure|!failure.operation.starts_with("report_blocker:")
             && !failure.operation.starts_with("record_outcome_evidence:"));
         true
@@ -316,7 +457,7 @@ impl RecoveryState {
         let current=context(call);
         self.failures.values().find(|failure| {
             let same=match (&failure.context,&current) {
-                (Some(old),Some(now)) if journal_failure(&failure.code)=>now.uses_journal&&old.journal_key==now.journal_key&&(now.journal_unavailable||failure.revision==context_revision(now,&failure.code)),
+                (Some(_),Some(now)) if journal_failure(&failure.code)=>now.uses_journal&&failure.matches_journal(now),
                 (Some(_),Some(now))=>failure.operation==key&&failure.revision==context_revision(now,&failure.code),
                 _=>failure.operation==key,
             };
@@ -325,11 +466,17 @@ impl RecoveryState {
     }
     pub fn suppression(&self, call: &ToolCall) -> Option<ToolReply> {
         let blocked = self.blocked(call)?;
-        let summary = "This operation already failed without progress. It was not dispatched again. Change the method, refresh the relevant access or observation revision, or continue independent work.";
+        let summary = if ineligible_fill(call, &blocked.code) {
+            "This field is still ineligible for text input. No input was dispatched. Choose a different observed editable field or continue when the field's state changes."
+        } else if call.name == "browser_script" && blocked.code == "script_result_too_large" && !blocked.input_specific {
+            "The earlier script may have sent input before its result exceeded the limit. Read the original tab with browser_snapshot or bounded browser_inspect and check any pending receipts before input. Do not repeat the script."
+        } else {
+            "This operation already failed without progress. It was not dispatched again. Change the method, refresh the relevant access or observation revision, or continue independent work."
+        };
         Some(ToolReply {
             content:json!({"error_code":"recovery_exhausted","resource":blocked.resource,
                 "original_error_code":blocked.code,"retryable":false,
-                "ladder":self.ladder,"summary":summary}).to_string(),
+                "summary":summary}).to_string(),
             is_error:true,
             outcome:Some(ToolOutcome{kind:ToolOutcomeKind::Blocked,code:"recovery_exhausted".into(),resource:blocked.resource.clone(),revision:blocked.revision.clone(),recovery:Some(RecoveryAction::ChangeStrategy),evidence:vec![]}),
         })
@@ -358,7 +505,8 @@ impl RecoveryState {
             // Synthetic suppressions and step-unavailable rejections must not
             // grow the failure map or create evidence that can purchase a continuation.
             if reply.outcome.as_ref().is_some_and(|o| {
-                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted")
+                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted"
+                    | "automatic_approval_denied" | "unchanged_approval_denial")
             }) {
                 return Observation::default();
             }
@@ -397,7 +545,12 @@ impl RecoveryState {
             let trusted=context(call);
             let revision=trusted.as_ref().map(|ctx|context_revision(ctx,&code).to_owned()).unwrap_or(revision);
             let resource=trusted.as_ref().map(|ctx|if journal_failure(&code){format!("browser-journal:{}",ctx.journal_key)}else{format!("browser-resource:{}",ctx.resource_key)}).unwrap_or(resource);
-            let input_specific = (call.name == "discover_capabilities" && code == "capability_not_found") || matches!(
+            let script_output_after_possible_input = call.name == "browser_script"
+                && code == "script_result_too_large" && value["input_dispatched"] != false;
+            let input_specific = (call.name == "discover_capabilities" && code == "capability_not_found")
+                || (call.name == "browser_script" && (code == "script_syntax_error"
+                    || (code == "script_result_too_large" && value["input_dispatched"] == false)))
+                || matches!(
                 code.as_str(),
                 "invalid_params"
                     | "invalid_arguments"
@@ -427,7 +580,11 @@ impl RecoveryState {
                 arguments_fingerprint: arguments_fingerprint.clone(),
                 context:trusted,
             });
-            entry.count = if journal_failure(&entry.code) || matches!(entry.code.as_str(),"confirmation_document_changed"|"confirmation_unavailable") {2} else {entry.count.saturating_add(1)};
+            entry.count = if journal_failure(&entry.code)
+                || script_output_after_possible_input
+                || matches!(entry.code.as_str(), "confirmation_document_changed" | "confirmation_unavailable")
+                || ineligible_fill(call, &entry.code)
+            { 2 } else { entry.count.saturating_add(1) };
             return Observation {
                 progress: false,
                 exhausted: entry.count == 2,
@@ -508,16 +665,6 @@ impl RecoveryState {
         self.best_candidate = Some(candidate[..end].to_owned());
         true
     }
-    /// Budget wrap-up: moves straight to `Conclude`. Returns `(from, to)` when it moved.
-    pub fn conclude(&mut self) -> Option<(LadderStep, LadderStep)> {
-        let from = self.ladder;
-        if from == LadderStep::Conclude {
-            return None;
-        }
-        self.ladder = LadderStep::Conclude;
-        self.stale_steps = 0;
-        Some((from, LadderStep::Conclude))
-    }
 }
 pub fn semantic_revision(value:&Value)->String {fingerprint(stable_evidence(value.clone()).to_string().as_bytes())}
 fn stable_evidence(mut value: Value) -> Value {
@@ -586,7 +733,106 @@ pub fn progress_fingerprint(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_stall_resets_only_for_new_verified_field_progress() {
+        let mut state = super::RecoveryState::default();
+        let fill = |observation: &str| crate::test_support::tool_call(
+            "fill", "browser_fill", serde_json::json!({
+                "target": "#website", "value": "https://example.com", "observation_id": observation,
+                "_runtime_context": {"resource_key": "website"},
+            }),
+        );
+        let receipt = |id: &str| super::ToolReply::success(serde_json::json!({
+            "receipt":{"state":"verified","request_id":id},
+        }).to_string());
+        state.observe_browser_batch(true, false);
+        state.observe_browser_batch(false, false);
+        assert_eq!(state.browser_stall_batches, 1);
+        let changed = state.browser_milestone(&fill("before"), &receipt("first"));
+        state.observe_browser_batch(true, changed);
+        assert_eq!(state.browser_stall_batches, 0);
+        assert!(state.browser_update_pending);
+        let changed = state.browser_milestone(&fill("after"), &receipt("second"));
+        state.observe_browser_batch(true, changed);
+        assert_eq!(state.browser_stall_batches, 1);
+
+        let click = |key: &str| {
+            crate::test_support::tool_call(
+                key,
+                "browser_click",
+                serde_json::json!({
+                    "target": format!("#{key}"),
+                    "_runtime_context": {"resource_key": key, "element_revision": "v1"},
+                }),
+            )
+        };
+        let click_receipt = |id: &str| {
+            super::ToolReply::success(
+                serde_json::json!({
+                    "receipt": {"state": "verified", "action": "click", "request_id": id},
+                })
+                .to_string(),
+            )
+        };
+        assert!(state.browser_milestone(&click("age"), &click_receipt("c1")));
+        state.observe_browser_batch(true, true);
+        assert_eq!(state.browser_stall_batches, 0);
+        // Repeating the same click on an unchanged control does not clear stall state.
+        assert!(!state.browser_milestone(&click("age"), &click_receipt("c2")));
+        state.observe_browser_batch(true, false);
+        assert_eq!(state.browser_stall_batches, 1);
+        // Clicking a distinct control resets stall state unless read-loop suppression is active.
+        assert!(state.browser_milestone(&click("school"), &click_receipt("c3")));
+        state.observe_browser_batch(true, true);
+        assert_eq!(state.browser_stall_batches, 0);
+        state.stalled_read_scope = Some("same-scope".into());
+        assert!(!state.browser_milestone(&click("authorized"), &click_receipt("c4")));
+    }
+
     use super::*;
+
+    #[test]
+    fn browser_milestones_count_new_destinations_and_data_without_recounting_repeats() {
+        let mut state = RecoveryState::default();
+        let open = crate::test_support::tool_call("open", "browser_open", json!({}));
+        let navigate = crate::test_support::tool_call("navigate", "browser_navigate", json!({}));
+        let destination = |path: &str, target: &str| ToolReply::success(json!({
+            "profile": "private", "url": format!("https://example.com/{path}"), "target_id": target,
+        }).to_string());
+        assert!(state.browser_milestone(&open, &destination("campaigns", "tab-1")));
+        assert!(!state.browser_milestone(&navigate, &destination("campaigns", "tab-2")));
+        assert!(state.browser_milestone(&navigate, &destination("campaigns/1", "tab-2")));
+        assert!(!state.browser_milestone(&navigate, &destination("campaigns/1", "tab-3")));
+
+        let script = |id: &str| crate::test_support::tool_call(id, "browser_script", json!({"code":id}));
+        let read = |status: &str, calls: u32, result: Value| ToolReply::success(json!({
+            "status":status, "completed_calls":calls, "result":result, "tab_handle":"tab-2",
+        }).to_string());
+        assert!(state.browser_milestone(&script("first"), &read("completed", 1,
+            json!({"rows":[{"campaign":"Barista","clicks":8}],"observation_id":"old"}))));
+        assert!(!state.browser_milestone(&script("second"), &read("completed", 3,
+            json!({"rows":[{"campaign":"Barista","clicks":8}],"observation_id":"new"}))));
+        assert!(state.browser_milestone(&script("third"), &read("completed", 1,
+            json!({"rows":[{"campaign":"Signature","clicks":12}]}))));
+        assert!(!state.browser_milestone(&script("stopped"), &read("stopped", 1, json!({"rows":[1]}))));
+        assert!(!state.browser_milestone(&script("no-call"), &read("completed", 0, json!({"rows":[2]}))));
+        assert!(!state.browser_milestone(&script("metadata"), &read("completed", 1, json!({"observation_id":"new"}))));
+    }
+
+    #[test]
+    fn explicit_continuation_renews_the_browser_window_and_keeps_existing_milestones() {
+        let mut state = RecoveryState::load(json!({
+            "version": 3, "browser_active": true, "browser_stall_batches": BROWSER_STALL_LIMIT,
+            "browser_redirected": true, "browser_milestones": ["previous-page"],
+            "input_blockers": {"operation": "Sign in"},
+        })).unwrap();
+        assert!(state.resume_after_stall());
+        assert_eq!(state.browser_stall_batches, 0);
+        assert!(!state.browser_redirected);
+        assert!(state.browser_milestones.contains("previous-page"));
+        assert_eq!(state.input_blockers["operation"], "Sign in");
+        assert!(!state.resume_after_stall());
+    }
 
     fn diagnostic_call(scope: &str, selector: &str, observation: &str) -> ToolCall {
         ToolCall { id: observation.into(), name: "browser_inspect".into(), arguments: json!({
@@ -669,14 +915,93 @@ mod tests {
     }
     fn browser_failure(code:&str)->ToolReply {ToolReply::failure(json!({"error_code":code}))}
     #[test]
+    fn paged_inspection_gives_each_new_content_row_one_browser_milestone() {
+        let mut state = RecoveryState::default();
+        let inspect = browser_call("browser_inspect", "reports-tab", "original", "table", "ready");
+        let rows = |offset, items| ToolReply::success(json!({
+            "matches": {"count": 8, "next_offset": offset, "items": items},
+        }).to_string());
+        let first = json!({"text":"Target 123 · Spend CA$6.20", "id":"auto-1","ref":"e1","bounds":{"x":0}});
+        let second = json!({"text":"Target 456 · Spend CA$1.12", "ref":"e2"});
+        assert!(state.browser_milestone(&inspect, &rows(2, vec![first.clone(),second.clone()])));
+
+        let mut page = inspect.clone();
+        page.arguments["selector"] = json!(".performance [role=row]");
+        page.arguments["offset"] = json!(2);
+        let repeat = json!({"text":"Target 123 · Spend CA$6.20","id":"auto-2","ref":"e3","bounds":{"x":96}});
+        assert!(!state.browser_milestone(&page, &rows(4, vec![second,repeat])));
+        assert!(!state.browser_milestone(&page, &rows(4, vec![first])));
+        assert!(!state.browser_milestone(&page, &rows(4, vec![json!({"ref":"e4","bounds":{"x":96}})])));
+        assert!(state.browser_milestone(&page, &rows(6, vec![json!({"text":"Target 789 · Spend CA$2.43"})])));
+    }
+
+    #[test]
+    fn read_script_pages_reset_browser_stall_only_with_new_query_rows() {
+        let mut state = RecoveryState::default();
+        let tool = ToolCall { id: "report".into(), name: "browser_read_script".into(), arguments: json!({"tab_handle":"report"}) };
+        let report = |reference, rows: Value| ToolReply::success(json!({"results":[
+            {"operation":"observe","text":["report title"],"observation_id":reference},
+            {"operation":"query","observation_id":reference,"items":rows}
+        ]}).to_string());
+        state.observe_browser_batch(true, false);
+        let data = json!([{"text":"Target 123 · Spend CA$1.23"}]);
+        let milestone = state.browser_milestone(&tool, &report("one", data.clone()));
+        assert!(milestone);
+        state.observe_browser_batch(true, milestone);
+        assert_eq!(state.browser_stall_batches, 0);
+        assert!(!state.browser_milestone(&tool, &report("two", data)));
+        assert!(!state.browser_milestone(&tool, &report("three", json!([]))));
+        assert!(state.browser_milestone(&tool, &report("four", json!([{"text":"Target 789 · Spend CA$2.43"}]))));
+    }
+
+    #[test]
+    fn rejected_script_syntax_does_not_suppress_a_corrected_script() {
+        let mut state = RecoveryState::default();
+        let mut original = browser_call("browser_script", "reports-tab", "original", "table", "ready");
+        original.arguments["code"] = json!("return await browser.inspect('tr');");
+        let mut corrected = original.clone();
+        corrected.arguments["code"] = json!("return browser.inspect('tr', {limit: 4});");
+        for _ in 0..2 {
+            state.observe(&original, &browser_failure("script_syntax_error"));
+        }
+        assert!(state.suppression(&original).is_some());
+        assert!(state.suppression(&corrected).is_none());
+
+        let oversize = ToolReply::failure(json!({"error_code":"script_result_too_large","input_dispatched":true}));
+        assert!(state.observe_result(&original, &oversize).exhausted);
+        // A result-size failure with possible input immediately fences scripts
+        // on this document. The alternate read still works.
+        assert!(state.suppression(&corrected).is_some());
+        let read = browser_call("browser_inspect", "reports-tab", "read", "table", "ready");
+        assert!(state.suppression(&read).is_none());
+    }
+
+    #[test]
     fn browser_journal_failure_blocks_other_methods_tabs_and_survives_reload() {
         let mut state=RecoveryState::default();state.version=RECOVERY_VERSION;
         state.observe(&browser_call("browser_fill","budget","obs1","editable","full"),&browser_failure("journal_storage_full"));
-        let state=RecoveryState::load(serde_json::to_value(state).unwrap()).unwrap();
+        let mut state=RecoveryState::load(serde_json::to_value(state).unwrap()).unwrap();
         assert!(state.suppression(&browser_call("browser_click","other-tab","obs2","button","full")).is_some());
         assert!(state.suppression(&browser_call("browser_press","other-tab","obs3","","full")).is_some());
         assert!(state.suppression(&browser_call("browser_snapshot","budget","obs4","","full")).is_none());
         assert!(state.suppression(&browser_call("browser_fill","budget","obs4","editable","ready2")).is_none());
+
+        let mut snapshot = browser_call("browser_snapshot", "budget", "obs4", "", "full");
+        snapshot.arguments["_runtime_context"]["observation_scope"] = json!("budget-document");
+        state.browser_batch(true, false);
+        assert!(state.diagnostic_suppression(&snapshot).is_none());
+        let reply = ToolReply::success(json!({"observation_id":"obs4"}).to_string());
+        state.observe(&snapshot, &reply);
+        state.browser_batch(false, false);
+        assert!(state.diagnostic_suppression(&snapshot).is_some());
+
+        let mut recovered = snapshot.clone();
+        recovered.arguments["_runtime_context"]["journal_revision"] = json!("ready2");
+        assert!(state.diagnostic_suppression(&recovered).is_none());
+
+        let mut independent = snapshot;
+        independent.arguments["_runtime_context"]["observation_scope"] = json!("other-document");
+        assert!(state.diagnostic_suppression(&independent).is_none());
     }
     #[test]
     fn submission_recovery_retains_the_global_storage_fence() {
@@ -699,11 +1024,17 @@ mod tests {
     }
     #[test]
     fn fresh_observations_do_not_reset_ineligible_fields_but_real_state_changes_do() {
-        let mut state=RecoveryState::default();
-        for obs in ["1","2"] {state.observe(&browser_call("browser_fill","budget",obs,"readonly","ready"),&browser_failure("input_readonly"));}
-        assert!(state.suppression(&browser_call("browser_fill","budget","3","readonly","ready")).is_some());
-        assert!(state.suppression(&browser_call("browser_fill","budget","3","editable","ready")).is_none());
-        assert!(state.suppression(&browser_call("browser_fill","other","3","readonly","ready")).is_none());
+        for code in ["element_not_editable", "input_readonly", "input_disabled", "unsupported_input_type"] {
+            let mut state = RecoveryState::default();
+            let initial = browser_call("browser_fill", "budget", "1", "ineligible", "ready");
+            assert!(state.observe_result(&initial, &browser_failure(code)).exhausted, "{code}");
+            let mut refreshed = browser_call("browser_fill", "budget", "2", "ineligible", "ready");
+            refreshed.arguments["target"] = json!("#budget");
+            refreshed.arguments["text"] = json!("different text");
+            assert!(state.suppression(&refreshed).is_some(), "{code}");
+            assert!(state.suppression(&browser_call("browser_fill", "budget", "3", "editable", "ready")).is_none());
+            assert!(state.suppression(&browser_call("browser_fill", "other", "3", "ineligible", "ready")).is_none());
+        }
         let mut state=RecoveryState::default();
         for _ in 0..2 {state.observe(&browser_call("browser_navigate","tab","stale","","ready"),&browser_failure("stale_observation"));}
         assert!(state.suppression(&browser_call("browser_navigate","tab","fresh","","ready")).is_none());
@@ -781,7 +1112,7 @@ mod tests {
             let reply = state.suppression(&call).unwrap();
             let body: Value = serde_json::from_str(&reply.content).unwrap();
             assert_eq!(body["error_code"], "recovery_exhausted");
-            assert_eq!(body["ladder"], state.ladder.as_str());
+            assert!(body.get("ladder").is_none());
             body["summary"].as_str().unwrap().to_owned()
         };
         let message = summary(&state);

@@ -247,6 +247,8 @@ pub enum ModelFailureKind {
     InterruptedStream,
     Authentication,
     InvalidResponse,
+    /// The adapter rejected a tool proposal before exposing any calls for dispatch.
+    InvalidToolProposal,
     Transport,
     RateLimited,
 }
@@ -347,6 +349,12 @@ pub struct CompletionCheck {
     /// A fresh completion check failed after state changed; prior evidence is historical.
     #[serde(default, skip_serializing_if = "is_false")]
     pub verification_unavailable: bool,
+    /// The host saved fresh goal evidence and a next action for unfinished work.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub goal_checkpoint: bool,
+    /// The host can hand the unfinished task to a tool-free Plan draft.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub plan_checkpoint: bool,
     /// Hook output is untrusted data and travels separately from instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_hook_feedback: Option<String>,
@@ -420,7 +428,14 @@ pub struct ToolReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ToolOutcome>,
 }
+pub const GOAL_CHECKPOINT_SAVED: &str = "goal_checkpoint_saved";
 impl ToolReply {
+    pub fn saved_goal_checkpoint(&self) -> bool {
+        !self.is_error && self.outcome.as_ref().is_some_and(|outcome| {
+            outcome.kind == ToolOutcomeKind::Success && outcome.code == GOAL_CHECKPOINT_SAVED
+        })
+    }
+
     pub fn terminal_error(&self) -> Option<io::Error> {
         match self.outcome.as_ref()?.kind {
             ToolOutcomeKind::Uncertain => Some(uncertain_stop(

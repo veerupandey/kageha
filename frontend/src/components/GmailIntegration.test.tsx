@@ -70,6 +70,38 @@ describe("Gmail integration", () => {
     expect(await screen.findByLabelText("Main Agent")).not.toBeChecked();
   });
 
+  it("checks, labels, and disconnects the selected account independently", async () => {
+    const second = { ...empty, id: "gmail-secondary", connected: true, configured: true,
+      email: "work@example.com", agents: ["main"] };
+    const primary = { ...second, id: "gmail", email: "personal@example.com" };
+    const endpoint = `${base}/accounts/${second.id}`;
+    vi.mocked(api).mockImplementation(async (path, opts) => {
+      if (path === "/api/agents") return { agents: [] } as never;
+      if (path === base + "/setup") return { client_id: "fixture-client", secret_configured: true, configured: true } as never;
+      if (path === base) return { ...primary, accounts: [second] } as never;
+      if (path === endpoint + "/check") return second as never;
+      if (path === endpoint + "/label") return { label: "Work", revision: 2 } as never;
+      if (path === endpoint && opts?.method === "DELETE") return empty as never;
+      throw new Error(`Unexpected route ${path}`);
+    });
+    render(<GmailIntegration />);
+    fireEvent.click(screen.getByRole("button", { name: "Gmail integration" }));
+    const picker = await screen.findByLabelText("Gmail account");
+    expect(picker).toHaveValue("gmail");
+    fireEvent.change(picker, { target: { value: second.id } });
+    fireEvent.click(screen.getByRole("button", { name: "Check Gmail connection" }));
+    await screen.findByText("Gmail connection is working.");
+    expect(api).toHaveBeenCalledWith(endpoint + "/check", { method: "POST" });
+    fireEvent.change(screen.getByLabelText("Account label"), { target: { value: "Work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save label" }));
+    expect(await screen.findByRole("option", { name: "Work · work@example.com" })).toHaveValue(second.id);
+    expect(api).toHaveBeenCalledWith(endpoint + "/label", { method: "PUT", body: JSON.stringify({ label: "Work" }) });
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect Gmail" }));
+    await screen.findByText(/Gmail disconnected from Kageha/);
+    expect(api).toHaveBeenCalledWith(endpoint, { method: "DELETE" });
+    expect(screen.getByText("personal@example.com")).toBeVisible();
+  });
+
   it("shows connection errors without claiming success", async () => {
     vi.mocked(api).mockRejectedValue(new Error("Unavailable"));
     render(<GmailIntegration />);

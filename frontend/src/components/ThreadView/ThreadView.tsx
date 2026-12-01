@@ -160,7 +160,7 @@ export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed,
 
         {/* Right panel: collapsed rail or full panel */}
         {!panelOpen ? (
-          <aside className="hidden lg:flex flex-col items-center w-11 border-l border-line/60 bg-surface/50 backdrop-blur-xs py-3 gap-2" aria-label="Collapsed workspace">
+          <aside className="hidden lg:flex flex-col items-center w-11 border-l border-line/60 bg-surface py-3 gap-2" aria-label="Collapsed workspace">
             <button
               type="button"
               className="ka-icon-btn h-8 w-8 rounded-lg text-faint hover:text-accent hover:bg-accent-soft transition-all"

@@ -48,7 +48,13 @@ pub(crate) fn current(db: &Database, turn: &str) -> io::Result<Set> {
         .find_turn(turn)
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("Hook run scope is unavailable"))?;
-    decode(&run.spec.input["configuration"]["project_hooks"])
+    let configuration = &run.spec.input["configuration"];
+    if crate::ui_tools::personal_research_scope(configuration)
+        || configuration["persona"][crate::ui_tools::SCENE_VIDEO_PIN] == "review"
+    {
+        return Ok(Set::default());
+    }
+    decode(&configuration["project_hooks"])
 }
 fn decode(value: &Value) -> io::Result<Set> {
     if value.is_null() {

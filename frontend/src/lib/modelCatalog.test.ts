@@ -9,6 +9,7 @@ import {
   groupModelsByFamily,
   groupModelsByProvider,
   isCodexRuntimeModel,
+  modelDisplayLabel,
   modelHasNativeSearch,
   modelNativeSearchLabel,
   modelOptionLabel,
@@ -64,6 +65,37 @@ describe("modelCatalog helpers", () => {
     expect(rows[1].provider).toBe("commandcode-messages");
     expect(parseModelInfo({ id: "beam", free: true, pricing_note: "Free preview" })).toMatchObject({ free: true, pricing_note: "Free preview" });
     expect(parseModelInfo({ id: "unknown" })?.free).toBe(false);
+  });
+  it("uses model names for Command Code aliases and saved routing labels", () => {
+    const beam = {
+      id: "commandcode/reflection-beam-free",
+      model: "reflection/beam:free",
+      provider: "commandcode",
+    };
+    const luna = {
+      id: "cmd-gpt-5.5",
+      model: "gpt-6-luna",
+      provider: "commandcode",
+    };
+    expect(parseModelInfo({ ...beam, label: beam.id, free: true })).toMatchObject({
+      ...beam, label: "Beam 1.0", free: true,
+    });
+    expect(parseModelInfo("commandgo/beam")).toMatchObject({
+      id: "commandgo/beam", label: "Beam 1.0", provider: "commandgo",
+    });
+    expect(parseModelInfo({ id: "beam", provider: "commandgo", model: "beam", label: "commandgo/beam" })?.label)
+      .toBe("Beam 1.0");
+    expect(modelDisplayLabel([], beam.id, beam)).toBe("Beam 1.0");
+    expect(parseModelInfo({ ...luna, label: luna.id })).toMatchObject({ ...luna, label: "GPT 6 Luna" });
+    expect(parseModelInfo({ ...luna, label: "My Luna" })?.label).toBe("My Luna");
+    expect(parseModelInfo({ ...luna, provider: "custom", label: luna.id })?.label).toBe(luna.id);
+    expect(parseModelInfo({ id: "cmd-deepseek-v4-flash", provider: "commandcode", model: "deepseek/deepseek-v4.1-flash-fast" })?.label)
+      .toBe("DeepSeek V4.1 Flash Fast");
+    expect(parseModelInfo({ id: "claude", provider: "commandcode-messages", model: "claude-sonnet-5-5" })?.label)
+      .toBe("Claude Sonnet 5.5");
+    expect(parseModelInfo({ id: "qwen", provider: "commandcode", model: "Qwen/Qwen3.7-Max" })?.label)
+      .toBe("Qwen 3.7 Max");
+    expect(providerDisplayName("commandgo")).toBe("Command Code");
   });
   it("groups SiliconFlow Kimi, DeepSeek, and Qwen under one host", () => {
     const groups = groupModelsByProvider([
@@ -148,7 +180,7 @@ describe("modelCatalog helpers", () => {
     expect(parseModelInfo({ id: "kimi-k3", reasoning: true })?.reasoning).toBe(true);
   });
 
-  it("detects grounded/native web search from catalog flags", () => {
+  it("requires a ready and verified route for native search", () => {
     const grounded: ModelInfo[] = [
       {
         id: "gemini-flash",
@@ -157,6 +189,7 @@ describe("modelCatalog helpers", () => {
         label: "3.7 Flash",
         ready: true,
         web_search: true,
+        native_search: "gemini",
         vision: true,
         capabilities: ["tool_calling", "vision", "web_search"],
       },
@@ -167,6 +200,7 @@ describe("modelCatalog helpers", () => {
         label: "GPT 5.6 Sol",
         ready: true,
         web_search: true,
+        native_search: "openai",
         capabilities: ["tool_calling", "web_search"],
       },
       {
@@ -196,13 +230,14 @@ describe("modelCatalog helpers", () => {
         capabilities: ["tool_calling", "vision", "web_search"],
       },
     ];
-    expect(modelHasNativeSearch(grounded, "gpt-codex-terra")).toBe(true);
+    expect(modelHasNativeSearch(grounded, "gpt-codex-terra")).toBe(false);
     expect(modelHasNativeSearch(grounded, "gemini-flash")).toBe(true);
     expect(modelHasNativeSearch(grounded, "gpt-5.6-sol")).toBe(true);
     expect(modelHasNativeSearch(grounded, "glm-5.3")).toBe(false);
-    expect(modelNativeSearchLabel(grounded, "gemini-flash")).toBe("Gemini live web search");
-    expect(modelNativeSearchLabel(grounded, "gpt-5.6-sol")).toBe("OpenAI live web search");
-    expect(modelNativeSearchLabel(grounded, "gpt-codex-app")).toBe("Codex hosted search");
+    expect(modelNativeSearchLabel(grounded, "gemini-flash")).toBe("Google Search via Gemini");
+    expect(modelNativeSearchLabel(grounded, "gpt-5.6-sol")).toBe("OpenAI web search");
+    expect(modelHasNativeSearch([{ ...grounded[0], ready: false }], "gemini-flash")).toBe(false);
+    expect(parseModelInfo({ id: "gemini-flash", native_search: "gemini" })?.native_search).toBe("gemini");
     expect(
       composerModelHint({
         id: "gemini-flash",

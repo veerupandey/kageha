@@ -283,6 +283,9 @@ impl Client {
         }
         let mut bytes = Vec::new();
         if method == "preview_tab" || method == "capture_tab" {
+            if method == "preview_tab" && reply["result"]["unchanged"] == true {
+                return Ok((reply, Vec::new()));
+            }
             let length = reply["result"]["byte_length"]
                 .as_u64()
                 .filter(|length| *length > 0 && *length <= 16 * 1024 * 1024)
@@ -369,6 +372,26 @@ impl Client {
     pub fn frame(&mut self, selection: &Value) -> io::Result<Vec<u8>> {
         self.exchange("preview_tab", target(selection), None)
             .map(|(_, bytes)| bytes)
+    }
+
+    pub fn stream_frame(
+        &mut self,
+        selection: &Value,
+        since_sequence: u64,
+        wait_ms: u64,
+    ) -> io::Result<(Option<Vec<u8>>, u64, u64, u64)> {
+        let mut params = target(selection);
+        params["since_sequence"] = json!(since_sequence);
+        params["wait_ms"] = json!(wait_ms);
+        params["quality"] = json!(78);
+        let (reply, bytes) = self.exchange("preview_tab", params, None)?;
+        let seq = reply["result"]["sequence"].as_u64().unwrap_or(since_sequence);
+        if reply["result"]["unchanged"] == true || bytes.is_empty() {
+            return Ok((None, seq, 0, 0));
+        }
+        let width = reply["result"]["width"].as_u64().unwrap_or(0);
+        let height = reply["result"]["height"].as_u64().unwrap_or(0);
+        Ok((Some(bytes), seq, width, height))
     }
 }
 

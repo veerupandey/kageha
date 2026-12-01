@@ -1,24 +1,46 @@
 //! Submission-scoped receipt discovery and independent site confirmation provenance.
+use kageha_browser_decisions::submission::{
+    AshbyApplication, ASHBY_CONFIRMATION_HEADING, ASHBY_CONFIRMATION_KIND,
+};
 use crate::{ui_store, ui_task_completion, webui::Database};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::io;
+use std::time::{Duration, Instant};
 
 fn failure(code: &str) -> io::Error {
     io::Error::other(json!({"error_code":code,"retryable":false,"summary":"Recover the original submission and fresh confirmation for the same application. Do not submit again."}).to_string())
 }
+/// Read one reservation using the chat-qualified key. Reading metadata grants
+/// no authority to attach it to a different task or to send input.
+pub(crate) fn original(db: &Database, chat: &str, request: &str) -> io::Result<Value> {
+    if request.is_empty() || request.len() > 128 {
+        return Err(failure("submission_not_found"));
+    }
+    let c = db.lock().map_err(|_| failure("evidence_storage_unavailable"))?;
+    ui_store::get(&c, "application-submission", &format!("{chat}/{request}"))
+        .map_err(io::Error::other)?
+        .filter(|v| v["chat"] == chat && v["request_id"] == request)
+        .ok_or_else(|| failure("submission_not_found"))
+}
+
+pub(crate) fn scope_mismatch(reservation: &Value) -> Value {
+    json!({
+        "error_code": "invalid_outcome_evidence", "reason_code": "wrong_request_scope",
+        "retryable": false, "outcome_id": reservation["outcome_id"],
+        "original_request_id": reservation["request_id"], "original_turn": reservation["turn"],
+        "continuation": {"continue_submission_request_id": reservation["request_id"]},
+        "summary": "The receipt belongs to an earlier task in this chat. For a user-requested continuation, supply continuation to record_required_outcomes before recording a new contract. Otherwise report the receipt as historical. Never submit again to repair evidence."
+    })
+}
+
 pub(crate) fn record(db: &Database, chat: &str, turn: &str, request: &str) -> io::Result<Value> {
     let root = ui_task_completion::scope(db, turn)?;
-    let c = db
-        .lock()
-        .map_err(|_| failure("evidence_storage_unavailable"))?;
-    let v = ui_store::get(&c, "application-submission", &format!("{chat}/{request}"))
-        .map_err(io::Error::other)?
-        .ok_or_else(|| failure("submission_not_found"))?;
-    if v["chat"] != chat || v["scope"] != root {
-        return Err(failure("wrong_request_scope"));
+    let reservation = original(db, chat, request)?;
+    if reservation["scope"] != root {
+        return Err(io::Error::other(scope_mismatch(&reservation).to_string()));
     }
-    Ok(v)
+    Ok(reservation)
 }
 pub(crate) fn requests(
     db: &Database,
@@ -127,6 +149,7 @@ pub(crate) fn linkedin_job(raw: &str) -> Option<String> {
     .then(|| p[2].into())
 }
 pub(crate) fn application_job(raw: &str) -> Option<String> {
+    if let Some(application) = AshbyApplication::from_url(raw) { return Some(application.job_id); }
     if let Some(id) = linkedin_job(raw) { return Some(id); }
     let u = url::Url::parse(raw).ok()?;
     if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() || !u.host_str()?.ends_with(".myworkdayjobs.com") { return None; }
@@ -284,6 +307,9 @@ pub(crate) fn valid(
             ["your application has been submitted", "your application was submitted", "your application has been successfully submitted", "your application was successfully submitted", "you have successfully applied", "application submitted successfully"]
                 .iter().any(|prefix| text.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '!', ' ', '\n'])))
         },
+        ASHBY_CONFIRMATION_KIND => original_document && text == ASHBY_CONFIRMATION_HEADING
+            && AshbyApplication::matches(source["url"].as_str().unwrap_or(""),
+                source["job_id"].as_str().unwrap_or(""), source["employer"].as_str().unwrap_or("")),
         "application_status" => text == "Application submitted",
         "sent_modal" => text.eq_ignore_ascii_case(&format!(
             "Your application was sent to {}!",
@@ -315,6 +341,14 @@ mod tests {
         source["job_id"]=json!("url-sha256:unrelated");assert!(!workday_completion(&source,&current));
     }
 }
+fn confirmation_supported(db: &Database, chat: &str, reservation: &Value) -> bool {
+    if reservation["source_context"].is_object() {
+        application_job(reservation["source_context"]["url"].as_str().unwrap_or("")).is_some()
+    } else {
+        legacy_source(db, chat, reservation).is_ok()
+    }
+}
+
 /// Action evidence errors carry an exact recovery path, not a guessing exercise.
 pub(crate) fn recovery_hint(
     db: &Database,
@@ -323,19 +357,20 @@ pub(crate) fn recovery_hint(
     outcome: &str,
 ) -> io::Result<Value> {
     let ids = requests(db, chat, turn, outcome)?;
-    let supported = ids.first().and_then(|id|record(db,chat,turn,id).ok()).is_some_and(|reservation| {
-        if reservation["source_context"].is_object() {
-            application_job(reservation["source_context"]["url"].as_str().unwrap_or("")).is_some()
-        } else { legacy_source(db,chat,&reservation).is_ok() }
-    });
+    let latest = ids.first().and_then(|id| record(db, chat, turn, id).ok());
+    let original = latest.as_ref().is_some_and(|reservation|
+        reservation["proof"]["type"] == "browser_postcondition" && reservation["not_dispatched"] != true);
+    let supported = latest.as_ref().is_some_and(|reservation| confirmation_supported(db, chat, reservation));
+    let receipt_lookup = json!({"name":"browser_receipts","arguments":{"outcome_id":outcome}});
     Ok(
         json!({"original_request_ids":ids,"outcome_id":outcome,"pending_list_is_history":false,
-  "next_call":if supported {json!({"name":"browser_receipts","arguments":{"outcome_id":outcome}})} else {Value::Null},
-  "receipt_lookup":{"name":"browser_receipts","arguments":{"outcome_id":outcome}},
-  "terminal":!supported && !ids.is_empty(),
+  "next_call":if original || supported {receipt_lookup.clone()} else {Value::Null},
+  "receipt_lookup":receipt_lookup,
+  "terminal":!original && !supported && !ids.is_empty(),
   "confirmation_supported":supported,
+  "original_reconcile":if original {json!({"name":"browser_reconcile","arguments":{"request_id":ids.first(),"mode":"original"}})} else {Value::Null},
   "confirmation_call":if supported {json!({"name":"browser_reconcile","arguments":{"request_id":ids.first(),"outcome_id":outcome,"mode":"confirmation"}})} else {Value::Null},
-  "instruction":if supported {"Read and reconcile the original request once. Never resubmit."} else {"Native confirmation is unavailable for this source. Preserve the observed site result and original receipt, continue independent work, and finish with the formal evidence limitation stated once. Do not retry evidence attachment, confirmation or submission. Do not invent a failed-attempt reference to report a blocker."}}),
+  "instruction":if ids.is_empty() {"No submission is recorded for this task and outcome. Read the original receipt by request ID if one is known; an empty pending list does not establish submission status."} else if original {"Read the original receipt. If it is pending, select its original tab, observe it, and reconcile the documented condition once using original_reconcile. Never resubmit."} else if supported {"Read and reconcile the original request once. Never resubmit."} else {"Native confirmation is unavailable for this source. Preserve the observed site result and original receipt, continue independent work, and finish with the formal evidence limitation stated once. Do not retry evidence attachment, confirmation or submission. Do not invent a failed-attempt reference to report a blocker."}}),
     )
 }
 pub(crate) fn publish(db: &Database, chat: &str, turn: &str, value: &Value) -> io::Result<()> {
@@ -546,6 +581,14 @@ pub(crate) fn recover(
             json!({"receipt":proof["receipt"],"original_receipt":original["receipt"],"verification":"independent_site_confirmation","input_sent":false}),
         );
     }
+    if !confirmation_supported(db, chat, &reservation) {
+        let recovery = recovery_hint(db, chat, turn, outcome)?;
+        return Err(io::Error::other(json!({
+            "error_code": "invalid_outcome_evidence", "reason_code": "confirmation_provider_unsupported",
+            "retryable": false, "outcome_id": outcome, "original_request_id": id,
+            "summary": recovery["instruction"], "recovery": recovery
+        }).to_string()));
+    }
     let selection = client.selection()?;
     let source = if original["receipt"]["submission_context"].is_object() {
         None
@@ -572,7 +615,25 @@ pub(crate) fn recover(
                 .find(|t| job.is_some() && linkedin_job(t["url"].as_str().unwrap_or("")) == job)
         })
         .ok_or_else(|| failure("confirmation_tab_unavailable"))?;
-    let value=client.call("confirm_submission",json!({"browser_id":selection["browser_id"],"binding_id":selection["binding_id"],"target_id":tab["target_id"],"request_id":id,"legacy_source":source}),None)?;
+    let params = json!({
+        "browser_id":selection["browser_id"], "binding_id":selection["binding_id"],
+        "target_id":tab["target_id"], "request_id":id, "legacy_source":source,
+    });
+    let ashby = original["receipt"]["submission_context"]["url"].as_str()
+        .and_then(AshbyApplication::from_url).is_some();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let value = loop {
+        let result = client.call("confirm_submission", params.clone(), None);
+        // The response can replace the form after the original click returns.
+        // Retry only the read of that exact receipt, with no new browser input.
+        let awaiting_confirmation = result.as_ref().err()
+            .and_then(|error| serde_json::from_str::<Value>(&error.to_string()).ok())
+            .is_some_and(|error| error["error_code"] == "postcondition_unobserved");
+        if !ashby || !awaiting_confirmation || Instant::now() >= deadline {
+            break result?;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    };
     restore_original_requirement(db, chat, turn, &reservation)?;
     Ok(value)
 }

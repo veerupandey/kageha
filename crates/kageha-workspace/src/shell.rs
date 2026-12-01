@@ -511,6 +511,8 @@ pub struct ShellSession {
     reaped: bool,
     /// The session became a background job: dropping it must not kill its process group.
     detached: bool,
+    /// Local-only media commands return exit status and never publish stdout or stderr.
+    private_output: bool,
     /// Opened on the first spill; `paths.workspace` must be a Task_Workspace root.
     task: Option<TaskWorkspace>,
 }
@@ -541,11 +543,16 @@ impl ShellSession {
     /// Like [`ShellSession::open`] with a caller-chosen launcher. A launcher error is
     /// returned as is; the shell is never started without it.
     pub fn open_with(paths: ShellPaths, launch: &Launcher) -> io::Result<Self> {
+        let environment = shell_environment(&host_environment(), &paths);
+        Self::open_with_environment(paths, launch, environment)
+    }
+
+    fn open_with_environment(paths: ShellPaths, launch: &Launcher, environment: BTreeMap<String, String>) -> io::Result<Self> {
         let (program, args) = shell_program();
         let mut command = launch(&paths.sandbox(), program, &args)?;
         command
             .env_clear()
-            .envs(shell_environment(&host_environment(), &paths))
+            .envs(environment)
             .current_dir(&paths.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -572,6 +579,7 @@ impl ShellSession {
             broken: None,
             reaped: false,
             detached: false,
+            private_output: false,
             task: None,
         })
     }
@@ -684,6 +692,13 @@ impl ShellSession {
                 }
             };
         let duration_ms = started.elapsed().as_millis() as u64;
+        if self.private_output {
+            files.remove_except(&jobs_dir, &[]);
+            return Ok(RunStep::Finished(CommandOutput {
+                exit_code, duration_ms, stdout: String::new(), stderr: String::new(),
+                stdout_truncated: false, stderr_truncated: false, stdout_path: None, stderr_path: None,
+            }));
+        }
         let stdout = self.collect(&jobs_dir, &files.log, pipe_out, call_id, "stdout");
         let stderr = self.collect(&jobs_dir, &files.err, pipe_err, call_id, "stderr");
         // A stream left in place (over OUTPUT_LIMIT) is the only full copy; keep its file.
@@ -974,6 +989,60 @@ impl Drop for ShellSession {
         if !self.reaped {
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+    }
+}
+
+/// Runs one private media command without network access or an existing shell session.
+/// `private_dir` is a fresh caller-owned directory removed when the call returns.
+pub fn run_local_media(workspace: &TaskWorkspace, private_dir: &Path, command: &str, call_id: &str,
+    timeout: Duration, cancel: &AtomicBool) -> io::Result<CommandOutput> {
+    use std::sync::atomic::Ordering;
+
+    let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "Local rendering stopped.");
+    if cancel.load(Ordering::Acquire) {
+        return Err(cancelled());
+    }
+    let root = workspace.root();
+    let private_dir = private_dir.canonicalize()?;
+    if private_dir.starts_with(root) || root.starts_with(&private_dir) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Local rendering requires a separate private directory."));
+    }
+    let paths = ShellPaths::layout_in(root, &private_dir, &private_dir);
+    ensure_private_dir(&paths.home)?;
+    ensure_private_dir(&paths.temp_dir)?;
+    let mut environment = shell_environment(&host_environment(), &paths);
+    environment.remove("KAGEHA_API_SOCKET");
+    // Mount only media directories. In particular, the workspace's connector Unix socket
+    // and token must stay outside even on Linux, where a network namespace is not enough.
+    let inputs = root.join(crate::task::INPUTS_DIR);
+    let outputs = root.join("outputs");
+    for directory in [&inputs, &outputs] {
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.is_dir() && directory.canonicalize()? == *directory => {},
+            Err(error) if *directory == inputs && error.kind() == io::ErrorKind::NotFound => {},
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Unsafe local media directory.")),
+        }
+    }
+    let mut sandbox = paths.sandbox();
+    sandbox.network = false;
+    sandbox.write_roots = vec![outputs, private_dir];
+    if inputs.is_dir() {
+        sandbox.read_roots.push(inputs);
+    }
+    let mut session = ShellSession::open_with_environment(paths,
+        &move |_, program, args| sandbox.command(program, args), environment)?;
+    session.private_output = true;
+    match session.run_or_detach(command, call_id, &jobs::new_job_id()?, timeout, cancel)? {
+        RunStep::Finished(output) => Ok(output),
+        RunStep::Detached { cancelled: was_cancelled } => {
+            // The private command cannot become a persistent background job.
+            session.detached = false;
+            if was_cancelled {
+                Err(cancelled())
+            } else {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Local rendering reached its time limit and stopped."))
+            }
         }
     }
 }
@@ -2001,7 +2070,18 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let (paths, _) = framework_fixture(dir.path());
+        let (mut paths, _) = framework_fixture(dir.path());
+        let selected = Command::new("/usr/bin/xcode-select").arg("-p").output().unwrap();
+        if selected.status.success() {
+            let developer = PathBuf::from(String::from_utf8_lossy(&selected.stdout).trim());
+            // Hosted runners select a full Xcode app. Grant this fixture read access
+            // to the selected bundle, including libraries alongside Developer/.
+            if let Some(bundle) = developer.ancestors().find(|path| {
+                path.starts_with("/Applications") && path.extension().is_some_and(|ext| ext == "app")
+            }) {
+                paths.extra_read_roots.push(bundle.to_path_buf());
+            }
+        }
         let mut shell = ShellSession::open(paths.clone()).unwrap();
         let mut run = |command: &str, timeout: u64| {
             let out = shell.run(command, "call", Duration::from_secs(timeout)).unwrap();

@@ -7,8 +7,8 @@ import https from "node:https";
 import { spawn, execFileSync } from "node:child_process";
 const root = fs.mkdtempSync("/tmp/kageha-ui-vault-switch-");
 fs.chmodSync(root, 0o700);
-const app = path.resolve("target/debug/kageha-loop"),
-  vaultBin = path.resolve("target/debug/kageha-credentials");
+const app = process.env.KAGEHA_LOOP_BIN || path.resolve("target/debug/kageha-loop"),
+  vaultBin = process.env.KAGEHA_CREDENTIALS_BIN || path.resolve("target/debug/kageha-credentials");
 const children = [];
 const token = "disposable-kageha-host-token-1234567890",
   credential = "UI-REPLACEMENT-CANARY-123456789";
@@ -319,6 +319,18 @@ try {
   const state = await api("/api/sessions/" + chat);
   assert(JSON.stringify(state).includes("Same chat continued"));
   assert(!JSON.stringify(state).includes(credential));
+  await stop(host.child);
+  fs.renameSync(key, key + ".inactive");
+  const beforeRestart = calls;
+  await boot(backends);
+  assert.equal((await api("/api/credentials/replacements")).backend, "remote");
+  await api("/api/chat/send", {
+    session_id: chat,
+    client_request_id: "service-with-locked-embedded-vault",
+    message: "Read notes.txt",
+  });
+  assert(calls > beforeRestart);
+  fs.renameSync(key + ".inactive", key);
   const rollback = await api("/api/credentials/replacements", {
     action: "rollback",
     destination: "embedded",
@@ -346,6 +358,7 @@ try {
       same_webui: true,
       same_chat: true,
       active_turn_switch: true,
+      restart_with_locked_embedded_vault: true,
       rollback: true,
       python_backend: false,
       model_calls: calls,

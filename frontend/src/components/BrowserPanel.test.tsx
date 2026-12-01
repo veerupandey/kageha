@@ -235,10 +235,31 @@ describe("BrowserPanel browser stage", () => {
     expect(profile).toBeEnabled();
     fireEvent.change(profile, { target: { value: "profile:comet" } });
     await waitFor(() => expect(profile).toHaveValue("profile:comet"));
-    const writes = vi.mocked(api).mock.calls.filter(([, options]) => options?.method === "POST");
+    const writes = vi.mocked(api).mock.calls.filter(([path, options]) =>
+      options?.method === "POST" && !String(path).endsWith("/visible"));
     expect(writes.map(([path]) => String(path).split("/").at(-1))).toEqual(["lease", "promote", "lease"]);
     expect(JSON.parse(String(writes[2][1]?.body))).toMatchObject({ action: "return", controlGeneration: 8 });
     expect(JSON.parse(String(writes[1][1]?.body))).toMatchObject({ target: "profile:comet", consent: true });
+  });
+
+  it("keeps the profile attachment error after returning borrowed control", async () => {
+    let current: BrowserState = { ...browserState, backend: "rust", selectedProfile: "private", lockedBy: "agent", agentLocked: true };
+    const error = "Kageha could not find a local browser connection for Chrome.";
+    vi.mocked(api).mockImplementation(async (path, options) => {
+      if (path.endsWith("/promote")) throw new Error(error);
+      if (path.endsWith("/lease")) {
+        const take = JSON.parse(String(options?.body)).action === "take";
+        current = { ...current, lockedBy: take ? "user" : null, agentLocked: false, controlGeneration: 8 };
+      }
+      return current;
+    });
+    render(<BrowserPanel />);
+    const profile = await screen.findByRole("combobox", { name: "Browser profile" });
+    fireEvent.change(profile, { target: { value: "profile:chrome" } });
+    await waitFor(() => expect(current.lockedBy).toBeNull());
+    await waitFor(() => expect(profile).toBeEnabled());
+    expect(profile).toHaveValue("profile:private");
+    expect(screen.getByRole("alert")).toHaveTextContent(error);
   });
 
   it("pins the packaged runtime and offers its supported profiles in the existing picker", async () => {
@@ -330,7 +351,8 @@ describe("BrowserPanel browser stage", () => {
     await waitFor(() => expect(current.lockedBy).toBeNull());
     expect(document.querySelector('img[src*="binding=instance%3A1"]')).not.toBeInTheDocument();
     expect(document.querySelector('img[src*="binding=instance%3A2"]')).toBeInTheDocument();
-    const writes = vi.mocked(api).mock.calls.filter(([, options]) => options?.method === "POST");
+    const writes = vi.mocked(api).mock.calls.filter(([path, options]) =>
+      options?.method === "POST" && !String(path).endsWith("/visible"));
     expect(writes.map(([path]) => String(path).split("/").at(-1))).toEqual(["promote"]);
     expect(JSON.parse(String(writes[0][1]?.body))).toMatchObject({ target: `profile:${target}`, consent, bindingId: "instance:1" });
   });
@@ -378,17 +400,105 @@ describe("BrowserPanel browser stage", () => {
     };
     const actions = () => vi.mocked(api).mock.calls.filter(([path]) => path.endsWith("/action"));
     fireEvent.click(screen.getByRole("button", { name: "Take control" }));
-    await waitFor(() => expect(current.lockedBy).toBe("user"));
+    expect(await screen.findByText("Waiting for live preview…")).toBeVisible();
     click(140);
     expect(actions()).toHaveLength(0);
     fireEvent.load(surface);
+    expect(screen.getByText("You have control")).toBeVisible();
     click(30);
     expect(actions()).toHaveLength(0);
     click(140);
-    await waitFor(() => expect(actions()).toHaveLength(1));
+    await waitFor(() => expect(actions()).toHaveLength(2));
     expect(JSON.parse(String(actions()[0][1]?.body))).toMatchObject({
-      action: "click", button: "left", x: 40, y: 40, bindingId: "instance:1", controlGeneration: 7,
+      action: "mousedown", button: "left", x: 40, y: 40, bindingId: "instance:1", controlGeneration: 7, fast: true,
     });
+    expect(JSON.parse(String(actions()[1][1]?.body))).toMatchObject({
+      action: "mouseup", button: "left", x: 40, y: 40, bindingId: "instance:1", controlGeneration: 7, fast: true,
+    });
+
+    vi.mocked(surface.getBoundingClientRect).mockReturnValue({
+      left: 0, top: 0, width: 400, height: 200, x: 0, y: 0, right: 400, bottom: 200, toJSON: () => ({}),
+    });
+    fireEvent.mouseDown(surface, { clientX: 40, clientY: 40, button: 0 });
+    fireEvent.mouseUp(surface, { clientX: 45, clientY: 40, button: 0 });
+    await waitFor(() => expect(actions()).toHaveLength(4));
+    expect(JSON.parse(String(actions()[2][1]?.body))).toMatchObject({
+      action: "mousedown", x: 80, y: 80, controlGeneration: 7,
+    });
+    expect(JSON.parse(String(actions()[3][1]?.body))).toMatchObject({
+      action: "mouseup", x: 90, y: 80, controlGeneration: 7,
+    });
+
+    fireEvent.mouseDown(surface, { clientX: 40, clientY: 40, button: 0 });
+    fireEvent.mouseUp(surface, { clientX: 60, clientY: 40, button: 0 });
+    await waitFor(() => expect(actions()).toHaveLength(6));
+    expect(JSON.parse(String(actions()[4][1]?.body))).toMatchObject({
+      action: "mousedown", x: 80, y: 80, controlGeneration: 7,
+    });
+    expect(JSON.parse(String(actions()[5][1]?.body))).toMatchObject({
+      action: "mouseup", x: 120, y: 80, controlGeneration: 7,
+    });
+  });
+
+  it("coalesces Private browser scrolls and discards queued clicks after a stalled scroll", async () => {
+    const current: BrowserState = {
+      ...browserState, backend: "rust", selectedProfile: "private", owned: true,
+      controlGeneration: 7, screencast: { available: true },
+      viewport: { width: 800, height: 400 },
+    };
+    const actions: Record<string, unknown>[] = [];
+    let completeScroll: (() => void) | undefined;
+    let failScroll: ((error: Error) => void) | undefined;
+    vi.mocked(api).mockImplementation(async (path, options) => {
+      if (!path.endsWith("/action")) return current;
+      const input = JSON.parse(String(options?.body));
+      actions.push(input);
+      if (input.action !== "wheel") return current;
+      return new Promise((resolve, reject) => {
+        completeScroll = () => resolve(current);
+        failScroll = reject;
+      });
+    });
+    const { container } = render(<BrowserPanel />);
+    await screen.findByText("Waiting for live preview…");
+    const image = () => container.querySelector('img[src*="/browser/stream"]') as HTMLImageElement;
+    const surface = image();
+    vi.spyOn(surface, "getBoundingClientRect").mockReturnValue({
+      left: 0, top: 0, width: 800, height: 400, x: 0, y: 0, right: 800, bottom: 400, toJSON: () => ({}),
+    });
+    const wheel = (deltaY: number, deltaMode = 0) =>
+      fireEvent.wheel(surface, { clientX: 40, clientY: 40, deltaY, deltaMode });
+    const click = () => {
+      fireEvent.mouseDown(surface, { clientX: 40, clientY: 40 });
+      fireEvent.mouseUp(surface, { clientX: 40, clientY: 40 });
+    };
+
+    fireEvent.load(surface);
+    expect(wheel(25)).toBe(false);
+    await waitFor(() => expect(actions).toHaveLength(1));
+    wheel(2, 1);
+    wheel(10);
+    expect(actions).toHaveLength(1);
+    await act(async () => completeScroll?.());
+    expect(actions[1]).toMatchObject({ action: "wheel", x: 40, y: 40, deltaY: 42 });
+
+    const previousSource = surface.getAttribute("src");
+    wheel(100);
+    click();
+    await act(async () => failScroll?.(new Error("action_outcome_uncertain")));
+    expect(actions).toHaveLength(2);
+    expect(screen.getByText("Scroll didn’t finish. Refreshing the preview…")).toBeVisible();
+    expect(image().getAttribute("src")).not.toBe(previousSource);
+    click();
+    await act(async () => {});
+    expect(actions).toHaveLength(2);
+
+    fireEvent.load(image());
+    expect(screen.queryByText("Scroll didn’t finish. Refreshing the preview…")).not.toBeInTheDocument();
+    click();
+    await waitFor(() => expect(actions[2]).toMatchObject({ action: "mousedown", x: 40, y: 40 }));
+    await waitFor(() => expect(actions[3]).toMatchObject({ action: "mouseup", x: 40, y: 40 }));
+    expect(actions).toHaveLength(4);
   });
 
   it("explains which selected profile the agent will follow on handback", async () => {
@@ -1107,6 +1217,24 @@ describe("BrowserPanel browser stage", () => {
     );
   });
 
+  it("returns the exact active handoff through the browser lease", async () => {
+    vi.mocked(api).mockResolvedValue({
+      ...browserState, backend: "rust", controlGeneration: 7,
+      manualHandoff: { id: "handoff-1", tabHandle: "products", ready: true, state: "taken" },
+    });
+    render(<BrowserPanel />);
+    fireEvent.click(await screen.findByRole("button", { name: "Return control and resume" }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith(
+      "/api/sessions/session-1/browser/lease",
+      expect.objectContaining({
+        body: JSON.stringify({
+          action: "return", handoffId: "handoff-1", bindingId: "instance:1", controlGeneration: 7,
+        }),
+      }),
+    ));
+    expect(screen.queryByRole("button", { name: "Return control to agent" })).not.toBeInTheDocument();
+  });
+
   it("aligns external-browser highlights with the contained screenshot", async () => {
     vi.mocked(api).mockResolvedValue({
       ...browserState,
@@ -1117,6 +1245,7 @@ describe("BrowserPanel browser stage", () => {
     });
 
     render(<BrowserPanel />);
+
     expect(await screen.findByRole("button", { name: "Open outside" })).toBeInTheDocument();
     const img = document.querySelector("img");
     expect(img).toBeTruthy();

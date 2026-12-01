@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import type { ToolCard } from "../api/types";
 import { Icon } from "../lib/icons";
 import { cn } from "../lib/cn";
@@ -107,7 +107,7 @@ export function synthesizeActionSummary(cards: ToolCard[]): string {
  * Wraps consecutive tool/shell executions into an intelligent, elegant overview
  * with action counts, human-readable summary, drillable items, and browser replay hint.
  */
-export function ActionSummaryCard({
+export const ActionSummaryCard = memo(function ActionSummaryCard({
   cards,
   children,
   defaultOpen = false,
@@ -115,22 +115,33 @@ export function ActionSummaryCard({
   className,
 }: ActionSummaryCardProps) {
   const [expanded, setExpanded] = useState(defaultOpen);
-  if (!cards.length) return null;
-
   const count = cards.length;
-  const summaryText = synthesizeActionSummary(cards);
+  const summaryText = useMemo(() => synthesizeActionSummary(cards), [cards]);
 
-  const hasBrowserAction = cards.some(
-    (c) =>
-      c.name.toLowerCase().includes("browser") ||
-      Boolean(c.browserTarget) ||
-      Boolean(c.observedSource?.url),
+  const hasBrowserAction = useMemo(
+    () =>
+      cards.some(
+        (c) =>
+          c.name.toLowerCase().includes("browser") ||
+          Boolean(c.browserTarget) ||
+          Boolean(c.observedSource?.url),
+      ),
+    [cards],
   );
 
-  const observedSources = cards
-    .map((c) => c.observedSource)
-    .filter((s): s is { url: string; title?: string } => Boolean(s?.url))
-    .filter((s, idx, arr) => arr.findIndex((x) => x.url === s.url) === idx);
+  const observedSources = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ url: string; title?: string }> = [];
+    for (const c of cards) {
+      const s = c.observedSource;
+      if (!s?.url || seen.has(s.url)) continue;
+      seen.add(s.url);
+      out.push(s);
+    }
+    return out;
+  }, [cards]);
+
+  if (!cards.length) return null;
 
   return (
     <details
@@ -252,4 +263,4 @@ export function ActionSummaryCard({
       </div>}
     </details>
   );
-}
+});

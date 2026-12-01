@@ -33,7 +33,7 @@ interface SetupPayload {
   connections: SetupConnection[];
   models: SetupModel[];
   default_model?: string;
-  roles?: { default?: string; planner?: string; worker?: string; acknowledgment?: string };
+  roles?: { default?: string; planner?: string; worker?: string };
   search?: unknown;
 }
 
@@ -80,8 +80,7 @@ export function ModelsSettings() {
   const [defaultModel, setDefaultModel] = useState("");
   const [planner, setPlanner] = useState("");
   const [worker, setWorker] = useState("");
-  const [acknowledgment, setAcknowledgment] = useState("");
-  const [savedRoles, setSavedRoles] = useState({ default: "", planner: "", worker: "", acknowledgment: "" });
+  const [savedRoles, setSavedRoles] = useState({ default: "", planner: "", worker: "" });
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
   const [authorizationUrl, setAuthorizationUrl] = useState("");
@@ -99,6 +98,11 @@ export function ModelsSettings() {
 
   const refresh = async () => {
     const data = await api<SetupPayload>("/api/provider-setup");
+    data.connections = data.connections.map((connection) =>
+      connection.label === connection.id
+        ? { ...connection, label: providerDisplayName(connection.id) }
+        : connection,
+    );
     setSetup(data);
     const roles = data.roles || {};
     const firstReady = data.models.find((model) => model.ready)?.id || "";
@@ -109,9 +113,7 @@ export function ModelsSettings() {
     setDefaultModel(configured);
     setPlanner(roles.planner && data.models.some((m) => m.id === roles.planner) ? roles.planner : configured);
     setWorker(roles.worker && data.models.some((m) => m.id === roles.worker) ? roles.worker : configured);
-    setAcknowledgment(roles.acknowledgment || "");
     setSavedRoles({
-      acknowledgment: roles.acknowledgment || "",
       default: configured,
       planner: roles.planner && data.models.some((m) => m.id === roles.planner) ? roles.planner : configured,
       worker: roles.worker && data.models.some((m) => m.id === roles.worker) ? roles.worker : configured,
@@ -157,7 +159,7 @@ export function ModelsSettings() {
   const rolesDirty =
     defaultModel !== savedRoles.default ||
     planner !== savedRoles.planner ||
-    worker !== savedRoles.worker || acknowledgment !== savedRoles.acknowledgment;
+    worker !== savedRoles.worker;
 
   const applyPreset = (id: (typeof ENDPOINT_PRESETS)[number]["id"]) => {
     const next = ENDPOINT_PRESETS.find((row) => row.id === id) || ENDPOINT_PRESETS[0];
@@ -296,7 +298,7 @@ export function ModelsSettings() {
     try {
       await api("/api/provider-setup/roles", {
         method: "POST",
-        body: JSON.stringify({ default: defaultModel, planner, worker, acknowledgment }),
+        body: JSON.stringify({ default: defaultModel, planner, worker }),
       });
       setPrefs({
         mainModel: defaultModel,
@@ -304,7 +306,7 @@ export function ModelsSettings() {
         workerModel: worker,
       });
       await loadModels();
-      setSavedRoles({ default: defaultModel, planner, worker, acknowledgment });
+      setSavedRoles({ default: defaultModel, planner, worker });
       note("Model roles saved.");
     } catch (error) {
       note(String(error), "warn");
@@ -396,17 +398,6 @@ export function ModelsSettings() {
               connections={setup?.connections || []}
               groups={roleGroups}
             />
-            <RoleSlotCard
-              label="Acknowledgment"
-              hint="Streams a brief reply while work starts"
-              autoLabel="Chat model"
-              icon={Icon.Brain}
-              value={acknowledgment}
-              onChange={setAcknowledgment}
-              catalog={catalog}
-              connections={setup?.connections || []}
-              groups={roleGroups}
-            />
           </div>
         </section>
       ) : (
@@ -494,6 +485,11 @@ export function ModelsSettings() {
                   </div>
                   {connection.hint ? (
                     <p className="mt-1 text-[0.65rem] leading-relaxed text-faint">{connection.hint}</p>
+                  ) : null}
+                  {connection.id === "cheapllm" && !connection.ready ? (
+                    <a className="mt-1 inline-block text-xs text-accent underline" href="https://cheapllm.shop/login" target="_blank" rel="noreferrer">
+                      Get a free API key
+                    </a>
                   ) : null}
                 </div>
               </div>
@@ -652,7 +648,6 @@ export function ModelsSettings() {
 
 function RoleSlotCard({
   label,
-  autoLabel = "Auto",
   hint,
   icon: SlotIcon,
   value,
@@ -662,7 +657,6 @@ function RoleSlotCard({
   groups,
 }: {
   label: string;
-  autoLabel?: string;
   hint: string;
   icon: typeof Icon.Brain;
   value: string;
@@ -673,8 +667,8 @@ function RoleSlotCard({
 }) {
   const selected = groups.flatMap((group) => group.models).find((model) => model.id === value);
   const name = value
-    ? modelDisplayLabel(catalog, value) || selected?.model || value
-    : autoLabel;
+    ? modelDisplayLabel(catalog, value, selected)
+    : "Auto";
   const via = selected ? providerDisplayName(selected.provider, connections) : "";
 
   return (
@@ -689,7 +683,7 @@ function RoleSlotCard({
           <span className="ka-role-hint">{hint}</span>
           <span className="ka-role-meta">
             <span className={cn("ka-role-provider", !via && "is-auto")}>
-              {via || `Follows ${autoLabel}`}
+              {via || "Follows Auto"}
             </span>
             <Icon.Chevron size={14} className="shrink-0 text-faint" />
           </span>
@@ -701,7 +695,7 @@ function RoleSlotCard({
             <span className="flex w-4 shrink-0 justify-center text-accent">
               {!value ? <Icon.Check size={14} /> : null}
             </span>
-            {autoLabel}
+            Auto
           </DropdownMenu.Item>
           {groups.map((group) => (
             <DropdownMenu.Group key={group.source}>
@@ -718,7 +712,7 @@ function RoleSlotCard({
                     {value === model.id ? <Icon.Check size={14} /> : null}
                   </span>
                   <span className="min-w-0 flex-1 truncate">
-                    {modelDisplayLabel(catalog, model.id) || model.model || model.id}
+                    {modelDisplayLabel(catalog, model.id, model)}
                   </span>
                 </DropdownMenu.Item>
               ))}

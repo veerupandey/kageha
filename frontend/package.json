@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:personal": "tsc -p personal && vite build personal --base=/personal/ --outDir ../dist-personal --emptyOutDir",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",

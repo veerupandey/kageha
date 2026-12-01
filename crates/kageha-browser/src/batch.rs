@@ -241,7 +241,7 @@ pub async fn run(
         upload_evidence: None,
         batch: None,
         plan: Some(batch.actions.iter().map(Step::action).collect()),
-        submission_context: None, confirmation: None, resolution: None, confirmation_source: None,
+        submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
         state: ReceiptState::Planned,
     };
     cdp.detach(&page.session).await?;
@@ -286,7 +286,7 @@ pub async fn run(
             request_id: step_id(&manifest.request_id, index),
             action,
             plan: None,
-            submission_context: None, confirmation: None, resolution: None, confirmation_source: None,
+            submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
             state: ReceiptState::NotDispatched,
             batch: Some(link.clone()),
             document_id: document_id.clone(),
@@ -352,6 +352,8 @@ pub async fn run(
                         option: None,
                         checked: None,
                         otp_origin: None,
+                        search: None,
+                        commit_assertion: None,
                     };
                     child.method = match step {
                         Step::Fill {
@@ -418,7 +420,9 @@ pub async fn run(
                         &child,
                         Click {
                             await_confirmation: false,
+                            review_form: false,
                             submission_context: None,
+                            personal_checkout_review: None,
                             browser_id: manifest.browser_id.clone(),
                             target_id: manifest.target_id.clone(),
                             observation_id: String::new(),
@@ -457,6 +461,7 @@ pub async fn run(
                         .expected(
                             cdp,
                             &Expected {
+                                selection_control: None,
                                 selector: target,
                                 text,
                                 url: None,

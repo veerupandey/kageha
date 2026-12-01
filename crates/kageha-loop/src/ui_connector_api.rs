@@ -389,6 +389,9 @@ fn read_arguments(request: &Value) -> Result<(Value, bool), ApiError> {
         _ => return Err(api_error("invalid_request", "refresh must be true or false")),
     };
     let mut args = json!({"integration":integration});
+    if let Some(account) = request.get("account") {
+        args["account"] = account.clone();
+    }
     if operation == "path" {
         args["path"] = json!(request["path"].as_str()
             .ok_or_else(|| api_error("invalid_request", "The path operation needs a path"))?);
@@ -437,8 +440,11 @@ fn gate(scope: &Scope) -> Result<(), ApiError> {
 fn connector_read(scope: &Scope, args: &Value, refresh: bool) -> io::Result<String> {
     let agent = scope.persona["id"].as_str().unwrap_or("main");
     let read = || crate::ui_tools::integration_read(&scope.db, agent, args, &scope.cancel);
+    if crate::native_auth::account_search::unscoped(args) || crate::native_auth::account_label_argument(args).is_some() {
+        return read();
+    }
     let request = crate::ui_task_completion::scope(&scope.db, &scope.turn);
-    let revision = crate::ui_read_cache::connector_revision(&scope.db, agent, args["integration"].as_str().unwrap_or(""));
+    let revision = crate::ui_read_cache::connector_revision(&scope.db, agent, args);
     let (Ok(request), Ok(revision)) = (request, revision) else { return read() };
     let mut keyed = args.clone();
     if refresh {
@@ -623,7 +629,7 @@ mod tests {
         let token = fixture.token();
         // An entry stored by the integration_read tool for the same request and arguments.
         let args = json!({"integration":"gmail","operation":"message","id":"m1"});
-        let revision = crate::ui_read_cache::connector_revision(&fixture.db, "main", "gmail").unwrap();
+        let revision = crate::ui_read_cache::connector_revision(&fixture.db, "main", &json!({"integration":"gmail"})).unwrap();
         let scope = crate::ui_task_completion::scope(&fixture.db, TURN).unwrap();
         crate::ui_read_cache::Lookup::new(&fixture.db, &scope, "integration_read", &args, &revision)
             .store(&json!({"status":"ok","data":{"id":"m1","subject":"Interview"}}).to_string());

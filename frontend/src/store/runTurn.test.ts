@@ -235,6 +235,7 @@ it("keeps budget telemetry out of live chat while advancing its cursor", async (
     expect(after.steps).toEqual(before.steps);
     expect(after.blocks).toEqual(before.blocks);
     expect(after.toolCards || []).toEqual(before.toolCards || []);
+    expect(after.requestUsage?.modelCalls).toBe(1);
     expect(after.streamCursor).toEqual({ turnId: "budget-turn", sequence: 4 });
     expect(ctx.run.transport?.lastSequence).toBe(4);
 

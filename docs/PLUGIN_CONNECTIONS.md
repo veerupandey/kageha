@@ -2,6 +2,38 @@
 
 Kageha imports supported OpenAI and Anthropic package contributions into its existing extension engines. Installation is not proof of host compatibility or account access. Catalog imports are labelled unverified, and unsupported host features remain visible as package warnings.
 
+## Native extension settings
+
+Open **Settings → Extensions → Installed → Configure** to edit a connection with
+its own settings page. **Connections** also offers advanced MCP setup.
+
+For an installed native plugin, declare a `userConfig` object in
+`.codex-plugin/plugin.json`. For example:
+
+```json
+{
+  "name": "example",
+  "mcpServers": "./.mcp.json",
+  "userConfig": {
+    "account": { "type": "string", "title": "Account", "required": true },
+    "api_token": { "type": "string", "title": "API token", "sensitive": true, "required": true },
+    "include_archived": { "type": "boolean", "title": "Include archived items", "default": false },
+    "region": { "type": "string", "title": "Region", "options": ["US", "EU"], "default": "US" }
+  }
+}
+```
+
+Bind each field to an environment variable in the owning stdio server's
+`.mcp.json` entry, such as `"EXAMPLE_TOKEN": "${user_config.api_token}"` in its
+`env` object. References occupy the whole value. Kageha sends the values only
+to that server and masks saved secret fields in the form. Install a package
+version with these declarations to expose its settings.
+
+Zoho Mail uses a built-in settings page for its existing connection. Connect
+through a Zoho Self Client authorization code or an existing refresh token.
+**Test mailbox** checks read access before you select a default mailbox.
+Save and verify checks the proposed credentials before replacing stored ones.
+
 ## User flow
 
 Open **Settings → Extensions → Plugins → Set up** after installation. A task can also present the same card through `request_plugin_connection(server, purpose)`. The card asks for declared configuration, shows OAuth application prerequisites and the exact callback URL, and requires trust in the package before enabling its executable contributions. Never paste passwords, tokens or authorization codes into chat.

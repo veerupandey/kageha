@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { useAppStore } from "../../store";
+import { normalizeToolCard } from "../../store/helpers";
 import { ToolCallPill } from "./ToolCallPill";
 afterEach(cleanup);
 it("shows proposed and scheduled tool calls as preparation", () => {
@@ -17,6 +19,17 @@ it("shows one recovery action for repeated checks of unchanged Gmail access", ()
     <ToolCallPill card={{id:"repeat",name:"integration_read",status:"blocked",connectorOutcome:{...outcome,showRecovery:false}}} /></>);
   expect(screen.getAllByRole("button", {name:"Manage Gmail access"})).toHaveLength(1);
   expect(screen.getAllByText("Blocked")).toHaveLength(2);
+});
+it("opens Drive settings for the exact account from a blocked native event", () => {
+  const account = "google-drive-" + "8".repeat(32);
+  const card = normalizeToolCard({tool_card:{id:"drive",name:"integration_read",status:"blocked",connectorOutcome:{
+    connector:"google-drive",account,state:"content_access_required",operation:"read_content",recovery:"manage_access",
+  }}})!;
+  render(<ToolCallPill card={card} />);
+  fireEvent.click(screen.getByRole("button", {name:"Manage Drive access"}));
+  expect(useAppStore.getState().searchKeyFocus).toBe(`drive-access:${account}`);
+  expect(screen.queryByRole("button", {name:"Manage Gmail access"})).not.toBeInTheDocument();
+  useAppStore.getState().closeSettings();
 });
 it("distinguishes a browser input refused before execution from an execution failure", () => {
   const view = render(<ToolCallPill card={{ id: "held", name: "browser_fill", status: "error", resultPreview: JSON.stringify({status: "error", error_code: "browser_receipt_pending", summary: "Inspect the original click"}) }} />);

@@ -13,7 +13,7 @@ import {
   type SearchKeyCard,
   type SearchOption,
 } from "../lib/searchSetup";
-import { currentModelId, isCodexRuntimeModel, modelHasNativeSearch, modelNativeSearchLabel } from "../lib/modelCatalog";
+import { currentModelId, modelHasNativeSearch, modelNativeSearchLabel } from "../lib/modelCatalog";
 import { useAppStore } from "../store";
 
 function PickChip({
@@ -52,11 +52,6 @@ function PickChip({
 
 export function SearchSetupPanel() {
   const setup = useAppStore((s) => s.searchSetup);
-  const hasCodexRuntime = useAppStore((s) =>
-    s.modelCatalog.some(
-      (model) => model.ready !== false && model.provider === "openai-codex-app",
-    ),
-  );
   const catalog = useAppStore((s) => s.modelCatalog);
   const modelOverride = useAppStore((s) => s.modelOverride);
   const prefs = useAppStore((s) => s.prefs);
@@ -123,25 +118,18 @@ export function SearchSetupPanel() {
   }
 
   const selectedModel = currentModelId(modelOverride, prefs.mainModel, defaultModel);
-  const codexSearch = isCodexRuntimeModel(catalog, selectedModel) && modelHasNativeSearch(catalog, selectedModel);
-  const nativeSearch = modelHasNativeSearch(catalog, selectedModel);
-  const nativeSearchLabel = modelNativeSearchLabel(catalog, selectedModel);
-  const grounded = nativeSearch;
-  const groundedLabel = nativeSearchLabel;
+  const selectedSearch = setup.configured || "auto";
+  const grounded = selectedSearch === "auto" && modelHasNativeSearch(catalog, selectedModel);
+  const groundedLabel = modelNativeSearchLabel(catalog, selectedModel);
   const selectedModelRow = catalog.find((row) => row.id === selectedModel);
   const modelSeesMedia = Boolean(selectedModelRow?.vision || selectedModelRow?.video);
-  const searchOptions = codexSearch
-    ? [{ id: "codex", label: "Codex hosted search", ready: true }]
-    : setup.options.length
-      ? setup.options
-      : DEFAULT_SEARCH_OPTIONS;
+  const searchOptions = setup.options.length ? setup.options : DEFAULT_SEARCH_OPTIONS;
   const visionOptions = setup.vision?.options.length
     ? setup.vision.options
     : DEFAULT_VISION_OPTIONS;
   const keyCards: SearchKeyCard[] = setup.keys?.length ? setup.keys : DEFAULT_SEARCH_KEYS;
-  const searchLocked = setup.source === "env" || codexSearch;
+  const searchLocked = setup.source === "env";
   const visionLocked = setup.vision?.source === "env";
-  const selectedSearch = codexSearch ? "codex" : setup.configured || "auto";
   const selectedVision = setup.vision?.configured || "auto";
   const readySearchCount = searchOptions.filter((row) => row.ready !== false && row.id !== "auto").length;
 
@@ -242,21 +230,10 @@ export function SearchSetupPanel() {
       <section className="rounded-2xl border border-line bg-canvas/35 p-4">
         <h3 className="text-sm font-semibold text-ink">Provider</h3>
         <p className="mt-1 text-[0.7rem] leading-relaxed text-muted">
-          {codexSearch
-            ? "Codex hosted search is active for the selected model. Switch models to restore the tool engine below."
-            : grounded
-              ? `${groundedLabel} is built into the selected model. The picker chooses the tool engine for multi-source research and citations.`
-              : "Same picker as the chat bar. Paste keys below to unlock Brave, Tavily, Exa, Perplexity, Z.AI, or Gemini — DuckDuckGo works without a key."}
+          {grounded
+            ? `Auto uses ${groundedLabel} when available. Choose an engine to use it first.`
+            : "Choose the first engine to try. DuckDuckGo works without a key."}
         </p>
-        {grounded && !codexSearch ? (
-          <div className="mt-3 flex items-start gap-2 rounded-xl border border-accent/25 bg-accent-soft/30 px-3 py-2 text-[0.72rem] leading-relaxed text-ink">
-            <Icon.Globe size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden />
-            <span>
-              <span className="font-medium">{groundedLabel}</span>
-              {modelSeesMedia ? " · native vision" : ""} — answers can ground without a tool call.
-            </span>
-          </div>
-        ) : null}
         <div
           className="ka-pick-grid mt-3"
           role="radiogroup"
@@ -276,19 +253,15 @@ export function SearchSetupPanel() {
           ))}
         </div>
         <p className="mt-3 text-sm text-ink">
-          Using {codexSearch ? "Codex hosted search" : setup.label}
+          Using {grounded ? groundedLabel : setup.label}
         </p>
-        {codexSearch ? (
-          <p className="mt-0.5 text-[0.7rem] leading-relaxed text-muted">
-            Switch to another model to restore {setup.label}.
-          </p>
-        ) : setup.fallbacks.length > 0 ? (
+        {setup.fallbacks.length > 0 ? (
           <p className="mt-0.5 text-[0.7rem] leading-relaxed text-muted">
             Falls back to {setup.fallbacks.join(", ")}
           </p>
         ) : readySearchCount === 0 ? (
           <p className="mt-0.5 text-[0.7rem] leading-relaxed text-warn">
-            No keyed search engines yet — DuckDuckGo still works, or paste a key below.
+            DuckDuckGo needs no key. Auto can also use a supported model’s search.
           </p>
         ) : null}
       </section>
@@ -359,16 +332,6 @@ export function SearchSetupPanel() {
           ))}
         </div>
       </section>
-
-      {hasCodexRuntime && !codexSearch ? (
-        <section className="rounded-2xl border border-line/80 bg-canvas/20 px-4 py-3">
-          <p className="text-[0.7rem] leading-relaxed text-muted">
-            <span className="font-medium text-ink">Tip:</span> selecting a Codex Runtime model
-            switches search to Codex hosted search automatically; your tool engine returns when you
-            leave Codex.
-          </p>
-        </section>
-      ) : null}
 
       <section className="rounded-2xl border border-line bg-canvas/35 p-4">
         <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">

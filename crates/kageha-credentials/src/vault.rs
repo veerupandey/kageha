@@ -20,6 +20,20 @@ impl Vault {
         grants: Vec<Grant>,
         control: &Control<'_>,
     ) -> Result<Self> {
+        let vault = Self::open_for_registry(repository, keys, initial_key_id, grants, control).await?;
+        vault.material_unchecked(control).await?;
+        Ok(vault)
+    }
+
+    /// Prepare a configured backend before the registry verifies its active binding.
+    /// An existing inactive vault can stay locked until an operation needs it.
+    pub async fn open_for_registry(
+        repository: Arc<dyn CredentialRepository>,
+        keys: Arc<dyn KeyProtector>,
+        initial_key_id: &str,
+        grants: Vec<Grant>,
+        control: &Control<'_>,
+    ) -> Result<Self> {
         check(control)?;
         if initial_key_id.is_empty() || initial_key_id.len() > 128 {
             return Err(err(ErrorCode::Invalid, "Invalid vault key ID"));
@@ -53,13 +67,11 @@ impl Vault {
             )?;
             repository.initialize(header).await?;
         }
-        let vault = Self {
+        Ok(Self {
             repository,
             keys,
             grants,
-        };
-        vault.material_unchecked(control).await?;
-        Ok(vault)
+        })
     }
     pub(crate) fn header_aad(h: &VaultHeader) -> Result<Vec<u8>> {
         match h.format_version {

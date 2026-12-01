@@ -26,11 +26,13 @@ export function RunChangeCard({ sessionId }: { sessionId: string }) {
   const [review, setReview] = useState<Review | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const runStatus = useAppStore((s) => s.runStatus);
   const endpoint = `/api/sessions/${encodeURIComponent(sessionId)}/run-change`;
 
   useEffect(() => {
     const controller = new AbortController();
     let request = 0;
+    const active = runStatus === "running" || runStatus === "waiting_approval";
     async function refresh() {
       const revision = ++request;
       try {
@@ -40,7 +42,9 @@ export function RunChangeCard({ sessionId }: { sessionId: string }) {
         if (error instanceof ApiError && error.status === 404) clearInterval(timer);
       }
     }
-    const timer = setInterval(() => void refresh(), 5000);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, active ? 5000 : 30000);
     window.addEventListener(changed, refresh);
     void refresh();
     return () => {
@@ -48,7 +52,7 @@ export function RunChangeCard({ sessionId }: { sessionId: string }) {
       clearInterval(timer);
       window.removeEventListener(changed, refresh);
     };
-  }, [endpoint]);
+  }, [endpoint, runStatus]);
 
   const proposal = review?.proposal;
   if (!proposal) return null;

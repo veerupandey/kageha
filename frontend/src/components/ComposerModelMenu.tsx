@@ -1,5 +1,5 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useState } from "react";
+import { memo, useState } from "react";
 import { cn } from "../lib/cn";
 import { Icon } from "../lib/icons";
 import {
@@ -13,6 +13,7 @@ import {
   modelCapabilityTitle,
   modelDisplayLabel,
   modelProviderId,
+  parseModelInfo,
 } from "../lib/modelCatalog";
 import { useAppStore } from "../store";
 
@@ -97,7 +98,7 @@ function ModelChooser({
   const defaultModel = useAppStore((s) => s.defaultModel);
   const selected = catalog.find((row) => row.id === (pinnedId || defaultModel));
   const aliases = new Map<string, ModelRow>();
-  const source: ModelRow[] = catalog.length ? catalog : models.map((id) => ({ id, label: id, ready: true }));
+  const source: ModelRow[] = catalog.length ? catalog : models.map(parseModelInfo).filter((row) => row !== null);
   for (const row of source) {
     const key = `${modelProviderId(row)}:${row.model || row.id}`;
     if (!aliases.has(key) || row.id === pinnedId) aliases.set(key, row);
@@ -169,14 +170,7 @@ function ModelChooser({
           const extraModels = group.models.filter((row) => !planner && composerModelDisabled(row) && row.id !== pinnedId);
           const showExtra = Boolean(query.trim()) || expandedModels.includes(group.id);
           const visibleModels = showExtra ? group.models : group.models.filter((row) => !extraModels.includes(row));
-          const groupGrounded =
-            group.id === "openai-codex-app" ||
-            group.models.some(
-              (row) =>
-                row.provider === "openai-codex-app" ||
-                row.web_search ||
-                row.capabilities?.includes("web_search"),
-            );
+          const groupGrounded = group.models.some((row) => row.native_search && row.ready !== false);
           return (
             <DropdownMenu.Group key={group.id}>
               <DropdownMenu.Item
@@ -188,7 +182,7 @@ function ModelChooser({
                 aria-expanded={open}
                 title={
                   groupGrounded
-                    ? "These models can search the live web without a separate search tool"
+                    ? "Auto can use native search for supported models in this group"
                     : undefined
                 }
               >
@@ -246,7 +240,7 @@ function ModelChooser({
                           <HintBadge hint={statusHint} />
                         ) : (
                           <>
-                            {row.web_search ? (
+                            {row.native_search ? (
                               <Icon.Globe size={13} className="shrink-0 text-faint" aria-hidden />
                             ) : null}
                             {row.vision ? (
@@ -293,7 +287,7 @@ function ModelChooser({
   );
 }
 
-export function ComposerModelMenu() {
+export const ComposerModelMenu = memo(function ComposerModelMenu() {
   const catalog = useAppStore((s) => s.modelCatalog);
   const credentialsLocked = useAppStore((s) => s.modelCredentialsLocked);
   const models = useAppStore((s) => s.models);
@@ -342,7 +336,7 @@ export function ComposerModelMenu() {
         >
           <Icon.Tune size={13} className="shrink-0 text-muted" />
           <span className="min-w-0 truncate">{pillLabel}</span>
-          {selected?.web_search ? (
+          {selected?.native_search && selected.ready !== false ? (
             <Icon.Globe size={12} className="shrink-0 text-faint" aria-hidden />
           ) : selected?.vision ? (
             <Icon.Eye size={12} className="shrink-0 text-faint" aria-hidden />
@@ -496,4 +490,4 @@ export function ComposerModelMenu() {
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   );
-}
+});

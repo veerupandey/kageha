@@ -33,7 +33,7 @@ pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn private_metadata(path: &Path, directory: bool) -> io::Result<()> {
+pub(crate) fn private_metadata(path: &Path, directory: bool) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.uid() != uid()
         || meta.mode() & 0o077 != 0
@@ -61,7 +61,7 @@ fn create_file(path: &Path, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     private_metadata(path, false)?;
     let file = OpenOptions::new()
         .read(true)
@@ -184,7 +184,7 @@ pub fn forget_personal_tabs(root: &Path, profile: &str) -> io::Result<()> {
     }
 }
 
-fn replace_private(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_private(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;

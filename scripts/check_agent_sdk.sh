@@ -2,10 +2,7 @@
 # Backend and Rust/TypeScript client gate. Optional Python has its own lane.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/migration-acceptance}"
-export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
-export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
-export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+source "$PWD/scripts/rust_acceptance_env.sh"
 export KAGEHA_MEMORY_BIN="$CARGO_TARGET_DIR/debug/kageha-memory"
 export KAGEHA_RUNTIME_BIN="$CARGO_TARGET_DIR/debug/kageha-runtime-service"
 export KAGEHA_AGENT_CLIENT_BIN="$CARGO_TARGET_DIR/debug/examples/client"

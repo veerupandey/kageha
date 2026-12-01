@@ -1,9 +1,19 @@
 //! Explicit absent-adapter implementation for browser-only native hosts.
+#[path = "computer_host/pointer.rs"]
+#[allow(dead_code, reason = "Docker uses the desktop preview methods without the native window adapter")]
+pub(crate) mod pointer;
+
 use crate::webui::Database;
 use serde_json::{json, Value};
 use std::{io, sync::atomic::AtomicBool};
 pub(crate) fn configured() -> bool {
     false
+}
+pub(crate) fn native_x11() -> bool {
+    false
+}
+pub(crate) fn local_provider() -> &'static str {
+    "local_mac"
 }
 pub(crate) fn helper_down() -> bool {
     false

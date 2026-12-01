@@ -8,6 +8,7 @@ import { useAppStore } from "../store";
 import type { DurableJob } from "./DurableJobs";
 
 type GlobalJob = { id: string; status: string; objective?: string };
+type JobSummary = { id: string; status?: string; state?: string; objective?: string };
 const status = (state: string) =>
   ({ succeeded: "success", failed: "error" })[state] || state;
 
@@ -18,7 +19,8 @@ export function JobCompletionToasts() {
   const seen = useRef<Record<string, string>>({});
   const primed = useRef(false);
   useEffect(() => {
-    let stopped = false;
+    const controller = new AbortController();
+    let loading = false;
     let snapshotFloor = 0;
     const nativeIds = new Set<string>();
     const observe = (job: GlobalJob, announce: boolean) => {
@@ -59,22 +61,26 @@ export function JobCompletionToasts() {
         })
       : () => {};
     const tick = async (initial = false) => {
-      if (!initial && hasNativeSessionEvents(sessionId)) return;
+      if (loading || (!initial && hasNativeSessionEvents(sessionId))) return;
+      loading = true;
       try {
-        const data = await api<{ jobs?: GlobalJob[] }>("/api/jobs?limit=20");
-        if (stopped) return;
+        const data = await api<{ jobs?: JobSummary[] }>("/api/jobs?limit=20&view=summary", { signal: controller.signal });
+        if (controller.signal.aborted) return;
         for (const job of data.jobs || []) {
-          if (!nativeIds.has(job.id)) observe(job, primed.current);
+          const state = job.status || job.state;
+          if (state && !nativeIds.has(job.id)) observe({ ...job, status: status(state) }, primed.current);
         }
         primed.current = true;
       } catch {
         /* Discovery failure does not interrupt the session stream. */
+      } finally {
+        loading = false;
       }
     };
     void tick(true);
     const timer = window.setInterval(() => void tick(), 8000);
     return () => {
-      stopped = true;
+      controller.abort();
       stop();
       window.clearInterval(timer);
     };

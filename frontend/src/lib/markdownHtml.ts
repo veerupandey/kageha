@@ -85,12 +85,16 @@ export function renderStreamingMarkdownHtml(
   text: string,
   sessionId: string | null = null,
 ): string {
+  const rawInput = text || "";
   const sid = sessionId || "";
-  const key = streamingCacheKey(text || "", sid);
-  const hit = streamingCache.get(key);
-  if (hit != null) return hit;
+  const canCache = rawInput.length <= 8192;
+  const key = canCache ? streamingCacheKey(rawInput, sid) : "";
+  if (canCache) {
+    const hit = streamingCache.get(key);
+    if (hit != null) return hit;
+  }
 
-  const repaired = remend(text || "");
+  const repaired = remend(rawInput);
   // remend handles inline delimiters, while marked needs an explicit closing
   // fence before it will produce a code block for an in-flight code sample.
   const fences = [...repaired.matchAll(/^\s{0,3}(`{3,}|~{3,})/gm)].map(
@@ -104,10 +108,12 @@ export function renderStreamingMarkdownHtml(
     html = renderMarkdownHtml(repaired, sessionId);
   }
 
-  streamingCache.set(key, html);
-  if (streamingCache.size > STREAMING_CACHE_MAX) {
-    const first = streamingCache.keys().next().value;
-    if (first != null) streamingCache.delete(first);
+  if (canCache) {
+    streamingCache.set(key, html);
+    if (streamingCache.size > STREAMING_CACHE_MAX) {
+      const first = streamingCache.keys().next().value;
+      if (first != null) streamingCache.delete(first);
+    }
   }
   return html;
 }

@@ -1,0 +1,14 @@
+{
+  "id": "./",
+  "name": "Kageha Personal",
+  "short_name": "Kageha",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#faf8f4",
+  "theme_color": "#faf8f4",
+  "icons": [
+    { "src": "kageha-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "kageha-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

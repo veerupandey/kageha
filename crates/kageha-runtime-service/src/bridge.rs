@@ -23,6 +23,13 @@ pub struct Command {
     pub kind: String,
     pub payload: Value,
 }
+/// Runtime bridge recovery protocol with host-owned tool batches.
+pub(crate) const HOST_TOOL_BATCH_PROTOCOL: u64 = 2;
+
+fn recovery_protocol(run: &RunRecord) -> u64 {
+    run.spec.input["recovery_protocol"].as_u64().unwrap_or_default()
+}
+
 struct Pending {
     command: Command,
     claimed: bool,
@@ -76,7 +83,8 @@ impl Ports {
         self.channel.wake.notify_all();
         loop {
             if let Err(error) = control.check() {
-                if error.kind() == io::ErrorKind::TimedOut && kind == "tool"
+                if (error.kind() == io::ErrorKind::TimedOut || kageha_contracts::request_budget::is_exceeded(&error))
+                    && matches!(kind, "tool" | "tool_batch")
                     && pending.iter().any(|item| {
                         item.command.id == id && item.claimed && item.reply.is_none()
                     })
@@ -95,9 +103,13 @@ impl Ports {
                 .elapsed()
                 > Duration::from_secs(15)
             {
-                return Err(uncertain_stop(
-                    "Execution host disconnected; inspect original receipts before retrying",
-                ));
+                return Err(if matches!(kind, "tool" | "tool_batch") && pending.iter().any(|item| {
+                    item.command.id == id && item.claimed && item.reply.is_none()
+                }) {
+                    uncertain_stop("Execution host disconnected with a claimed tool command; inspect original receipts")
+                } else {
+                    io::Error::new(io::ErrorKind::ConnectionAborted, "Execution host disconnected")
+                });
             }
             let item = pending
                 .iter()
@@ -122,7 +134,7 @@ impl ModelPort for Ports {
     /// The application's model context window. An application that predates the
     /// request reports none, and the runtime assumes its default.
     fn context_window(&self) -> Option<u64> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return None; }
+        if recovery_protocol(&self.run) == 0 { return None; }
         self.call("context_window", Value::Null, &self.control()).ok()?.as_u64()
     }
     fn complete(
@@ -140,35 +152,35 @@ impl ModelPort for Ports {
 }
 impl ToolPort for Ports {
     fn on_compaction(&self,summary:&CompactionSummary)->io::Result<()> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(()); }
+        if recovery_protocol(&self.run) == 0 { return Ok(()); }
         self.call("on_compaction",serde_json::to_value(summary)?,&self.control()).map(|_|())
     }
     fn plan_snapshot(&self)->io::Result<Option<String>> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(None); }
+        if recovery_protocol(&self.run) == 0 { return Ok(None); }
         serde_json::from_value(self.call("plan_snapshot",Value::Null,&self.control())?).map_err(io::Error::other)
     }
     fn take_attachments(&self)->io::Result<Vec<Value>> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(Vec::new()); }
+        if recovery_protocol(&self.run) == 0 { return Ok(Vec::new()); }
         serde_json::from_value(self.call("take_attachments",Value::Null,&self.control())?).map_err(io::Error::other)
     }
     fn recovery_revision(&self,call:&ToolCall)->io::Result<Option<String>> {
-        if self.run.spec.input["recovery_protocol"]!=1 { return Ok(None); }
+        if recovery_protocol(&self.run) == 0 { return Ok(None); }
         serde_json::from_value(self.call("recovery_revision",serde_json::to_value(call)?,&self.control())?).map_err(io::Error::other)
     }
     fn persistence_policy(&self) -> io::Result<Option<PersistencePolicy>> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(None); }
+        if recovery_protocol(&self.run) == 0 { return Ok(None); }
         serde_json::from_value(self.call("persistence_policy",Value::Null,&self.control())?).map_err(io::Error::other)
     }
     fn recovery_checkpoint(&self) -> io::Result<Value> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(Value::Null); }
+        if recovery_protocol(&self.run) == 0 { return Ok(Value::Null); }
         self.call("recovery_checkpoint",Value::Null,&self.control())
     }
     fn save_recovery(&self,state:&Value) -> io::Result<()> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(()); }
+        if recovery_protocol(&self.run) == 0 { return Ok(()); }
         self.call("save_recovery",state.clone(),&self.control()).map(|_|())
     }
     fn completion_check(&self,candidate:&str,control:&Control<'_>) -> io::Result<CompletionCheck> {
-        if self.run.spec.input["recovery_protocol"] != 1 { return Ok(CompletionCheck::default()); }
+        if recovery_protocol(&self.run) == 0 { return Ok(CompletionCheck::default()); }
         serde_json::from_value(self.call("completion_check",json!({"candidate":candidate}),control)?).map_err(io::Error::other)
     }
     fn discover(&self) -> io::Result<Vec<Value>> {
@@ -194,12 +206,40 @@ impl ToolPort for Ports {
         serde_json::from_value(self.call("access", serde_json::to_value(call)?, &self.control())?)
             .map_err(io::Error::other)
     }
+    fn accepts_unlisted(&self, name: &str) -> Option<bool> {
+        if recovery_protocol(&self.run) != HOST_TOOL_BATCH_PROTOCOL { return None; }
+        self.call("accepts_unlisted", json!(name), &self.control()).ok()?.as_bool()
+    }
+    fn recovery_context(&self, call: &ToolCall) -> io::Result<Option<RecoveryContext>> {
+        if recovery_protocol(&self.run) != HOST_TOOL_BATCH_PROTOCOL { return Ok(None); }
+        serde_json::from_value(self.call("recovery_context", serde_json::to_value(call)?, &self.control())?)
+            .map_err(io::Error::other)
+    }
+    fn objective_revision(&self) -> io::Result<Option<String>> {
+        if recovery_protocol(&self.run) != HOST_TOOL_BATCH_PROTOCOL { return Ok(None); }
+        serde_json::from_value(self.call("objective_revision", Value::Null, &self.control())?)
+            .map_err(io::Error::other)
+    }
+    fn progress_inputs(&self) -> io::Result<ProgressInputs> {
+        if recovery_protocol(&self.run) != HOST_TOOL_BATCH_PROTOCOL { return Ok(ProgressInputs::default()); }
+        serde_json::from_value(self.call("progress_inputs", Value::Null, &self.control())?)
+            .map_err(io::Error::other)
+    }
     fn execute_batch(
         &self,
         calls: &[ToolCall],
         control: &Control<'_>,
     ) -> io::Result<Vec<ToolReply>> {
-        kageha_runtime::fanout::execute_parallel(self, calls, control, 4)
+        if recovery_protocol(&self.run) != HOST_TOOL_BATCH_PROTOCOL {
+            return kageha_runtime::fanout::execute_parallel(self, calls, control, 4);
+        }
+        let response = self.call("tool_batch", serde_json::to_value(calls)?, control)?;
+        let replies: Vec<ToolReply> = serde_json::from_value(response)
+            .map_err(|_| uncertain_stop("Invalid tool batch receipt; inspect original receipts before retrying"))?;
+        if replies.len() != calls.len() {
+            return Err(uncertain_stop("Incomplete tool batch receipt; inspect original receipts before retrying"));
+        }
+        Ok(replies)
     }
     fn execute(&self, call: &ToolCall, control: &Control<'_>) -> io::Result<ToolReply> {
         serde_json::from_value(self.call("tool", serde_json::to_value(call)?, control)?)
@@ -331,7 +371,7 @@ impl RunExecutor for Executor {
             cancel: cancel.clone(),
             // New clients enforce the durable active request clock. Retain
             // explicit operator wall limits and legacy-client deadlines.
-            deadline: (self.explicit_turn_timeout || run.spec.input["recovery_protocol"]!=1)
+            deadline: (self.explicit_turn_timeout || recovery_protocol(run) == 0)
                 .then(||Instant::now()+self.turn_timeout),
         };
         let control = ports.control();
@@ -356,6 +396,7 @@ impl RunExecutor for Executor {
                         io::ErrorKind::PermissionDenied => "authorization_required",
                         io::ErrorKind::Interrupted => "cancelled",
                         io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe => "runtime_disconnected",
+                        _ if kageha_contracts::request_budget::is_exceeded(&error) => "request_budget_exhausted",
                         _ => "execution_failed",
                     }}),
             },
@@ -444,7 +485,8 @@ async fn info(State(app): State<App>, headers: HeaderMap) -> Reply {
     auth(&headers, &app)?;
     Ok(Json(
         json!({"runtime":"rust","mode":"standalone-client-ports","protocol_version":1,
-            "pid":std::process::id(),"turn_timeout_seconds":app.executor.turn_timeout.as_secs()}),
+            "pid":std::process::id(),"turn_timeout_seconds":app.executor.turn_timeout.as_secs(),
+            "host_tool_batches":true}),
     ))
 }
 async fn submit(State(app): State<App>, headers: HeaderMap, Json(spec): Json<RunSpec>) -> Reply {
@@ -461,7 +503,7 @@ async fn submit(State(app): State<App>, headers: HeaderMap, Json(spec): Json<Run
         .as_object()
         .is_none_or(|v| !v.contains_key("start") || !v.contains_key("owner")
             || v.keys().any(|key|!matches!(key.as_str(),"start"|"owner"|"recovery_protocol"))
-            || v.get("recovery_protocol").is_some_and(|version|version!=1))
+            || v.get("recovery_protocol").is_some_and(|version| !matches!(version.as_u64(), Some(1 | HOST_TOOL_BATCH_PROTOCOL))))
         || spec.input["owner"]
             .as_str()
             .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))

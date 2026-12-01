@@ -69,9 +69,8 @@ fn reply(socket: &mut TcpStream, content: &str) {
     )
     .unwrap();
 }
-/// Accepts the next turn's model call and returns its socket and payload. The Host's
-/// background reflection (run after each request) calls the same provider; those calls
-/// are answered with no lessons and skipped.
+/// Answers reflection calls from the same provider, then
+/// returns the executor's socket and payload.
 fn accept_turn_call(listener: &TcpListener) -> (TcpStream, Value) {
     loop {
         let (mut socket, _) = listener.accept().unwrap();
@@ -93,10 +92,8 @@ fn accept_turn_call(listener: &TcpListener) -> (TcpStream, Value) {
         let mut bytes = vec![0; length];
         reader.read_exact(&mut bytes).unwrap();
         let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        let reflection = payload["messages"][0]["content"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("You review the journal of a request"));
-        if reflection {
+        let instruction = payload["messages"][0]["content"].as_str().unwrap_or_default();
+        if instruction.starts_with("You review the journal of a request") {
             reply(&mut socket, r#"{"lessons":[]}"#);
             continue;
         }

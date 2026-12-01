@@ -13,6 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod pointer;
+use pointer::PointerHistory;
+
 struct Desktop {
     input_turn: Option<(String, String)>,
     client: ComputerClient,
@@ -21,6 +24,9 @@ struct Desktop {
     frames: std::collections::VecDeque<ManualFrame>,
     selected: Option<(String, Value, Value)>,
     interruption: Option<String>,
+    last_action_bounds: Option<Value>,
+    pointer: PointerHistory,
+    permissions: Option<(Value, Instant)>,
 }
 struct ManualFrame {
     chat: String,
@@ -37,6 +43,7 @@ struct Held {
     until: Instant,
     observation: Option<Value>,
     target_in_use: bool,
+    mode: &'static str,
 }
 static INPUT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static USER_CONTROL: AtomicBool = AtomicBool::new(false);
@@ -80,6 +87,10 @@ fn config() -> io::Result<(PathBuf, PathBuf)> {
         .ok_or_else(|| io::Error::other("User home unavailable"))?;
     let binary = std::env::var_os("KAGEHA_COMPUTER_BIN")
         .map(PathBuf::from)
+        .or_else(|| {
+            if !cfg!(target_os = "linux") { return None; }
+            std::env::current_exe().ok()?.parent().map(|dir| dir.join("kageha-computer"))
+        })
         .unwrap_or_else(|| {
             user_home.join(
                 ".local/share/kageha/computer/Kageha Computer.app/Contents/MacOS/kageha-computer",
@@ -112,7 +123,18 @@ pub(crate) fn input_enabled() -> bool {
     }
 }
 pub(crate) fn configured() -> bool {
-    cfg!(target_os = "macos") && config().is_ok()
+    (cfg!(target_os = "macos") || native_x11()) && config().is_ok()
+}
+
+pub(crate) fn native_x11() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var("KAGEHA_COMPUTER_NATIVE_X11").as_deref() == Ok("1")
+        && std::env::var("DISPLAY").is_ok_and(|display| display.starts_with(':'))
+        && !kageha_computer::backends::linux::is_wayland_session()
+}
+
+pub(crate) fn local_provider() -> &'static str {
+    if native_x11() { "local_x11" } else { "local_mac" }
 }
 fn launch_desktop(resume: bool, selected: Option<(String, Value, Value)>, input_turn: Option<(String, String)>) -> io::Result<Desktop> {
     let (binary, root) = config()?;
@@ -147,6 +169,9 @@ fn launch_desktop(resume: bool, selected: Option<(String, Value, Value)>, input_
         frames: Default::default(),
         selected,
         interruption,
+        last_action_bounds: None,
+        pointer: PointerHistory::default(),
+        permissions: None,
     })
 }
 fn with_desktop<T>(run: impl FnOnce(&mut Desktop) -> io::Result<T>) -> io::Result<T> {
@@ -165,6 +190,8 @@ fn with_desktop<T>(run: impl FnOnce(&mut Desktop) -> io::Result<T>) -> io::Resul
         desktop.held = None;
         desktop.preview = None;
         desktop.frames.clear();
+        desktop.last_action_bounds = None;
+        desktop.pointer.clear();
         desktop.interruption = Some("helper_disconnected".into());
         USER_CONTROL.store(true, Ordering::SeqCst);
     }
@@ -215,6 +242,7 @@ fn call(desktop: &mut Desktop, op: &str, args: Value, request: &str) -> io::Resu
         USER_CONTROL.store(true, Ordering::SeqCst);
         desktop.held = None;
         desktop.frames.clear();
+        desktop.pointer.clear();
         desktop.interruption = reply["control"]["reason"].as_str().map(str::to_owned);
     } else if let Some(held) = desktop.held.as_mut() {
         if reply["error"]["code"] == "background_target_in_use" || reply["background_target_in_use"] == true {
@@ -238,6 +266,9 @@ fn remember_window(desktop: &mut Desktop, chat: &str, value: &Value) {
         ));
     }
     if let Some(token) = value["preview_id"].as_str() {
+        if desktop.pointer.select(chat, &value["result"]) {
+            desktop.last_action_bounds = None;
+        }
         desktop.preview = Some((
             chat.into(),
             token.into(),
@@ -298,6 +329,7 @@ fn desktop_available_for(desktop: Option<&Desktop>, chat: &str, turn: &str) -> i
         let reason = desktop.and_then(|d| d.interruption.as_deref());
         let message = match reason {
             Some("human_input") => "Kageha paused native Mac input after detecting physical mouse or keyboard activity. Ask the user to return control in the Computer panel.",
+            Some("screen_locked") => "Kageha paused native Mac input because the macOS screen is locked. Unlock your Mac and return control in the Computer panel.",
             Some("monitor_unavailable") => "Kageha paused native Mac input because it could not monitor physical input. Ask the user to check the Computer panel.",
             Some("helper_disconnected" | "helper_restarted") => "Kageha paused native Mac input after the computer helper disconnected or restarted. Ask the user to return control in the Computer panel.",
             _ => "The user has desktop control. Ask them to return control in the Computer panel.",
@@ -392,7 +424,13 @@ fn request_desktop_access(
             )
         })?;
     let bundle = if name == "computer_launch_app" {
-        Some(installed_bundle_id(args)?)
+        if native_x11() {
+            return Err(io::Error::other("Open the application in the X11 session before selecting its window"));
+        }
+        let id = installed_bundle_id(args)?;
+        kageha_computer::control::validate_bundle_policy(id, &[])
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+        Some(id)
     } else {
         None
     };
@@ -413,7 +451,7 @@ fn request_desktop_access(
     let detail = match (bundle, reveal) {
         (_, Some(path)) => format!("Reveal {path} in Finder. {reason}"),
         (Some(id), None) => format!("Open installed application {id} for this task. {reason}"),
-        (None, None) => format!("Enable background Accessibility actions for this chat turn. {reason}"),
+        (None, None) => format!("Enable background computer actions for this chat turn. {reason}"),
     };
     let mut context = json!({"resource":bundle.unwrap_or("desktop-input"),"reason":reason,"turn":turn,"authority_generation":revision});
     if let Some(path) = reveal { context["reveal_path"] = json!(path); }
@@ -472,7 +510,58 @@ fn request_desktop_access(
     }
     let desktop = slot.as_ref().unwrap();
     desktop_available_for(Some(desktop), chat, turn)?;
-    Ok(json!({"input_authorized":desktop.client.info()["input_authorized"],"next":"Check computer_permissions. If macOS requires consent, ask the user to grant it in the Computer panel. Observe the exact target window before input."}).to_string())
+    let next = if native_x11() { "Observe the exact X11 target window before background pointer input." }
+        else { "Check computer_permissions. If macOS requires consent, ask the user to grant it in the Computer panel. Observe the exact target window before input." };
+    Ok(json!({"input_authorized":desktop.client.info()["input_authorized"],"next":next}).to_string())
+}
+
+fn resolve_action_bounds(observation: Option<&Value>, method: &str, args: &Value) -> Option<Value> {
+    let window_bounds = observation.and_then(|o| o["result"]["bounds"].as_object()).cloned();
+    if let Some(token) = args["element_token"].as_str() {
+        if let Some(elements) = observation.and_then(|o| o["result"]["elements"].as_array()) {
+            if let Some(elem) = elements.iter().find(|e| e["element_token"].as_str() == Some(token)) {
+                if let Some(b) = elem.get("bounds").filter(|v| v.is_object()) {
+                    return Some(json!({
+                        "method": method,
+                        "x": b["x"],
+                        "y": b["y"],
+                        "width": b["width"],
+                        "height": b["height"],
+                        "window_bounds": window_bounds,
+                    }));
+                }
+            }
+        }
+    }
+    if let (Some(x), Some(y)) = (args["x"].as_f64(), args["y"].as_f64()) {
+        return Some(json!({
+            "method": method,
+            "x": x,
+            "y": y,
+            "width": 0.0,
+            "height": 0.0,
+            "window_bounds": window_bounds,
+        }));
+    }
+    if let (Some(x), Some(y)) = (args["to_x"].as_f64(), args["to_y"].as_f64()) {
+        return Some(json!({
+            "method": method,
+            "x": x,
+            "y": y,
+            "width": 0.0,
+            "height": 0.0,
+            "window_bounds": window_bounds,
+        }));
+    }
+    None
+}
+
+fn validate_agent_action(method: &str, args: &Value) -> io::Result<()> {
+    kageha_computer::control::validate_action(method, args).map_err(io::Error::other)?;
+    if args["delivery_mode"] == "foreground" && kageha_computer::control::window_pointer_action(method) {
+        return Err(io::Error::other("Agent mouse actions use window-targeted delivery to keep the Mac pointer in place. Omit delivery_mode. For coordinates, include a screenshot in the observation."));
+    }
+    Ok(())
 }
 
 pub(crate) fn tool(
@@ -498,28 +587,102 @@ pub(crate) fn tool(
             open.status().map(|s| s.success())
         });
     }
-    if name == "computer_execute" {
+    if matches!(name, "computer_execute" | "computer_execute_batch" | "computer_execute_script") {
         let observation = args["observation_id"]
             .as_str()
             .ok_or_else(|| io::Error::other("observation_id required"))?;
-        let method = args["method"]
-            .as_str()
-            .ok_or_else(|| io::Error::other("native action method required"))?;
-        kageha_computer::control::validate_action(method, &args["args"])
-            .map_err(io::Error::other)?;
-        kageha_computer::control::validate_background_action(method, &args["args"])
-            .map_err(io::Error::other)?;
-        let action = json!({"method":method,"args":args["args"]});
+        let is_batch = name == "computer_execute_batch";
+        let is_script = name == "computer_execute_script";
+        let (rpc_op, rpc_body_template, approval_summary, pointer_steps, needs_foreground): (
+            &str,
+            Value,
+            String,
+            Vec<Value>,
+            bool,
+        ) = if is_script {
+            let script = args["script"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("script required"))?;
+            let compiled = kageha_computer::sandbox::compile_micro_script(script, args.get("vars"))
+                .map_err(io::Error::other)?;
+            let mut fg = false;
+            for step in &compiled.steps {
+                let m = step["method"].as_str().unwrap_or("");
+                validate_agent_action(m, &step["args"])?;
+                if kageha_computer::control::action_requires_foreground(m, &step["args"]) {
+                    fg = true;
+                }
+            }
+            let summary_method = format!("{} script actions", compiled.steps.len());
+            let mut body = json!({"script": script});
+            if let Some(v) = args.get("vars") { body["vars"] = v.clone(); }
+            if let Some(v) = args.get("cache_key") { body["cache_key"] = v.clone(); }
+            if let Some(v) = args.get("anchor_label") { body["anchor_label"] = v.clone(); }
+            ("execute_script", body, summary_method, compiled.steps, fg)
+        } else if is_batch {
+            let steps = args["steps"]
+                .as_array()
+                .filter(|s| !s.is_empty() && s.len() <= 20)
+                .ok_or_else(|| io::Error::other("steps must be 1..20 actions"))?;
+            let mut clean_steps = Vec::with_capacity(steps.len());
+            let mut fg = false;
+            for step in steps {
+                let m = step["method"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("native action method required"))?;
+                validate_agent_action(m, &step["args"])?;
+                if kageha_computer::control::action_requires_foreground(m, &step["args"]) {
+                    fg = true;
+                }
+                clean_steps.push(json!({"method": m, "args": step["args"]}));
+            }
+            let summary_method = format!("{} batch actions", clean_steps.len());
+            (
+                "execute_batch",
+                json!({"steps": clean_steps}),
+                summary_method,
+                clean_steps,
+                fg,
+            )
+        } else {
+            let method = args["method"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("native action method required"))?;
+            validate_agent_action(method, &args["args"])?;
+            let fg = kageha_computer::control::action_requires_foreground(method, &args["args"]);
+            let action = json!({"method": method, "args": args["args"]});
+            (
+                "execute",
+                json!({"action": action}),
+                method.to_owned(),
+                vec![action],
+                fg,
+            )
+        };
         let original = with_desktop(|desktop| {
             if desktop.client.info()["input_authorized"] != true || !turn_input_allowed(desktop.input_turn.as_ref(),input_enabled(),chat,turn) {
                 return Err(io::Error::other("Call computer_request_control with a reason for this task, then observe the window again."));
             }
-            active(desktop, chat, observation)
+            let active_obs = active(desktop, chat, observation)?;
+            if needs_foreground && desktop.held.as_ref().is_some_and(|held| held.mode != "foreground") {
+                return Err(io::Error::other("This action needs foreground control for keyboard input, paste, or focus changes. Call computer_observe with mode=\"foreground\" on the exact target window first."));
+            }
+            if desktop.held.as_ref().is_some_and(|held| held.mode == "background")
+                && desktop.client.info()["background_window_pointer"] != true
+                && pointer_steps.iter().any(|step| {
+                    let method = step["method"].as_str().unwrap_or_default();
+                    kageha_computer::control::window_pointer_action(method)
+                        && !(matches!(method, "click" | "move") && step["args"]["element_token"].is_string())
+                })
+            {
+                return Err(io::Error::other("This computer helper does not support window-scoped mouse input."));
+            }
+            Ok(active_obs)
         })?;
         let mut context = original.clone();
         context["action_sha256"] = json!(format!(
             "{:x}",
-            Sha256::digest(action.to_string().as_bytes())
+            Sha256::digest(rpc_body_template.to_string().as_bytes())
         ));
         if !ui_approvals::require(
             db,
@@ -528,7 +691,7 @@ pub(crate) fn tool(
             name,
             &format!(
                 "Use {} in process {}, window {} ({})",
-                args["method"].as_str().unwrap_or("native input"),
+                approval_summary,
                 original["pid"],
                 original["window_id"],
                 original["window_title"].as_str().unwrap_or("")
@@ -548,8 +711,21 @@ pub(crate) fn tool(
             connection.execute_batch("CREATE TABLE IF NOT EXISTS ui_computer_receipts(request_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL)").map_err(io::Error::other)?;
             connection.execute("INSERT OR IGNORE INTO ui_computer_receipts VALUES(?,?)", [&id, chat]).map_err(io::Error::other)?;
             drop(connection);
-            let result = call(desktop,"execute",json!({"lease_id":original["lease_id"],"observation_id":observation,"action":action}),&id);
-            if let Some(held) = desktop.held.as_mut() { held.observation = None; }
+            let obs_snapshot = desktop.held.as_mut().and_then(|held| held.observation.take());
+            let mut body = rpc_body_template.clone();
+            body["lease_id"] = original["lease_id"].clone();
+            body["observation_id"] = json!(observation);
+            let result = call(desktop, rpc_op, body, &id);
+            if let (Some(snapshot), Ok(outcome)) = (obs_snapshot.as_ref(), result.as_ref()) {
+                desktop.pointer.record(chat, snapshot, &id, &pointer_steps, outcome);
+                if outcome["status"] == "ok" {
+                    if let Some(step) = pointer_steps.last() {
+                        if let Some(bounds) = resolve_action_bounds(Some(snapshot), step["method"].as_str().unwrap_or(""), &step["args"]) {
+                            desktop.last_action_bounds = Some(bounds);
+                        }
+                    }
+                }
+            }
             result
         }).map_err(|error| io::Error::new(error.kind(),format!("Computer input request {id}: {error}. Recover using computer_receipt; do not replay input.")))?;
         let reply = json!({"request_id":id,"outcome":value});
@@ -587,29 +763,57 @@ pub(crate) fn tool(
         },
         "computer_activity" => call(desktop,"activity",json!({}),&id),
         "computer_inspect" => { let result = call(desktop,"inspect",args.clone(),&id)?; remember_window(desktop,chat,&result); Ok(result) }
+        "computer_inspect_region" => call(desktop,"inspect_region",args.clone(),&id),
+        "computer_resolve_text_range" => call(desktop,"resolve_text_range",args.clone(),&id),
         "computer_permissions" => call(desktop,"permissions",json!({}),&id),
         "computer_apps" => call(desktop,"list_apps",json!({}),&id),
         "computer_windows" => call(desktop,"list_windows",json!({"pid":args["pid"]}),&id),
         "computer_observe" => {
-            if desktop.client.info()["background_accessibility"] != true {
-                return Err(io::Error::other("Update the Mac computer helper for background Accessibility input. Use computer_inspect to read the target window."));
+            if desktop.client.info()["background_accessibility"] != true && desktop.client.info()["background_window_pointer"] != true {
+                return Err(io::Error::other("This computer helper does not support window-scoped input. Use computer_inspect to read the target window."));
             }
             if desktop.client.info()["input_authorized"] != true {
                 return Err(io::Error::other("Call computer_request_control for input authorization, or use computer_inspect for a read-only view."));
             }
             if USER_CONTROL.load(Ordering::Relaxed) { return Err(io::Error::other("User has computer control")); }
+            let want_mode = match args.get("mode").and_then(Value::as_str) {
+                None | Some("background") => "background",
+                Some("foreground") => "foreground",
+                Some("virtual") => "virtual",
+                Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "mode must be 'background', 'foreground', or 'virtual'")),
+            };
+            if native_x11() && want_mode != "background" {
+                return Err(io::Error::other("Native X11 currently supports background pointer input"));
+            }
+            let want_background = want_mode != "foreground";
             if desktop.held.as_ref().is_some_and(|held| held.until <= Instant::now()) { desktop.held = None; }
             if desktop.held.as_ref().is_some_and(|held| held.chat != chat) { return Err(io::Error::other("Another chat owns the physical desktop")); }
             let lease_deadline = Instant::now()+Duration::from_secs(59);
+            let has_confinement = args.get("allowed_bundle_ids").is_some() || args.get("blocked_urls").is_some();
+            let mode_changed = desktop.held.as_ref().is_some_and(|held| held.mode != want_mode);
+            if has_confinement || mode_changed {
+                if let Some(held) = desktop.held.take() {
+                    let _ = call(desktop, "release", json!({"lease_id": held.lease}), &format!("{id}-reacq"));
+                }
+            }
             if let Some(held) = desktop.held.as_ref() {
                 let lease = held.lease.clone();
                 successful(call(desktop,"renew",json!({"lease_id":lease,"ttl_ms":60000}),&id)?)?;
             } else {
-                let acquired = successful(call(desktop,"acquire",json!({"ttl_ms":60000,"background":true}),&id)?)?;
-                desktop.held = Some(Held { chat:chat.into(), lease:acquired["lease_id"].as_str().ok_or_else(||io::Error::other("lease missing"))?.into(), until:Instant::now()+Duration::from_secs(60), observation:None, target_in_use:false });
+                let mut acq = json!({"ttl_ms":60000,"background":want_background,"mode":want_mode});
+                if let Some(v) = args.get("allowed_bundle_ids") { acq["allowed_bundle_ids"] = v.clone(); }
+                if let Some(v) = args.get("blocked_urls") { acq["blocked_urls"] = v.clone(); }
+                let acquired = successful(call(desktop,"acquire",acq,&id)?)?;
+                desktop.held = Some(Held { chat:chat.into(), lease:acquired["lease_id"].as_str().ok_or_else(||io::Error::other("lease missing"))?.into(), until:Instant::now()+Duration::from_secs(60), observation:None, target_in_use:false, mode: want_mode });
             }
             let lease = desktop.held.as_ref().unwrap().lease.clone();
-            let mut native = args.clone(); native["lease_id"] = json!(lease);
+            let mut native = args.clone();
+            if let Some(obj) = native.as_object_mut() {
+                obj.remove("allowed_bundle_ids");
+                obj.remove("blocked_urls");
+                obj.remove("mode");
+            }
+            native["lease_id"] = json!(lease);
             let result = call(desktop,"observe",native,&id)?;
             remember_window(desktop,chat,&result);
             if let Some(held) = desktop.held.as_mut() { held.until = lease_deadline; held.observation = (result["status"] == "ok").then(|| result.clone()); }
@@ -645,6 +849,18 @@ fn tool_reply(value: Value) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_pointer_actions_reserve_physical_delivery_for_the_operator() {
+        let window_click = json!({"x":10,"y":20});
+        let physical_click = json!({"x":10,"y":20,"delivery_mode":"foreground"});
+        assert!(validate_agent_action("click", &window_click).is_ok());
+        assert!(validate_agent_action("click", &physical_click).unwrap_err().to_string().contains("window-targeted"));
+        assert!(validate_agent_action("drag", &json!({"from_x":10,"from_y":20,"to_x":30,"to_y":40})).is_ok());
+        assert!(validate_agent_action("drag", &json!({"from_x":10,"from_y":20,"to_x":30,"to_y":40,"delivery_mode":"foreground"})).is_err());
+        assert!(validate_agent_action("move", &json!({"x":10,"y":20,"delivery_mode":"foreground"})).is_err());
+        assert!(validate_agent_action("press_key", &json!({"key":"tab","delivery_mode":"foreground"})).is_ok());
+    }
     #[test]
     fn desktop_input_grant_belongs_to_the_requesting_chat_turn() {
         let grant = Some(("first".to_owned(), "turn1".to_owned()));
@@ -768,6 +984,87 @@ mod tests {
             request_id("b", "turn", "call")
         );
     }
+    #[test]
+    fn action_bounds_resolve_observed_element_and_coordinates() {
+        let obs = json!({
+            "result": {
+                "bounds": {"x": 100.0, "y": 50.0, "width": 800.0, "height": 600.0},
+                "elements": [
+                    {"element_token": "tok-1", "bounds": {"x": 220.0, "y": 140.0, "width": 90.0, "height": 32.0}}
+                ]
+            }
+        });
+        let b = resolve_action_bounds(Some(&obs), "click", &json!({"element_token": "tok-1"})).unwrap();
+        assert_eq!(b["x"], 220.0);
+        assert_eq!(b["width"], 90.0);
+        assert_eq!(b["window_bounds"]["width"], 800.0);
+        let p = resolve_action_bounds(Some(&obs), "drag", &json!({"from_x": 10.0, "from_y": 20.0, "to_x": 330.0, "to_y": 240.0})).unwrap();
+        assert_eq!(p["x"], 330.0);
+        assert_eq!(p["y"], 240.0);
+    }
+
+    #[test]
+    fn manual_plan_forwards_double_click_count() {
+        let frame = ManualFrame {
+            chat: "c1".into(),
+            id: "f1".into(),
+            pid: json!(12),
+            window: json!(34),
+            width: 800.0,
+            height: 600.0,
+            at: Instant::now(),
+        };
+        let plan = manual_plan(
+            &json!({"action": "click", "x": 120.0, "y": 80.0, "count": 2}),
+            &frame,
+        )
+        .unwrap();
+        assert_eq!(plan["method"], "click");
+        assert_eq!(plan["args"]["count"], 2);
+        assert_eq!(plan["args"]["delivery_mode"], "foreground");
+    }
+
+    #[test]
+    fn bundle_policy_and_foreground_mode_gating_work_before_prompt() {
+        assert!(kageha_computer::control::validate_bundle_policy("com.apple.Passwords", &[]).is_err());
+        assert!(kageha_computer::control::validate_bundle_policy("com.apple.keychainaccess", &[]).is_err());
+        assert!(kageha_computer::control::validate_bundle_policy("com.apple.Notes", &[]).is_ok());
+        assert!(
+            kageha_computer::control::validate_bundle_policy(
+                "com.apple.Safari",
+                &["com.apple.Notes".into()],
+            )
+            .is_err()
+        );
+        assert!(kageha_computer::control::action_requires_foreground("press_key", &json!({"key": "a"})));
+        assert!(kageha_computer::control::action_requires_foreground("paste", &json!({"text": "hi"})));
+        assert!(kageha_computer::control::action_requires_foreground("click", &json!({"x": 10.0, "y": 20.0, "delivery_mode": "foreground"})));
+        assert!(!kageha_computer::control::action_requires_foreground("click", &json!({"x": 10.0, "y": 20.0})));
+        assert!(!kageha_computer::control::action_requires_foreground("click", &json!({"element_token": "e1"})));
+    }
+
+    #[test]
+    fn binary_ws_media_frame_encodes_header_and_payloads() {
+        let packet = encode_ws_media_frame(
+            true,
+            false,
+            42,
+            1280,
+            720,
+            1234.5,
+            "avc1.42E01F",
+            Some(b"\x01\x42\x00"),
+            b"\x00\x00\x00\x02\x65\x88",
+        );
+        assert_eq!(packet[0], 1);
+        assert_eq!(packet[1], 0x03); // keyframe (1) | has_avcc (2)
+        assert_eq!(u64::from_be_bytes(packet[2..10].try_into().unwrap()), 42);
+        assert_eq!(u16::from_be_bytes(packet[10..12].try_into().unwrap()), 1280);
+        assert_eq!(u16::from_be_bytes(packet[12..14].try_into().unwrap()), 720);
+        assert_eq!(packet[22], 11); // codec string len
+        assert_eq!(u16::from_be_bytes(packet[23..25].try_into().unwrap()), 3); // avcc len
+        assert_eq!(u32::from_be_bytes(packet[25..29].try_into().unwrap()), 6); // sample len
+    }
 }
 
 pub(crate) fn status(chat: &str) -> Value {
@@ -776,11 +1073,16 @@ pub(crate) fn status(chat: &str) -> Value {
     let held = desktop
         .and_then(|desktop| desktop.held.as_ref())
         .filter(|held| held.chat == chat && held.until > Instant::now());
-    json!({"sessionId":chat,"provider":"local_mac","runtime":"rust","native_adapter":"swift",
-        "available":configured(),"connected":desktop.is_some_and(|d| !d.client.is_closed()),"serviceEpoch":desktop.map(|d| d.client.service_epoch()),"interruptionReason":desktop.and_then(|d| d.interruption.as_ref()),"canControl":input_enabled(),"canTakeControl":configured(),"inputAuthorized":input_enabled() || desktop.and_then(|d| d.input_turn.as_ref()).is_some_and(|(owner,_)|owner == chat),
+    let preview = desktop.filter(|d| !d.client.is_closed() && d.preview.as_ref().is_some_and(|(owner, _, _)| owner == chat));
+    let user_control = USER_CONTROL.load(Ordering::Relaxed);
+    json!({"sessionId":chat,"provider":local_provider(),"runtime":"rust","native_adapter":if native_x11() { "x11" } else { "swift" },
+        "available":configured(),"connected":desktop.is_some_and(|d| !d.client.is_closed()),"serviceEpoch":desktop.map(|d| d.client.service_epoch()),"interruptionReason":desktop.and_then(|d| d.interruption.as_ref()),"canControl":!native_x11() && input_enabled(),"canTakeControl":configured(),"inputAuthorized":input_enabled() || desktop.and_then(|d| d.input_turn.as_ref()).is_some_and(|(owner,_)|owner == chat),
         "backgroundTargetInUse":held.is_some_and(|held| held.target_in_use),
-        "agentBound":held.is_some(),"lockedBy":if USER_CONTROL.load(Ordering::Relaxed) {json!("user")}else if held.is_some(){json!("agent")}else{Value::Null},
+        "agentBound":held.is_some(),"lockedBy":if user_control {json!("user")}else if held.is_some(){json!("agent")}else{Value::Null},
         "app":held.and_then(|held|held.observation.as_ref()).map(|v|v["result"]["window_title"].clone()).or_else(||desktop.and_then(|d|d.preview.as_ref()).filter(|(owner,_,_)|owner==chat).map(|(_,_,title)|json!(title))).unwrap_or(Value::Null),
+        "lastActionBounds": preview.and_then(|d| d.last_action_bounds.as_ref()),
+        "agentPointer": preview.filter(|_| !user_control).and_then(|d| d.pointer.view(chat)),
+        "permissions": desktop.and_then(|d| d.permissions.as_ref()).map(|(p, _)| p.clone()),
         "previewAvailable":configured(),"previewError":null})
 }
 
@@ -794,10 +1096,13 @@ fn manual_plan(payload: &Value, frame: &ManualFrame) -> io::Result<Value> {
             .ok_or_else(|| io::Error::other(format!("{key} outside the displayed frame")))
     };
     let (method, mut args) = match payload["action"].as_str().unwrap_or("") {
-        "click" => (
-            "click",
-            json!({"x":number("x",frame.width)?,"y":number("y",frame.height)?,"button":payload.get("button").cloned().unwrap_or(json!("left"))}),
-        ),
+        "click" => {
+            let mut click_args = json!({"x":number("x",frame.width)?,"y":number("y",frame.height)?,"button":payload.get("button").cloned().unwrap_or(json!("left"))});
+            if let Some(count) = payload.get("count").and_then(Value::as_u64) {
+                click_args["count"] = json!(count);
+            }
+            ("click", click_args)
+        }
         "type" => ("type_text", json!({"text":payload["text"]})),
         "key" => ("press_key", json!({"key":payload["key"]})),
         "scroll" => (
@@ -921,6 +1226,7 @@ fn manual_action(db: &Database, chat: &str, payload: &Value) -> io::Result<Value
                 ));
             }
             desktop.frames.clear();
+            desktop.pointer.clear();
             let outcome = if observed["result"]["screenshot_width"].as_f64() != Some(width)
                 || observed["result"]["screenshot_height"].as_f64() != Some(height)
             {
@@ -984,7 +1290,31 @@ pub(crate) fn handle(
 ) -> io::Result<()> {
     crate::ui_uploads::root(db, chat)?; // Require an existing authenticated chat.
     if request.method() == &tiny_http::Method::Get && operation == "state" {
+        if let Ok(mut guard) = state().try_lock() {
+            if let Some(desktop) = guard.as_mut().filter(|d| !d.client.is_closed()) {
+                let stale = desktop
+                    .permissions
+                    .as_ref()
+                    .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(5));
+                if stale {
+                    refresh_permissions_locked(desktop);
+                }
+            }
+        }
         respond(request, 200, status(chat));
+        return Ok(());
+    }
+    if request.method() == &tiny_http::Method::Post && operation == "start" {
+        let payload = crate::webui::body(&mut request)?;
+        let app_query = payload["app"].as_str().map(str::trim).unwrap_or("").to_owned();
+        let result = with_desktop(|desktop| {
+            refresh_permissions_locked(desktop);
+            start_window(desktop, chat, &app_query)
+        });
+        match result {
+            Ok(()) => respond(request, 200, status(chat)),
+            Err(error) => respond(request, 409, json!({"error": error.to_string()})),
+        }
         return Ok(());
     }
     if request.method() == &tiny_http::Method::Post && operation == "access" {
@@ -1058,12 +1388,23 @@ pub(crate) fn handle(
                 return Ok(());
             }
         };
+        let open_settings = payload["open_settings"] == true;
         let (binary, _) = config()?;
-        let output = std::process::Command::new(binary)
-            .args(["permissions", option])
-            .output()?;
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(["permissions", option]);
+        if open_settings {
+            cmd.arg("--open-settings");
+        }
+        let output = cmd.output()?;
         let value = serde_json::from_slice::<Value>(&output.stdout)
             .unwrap_or_else(|_| json!({"error":"Permission request failed; check macOS Settings"}));
+        if output.status.success() && value.is_object() {
+            if let Ok(mut guard) = state().try_lock() {
+                if let Some(desktop) = guard.as_mut() {
+                    desktop.permissions = Some((value.clone(), Instant::now()));
+                }
+            }
+        }
         respond(
             request,
             if output.status.success() { 200 } else { 503 },
@@ -1117,6 +1458,44 @@ pub(crate) fn handle(
         }
         return Ok(());
     }
+    if request.method() == &tiny_http::Method::Get && operation == "ws" {
+        let url = request.url().to_owned();
+        let codec = match crate::webui::query(&url, "codec").as_str() {
+            "jpeg" => "jpeg",
+            _ => "h264",
+        };
+        let fps = crate::webui::query(&url, "fps")
+            .parse::<u64>()
+            .unwrap_or(if codec == "h264" { 30 } else { 15 })
+            .clamp(1, 60);
+        let key = request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv("Sec-WebSocket-Key"))
+            .map(|h| h.value.as_str().trim().to_owned())
+            .filter(|k| !k.is_empty());
+        let Some(key) = key else {
+            respond(request, 400, json!({"error": "Missing Sec-WebSocket-Key"}));
+            return Ok(());
+        };
+        let accept = crate::web_browser::ws_accept_key(&key);
+        let response = tiny_http::Response::empty(101).with_header(
+            tiny_http::Header::from_bytes("Sec-WebSocket-Accept", accept.as_bytes()).unwrap(),
+        );
+        let mut stream = request.upgrade("websocket", response);
+        return match stream_computer_ws(&mut *stream, chat, codec, fps) {
+            Err(error) if crate::server::client_disconnected(&error) => Ok(()),
+            result => result,
+        };
+    }
+    if request.method() == &tiny_http::Method::Get && operation == "stream" {
+        let mut reader = PreviewStreamReader::start(chat.to_owned());
+        let mut writer = request.into_writer();
+        return match crate::ui_session_events::write_sse_feed(&mut reader, &mut *writer) {
+            Err(error) if crate::server::client_disconnected(&error) => Ok(()),
+            result => result,
+        };
+    }
     if request.method() == &tiny_http::Method::Post && operation == "lease" {
         let payload = crate::webui::body(&mut request)?;
         let action = payload["action"].as_str().unwrap_or("");
@@ -1163,10 +1542,13 @@ pub(crate) fn handle(
                     old.held = None;
                     old.frames.clear();
                     old.preview = None;
+                    old.last_action_bounds = None;
+                    old.pointer.clear();
                     old.interruption = Some("helper_disconnected".into());
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                match launch_desktop(input_enabled(), selected, None) {
+                let resume = action == "return" || input_enabled();
+                match launch_desktop(resume, selected, None) {
                     Ok(desktop) => *slot = Some(desktop),
                     Err(error) => {
                         *slot = previous;
@@ -1212,6 +1594,547 @@ pub(crate) fn handle(
         json!({"error":"Native agent tools and ownership are available; manual desktop streaming controls have not been migrated yet"}),
     );
     Ok(())
+}
+
+fn refresh_permissions_locked(desktop: &mut Desktop) {
+    if let Ok(reply) = call(desktop, "permissions", json!({}), &browser_client::unique_id()) {
+        if reply["status"] == "ok" && reply["result"].is_object() {
+            desktop.permissions = Some((reply["result"].clone(), Instant::now()));
+        }
+    }
+}
+
+fn start_window(desktop: &mut Desktop, chat: &str, app_query: &str) -> io::Result<()> {
+    let apps_reply = successful(call(
+        desktop,
+        "list_apps",
+        json!({}),
+        &browser_client::unique_id(),
+    )?)?;
+    let apps = apps_reply["result"]["apps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let needle = app_query.trim().to_lowercase();
+    let mut picked: Option<(u64, u64)> = None;
+    if !needle.is_empty() {
+        for pass in 0..2 {
+            for app in &apps {
+                if app["running"] != true {
+                    continue;
+                }
+                let name = app["name"].as_str().unwrap_or("").to_lowercase();
+                let bid = app["bundle_id"].as_str().unwrap_or("").to_lowercase();
+                let matched = if pass == 0 {
+                    name == needle || bid == needle
+                } else {
+                    name.contains(&needle) || bid.contains(&needle)
+                };
+                if !matched {
+                    continue;
+                }
+                if let Some(win) = app["windows"].as_array().and_then(|w| w.first()) {
+                    if let (Some(pid), Some(wid)) = (win["pid"].as_u64(), win["window_id"].as_u64()) {
+                        picked = Some((pid, wid));
+                        break;
+                    }
+                }
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+        if picked.is_none() {
+            return Err(io::Error::other(format!(
+                "No open window found for '{app_query}'. Open {app_query} on your Mac and try again."
+            )));
+        }
+    } else {
+        // Default to the frontmost running non-blocked app window when no name is specified.
+        for pass in 0..2 {
+            for app in &apps {
+                if app["running"] != true || (pass == 0 && app["frontmost"] != true) {
+                    continue;
+                }
+                if let Some(win) = app["windows"].as_array().and_then(|w| w.first()) {
+                    if let (Some(pid), Some(wid)) = (win["pid"].as_u64(), win["window_id"].as_u64()) {
+                        picked = Some((pid, wid));
+                        break;
+                    }
+                }
+            }
+            if picked.is_some() {
+                break;
+            }
+        }
+    }
+    let inspect_args = match picked {
+        Some((pid, wid)) => json!({"pid": pid, "window_id": wid}),
+        None => json!({}),
+    };
+    let observed = successful(call(
+        desktop,
+        "inspect",
+        inspect_args,
+        &browser_client::unique_id(),
+    )?)?;
+    remember_window(desktop, chat, &observed);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_ws_media_frame(
+    keyframe: bool,
+    is_jpeg: bool,
+    seq: u64,
+    width: u16,
+    height: u16,
+    timestamp_ms: f64,
+    codec: &str,
+    avcc: Option<&[u8]>,
+    sample: &[u8],
+) -> Vec<u8> {
+    let codec_bytes = codec.as_bytes();
+    let codec_len = codec_bytes.len().min(255);
+    let avcc_bytes = avcc.unwrap_or(&[]);
+    let flags = u8::from(keyframe)
+        | if avcc_bytes.is_empty() { 0 } else { 0x02 }
+        | if is_jpeg { 0x04 } else { 0 };
+    let mut packet =
+        Vec::with_capacity(29 + codec_len + avcc_bytes.len() + sample.len());
+    packet.push(1); // format version
+    packet.push(flags);
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(&width.to_be_bytes());
+    packet.extend_from_slice(&height.to_be_bytes());
+    packet.extend_from_slice(&timestamp_ms.to_be_bytes());
+    packet.push(codec_len as u8);
+    packet.extend_from_slice(&(avcc_bytes.len().min(u16::MAX as usize) as u16).to_be_bytes());
+    packet.extend_from_slice(&(sample.len().min(u32::MAX as usize) as u32).to_be_bytes());
+    packet.extend_from_slice(&codec_bytes[..codec_len]);
+    packet.extend_from_slice(&avcc_bytes[..avcc_bytes.len().min(u16::MAX as usize)]);
+    packet.extend_from_slice(sample);
+    packet
+}
+
+struct WsPreviewGuard {
+    active: bool,
+}
+
+impl Drop for WsPreviewGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut guard) = state().try_lock() {
+                if let Some(desktop) = guard.as_mut() {
+                    let _ = call(
+                        desktop,
+                        "stop_preview_stream",
+                        json!({}),
+                        &browser_client::unique_id(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn stream_computer_ws<S: io::Read + io::Write + ?Sized>(
+    ws: &mut S,
+    chat: &str,
+    codec: &str,
+    fps: u64,
+) -> io::Result<()> {
+    let max_dim = if codec == "h264" { 1280 } else { 960 };
+    let start_reply = with_desktop(|desktop| {
+        let token = desktop
+            .preview
+            .as_ref()
+            .filter(|(owner, _, _)| owner == chat)
+            .map(|(_, token, _)| token.clone())
+            .ok_or_else(|| io::Error::other("no preview grant"))?;
+        call(
+            desktop,
+            "start_preview_stream",
+            json!({"preview_id": token, "max_image_dimension": max_dim, "fps": fps, "codec": codec}),
+            &browser_client::unique_id(),
+        )
+    });
+    match start_reply {
+        Ok(ref reply) if reply["status"] == "ok" => {}
+        Ok(reply) => {
+            let msg = json!({"type": "fallback", "payload": reply}).to_string();
+            let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
+            return Ok(());
+        }
+        Err(err) => {
+            let msg = json!({"type": "fallback", "error": err.to_string()}).to_string();
+            let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
+            return Ok(());
+        }
+    }
+
+    let _guard = WsPreviewGuard { active: true };
+    let initial_status = status(chat);
+    let mut last_status_str = initial_status.to_string();
+    crate::web_browser::write_ws_frame(
+        ws,
+        0x1,
+        json!({"type": "status", "state": initial_status})
+            .to_string()
+            .as_bytes(),
+    )?;
+
+    let mut seq: u64 = 0;
+    let poll_interval = if codec == "h264" {
+        Duration::from_millis((1000 / fps.max(1)).clamp(12, 40))
+    } else {
+        Duration::from_millis(60)
+    };
+    let mut last_heartbeat = Instant::now();
+
+    loop {
+        std::thread::sleep(poll_interval);
+        let poll = {
+            let Ok(mut slot) = state().try_lock() else {
+                continue;
+            };
+            if slot.as_ref().is_none_or(|d| d.client.is_closed()) {
+                Err(io::Error::other("Computer helper unavailable"))
+            } else {
+                let desktop = slot.as_mut().unwrap();
+                let outcome = (|| -> io::Result<Value> {
+                    let Some((_, token, _)) = desktop
+                        .preview
+                        .as_ref()
+                        .filter(|(owner, _, _)| owner == chat)
+                        .cloned()
+                    else {
+                        return Err(io::Error::other("preview grant ended"));
+                    };
+                    let reply = call(
+                        desktop,
+                        "poll_preview_frame",
+                        json!({"preview_id": token, "after_seq": seq, "drain": codec == "h264"}),
+                        &browser_client::unique_id(),
+                    )?;
+                    if reply["status"] == "ok" && reply["result"]["has_frame"] == true {
+                        let frame_id = browser_client::unique_id();
+                        let pid = reply["result"]["pid"].clone();
+                        let wid = reply["result"]["window_id"].clone();
+                        let width = reply["result"]["width"].as_f64().unwrap_or(0.0);
+                        let height = reply["result"]["height"].as_f64().unwrap_or(0.0);
+                        desktop.frames.push_back(ManualFrame {
+                            chat: chat.to_owned(),
+                            id: frame_id.clone(),
+                            pid,
+                            window: wid,
+                            width,
+                            height,
+                            at: Instant::now(),
+                        });
+                        while desktop.frames.len() > 4 {
+                            desktop.frames.pop_front();
+                        }
+                        let mut out = reply.clone();
+                        out["frame_id"] = json!(frame_id);
+                        return Ok(out);
+                    }
+                    Ok(reply)
+                })();
+                if desktop.client.is_closed() {
+                    desktop.held = None;
+                    desktop.preview = None;
+                    desktop.frames.clear();
+                    desktop.last_action_bounds = None;
+                    desktop.interruption = Some("helper_disconnected".into());
+                    USER_CONTROL.store(true, Ordering::SeqCst);
+                }
+                outcome
+            }
+        };
+
+        let Ok(reply) = poll else {
+            let msg = json!({"type": "fallback", "error": poll.unwrap_err().to_string()}).to_string();
+            let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
+            break;
+        };
+        if reply["status"] != "ok" {
+            let msg = json!({"type": "fallback", "payload": reply}).to_string();
+            let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
+            break;
+        }
+
+        if reply["result"]["has_frame"] == true {
+            if let Some(new_seq) = reply["result"]["seq"].as_u64() {
+                seq = new_seq;
+            }
+            if let Some(frame_id) = reply.get("frame_id") {
+                crate::web_browser::write_ws_frame(
+                    ws,
+                    0x1,
+                    json!({"type": "frame_id", "frame_id": frame_id,
+                        "pid": reply["result"]["pid"], "window_id": reply["result"]["window_id"]})
+                        .to_string()
+                        .as_bytes(),
+                )?;
+            }
+            if let Some(frames) = reply["result"]["frames"].as_array() {
+                for f in frames {
+                    let Some(sample_b64) = f["sample_base64"].as_str() else { continue };
+                    let Ok(sample_bytes) = data_encoding::BASE64.decode(sample_b64.as_bytes()) else { continue };
+                    let avcc_bytes = f["avcc_base64"]
+                        .as_str()
+                        .and_then(|s| data_encoding::BASE64.decode(s.as_bytes()).ok());
+                    let packet = encode_ws_media_frame(
+                        f["keyframe"] == true,
+                        false,
+                        f["seq"].as_u64().unwrap_or(seq),
+                        f["width"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+                        f["height"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+                        f["timestamp_ms"].as_f64().unwrap_or(0.0),
+                        f["codec"].as_str().unwrap_or("avc1.42E01F"),
+                        avcc_bytes.as_deref(),
+                        &sample_bytes,
+                    );
+                    crate::web_browser::write_ws_frame(ws, 0x2, &packet)?;
+                }
+            } else if let Some(b64) = reply["result"]["data_base64"].as_str().filter(|s| !s.is_empty()) {
+                if let Ok(jpeg_bytes) = data_encoding::BASE64.decode(b64.as_bytes()) {
+                    let packet = encode_ws_media_frame(
+                        true,
+                        true,
+                        seq,
+                        reply["result"]["width"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+                        reply["result"]["height"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+                        reply["result"]["timestamp_ms"].as_f64().unwrap_or(0.0),
+                        "jpeg",
+                        None,
+                        &jpeg_bytes,
+                    );
+                    crate::web_browser::write_ws_frame(ws, 0x2, &packet)?;
+                }
+            }
+        }
+
+        let current_status = status(chat);
+        let current_status_str = current_status.to_string();
+        if current_status_str != last_status_str || last_heartbeat.elapsed() >= Duration::from_secs(1) {
+            last_status_str = current_status_str;
+            last_heartbeat = Instant::now();
+            crate::web_browser::write_ws_frame(
+                ws,
+                0x1,
+                json!({"type": "status", "state": current_status})
+                    .to_string()
+                    .as_bytes(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn format_sse_event(event: &str, data: &Value) -> Vec<u8> {
+    format!("event: {event}\ndata: {}\n\n", data).into_bytes()
+}
+
+struct PreviewStreamReader {
+    chat: String,
+    started: bool,
+    streaming: bool,
+    done: bool,
+    seq: u64,
+    last_status: Value,
+    bytes: std::io::Cursor<Vec<u8>>,
+}
+
+impl PreviewStreamReader {
+    fn start(chat: String) -> Self {
+        Self {
+            chat,
+            started: false,
+            streaming: false,
+            done: false,
+            seq: 0,
+            last_status: Value::Null,
+            bytes: std::io::Cursor::new(Vec::new()),
+        }
+    }
+
+    fn init_stream(&mut self) -> Vec<u8> {
+        self.started = true;
+        let outcome = with_desktop(|desktop| {
+            let token = desktop
+                .preview
+                .as_ref()
+                .filter(|(owner, _, _)| owner == &self.chat)
+                .map(|(_, token, _)| token.clone())
+                .ok_or_else(|| io::Error::other("no preview grant"))?;
+            call(
+                desktop,
+                "start_preview_stream",
+                json!({"preview_id": token, "max_image_dimension": 960, "fps": 12}),
+                &browser_client::unique_id(),
+            )
+        });
+        match outcome {
+            Ok(reply) if reply["status"] == "ok" => {
+                self.streaming = true;
+                self.last_status = status(&self.chat);
+                format_sse_event("status", &self.last_status)
+            }
+            Ok(reply) => {
+                self.done = true;
+                format_sse_event("fallback", &reply)
+            }
+            Err(error) => {
+                self.done = true;
+                format_sse_event("fallback", &json!({"error": error.to_string()}))
+            }
+        }
+    }
+}
+
+impl Drop for PreviewStreamReader {
+    fn drop(&mut self) {
+        if self.streaming {
+            if let Ok(mut guard) = state().try_lock() {
+                if let Some(desktop) = guard.as_mut() {
+                    let _ = call(
+                        desktop,
+                        "stop_preview_stream",
+                        json!({}),
+                        &browser_client::unique_id(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl io::Read for PreviewStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let n = self.bytes.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            if !self.started {
+                let first = self.init_stream();
+                self.bytes = std::io::Cursor::new(first);
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+            let after_seq = self.seq;
+            let chat = self.chat.clone();
+            let poll = {
+                let Ok(mut slot) = state().try_lock() else {
+                    continue;
+                };
+                if slot.as_ref().is_none_or(|d| d.client.is_closed()) {
+                    Err(io::Error::other("Computer helper unavailable"))
+                } else {
+                    let desktop = slot.as_mut().unwrap();
+                    let outcome = (|| -> io::Result<Value> {
+                        let Some((_, token, _)) = desktop
+                            .preview
+                            .as_ref()
+                            .filter(|(owner, _, _)| owner == &chat)
+                            .cloned()
+                        else {
+                            return Err(io::Error::other("preview grant ended"));
+                        };
+                        let reply = call(
+                            desktop,
+                            "poll_preview_frame",
+                            json!({"preview_id": token, "after_seq": after_seq}),
+                            &browser_client::unique_id(),
+                        )?;
+                        if reply["status"] == "ok" && reply["result"]["has_frame"] == true {
+                            let frame_id = browser_client::unique_id();
+                            let pid = reply["result"]["pid"].clone();
+                            let wid = reply["result"]["window_id"].clone();
+                            let width = reply["result"]["width"].as_f64().unwrap_or(0.0);
+                            let height = reply["result"]["height"].as_f64().unwrap_or(0.0);
+                            desktop.frames.push_back(ManualFrame {
+                                chat: chat.clone(),
+                                id: frame_id.clone(),
+                                pid,
+                                window: wid,
+                                width,
+                                height,
+                                at: Instant::now(),
+                            });
+                            while desktop.frames.len() > 4 {
+                                desktop.frames.pop_front();
+                            }
+                            let mut out = reply.clone();
+                            out["frame_id"] = json!(frame_id);
+                            return Ok(out);
+                        }
+                        Ok(reply)
+                    })();
+                    if desktop.client.is_closed() {
+                        desktop.held = None;
+                        desktop.preview = None;
+                        desktop.frames.clear();
+                        desktop.last_action_bounds = None;
+                        desktop.interruption = Some("helper_disconnected".into());
+                        USER_CONTROL.store(true, Ordering::SeqCst);
+                    }
+                    outcome
+                }
+            };
+            let mut next = Vec::new();
+            match poll {
+                Ok(reply) if reply["status"] == "ok" && reply["result"]["has_frame"] == true => {
+                    if let Some(seq) = reply["result"]["seq"].as_u64() {
+                        self.seq = seq;
+                    }
+                    self.last_status = status(&self.chat);
+                    let payload = json!({
+                        "status": "ok",
+                        "frame_id": reply["frame_id"],
+                        "state": self.last_status,
+                        "result": {
+                            "pid": reply["result"]["pid"],
+                            "window_id": reply["result"]["window_id"],
+                            "width": reply["result"]["width"],
+                            "height": reply["result"]["height"],
+                            "image": {
+                                "mime_type": reply["result"]["mime"],
+                                "data": reply["result"]["data_base64"],
+                            }
+                        }
+                    });
+                    next.extend_from_slice(&format_sse_event("frame", &payload));
+                }
+                Ok(reply) if reply["status"] == "ok" => {
+                    let current = status(&self.chat);
+                    if current != self.last_status {
+                        self.last_status = current;
+                        next = format_sse_event("status", &self.last_status);
+                    } else {
+                        next.extend_from_slice(b": heartbeat\n\n");
+                    }
+                }
+                Ok(reply) => {
+                    self.done = true;
+                    next.extend_from_slice(&format_sse_event("fallback", &reply));
+                }
+                Err(error) => {
+                    self.done = true;
+                    next.extend_from_slice(&format_sse_event(
+                        "fallback",
+                        &json!({"error": error.to_string()}),
+                    ));
+                }
+            }
+            self.bytes = std::io::Cursor::new(next);
+        }
+    }
 }
 
 fn respond(request: tiny_http::Request, status: u16, value: Value) {

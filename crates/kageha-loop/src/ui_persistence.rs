@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -60,9 +60,10 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         id TEXT PRIMARY KEY, started_at_ms INTEGER NOT NULL, deadline_ms INTEGER NOT NULL,
         max_model_calls INTEGER NOT NULL, used_model_calls INTEGER NOT NULL DEFAULT 0,
         max_duration_ms INTEGER NOT NULL DEFAULT 0,active_ms INTEGER NOT NULL DEFAULT 0,
-        cached_tokens INTEGER NOT NULL DEFAULT 0,last_call_cached_tokens INTEGER,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,last_call_cached_tokens INTEGER,cache_usage_calls INTEGER NOT NULL DEFAULT 0,
         reported_input_tokens INTEGER NOT NULL DEFAULT 0,reported_output_tokens INTEGER NOT NULL DEFAULT 0,
         input_usage_calls INTEGER NOT NULL DEFAULT 0,output_usage_calls INTEGER NOT NULL DEFAULT 0,
+        reported_fresh_input_tokens INTEGER NOT NULL DEFAULT 0,fresh_input_usage_calls INTEGER NOT NULL DEFAULT 0,
         last_call_input_tokens INTEGER,last_call_output_tokens INTEGER);
         CREATE TABLE IF NOT EXISTS ui_request_recovery(budget TEXT NOT NULL,agent TEXT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(budget,agent));
         CREATE TABLE IF NOT EXISTS ui_request_activity(budget TEXT NOT NULL,run TEXT NOT NULL,lease TEXT NOT NULL,process TEXT NOT NULL,paused INTEGER NOT NULL,heartbeat_ms INTEGER NOT NULL,PRIMARY KEY(budget,run,lease));")?;
@@ -85,6 +86,9 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         ("reported_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("input_usage_calls", "INTEGER NOT NULL DEFAULT 0"),
         ("output_usage_calls", "INTEGER NOT NULL DEFAULT 0"),
+        ("cache_usage_calls", "INTEGER NOT NULL DEFAULT 0"),
+        ("reported_fresh_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("fresh_input_usage_calls", "INTEGER NOT NULL DEFAULT 0"),
         ("last_call_input_tokens", "INTEGER"),
         ("last_call_output_tokens", "INTEGER"),
     ] {
@@ -104,6 +108,10 @@ pub(crate) fn configuration_for_turn(db: &Database, turn: &str) -> io::Result<Op
     let db = db
         .lock()
         .map_err(|_| io::Error::other("Pinned request configuration unavailable"))?;
+    turn_configuration(&db, turn)
+}
+
+pub(crate) fn turn_configuration(db: &Connection, turn: &str) -> io::Result<Option<Value>> {
     let text: Option<String> = db
         .query_row(
             "SELECT spec FROM ui_runtime_runs WHERE json_extract(spec,'$.turn')=?",
@@ -134,33 +142,48 @@ pub(crate) fn admit(db: &Connection, id: &str, configuration: &mut Value) -> io:
 }
 static PROCESS: OnceLock<String> = OnceLock::new();
 static CLOCKS: OnceLock<Mutex<HashMap<(usize, String), Weak<ActiveClock>>>> = OnceLock::new();
+const GOAL_SEGMENT_MODEL_CALLS: u32 = 64;
 fn process_id() -> &'static str {
     PROCESS.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 struct ClockState {
     active: HashMap<(String, String), usize>,
     last: Instant,
-    accrued: i64,
-    max_ms: i64,
+    accrued: Duration,
+    limit: Duration,
 }
 struct ActiveClock {
     db: Database,
     id: String,
     state: Mutex<ClockState>,
-    expiry: AtomicI64,
+    origin: Instant,
+    expiry: AtomicU64,
 }
 impl ActiveClock {
+    fn ticks(&self, instant: Instant) -> u64 {
+        instant.duration_since(self.origin).as_nanos().min(u128::from(u64::MAX)) as u64
+    }
+    fn update_expiry(&self, state: &ClockState) {
+        let remaining = state.limit.saturating_sub(state.accrued);
+        let expiry = if remaining.is_zero() {
+            0
+        } else if state.active.values().any(|paused| *paused == 0) {
+            self.ticks(state.last)
+                .saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)
+        } else {
+            u64::MAX
+        };
+        self.expiry.store(expiry, Ordering::Release);
+    }
     fn settle(&self, state: &mut ClockState) -> io::Result<()> {
-        let now = Instant::now();
+        self.settle_at(state, Instant::now())
+    }
+    fn settle_at(&self, state: &mut ClockState, now: Instant) -> io::Result<()> {
         if state.active.values().any(|paused| *paused == 0) {
             state.accrued = state
                 .accrued
-                .saturating_add(
-                    now.duration_since(state.last)
-                        .as_millis()
-                        .min(i64::MAX as u128) as i64,
-                )
-                .min(state.max_ms);
+                .saturating_add(now.duration_since(state.last))
+                .min(state.limit);
         }
         state.last = now;
         let db = self
@@ -169,7 +192,7 @@ impl ActiveClock {
             .map_err(|_| io::Error::other("Active budget unavailable"))?;
         db.execute(
             "UPDATE ui_request_budgets SET active_ms=? WHERE id=?",
-            params![state.accrued, self.id],
+            params![state.accrued.as_millis() as u64, self.id],
         )
         .map_err(io::Error::other)?;
         db.execute(
@@ -177,16 +200,7 @@ impl ActiveClock {
             params![now_ms(), self.id, process_id()],
         )
         .map_err(io::Error::other)?;
-        self.expiry.store(
-            if state.accrued >= state.max_ms {
-                0
-            } else if state.active.values().any(|paused| *paused == 0) {
-                now_ms().saturating_add(state.max_ms.saturating_sub(state.accrued))
-            } else {
-                i64::MAX
-            },
-            Ordering::Release,
-        );
+        self.update_expiry(state);
         Ok(())
     }
     fn change(&self, key: &(String, String), operation: i8) -> io::Result<()> {
@@ -227,16 +241,7 @@ impl ActiveClock {
             .map_err(io::Error::other)?;
         }
         drop(db);
-        self.expiry.store(
-            if state.accrued >= state.max_ms {
-                0
-            } else if state.active.values().any(|paused| *paused == 0) {
-                now_ms().saturating_add(state.max_ms - state.accrued)
-            } else {
-                i64::MAX
-            },
-            Ordering::Release,
-        );
+        self.update_expiry(&state);
         Ok(())
     }
 }
@@ -267,16 +272,18 @@ fn clock(db: &Database, id: &str) -> io::Result<Arc<ActiveClock>> {
             .map_err(io::Error::other)?;
         row.ok_or_else(|| io::Error::other("Pinned request budget is missing"))?
     };
+    let origin = Instant::now();
     let clock = Arc::new(ActiveClock {
         db: db.clone(),
         id: id.into(),
         state: Mutex::new(ClockState {
             active: HashMap::new(),
-            last: Instant::now(),
-            accrued,
-            max_ms,
+            last: origin,
+            accrued: Duration::from_millis(accrued.max(0) as u64),
+            limit: Duration::from_millis(max_ms.max(0) as u64),
         }),
-        expiry: AtomicI64::new(if accrued >= max_ms { 0 } else { i64::MAX }),
+        origin,
+        expiry: AtomicU64::new(if accrued >= max_ms { 0 } else { u64::MAX }),
     });
     clocks.insert(key, Arc::downgrade(&clock));
     let weak = Arc::downgrade(&clock);
@@ -300,7 +307,7 @@ struct DurableBudget {
 }
 impl BudgetPort for DurableBudget {
     fn check(&self) -> io::Result<()> {
-        if now_ms() >= self.clock.expiry.load(Ordering::Acquire) {
+        if self.clock.ticks(Instant::now()) >= self.clock.expiry.load(Ordering::Acquire) {
             return Err(io::Error::other(BudgetExceeded::new(
                 "Request reached its active execution time limit",
             )));
@@ -320,38 +327,6 @@ impl BudgetPort for DurableBudget {
         Ok(())
     }
     fn before_model_invocation(&self) -> io::Result<()> {
-        self.reserve(0)
-    }
-    fn before_optional_invocation(&self) -> io::Result<()> {
-        self.reserve(2)
-    }
-    /// Records only provider-reported usage. Counts of reported calls distinguish
-    /// missing usage from zero usage; failed calls and older rows may lack reports.
-    fn record_usage(&self, usage: &ModelUsage) -> io::Result<()> {
-        let cached = usage.cached_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
-        let input = usage.input_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
-        let output = usage.output_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
-        self.clock
-            .db
-            .lock()
-            .map_err(|_| io::Error::other("Request budget unavailable"))?
-            .execute(
-                "UPDATE ui_request_budgets SET
-                    last_call_cached_tokens=?1,cached_tokens=CASE WHEN cached_tokens>9223372036854775807-COALESCE(?1,0) THEN 9223372036854775807 ELSE cached_tokens+COALESCE(?1,0) END,
-                    last_call_input_tokens=?2,last_call_output_tokens=?3,
-                    reported_input_tokens=CASE WHEN reported_input_tokens>9223372036854775807-COALESCE(?2,0) THEN 9223372036854775807 ELSE reported_input_tokens+COALESCE(?2,0) END,
-                    reported_output_tokens=CASE WHEN reported_output_tokens>9223372036854775807-COALESCE(?3,0) THEN 9223372036854775807 ELSE reported_output_tokens+COALESCE(?3,0) END,
-                    input_usage_calls=input_usage_calls+CASE WHEN ?2 IS NULL THEN 0 ELSE 1 END,
-                    output_usage_calls=output_usage_calls+CASE WHEN ?3 IS NULL THEN 0 ELSE 1 END WHERE id=?4",
-                params![cached, input, output, self.clock.id],
-            )
-            .map_err(io::Error::other)?;
-        self.publish_aggregate();
-        Ok(())
-    }
-}
-impl DurableBudget {
-    fn reserve(&self, leave: u32) -> io::Result<()> {
         self.check()?;
         {
             let mut state = self
@@ -366,7 +341,8 @@ impl DurableBudget {
             .db
             .lock()
             .map_err(|_| io::Error::other("Request budget unavailable"))?;
-        let updated=db.execute("UPDATE ui_request_budgets SET used_model_calls=used_model_calls+1 WHERE id=?1 AND used_model_calls+?2<max_model_calls AND active_ms<max_duration_ms",params![self.clock.id, leave]).map_err(io::Error::other)?;
+        self.check()?;
+        let updated=db.execute("UPDATE ui_request_budgets SET used_model_calls=used_model_calls+1 WHERE id=? AND used_model_calls<max_model_calls AND active_ms<max_duration_ms",[&self.clock.id]).map_err(io::Error::other)?;
         if updated == 1 {
             drop(db);
             self.publish_aggregate();
@@ -376,7 +352,38 @@ impl DurableBudget {
             "Request reached its aggregate model-call or active execution limit",
         )))
     }
-
+    /// Records only provider-reported usage. Counts of reported calls distinguish
+    /// missing usage from zero usage; failed calls and older rows may lack reports.
+    fn record_usage(&self, usage: &ModelUsage) -> io::Result<()> {
+        let cached = usage.cached_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
+        let input = usage.input_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
+        let output = usage.output_tokens.map(|tokens| tokens.min(i64::MAX as u64) as i64);
+        let fresh = usage.input_tokens.zip(usage.cached_tokens)
+            .and_then(|(input, cached)| input.checked_sub(cached))
+            .map(|tokens| tokens.min(i64::MAX as u64) as i64);
+        self.clock
+            .db
+            .lock()
+            .map_err(|_| io::Error::other("Request budget unavailable"))?
+            .execute(
+                "UPDATE ui_request_budgets SET
+                    last_call_cached_tokens=?1,cached_tokens=CASE WHEN cached_tokens>9223372036854775807-COALESCE(?1,0) THEN 9223372036854775807 ELSE cached_tokens+COALESCE(?1,0) END,
+                    last_call_input_tokens=?2,last_call_output_tokens=?3,
+                    reported_input_tokens=CASE WHEN reported_input_tokens>9223372036854775807-COALESCE(?2,0) THEN 9223372036854775807 ELSE reported_input_tokens+COALESCE(?2,0) END,
+                    reported_output_tokens=CASE WHEN reported_output_tokens>9223372036854775807-COALESCE(?3,0) THEN 9223372036854775807 ELSE reported_output_tokens+COALESCE(?3,0) END,
+                    input_usage_calls=input_usage_calls+CASE WHEN ?2 IS NULL THEN 0 ELSE 1 END,
+                    output_usage_calls=output_usage_calls+CASE WHEN ?3 IS NULL THEN 0 ELSE 1 END,
+                    cache_usage_calls=cache_usage_calls+CASE WHEN ?1 IS NULL THEN 0 ELSE 1 END,
+                    reported_fresh_input_tokens=CASE WHEN reported_fresh_input_tokens>9223372036854775807-COALESCE(?4,0) THEN 9223372036854775807 ELSE reported_fresh_input_tokens+COALESCE(?4,0) END,
+                    fresh_input_usage_calls=fresh_input_usage_calls+CASE WHEN ?4 IS NULL THEN 0 ELSE 1 END WHERE id=?5",
+                params![cached, input, output, fresh, self.clock.id],
+            )
+            .map_err(io::Error::other)?;
+        self.publish_aggregate();
+        Ok(())
+    }
+}
+impl DurableBudget {
     /// Publish aggregate usage to the originating chat, including calls made by workers.
     fn publish_aggregate(&self) {
         let target=self.clock.db.lock().ok().and_then(|db|db.query_row(
@@ -435,12 +442,28 @@ pub(crate) fn begin(
     ))
 }
 pub(crate) fn snapshot(db: &Connection, id: &str) -> io::Result<Value> {
-    let row = db.query_row("SELECT started_at_ms,max_duration_ms,active_ms,max_model_calls,used_model_calls,cached_tokens,last_call_cached_tokens,reported_input_tokens,reported_output_tokens,input_usage_calls,output_usage_calls,last_call_input_tokens,last_call_output_tokens FROM ui_request_budgets WHERE id=?",[id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,u32>(3)?,r.get::<_,u32>(4)?,r.get::<_,i64>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?,r.get::<_,u32>(9)?,r.get::<_,u32>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,Option<i64>>(12)?))).optional().map_err(io::Error::other)?;
-    let (started, max_ms, active, max, used, cached, last_cached, input, output, input_calls, output_calls, last_input, last_output) =
+    let row = db.query_row(
+        "SELECT started_at_ms,max_duration_ms,active_ms,max_model_calls,used_model_calls,cached_tokens,last_call_cached_tokens,
+            reported_input_tokens,reported_output_tokens,input_usage_calls,output_usage_calls,last_call_input_tokens,
+            last_call_output_tokens,cache_usage_calls,reported_fresh_input_tokens,fresh_input_usage_calls
+            FROM ui_request_budgets WHERE id=?",
+        [id],
+        |r| Ok((
+            r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,u32>(3)?,
+            r.get::<_,u32>(4)?, r.get::<_,i64>(5)?, r.get::<_,Option<i64>>(6)?,
+            r.get::<_,i64>(7)?, r.get::<_,i64>(8)?, r.get::<_,u32>(9)?, r.get::<_,u32>(10)?,
+            r.get::<_,Option<i64>>(11)?, r.get::<_,Option<i64>>(12)?, r.get::<_,u32>(13)?,
+            r.get::<_,i64>(14)?, r.get::<_,u32>(15)?,
+        )),
+    ).optional().map_err(io::Error::other)?;
+    let (started, max_ms, active, max, used, cached, last_cached, input, output, input_calls, output_calls, last_input, last_output, cache_calls, fresh, fresh_calls) =
         row.ok_or_else(|| io::Error::other("Pinned request budget is missing"))?;
+    // A single-call historical row proves its cache report through the last-call field.
+    let cache_calls = cache_calls.max(u32::from(used == 1 && last_cached.is_some()));
     Ok(
         json!({"id":id,"started_at_ms":started,"max_duration_ms":max_ms,"active_duration_ms":active,"max_model_calls":max,"used_model_calls":used,"remaining_model_calls":max.saturating_sub(used),"remaining_duration_ms":max_ms.saturating_sub(active).max(0),"cached_tokens":cached,"last_call_cached_tokens":last_cached,
-            "reported_input_tokens":input,"reported_output_tokens":output,"input_usage_calls":input_calls,"output_usage_calls":output_calls,"last_call_input_tokens":last_input,"last_call_output_tokens":last_output}),
+            "reported_input_tokens":input,"reported_output_tokens":output,"input_usage_calls":input_calls,"output_usage_calls":output_calls,"cache_usage_calls":cache_calls,"last_call_input_tokens":last_input,"last_call_output_tokens":last_output,
+            "reported_fresh_input_tokens":fresh,"fresh_input_usage_calls":fresh_calls}),
     )
 }
 #[cfg(test)]
@@ -479,23 +502,22 @@ pub(crate) fn publish(
     let Some(id) = configuration["request_budget_id"].as_str() else {
         return Ok(());
     };
-    let state = {
-        let db = db
-            .lock()
-            .map_err(|_| io::Error::other("Request budget unavailable"))?;
-        snapshot(&db, id)?
-    };
-    crate::webui::emit(
-        db,
+    // Serialize the snapshot read and journal append so concurrent worker
+    // updates cannot publish an older aggregate at a newer sequence.
+    let mut connection = db.lock().map_err(|_| io::Error::other("Request budget unavailable"))?;
+    let tx = connection.transaction().map_err(io::Error::other)?;
+    let state = snapshot(&tx, id)?;
+    crate::webui::insert_event(
+        &tx,
         chat,
         turn,
         "event",
         json!({"kind":"request_budget","payload":state}),
-    )?;
-    let db = db
-        .lock()
-        .map_err(|_| io::Error::other("Request budget unavailable"))?;
-    db.execute("UPDATE ui_runtime_results SET result=json_set(result,'$.request_budget',json(?)) WHERE turn=?",params![state.to_string(),turn]).map_err(io::Error::other)?;
+    ).map_err(io::Error::other)?;
+    tx.execute("UPDATE ui_runtime_results SET result=json_set(result,'$.request_budget',json(?)) WHERE turn=?",params![state.to_string(),turn]).map_err(io::Error::other)?;
+    tx.commit().map_err(io::Error::other)?;
+    drop(connection);
+    crate::ui_session_events::notify();
     Ok(())
 }
 pub(crate) fn policy(
@@ -514,16 +536,22 @@ pub(crate) fn policy(
         .ok_or_else(|| io::Error::other("Pinned request budget is missing"))?;
     let state = snapshot(db, id)?;
     let remaining = state["remaining_duration_ms"].as_u64().unwrap_or(0);
-    let calls: u32 = serde_json::from_value(state["remaining_model_calls"].clone())?;
-    if remaining < 1000 || calls == 0 {
+    let mut calls: u32 = serde_json::from_value(state["remaining_model_calls"].clone())?;
+    if remaining == 0 || calls == 0 {
         return Err(io::Error::other(BudgetExceeded::new(
             "Request persistence limit reached",
         )));
     };
+    if configuration["agent_mode"] == "goal" {
+        // Bound individual turns so Goal can roll over its saved context. All
+        // turns still reserve against the same pinned request budget.
+        calls = calls.min(GOAL_SEGMENT_MODEL_CALLS);
+    }
     Ok(Some(kageha_contracts::execution::PersistencePolicy {
         enabled: true,
         max_model_calls: policy.max_model_calls.min(calls),
-        max_duration_seconds: policy.max_duration_seconds.min(remaining / 1000),
+        // The policy advertises whole seconds, but the durable clock checks the exact limit.
+        max_duration_seconds: policy.max_duration_seconds.min(remaining.div_ceil(1000)),
     }))
 }
 pub(crate) fn recovery(db: &Connection, configuration: &Value, agent: &str) -> io::Result<Value> {
@@ -570,8 +598,10 @@ mod tests {
     }
     fn advance(clock: &ActiveClock, milliseconds: u64) {
         let mut state = clock.state.lock().unwrap();
-        state.last = Instant::now() - Duration::from_millis(milliseconds);
-        clock.settle(&mut state).unwrap();
+        let next = state.last + Duration::from_millis(milliseconds);
+        clock.settle_at(&mut state, next).unwrap();
+        state.last = Instant::now();
+        clock.update_expiry(&state);
     }
     #[test]
     fn active_clock_excludes_waiting_and_counts_parallel_workers_once() {
@@ -680,6 +710,75 @@ mod tests {
         );
     }
     #[test]
+    fn goal_segments_share_the_six_hour_limit_across_pause_and_reopen() {
+        const HOUR: u64 = 60 * 60 * 1000;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long-goal.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        ui_store::initialize(&connection).unwrap();
+        initialize(&connection).unwrap();
+        ui_store::put(&connection, "setting", "persistence", json!({
+            "enabled":true,"max_duration_seconds":21600,"max_model_calls":160
+        })).unwrap();
+        let mut config = json!({"agent_mode":"goal"});
+        admit(&connection, "root", &mut config).unwrap();
+        let policy_for = |db: &Connection, mode: &str| {
+            let mut config = config.clone();
+            config["agent_mode"] = json!(mode);
+            policy(db, &config).unwrap().unwrap()
+        };
+        assert_eq!(policy_for(&connection, "goal").max_model_calls, GOAL_SEGMENT_MODEL_CALLS);
+        assert_eq!(policy_for(&connection, "normal").max_model_calls, 160);
+        assert_eq!(policy_for(&connection, "plan").max_model_calls, 160);
+
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let (budget, lease) = begin(&db, &config, "goal-first", "lease-first").unwrap();
+        let budget = budget.unwrap();
+        let first = clock(&db, "root").unwrap();
+        advance(&first, 2 * HOUR);
+        for _ in 0..GOAL_SEGMENT_MODEL_CALLS {
+            budget.before_model_invocation().unwrap();
+        }
+        budget.suspend().unwrap();
+        let paused = snapshot(&db.lock().unwrap(), "root").unwrap();
+        advance(&first, 8 * HOUR);
+        assert_eq!(snapshot(&db.lock().unwrap(), "root").unwrap(), paused);
+        drop(lease);
+        drop(budget);
+        drop(first);
+        drop(db);
+
+        let db = crate::agent_host::DatabaseState::open(Connection::open(path).unwrap()).unwrap();
+        let (budget, lease) = begin(&db, &config, "goal-second", "lease-second").unwrap();
+        let budget = budget.unwrap();
+        let second = clock(&db, "root").unwrap();
+        advance(&second, 3 * HOUR);
+        budget.before_model_invocation().unwrap();
+        let active = snapshot(&db.lock().unwrap(), "root").unwrap();
+        assert_eq!(active["max_duration_ms"], 6 * HOUR);
+        assert_eq!(active["max_model_calls"], 160);
+        assert_eq!(active["used_model_calls"], GOAL_SEGMENT_MODEL_CALLS + 1);
+        assert!((5 * HOUR..=5 * HOUR + 1000).contains(&active["active_duration_ms"].as_u64().unwrap()));
+        assert_eq!(policy_for(&db.lock().unwrap(), "goal").max_model_calls, GOAL_SEGMENT_MODEL_CALLS);
+        advance(&second, HOUR);
+        assert!(kageha_contracts::request_budget::is_exceeded(&budget.before_model_invocation().unwrap_err()));
+        drop(lease);
+        let exhausted = snapshot(&db.lock().unwrap(), "root").unwrap();
+        assert_eq!(exhausted["active_duration_ms"], 6 * HOUR);
+        assert_eq!(exhausted["used_model_calls"], GOAL_SEGMENT_MODEL_CALLS + 1);
+    }
+
+    #[test]
+    fn the_runtime_can_use_the_remaining_fraction_of_a_second() {
+        let (db, config) = active_fixture();
+        let db = db.lock().unwrap();
+        db.execute("UPDATE ui_request_budgets SET active_ms=max_duration_ms-500,used_model_calls=max_model_calls-1", []).unwrap();
+        assert!(available(&db, &config).unwrap());
+        let policy = policy(&db, &config).unwrap().unwrap();
+        assert_eq!(policy.max_duration_seconds, 1);
+        assert_eq!(policy.max_model_calls, 1);
+    }
+    #[test]
     fn shared_budget_reservations_survive_handle_recreation_and_never_reset() {
         let connection = Connection::open_in_memory().unwrap();
         ui_store::initialize(&connection).unwrap();
@@ -776,12 +875,11 @@ mod tests {
     }
 
     #[test]
-    fn optional_invocation_leaves_capacity_for_executor_and_synthesis() {
+    fn invocations_can_use_the_entire_configured_model_budget() {
         let (db, config) = active_fixture();
         let budget = handle(&db, &config).unwrap().unwrap();
         db.lock().unwrap().execute("UPDATE ui_request_budgets SET max_model_calls=3 WHERE id='root'", []).unwrap();
-        budget.before_optional_invocation().unwrap();
-        assert!(budget.before_optional_invocation().is_err());
+        budget.before_model_invocation().unwrap();
         budget.before_model_invocation().unwrap();
         budget.before_model_invocation().unwrap();
         assert!(budget.before_model_invocation().is_err());
@@ -793,6 +891,7 @@ mod tests {
         let budget = handle(&db, &config).unwrap().unwrap();
         let fresh = snapshot(&db.lock().unwrap(), "root").unwrap();
         assert_eq!(fresh["cached_tokens"], 0);
+        assert_eq!(fresh["cache_usage_calls"], 0);
         assert!(fresh["last_call_cached_tokens"].is_null());
         let reported = |cached| ModelUsage { input_tokens: Some(10), output_tokens: Some(1), cached_tokens: cached };
         budget.record_usage(&reported(Some(1024))).unwrap();
@@ -801,6 +900,7 @@ mod tests {
         assert_eq!(state["last_call_cached_tokens"], 512);
         assert_eq!(state["cached_tokens"], 1536);
         assert_eq!(state["reported_input_tokens"], 20);
+        assert_eq!(state["fresh_input_usage_calls"], 0);
         assert_eq!(state["reported_output_tokens"], 2);
         assert_eq!(state["input_usage_calls"], 2);
         assert_eq!(state["output_usage_calls"], 2);
@@ -810,6 +910,7 @@ mod tests {
         let state = snapshot(&db.lock().unwrap(), "root").unwrap();
         assert!(state["last_call_cached_tokens"].is_null());
         assert_eq!(state["cached_tokens"], 1536);
+        assert_eq!(state["cache_usage_calls"], 2);
         budget.record_usage(&ModelUsage::default()).unwrap();
         let state = snapshot(&db.lock().unwrap(), "root").unwrap();
         assert!(state["last_call_input_tokens"].is_null());
@@ -818,12 +919,22 @@ mod tests {
         assert_eq!(state["reported_output_tokens"], 3);
         assert_eq!(state["input_usage_calls"], 3);
         assert_eq!(state["output_usage_calls"], 3);
-        budget.record_usage(&ModelUsage { input_tokens: Some(0), output_tokens: None, cached_tokens: None }).unwrap();
+        budget.record_usage(&ModelUsage { input_tokens: Some(0), output_tokens: None, cached_tokens: Some(0) }).unwrap();
         let state = snapshot(&db.lock().unwrap(), "root").unwrap();
+        assert_eq!(state["reported_fresh_input_tokens"], 0);
+        assert_eq!(state["fresh_input_usage_calls"], 1);
         assert_eq!(state["input_usage_calls"], 4);
         assert_eq!(state["output_usage_calls"], 3);
         assert_eq!(state["last_call_input_tokens"], 0);
+        assert_eq!(state["last_call_cached_tokens"], 0);
+        assert_eq!(state["cache_usage_calls"], 3);
         assert!(state["last_call_output_tokens"].is_null());
+        budget.record_usage(&ModelUsage { input_tokens: Some(40), output_tokens: None, cached_tokens: Some(30) }).unwrap();
+        let state = snapshot(&db.lock().unwrap(), "root").unwrap();
+        assert_eq!(state["reported_fresh_input_tokens"], 10);
+        assert_eq!(state["fresh_input_usage_calls"], 2);
+        assert_eq!(state["last_call_cached_tokens"], 30);
+        assert_eq!(state["cache_usage_calls"], 4);
     }
 
     #[test]

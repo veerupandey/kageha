@@ -8,13 +8,15 @@ export interface SessionDetail {
   status?: string;
   messages?: Array<{ role: string; text: string; turn_id?: string; history_index?: number;
     job_reply_id?: string; message_id?: string; attachments?: string[];
-    result_status?: string; resume?: ChatMessage["resume"] | null; speaker?: ChatMessage["speaker"];
+    result_status?: string; personal_delivery?: ChatMessage["personalDelivery"];
+    resume?: ChatMessage["resume"] | null; speaker?: ChatMessage["speaker"];
     steering?: "pending" | "applied"; steering_boundary?: ChatMessage["steeringBoundary"] }>;
   pending_approval?: PendingApproval | null;
   active_turn?: { turn_id?: string; status?: string; phase?: string; speaker?: ChatMessage["speaker"] } | null;
   live_user_message?: string;
   live_message?: string;
-  turns?: Array<{ id?: string; turn_id?: string; status?: string; phase?: string; objective?: string }>;
+  turns?: Array<{ id?: string; turn_id?: string; status?: string; phase?: string; objective?: string;
+    personal_delivery?: ChatMessage["personalDelivery"] }>;
   persona_id?: string | null;
   todo_board?: Record<string, unknown> | null;
   model_override?: string | null;
@@ -31,8 +33,11 @@ export function readSession<T>(sessionId: string, signal?: AbortSignal, lightwei
   let read = reads.get(path);
   if (!read) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20_000);
-    const promise = api<T>(path, { signal: controller.signal }).finally(() => {
+    const timeout = new Error("Thread loading timed out. Please try opening it again.");
+    const timer = setTimeout(() => controller.abort(timeout), 20_000);
+    const promise = api<T>(path, { signal: controller.signal }).catch(error => {
+      throw controller.signal.reason === timeout ? timeout : error;
+    }).finally(() => {
       clearTimeout(timer);
       if (reads.get(path)?.controller === controller) reads.delete(path);
     });

@@ -771,7 +771,7 @@ export function normalizeToolCard(
       ? { researchRecovery: { recovered: true as const, reason: typeof research.reason === "string" ? research.reason.slice(0, 100) : undefined,
           attemptedBackends: Array.isArray(research.attemptedBackends) ? research.attemptedBackends.filter((name): name is string => typeof name === "string" && ["http", "chromium"].includes(name)) : [] } } : {}),
     ...(subagentGraph.length ? { subagentGraph } : {}),
-    ...(connector?.connector === "gmail" ? { connectorOutcome: connector } : {}),
+    ...(connector?.connector === "gmail" || connector?.connector === "google-drive" ? { connectorOutcome: connector } : {}),
   };
 }
 
@@ -994,7 +994,7 @@ export function isInternalRecoveryMessage(text: string | undefined): boolean {
 }
 
 export function mapHistoryMessages(
-  rows: Array<{ speaker?: ChatMessage["speaker"]; role?: string; text?: string; turn_id?: string; result_status?: string; resume?: ChatMessage["resume"] | null; history_index?: number; job_reply_id?: string; message_id?: string; attachments?: string[]; steering?: "pending" | "applied"; steering_boundary?: ChatMessage["steeringBoundary"] }> | undefined,
+  rows: Array<{ speaker?: ChatMessage["speaker"]; role?: string; text?: string; turn_id?: string; result_status?: string; personal_delivery?: ChatMessage["personalDelivery"]; resume?: ChatMessage["resume"] | null; history_index?: number; job_reply_id?: string; message_id?: string; attachments?: string[]; steering?: "pending" | "applied"; steering_boundary?: ChatMessage["steeringBoundary"] }> | undefined,
 ): ChatMessage[] {
   return (rows || []).filter((m) => !isInternalRecoveryMessage(m.text)).map((m) => ({
     id: m.job_reply_id || uid(),
@@ -1003,6 +1003,7 @@ export function mapHistoryMessages(
     text: m.text || "",
     turnId: String(m.turn_id || "").trim() || undefined,
     ...(m.result_status ? { resultStatus: m.result_status } : {}),
+    ...(m.personal_delivery ? { personalDelivery: m.personal_delivery } : {}),
     ...(m.resume ? { resume: m.resume } : {}),
     historyIndex: m.history_index,
     steering: m.steering,

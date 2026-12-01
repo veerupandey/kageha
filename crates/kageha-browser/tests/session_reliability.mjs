@@ -27,8 +27,33 @@ const site = http.createServer((req, res) => {
   } else if (req.url === '/missing') {
     res.writeHead(404); res.end('');
   } else {
-    res.end(`<title>Inbox fixture</title><input id="fixture-email" type="email" required value="test@example.com"><input id="fixture-secret" type="password" value="never-expose"><input id="fixture-otp" autocomplete="one-time-code" value="938271"><label for="fixture-otp-other">Verification code</label><input id="fixture-otp-other" type="text" value="724719"><form><p>Enter the code we sent by email</p><label for="generic-otp">Code</label><input id="generic-otp" value="375918"></form><form><label for="promo-code">Code</label><input id="promo-code" value="SALE"></form><select id="fixture-country"><option value="ca" selected>Canada</option></select>${Array.from({ length: 120 }, (_, i) => `<button>Noise ${i}</button>`).join('')}<button id="message" onclick="document.querySelector('#result').textContent='Interview opened'">Seequent interview</button><p id="result"></p>
-      <table role="grid"><tbody><tr role="row" id=":3i"><td>Seequent</td><td><div role="link" tabindex="0" onclick="document.querySelector('#result').textContent='Gmail thread opened'">Rakesh - Senior AI Developer Part I</div></td></tr></tbody></table>
+    res.end(`<title>Inbox fixture</title><input id="fixture-email" type="email" required value="test@example.com"><input id="fixture-secret" type="password" value="never-expose"><input id="fixture-otp" autocomplete="one-time-code" value="938271"><label for="fixture-otp-other">Verification code</label><input id="fixture-otp-other" type="text" value="724719"><form><p>Enter the code we sent by email</p><label for="generic-otp">Code</label><input id="generic-otp" value="375918"></form><form><label for="promo-code">Code</label><input id="promo-code" value="SALE"></form><select id="fixture-country"><option value="ca" selected>Canada</option></select>
+      <div id="about" role="textbox" aria-label="About" contenteditable="true"
+        oninput="document.querySelector('#editor-event').textContent=event.isTrusted ? 'trusted' : 'synthetic'"><p><strong>Old profile</strong></p></div>
+      <div id="plain-editor" contenteditable="plaintext-only">Old notes</div>
+      <div id="readonly-editor" role="textbox" aria-label="Read-only editor" contenteditable aria-readonly="true">Keep this</div>
+      <div id="label-only" role="textbox" aria-label="Label only">Keep this too</div>
+      <div id="focus-lost" role="textbox" aria-label="Redirects focus" contenteditable
+        onfocus="document.querySelector('#fixture-email').focus()">Unchanged</div>
+      <output id="editor-event"></output>
+      <script>
+        document.addEventListener('selectionchange', () => {
+          const editor = document.querySelector('#about');
+          const selection = getSelection();
+          if (editor.dataset.adjustedSelection || document.activeElement !== editor || selection.rangeCount !== 1) return;
+          const range = selection.getRangeAt(0);
+          if (range.collapsed || range.startContainer !== editor || range.endContainer !== editor) return;
+          const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+          const first = walker.nextNode();
+          if (!first) return;
+          let last = first;
+          while (walker.nextNode()) last = walker.currentNode;
+          selection.setBaseAndExtent(first, 0, last, last.length);
+          editor.dataset.adjustedSelection = 'true';
+        });
+      </script>
+      ${Array.from({ length: 120 }, (_, i) => `<button>Noise ${i}</button>`).join('')}<button id="message" onclick="document.querySelector('#result').textContent='Interview opened'">Example Engineering interview</button><p id="result"></p>
+      <table role="grid"><tbody><tr role="row" id=":3i"><td>Example Engineering</td><td><div role="link" tabindex="0" onclick="document.querySelector('#result').textContent='Gmail thread opened'">Candidate - Senior AI Engineer Interview</div></td></tr></tbody></table>
       <button class="duplicate">Same</button><button class="duplicate">Same</button><div aria-hidden="true" id="sparse">Sparse text</div>`);
   }
 }).listen(0, '127.0.0.1');
@@ -93,11 +118,51 @@ try {
   assert(!JSON.stringify(otpSnapshot.result).includes('938271'), 'snapshot exposed a verification code');
   assert(!JSON.stringify(otpSnapshot.result).includes('724719'), 'snapshot exposed a labeled verification code');
   assert(!JSON.stringify(otpSnapshot.result).includes('375918'), 'snapshot exposed a generic verification code');
+  const grant = await rpc('claim_control');
+  const editorAuthority = { authority: grant.result.authority };
+  async function fillEditor(id, text) {
+    const inspection = await rpc('query_tab', { selection: select, selector: '#' + id });
+    assert.equal(inspection.status, 'ok', JSON.stringify(inspection));
+    const ref = inspection.result.matches.items[0].ref;
+    assert(ref?.startsWith('backend='), JSON.stringify(inspection));
+    return rpc('fill_observed', {
+      browser_id, target_id, observation_id: inspection.result.observation_id, target: ref, text,
+    }, editorAuthority);
+  }
+  const aboutControl = otpSnapshot.result.controls.find(control => control.id === 'about');
+  assert.equal(aboutControl?.contenteditable, 'true');
+  const about = 'Building Kageha in Rust.\n\nGitHub → https://github.com/veerupandey/kageha\n<b>Literal text</b>\n';
+  const rich = await fillEditor('about', about);
+  assert.equal(rich.status, 'ok', JSON.stringify(rich));
+  const receipt = rich.result.receipt;
+  assert.equal(receipt.state, 'verified');
+  const { salt, value_digest, comparison } = receipt.input_evidence;
+  assert.equal(comparison, 'rich_text_v1');
+  assert(!JSON.stringify(receipt).includes('Building Kageha'));
+  const refreshed = await rpc('observe_tab', { browser_id, target_id, compact: false });
+  assert.equal(refreshed.status, 'ok', JSON.stringify(refreshed));
+  const valueProbe = await rpc('query_tab', { selection: select, selector: '#about',
+    value_probe: { salt, value_digest, comparison, document_id: receipt.document_id } });
+  assert.equal(valueProbe.result?.value_probe?.value_matches, true, JSON.stringify(valueProbe));
+  const adjusted = await rpc('query_tab', { selection: select, selector: '#about[data-adjusted-selection="true"]' });
+  assert.equal(adjusted.result.matches.count, 1);
+  const editorEvent = await rpc('query_tab', { selection: select, selector: '#editor-event' });
+  assert.equal(editorEvent.result.matches.items[0].text, 'trusted');
+  for (const [id, text] of [['about', ''], ['plain-editor', ' first  line\n\nsecond line ']]) {
+    const filled = await fillEditor(id, text);
+    assert.equal(filled.result?.receipt?.state, 'verified', JSON.stringify(filled));
+  }
+  for (const [id, code] of [['readonly-editor', 'input_readonly'], ['label-only', 'element_not_editable'], ['focus-lost', 'focused_element_changed']]) {
+    const result = await fillEditor(id, 'Must not be written');
+    assert.equal(result.error?.code, code, JSON.stringify(result));
+    assert.equal(result.execution_phase, 'not_dispatched');
+  }
+  const untouched = await rpc('query_tab', { selection: select, selector: '#fixture-email' });
+  assert.equal(untouched.result.matches.items[0].value, 'test@example.com');
   const inspected = await rpc('query_tab', { selection: select, selector: '#message', limit: 1 });
   assert.equal(inspected.status, 'ok', JSON.stringify(inspected));
   const target = inspected.result.matches.items[0].ref;
   assert(target.startsWith('backend='), JSON.stringify(inspected));
-  const grant = await rpc('claim_control');
   const clicked = await rpc('click_observed', { browser_id, target_id, observation_id: inspected.result.observation_id, target, expected_selector: '#result', expected_text: 'Interview opened' }, { authority: grant.result.authority });
   assert.equal(clicked.status, 'ok', JSON.stringify(clicked));
   const stale = await rpc('click_observed', { browser_id, target_id, observation_id: inspected.result.observation_id, target }, { authority: grant.result.authority });
@@ -105,8 +170,8 @@ try {
   assert.equal(stale.execution_phase, 'not_dispatched');
   // Recorded arguments from session 04a7cf4e1024, unchanged apart from selection.
   for (const args of [
-    { selector: '[role="row"]', text: 'Seequent' },
-    { selector: '#\\:3i', text: 'Rakesh - Senior AI Developer Part I' },
+    { selector: '[role="row"]', text: 'Example Engineering' },
+    { selector: '#\\:3i', text: 'Candidate - Senior AI Engineer Interview' },
     { selector: 'tbody tr[role="row"] td div[role="link"]', text: 'Senior AI Developer Part I' },
     { selector: '#\\:3i > td > div[role="link"]' },
     { selector: 'body', text: 'AI' },
@@ -147,7 +212,7 @@ try {
     assert(Date.now() < deadline, `Temporary research profiles leaked: ${profiles.length}`);
     await pause(25);
   }
-  console.log('Passed recorded Gmail inspections, oversized body text, distinct duplicate refs, sparse AX, row click, stale refs, delayed empty-title pages, redirects, unreadable pages, and unavailable sources.');
+  console.log('Passed rich-text fills, recorded Gmail inspections, oversized body text, distinct duplicate refs, sparse AX, row click, stale refs, delayed empty-title pages, redirects, unreadable pages, and unavailable sources.');
 } finally {
   if (child.exitCode !== null || child.signalCode !== null) console.error('Browser exited unexpectedly:', child.exitCode, child.signalCode, errors);
   child.kill('SIGTERM');

@@ -41,6 +41,17 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     #[test]
+    fn independent_ephemeral_hosts_have_separate_effect_receipts() {
+        let call = json!({"id":"same","name":"image","arguments":{}});
+        for owner in ["first", "second"] {
+            let db = crate::agent_host::DatabaseState::open(
+                rusqlite::Connection::open_in_memory().unwrap(),
+            ).unwrap();
+            let receipt = run(&db, "same", &call, &json!({}), || Ok(json!(owner))).unwrap();
+            assert_eq!(receipt, json!(owner));
+        }
+    }
+    #[test]
     fn receipt_publication_failure_preserves_uncertain_outcome() {
         let root = tempfile::tempdir().unwrap();
         let db = crate::agent_host::DatabaseState::open(

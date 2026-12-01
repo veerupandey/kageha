@@ -103,12 +103,16 @@ const model = http.createServer(async (request, reply) => {
             break;
           case 1:
           case 3:
+          case 5:
             message = tool("computer_observe", {}, "observe-" + results.length);
             break;
           case 2:
-            message = action("type_text", { text: "workstation desktop input" });
+            message = action("move", { x: 360, y: 450 });
             break;
           case 4:
+            message = action("type_text", { text: "workstation desktop input" });
+            break;
+          case 6:
             message = action("press_key", { key: "Return" });
             break;
           default:
@@ -241,6 +245,15 @@ try {
 
   const desktopTurn = await turn("desktop-input", "Use the Docker terminal window");
   assert.equal(docker(["exec", container, "cat", "/work/outputs/desktop.txt"]), "workstation desktop input", desktopTurn.message);
+  const cursorFrame = await preview();
+  assert.equal(cursorFrame.agent_pointer.desktopEpoch, cursorFrame.service_epoch);
+  assert.deepEqual(cursorFrame.agent_pointer.events.map(({kind, points}) => ({kind, points})),
+    [{kind:"move",points:[{x:0.25,y:0.5}]}]);
+  await ok(chat + "/computer/lease", { action: "take" });
+  assert.equal((await preview()).agent_pointer, null);
+  await ok(chat + "/computer/lease", { action: "return" });
+  assert.equal((await preview()).agent_pointer, null);
+  console.log("Agent cursor matched the Linux preview frame and cleared at handoff");
   const job = await turn("docker-job", "Start and stop a Docker job");
   assert.equal(JSON.parse(job.message).state, "killed");
   console.log("Agent typed into a Linux terminal window and cancelled a background shell job");

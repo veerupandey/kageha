@@ -12,6 +12,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 pub(crate) struct Host {
     pub supervisor: Arc<Supervisor>,
@@ -83,6 +84,7 @@ fn path(db: &Database) -> ApiResult<PathBuf> {
     let connection = db.lock().map_err(db_error)?;
     Ok(connection
         .path()
+        .filter(|file| !file.is_empty() && *file != ":memory:")
         .map(|p| {
             Path::new(p)
                 .parent()
@@ -326,7 +328,8 @@ impl Host {
                 "SELECT r.id FROM ui_runtime_runs r LEFT JOIN ui_goals g ON g.turn=r.id
                  WHERE r.state='prepared' AND
                  ((g.state='active' AND json_extract(r.spec,'$.input.configuration.goal_continuation')=1)
-                    OR json_extract(r.spec,'$.input.configuration.run_change_continuation')=1)
+                    OR json_extract(r.spec,'$.input.configuration.run_change_continuation')=1
+                    OR json_extract(r.spec,'$.input.configuration.scheduled_occurrence')=1)
                  ORDER BY r.rowid LIMIT 16",
             ).map_err(db_error)?;
             let rows = query.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?
@@ -487,6 +490,34 @@ fn remote_completion(remote: &Value, run: &RunRecord) -> Option<Completion> {
     Some(Completion { state, result })
 }
 
+fn bridge_active(remote: &Value) -> bool {
+    matches!(remote["state"].as_str(), Some("running" | "queued" | "staged" | "cancelling"))
+}
+
+fn recoverable_bridge_goal(db: &Connection, run: &RunRecord) -> rusqlite::Result<bool> {
+    if run.state != RunState::Running || run.cancel_requested || run.spec.depth != 0
+        || run.spec.parent_run.is_some() || run.spec.input["configuration"]["agent_mode"] != "goal"
+    {
+        return Ok(false);
+    }
+    db.query_row("SELECT EXISTS(SELECT 1 FROM ui_turn_checkpoints c JOIN ui_goals g ON c.turn_id=g.turn
+        WHERE g.chat=?1 AND g.turn=?2 AND g.state='active' AND g.decision!='blocked'
+          AND c.phase='ready' AND c.step != '')",
+        params![run.spec.session, run.spec.turn], |row| row.get(0))
+}
+
+fn bridge_restart_result(remote: &Value, cancelled_for_recovery: bool) -> Option<Completion> {
+    let result = &remote["completion"]["result"];
+    let safe_stop = matches!(remote["state"].as_str(), Some("interrupted"))
+        || remote["state"] == "cancelled" && cancelled_for_recovery
+        || remote["state"] == "failed" && result["failure_code"] == "runtime_disconnected";
+    (safe_stop && result["uncertain"] != true).then(|| Completion {
+        state: RunState::Interrupted,
+        result: json!({"goal_restart_checkpoint":true,"native_status":"interrupted",
+            "failure_code":"runtime_disconnected","message":"The runtime disconnected after a saved Goal checkpoint."}),
+    })
+}
+
 impl RunExecutor for Executor {
     fn restart(&self, run: &RunRecord) -> kageha_contracts::Result<Restart> {
         // A failed decision must not stop the server; the run is recovered as before.
@@ -515,10 +546,18 @@ impl RunExecutor for Executor {
                 )
                 .optional()
                 .map_err(runtime_error)?;
-            let saved: Value = saved
+            let mut saved: Value = saved
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .ok_or_else(|| runtime_error("Pinned execution configuration unavailable"))?;
-            if &saved != configuration {
+            // Older runs journaled acknowledgment usage after pinning the spec.
+            // Ignore the historical accounting field when validating a resumed run.
+            let mut pinned = configuration.clone();
+            for value in [&mut saved, &mut pinned] {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("acknowledgment");
+                }
+            }
+            if saved != pinned {
                 return Err(runtime_error(
                     "Pinned execution configuration changed before dispatch",
                 ));
@@ -557,8 +596,7 @@ impl RunExecutor for Executor {
     }
 
     fn inspect(&self, run: &RunRecord) -> kageha_contracts::Result<Option<Completion>> {
-        let db = self.db.lock().map_err(runtime_error)?;
-        let receipt: Option<(String, String)> = db
+        let receipt: Option<(String, String)> = self.db.lock().map_err(runtime_error)?
             .query_row(
                 "SELECT status,result FROM ui_runtime_results WHERE turn=?",
                 [&run.spec.turn],
@@ -568,15 +606,32 @@ impl RunExecutor for Executor {
             .map_err(runtime_error)?;
         if receipt.is_none() {
             if let Ok(Some(client)) = kageha_runtime_service::bridge_client::Client::from_env() {
-                if let Ok(remote) = client.status(&run.spec.turn) {
+                if let Ok(mut remote) = client.status(&run.spec.turn) {
+                    let can_recover = recoverable_bridge_goal(&*self.db.lock().map_err(runtime_error)?, run)
+                        .map_err(runtime_error)?;
+                    let mut cancelled_for_recovery = false;
+                    if bridge_active(&remote) {
+                        if let Ok(cancelled) = client.cancel(&run.spec.turn) {
+                            remote = cancelled;
+                            cancelled_for_recovery = can_recover;
+                            if can_recover {
+                                // Never queue a new execution until the old one is fenced.
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while bridge_active(&remote) && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(30));
+                                    let Ok(status) = client.status(&run.spec.turn) else { break };
+                                    remote = status;
+                                }
+                            }
+                        }
+                    }
+                    if can_recover {
+                        if let Some(recovery) = bridge_restart_result(&remote, cancelled_for_recovery) {
+                            return Ok(Some(recovery));
+                        }
+                    }
                     if let Some(completion) = remote_completion(&remote, run) {
                         return Ok(Some(completion));
-                    }
-                    if matches!(
-                        remote["state"].as_str(),
-                        Some("running" | "queued" | "staged" | "cancelling")
-                    ) {
-                        let _ = client.cancel(&run.spec.turn);
                     }
                 }
             }
@@ -587,6 +642,7 @@ impl RunExecutor for Executor {
                 serde_json::from_str::<Value>(&result).map_err(runtime_error)?,
             )
         } else {
+            let db = self.db.lock().map_err(runtime_error)?;
             let legacy: Option<(String, Option<String>)> = db
                 .query_row(
                     "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
@@ -738,7 +794,7 @@ impl RunExecutor for Executor {
                     RunState::Cancelled => Some("cancelled"),
                     _ => None,
                 });
-                webui::insert_event(&tx,&run.spec.session,&run.spec.turn,"done",json!({"run_id":run.spec.session,"status":if native=="unverified"{"unverified"}else if run.state==RunState::Succeeded{"success"}else if run.state==RunState::Cancelled{"cancelled"}else{"error"},"message":message,"speaker":detail["speaker"],"failure_cause":if run.state==RunState::Succeeded{""}else{message},"failure_code":failure_code,"failure_id":detail["failure_id"],"failure_detail":detail["failure_detail"],"artifacts":artifacts,"turn_artifacts":artifacts,"sources":[]})).map_err(runtime_error)?;
+                webui::insert_event(&tx,&run.spec.session,&run.spec.turn,"done",json!({"run_id":run.spec.session,"status":if native=="unverified"{"unverified"}else if run.state==RunState::Succeeded{"success"}else if run.state==RunState::Cancelled{"cancelled"}else{"error"},"message":message,"speaker":detail["speaker"],"failure_cause":if run.state==RunState::Succeeded{""}else{message},"failure_code":failure_code,"failure_id":detail["failure_id"],"failure_detail":detail["failure_detail"],"storefront_limit":detail["storefront_limit"],"artifacts":artifacts,"turn_artifacts":artifacts,"sources":[]})).map_err(runtime_error)?;
             }
         }
         if run.state.terminal() && exists_session

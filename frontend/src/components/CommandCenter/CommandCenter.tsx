@@ -4,15 +4,31 @@ import { AgentAvatar } from "../Sidebar/AgentAvatar";
 import { HeroInput } from "./HeroInput";
 import { QuickActions } from "./QuickActions";
 import { ThreadCard } from "./ThreadCard";
+import { TeamWorkLog } from "./TeamWorkLog";
 
 export function CommandCenter() {
   const sessions = useAppStore((s) => s.sessions);
   const openSession = useAppStore((s) => s.openSession);
   const prefetchSession = useAppStore((s) => s.prefetchSession);
   const personas = useAppStore((s) => s.personas);
+  const teams = useAppStore((s) => s.teams);
+  const activeTeamId = useAppStore((s) => s.activeTeamId);
+  const team = teams.find((team) => team.id === activeTeamId && team.work_log === true);
   const activePersonaId = useAppStore((s) => s.activePersonaId);
   const activePersona = personas.find((persona) => persona.id === activePersonaId);
   const customAgent = activePersona && !activePersona.builtin ? activePersona : null;
+
+  if (team) {
+    return (
+      <div className="ka-command-center flex min-h-0 flex-1 flex-col items-center px-4 py-8 sm:py-12">
+        <div className="flex w-full max-w-[700px] flex-col gap-6">
+          <h1 className="ka-command-center-title text-4xl font-bold tracking-tight text-ink">{team.name}</h1>
+          <HeroInput />
+          <TeamWorkLog key={team.id} teamId={team.id} onOpen={(chatId) => withViewTransition(() => void openSession(chatId))} />
+        </div>
+      </div>
+    );
+  }
 
   const recentSessions = sessions
     .filter((session) => !session.archived)

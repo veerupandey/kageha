@@ -82,10 +82,11 @@ vi.mock("../api/client", () => ({
             ready: false,
             hint: "Kimi, DeepSeek, and Qwen on one key",
           },
+          { id: "cheapllm", label: "cheapllm", kind: "custom", ready: false },
         ],
         models: [{ id: "glm-5.3", provider: "zai", model: "GLM-5.3", ready: true }],
         default_model: "glm-5.3",
-        roles: { default: "glm-5.3", planner: "glm-5.3", worker: "glm-5.3" },
+        roles: { default: "glm-5.3", planner: "glm-5.3", worker: "glm-5.3", acknowledgment: "glm-5.3" },
         search: searchState.current,
       };
     }
@@ -188,6 +189,8 @@ describe("Settings", () => {
     expect(screen.getAllByText("SiliconFlow").length).toBeGreaterThan(0);
     expect(screen.getByLabelText("OpenAI API key")).toBeInTheDocument();
     expect(screen.getByLabelText("Anthropic API key")).toBeInTheDocument();
+    expect(screen.getByLabelText("CheapLLM API key")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Get a free API key" })).toHaveAttribute("href", "https://cheapllm.shop/login");
   });
 
   it("shows the active web search and vision hop", async () => {
@@ -208,29 +211,27 @@ describe("Settings", () => {
     expect(screen.getByPlaceholderText("Paste BRAVE_API_KEY")).toBeInTheDocument();
   });
 
-  it("explains that Codex Runtime uses its native hosted search", async () => {
+  it("keeps Auto selected when it prefers the verified model provider", async () => {
     useAppStore.setState({
-      modelOverride: "gpt-codex-terra",
+      modelOverride: "gemini-hydrogen",
       modelCatalog: [
         {
-          id: "gpt-codex-terra",
-          provider: "openai-codex-app",
-          label: "GPT 5.6 Terra",
-          family: "Codex",
+          id: "gemini-hydrogen",
+          provider: "gemini",
+          label: "Gemini 4 Hydrogen",
           ready: true,
-          capabilities: ["tool_calling", "vision", "reasoning", "web_search"],
+          native_search: "gemini",
         },
       ],
     });
     render(
       <SettingsDialog tab="search" onClose={() => {}} onTabChange={() => {}} />,
     );
-    expect(await screen.findByText("Using Codex hosted search")).toBeInTheDocument();
+    expect(await screen.findByText("Using Google Search via Gemini")).toBeInTheDocument();
     expect(
-      screen.getByText(/Codex hosted search is active for the selected model/),
+      screen.getByText(/Auto uses Google Search via Gemini when available/),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Switch to another model to restore Z.AI Web Search Prime/)).toBeInTheDocument();
-    expect(screen.getByRole("radio", { name: "Codex hosted search" })).toHaveAttribute(
+    expect(screen.getByRole("radio", { name: "Auto (free first, paid fallback)" })).toHaveAttribute(
       "aria-checked",
       "true",
     );
@@ -326,6 +327,7 @@ describe("Settings", () => {
       <SettingsDialog tab="models" onClose={() => {}} onTabChange={() => {}} />,
     );
     const planner = await screen.findByLabelText("Planner model");
+    expect(screen.queryByLabelText("Acknowledgment model")).not.toBeInTheDocument();
     expect(planner).toHaveTextContent("GLM 5.3");
     expect(planner).toHaveTextContent("Z.AI");
     fireEvent.pointerDown(planner, { button: 0, pointerId: 1, pointerType: "mouse" });

@@ -352,7 +352,15 @@ impl ToolPort for BoundTools<'_> {
         // An excluded/stale tool receives a known denial in execute(), allowing
         // the model to choose an allowed alternative. Scheduling admits no input.
         if !self.base.discover_in(&context)?.iter().any(|spec|spec["function"]["name"]==call.name){return Ok(DispatchAccess::Exclusive);}
-        self.base.dispatch_access_in(&context,call)
+        let access = self.base.dispatch_access_in(&context, call)?;
+        if matches!(&access, DispatchAccess::Resource(resource) if resource.is_empty())
+            && self.journal.is_some() {
+            // Read-only bindings can normally fan out without a resource key.
+            // Identical protected reads must observe each other's policy decisions.
+            return Ok(DispatchAccess::Resource(format!("standalone-approval:{}",
+                digest(&json!([call.name, call.arguments])))));
+        }
+        Ok(access)
     }
 
     fn discover(&self) -> io::Result<Vec<Value>> {
@@ -480,13 +488,27 @@ impl ToolPort for BoundTools<'_> {
                             evidence: &evidence,
                         }
                     });
-                    let record = journal.prepare_profile(
+                    let (record, reused) = journal.prepare_profile_reusing_denial(
                         &request,
+                        &continuation::previous_approval_turns(self.store, self.run).map_err(io::Error::other)?,
                         reviewer.as_ref().map(|r| r as &dyn ReviewPort),
                         control,
                     )?;
                     if record.state == ApprovalState::Denied {
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,"Automatic review denied this action. Do not circumvent through another tool; choose a materially safer alternative or ask the user."));
+                        let code = if reused { "unchanged_approval_denial" } else { "automatic_approval_denied" };
+                        let summary = if reused {
+                            "Automatic review already denied this exact action. Continue independent authorized work or report the blocked action. An explicit user override is required for another review."
+                        } else {
+                            "Automatic review denied this action. Continue independent authorized work or report the blocked action."
+                        };
+                        return Ok(ToolReply {
+                            content: json!({"error_code":code,"summary":summary,"approval_id":record.id,
+                                "execution_phase":"not_dispatched","retryable":false}).to_string(),
+                            is_error: true,
+                            outcome: Some(ToolOutcome { kind: ToolOutcomeKind::Blocked, code: code.into(),
+                                resource: record.id, revision: record.revision.to_string(),
+                                recovery: Some(RecoveryAction::ChangeStrategy), evidence: vec![] }),
+                        });
                     }
                     kageha_contracts::request_budget::waiting(||journal.wait(&record.id, &request.authority, control))?
                 }

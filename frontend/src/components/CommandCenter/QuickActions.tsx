@@ -21,11 +21,14 @@ export function QuickActions() {
   const handleClick = (prompt: string) => {
     setDraft(prompt);
     requestAnimationFrame(() => {
-      const input = document.getElementById("message-input");
-      if (input instanceof HTMLTextAreaElement) {
-        input.focus();
-        input.setSelectionRange(prompt.length, prompt.length);
-      }
+      requestAnimationFrame(() => {
+        const input = document.getElementById("message-input");
+        if (input instanceof HTMLTextAreaElement) {
+          input.focus();
+          input.setSelectionRange(prompt.length, prompt.length);
+          input.dispatchEvent(new Event("select", { bubbles: true }));
+        }
+      });
     });
   };
 

@@ -1,0 +1,15 @@
+{
+  "name": "Stop the Orto reply monitor (Nov 21, 2026)",
+  "source": "Pilot delivery.sqlite inbox rows 99-110. The owner sent 'Please cancel monitoring' and got 'Which conversation is this for?' four times while two Orto check tasks were waiting on questions. Fixed on Nov 21 (stop words now run before routing); this fixture guards against a regression. The follow-ups 'Both', 'Install' and 'You idiot' are omitted because they only answered the buggy prompt.",
+  "real": {"clarify_prompts": 4},
+  "channel": "imessage",
+  "maxNewTasks": 2,
+  "steps": [
+    {"owner": "Check my email and the booking page for my existing Orto Artisan Pasta reservation. Read-only, tell me if the time changed", "creates": "check", "expect": ["new"]},
+    {"agent": {"task": "check", "ask": "Orto shows 8:00 PM for four. Should I keep watching the restaurant chat for a staff reply until 8 PM?"}},
+    {"owner": "Can you check the chat?", "creates": "chat", "expect": ["new", "continue:check", "answer:check"]},
+    {"agent": {"task": "chat", "ask": "Staff haven’t replied yet. Want me to message the restaurant again?"}},
+    {"agent": {"task": "check", "ask": "Orto shows 8:00 PM for four. Should I keep watching the restaurant chat for a staff reply until 8 PM?"}},
+    {"owner": "Please cancel monitoring", "expect": ["control"]}
+  ]
+}

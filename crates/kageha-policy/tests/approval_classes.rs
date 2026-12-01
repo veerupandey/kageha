@@ -37,7 +37,8 @@ const READ_TOOLS: &[&str] = &[
     "browser_preview_status", "transcribe_audio", "agent_status", "agent_wait", "agent_wait_any",
 ];
 const WORKSPACE_TOOLS: &[&str] = &[
-    "write_file", "edit_file", "memory_put", "memory_delete", "text_to_speech", "generate_image", "ask_human",
+    "creative_catalog_add",
+    "write_file", "edit_file", "memory_put", "memory_delete", "text_to_speech", "generate_image", "retrieve_storefront_image", "ask_human",
     "agent_spawn", "agent_cancel", "computer_release", "record_required_outcomes", "amend_required_outcome",
     "record_outcome_evidence", "report_blocker", "task_plan_update", "task_plan_revise", "propose_run_change",
     "goal_update",

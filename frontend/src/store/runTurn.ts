@@ -558,8 +558,7 @@ export async function runTurn(
               ? (data.payload as Record<string, unknown>)
               : {};
           const sourceKind = String(payload.source_kind || kind);
-          const isBudgetTelemetry = kind === "request_budget" || sourceKind === "request_budget";
-          if (isBudgetTelemetry) {
+          if ([kind, sourceKind].some((name) => name === "request_budget" || name === "model_first_visible_output")) {
             set((s) => {
               const run = s.runs[sessionId];
               if (!run) return s;

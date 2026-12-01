@@ -15,7 +15,34 @@ const oneTimeToolPrompts: Record<string, { title: string; label: string }> = {
   host_import_files: { title: "Read host files into this chat", label: "Allow these files" },
   computer_request_control: { title: "Use keyboard and pointer in this turn", label: "Allow control this turn" },
   computer_launch_app: { title: "Open an installed application", label: "Allow launch once" },
+  skill_install: { title: "Approve skill import", label: "Install this skill" },
 };
+
+function skillImportDetail(detail: string): string {
+  const prefix = "Install the inspected skill package: ";
+  if (!detail.startsWith(prefix)) return detail;
+  try {
+    const review = JSON.parse(detail.slice(prefix.length));
+    if (typeof review.name !== "string" || typeof review.source !== "string") return detail;
+    const lines = [review.name, `Source ${review.source}`];
+    if (review.existing && Number.isInteger(review.existing.revision)) {
+      lines.push(`Replaces installed revision ${review.existing.revision}`);
+    }
+    if (Number.isInteger(review.file_count)) {
+      lines.push(`${review.file_count} package file${review.file_count === 1 ? "" : "s"}${review.has_scripts === true ? " including helper scripts" : ""}`);
+    }
+    if (Array.isArray(review.required_runtimes) && review.required_runtimes.length) {
+      lines.push(`Requires ${review.required_runtimes.join(", ")}`);
+    }
+    if (typeof review.package_sha256 === "string") lines.push(`Package SHA-256 ${review.package_sha256}`);
+    if (typeof review.instructions_excerpt === "string" && review.instructions_excerpt.trim()) {
+      lines.push("", "Excerpt from SKILL.md", review.instructions_excerpt);
+    }
+    return lines.join("\n");
+  } catch {
+    return detail;
+  }
+}
 
 /** Plan Build approval — focused on approve/suggest/deny. */
 function PlanApprovalBanner({
@@ -586,7 +613,7 @@ export function ApprovalBanner() {
     <ToolApprovalBanner
       key={pending.approval_id}
       title={title}
-      detail={detail}
+      detail={pending.action === "skill_install" ? skillImportDetail(detail) : detail}
       onceLabel={once?.label ?? (pending.profile_scoped ? "Allow once" : undefined)}
       onApprove={(scope) => void resolveApproval(true, "", scope)}
       onDeny={() => void resolveApproval(false)}

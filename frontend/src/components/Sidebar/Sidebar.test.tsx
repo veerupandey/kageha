@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../store";
 import { Sidebar } from "./Sidebar";
@@ -28,6 +28,26 @@ describe("workspace navigation", () => {
       expect(within(rail).getByTitle("Jobs")).toBeInTheDocument();
     }
   });
+
+  it("navigates when clicking collapsed rail icons and resets session on Command Center", () => {
+    const newChat = vi.fn().mockResolvedValue(undefined);
+    const onAgentSelect = vi.fn();
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: vi.fn() });
+    useAppStore.setState({
+      sessions: [], personas: [], teams: [], projects: [], sessionId: "active-session",
+      meta: { features: { jobs: true, worktrees: true, peers: false } },
+      personaEditor: null, newChat, loadProjects: vi.fn().mockResolvedValue(undefined),
+    });
+    render(<Sidebar open collapsed onAgentSelect={onAgentSelect} />);
+
+    expect(screen.queryByRole("button", { name: "Agent Network" })).not.toBeInTheDocument();
+    const rail = screen.getByRole("complementary", { name: "Collapsed sidebar" });
+    fireEvent.click(within(rail).getByTitle("Jobs"));
+    expect(onAgentSelect).toHaveBeenCalledWith("jobs");
+    fireEvent.click(within(rail).getByTitle("Command Center"));
+    expect(onAgentSelect).toHaveBeenCalledWith("command-center");
+    expect(newChat).toHaveBeenCalledOnce();
+  });
 });
 
 describe("minimizing the sidebar", () => {
@@ -52,6 +72,34 @@ describe("minimizing the sidebar", () => {
 });
 
 describe("opening sidebar threads", () => {
+  it("starts a thread from the Threads heading while the list is collapsed", async () => {
+    const previousNewChat = useAppStore.getState().newChat;
+    const newChat = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => key === "kageha.sidebar.threads" ? "1" : null,
+      setItem: vi.fn(),
+    });
+    useAppStore.setState({
+      sessions: [], personas: [], teams: [], projects: [], meta: null,
+      selectedProjectId: null, personaEditor: null, newChat,
+      loadProjects: vi.fn().mockResolvedValue(undefined),
+    });
+    try {
+      render(<Sidebar open collapsed={false} onClose={onClose} />);
+
+      const threads = within(screen.getByRole("region", { name: "Threads" }));
+      expect(threads.getByRole("button", { name: "Threads" })).toHaveAttribute("aria-expanded", "false");
+      fireEvent.click(threads.getByRole("button", { name: "New thread" }));
+
+      expect(newChat).toHaveBeenCalledOnce();
+      await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    } finally {
+      cleanup();
+      useAppStore.setState({ newChat: previousNewChat });
+    }
+  });
+
   it("closes the drawer and leaves resource panels before session loading completes", () => {
     const openSession = vi.fn(() => new Promise<void>(() => {}));
     const onClose = vi.fn();

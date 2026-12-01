@@ -53,6 +53,7 @@ pub(crate) fn classify(error: &io::Error) -> (Next, &'static str) {
         Some(ModelFailureKind::ContextLimit) => return (Next::Surface, "context_limit"),
         Some(ModelFailureKind::OutputLimit) => return (Next::Surface, "output_limit"),
         Some(ModelFailureKind::InterruptedStream) => return (Next::Surface, "interrupted_stream"),
+        Some(ModelFailureKind::InvalidToolProposal) => return (Next::Surface, "invalid_tool_call"),
         _ => {}
     }
     if error.kind() == io::ErrorKind::Interrupted {

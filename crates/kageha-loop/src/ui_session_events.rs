@@ -164,7 +164,10 @@ pub(crate) fn project_child_event(
                 json!({"job_id":id,"source_session_id":chat,"source_turn_id":turn,"activity":webui::event_frame(0,turn,event,payload)}),
             )?;
         }
-        publish_worker(db, &id, turn)?;
+        // Text and reasoning chunks update the trace without changing the job state.
+        if event != "event" || payload["kind"] != "stream_item" {
+            publish_worker(db, &id, turn)?;
+        }
     }
     notify();
     Ok(())
@@ -240,7 +243,8 @@ impl Read for SessionEvents {
         }
     }
 }
-pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64) -> io::Result<()> {
+pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
+    from_snapshot: bool, include_live: bool) -> io::Result<()> {
     if after < 0 {
         server::response(
             request,
@@ -262,9 +266,9 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64) -
         );
         return Ok(());
     }
-    // Snapshot and watermark share one application mutex/SQLite read boundary.
-    // Keep cursor=after: old events may still be needed by an admission handshake.
-    let snapshot = (|| -> io::Result<Value> {
+    // Capture the watermark and worker states together. Consumers requesting
+    // replay keep their supplied cursor, including on an admission handshake.
+    let snapshot = (|| -> io::Result<(i64, Value)> {
         let connection = db
             .lock()
             .map_err(|_| io::Error::other("Database unavailable"))?;
@@ -278,11 +282,15 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64) -
         if !exists {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Session not found"));
         }
-        Ok(
-            json!({"sequence":watermark(&connection,&chat).map_err(io::Error::other)?,"session_id":chat,"workers":workers(&connection,&chat).map_err(io::Error::other)?,"live":webui::session(&connection,&chat).map_err(io::Error::other)?}),
-        )
+        let sequence = watermark(&connection, &chat).map_err(io::Error::other)?;
+        let mut snapshot = json!({"sequence":sequence,"session_id":chat,
+            "workers":workers(&connection,&chat).map_err(io::Error::other)?});
+        if include_live {
+            snapshot["live"] = json!(webui::session(&connection, &chat).map_err(io::Error::other)?);
+        }
+        Ok((sequence, snapshot))
     })();
-    let snapshot = match snapshot {
+    let (sequence, snapshot) = match snapshot {
         Ok(v) => v,
         Err(e) => {
             STREAMS.fetch_sub(1, Ordering::AcqRel);
@@ -301,7 +309,7 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64) -
     let mut reader = SessionEvents {
         db,
         chat,
-        cursor: after,
+        cursor: if from_snapshot { sequence } else { after },
         bytes: io::Cursor::new(format!("event: snapshot\ndata: {snapshot}\n\n").into_bytes()),
     };
     // tiny_http's normal chunk encoder buffers 8 KiB before flushing. That
@@ -310,12 +318,12 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64) -
     let mut writer = request.into_writer();
     // The feed only reads `ui_events`; turns run on their own workers. A client that
     // goes away (a closed tab, a dropped network) ends this response and nothing else.
-    match write_feed(&mut reader, &mut *writer) {
+    match write_sse_feed(&mut reader, &mut *writer) {
         Err(error) if server::client_disconnected(&error) => Ok(()),
         result => result,
     }
 }
-fn write_feed(reader: &mut impl Read, writer: &mut dyn Write) -> io::Result<()> {
+pub(crate) fn write_sse_feed(reader: &mut impl Read, writer: &mut dyn Write) -> io::Result<()> {
     writer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-store\r\nX-Accel-Buffering: no\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     writer.flush()?;
     let mut buffer = [0u8; 8192];
@@ -465,6 +473,17 @@ mod tests {
         tx.rollback().unwrap();
         assert_eq!(watermark(&db, "child").unwrap(), 0);
         assert_eq!(watermark(&db, "parent").unwrap(), 0);
+    }
+    #[test]
+    fn child_text_chunks_reach_the_parent_without_rebuilding_job_state() {
+        let db = db();
+        let payload = json!({"kind":"stream_item","payload":{"item_id":"reply","state":"delta","text":"Hi"}});
+        webui::insert_event(&db, "child", "child-turn", "event", payload).unwrap();
+        let frames = webui::event_frames(&db, "parent", "", 0).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["kind"], "worker_activity");
+        assert_eq!(frames[0]["activity"]["kind"], "stream_item");
+        assert_eq!(frames[0]["activity"]["payload"]["text"], "Hi");
     }
     #[test]
     fn parent_done_does_not_hide_later_worker_events() {

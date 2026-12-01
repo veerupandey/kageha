@@ -1,19 +1,21 @@
 use crate::application_journal::{ActionBackend, ActionJournal};
 use crate::cdp::{self, field, Cdp, Result};
+use crate::private_profile::{PrivateProfile, Restore as PrivateRestore, Session as PrivateSession};
 use crate::{
-    action_journal, actions, observe, panel, protocol, research, script, script_artifact,
+    action_journal, actions, observe, panel, private_idle, protocol, research, script, script_artifact,
     watchdog::OwnedChromium,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Weak;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard, Semaphore};
 use uuid::Uuid;
 
 pub const METHODS: &[&str] = &[
@@ -24,6 +26,7 @@ pub const METHODS: &[&str] = &[
     "disconnect_browser",
     "close_browser",
     "browser_selection",
+    "recover_private_drafts",
     "switch_profile",
     "detach_profile",
     "select_tab",
@@ -39,10 +42,9 @@ pub const METHODS: &[&str] = &[
     "read_page",
 ];
 const MAX_UNCONFIGURED_BROWSERS: usize = 16;
-const EMPTY_BROWSER_IDLE: Duration = Duration::from_secs(15 * 60);
 const MAX_TABS: usize = 32;
 const PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-// A managed profile may have to start an SSH or Docker command before CDP responds.
+// Managed profiles may start an SSH or Docker command before CDP responds.
 const MACHINE_PROFILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reading the selected tab. The attached limit stays inside `PROFILE_PROBE_TIMEOUT`.
 const TAB_READ_OWNED: Duration = Duration::from_secs(2);
@@ -182,6 +184,20 @@ struct SelectionRef {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PreviewRequest {
+    browser_id: String,
+    target_id: String,
+    binding_id: String,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    since_sequence: Option<u64>,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TabClaim {
     binding_id: String,
     browser_id: String,
@@ -253,7 +269,6 @@ struct PanelRequest {
 struct Workspace {
     active: String,
     before_machine: Option<String>,
-    last_used: Option<Instant>,
     profiles: HashMap<String, Browser>,
     revision: u64,
     canary_epoch: Option<String>,
@@ -283,7 +298,7 @@ impl Workspace {
             .map(|(name, browser)| {
                 json!({
                     "name": name, "browser_id": browser.id, "selected": *name == self.active,
-                    "owned": browser.process.is_some(), "connected": browser.online,
+                    "owned": browser.owned(), "connected": browser.online,
                 })
             })
             .collect()
@@ -296,28 +311,199 @@ impl Workspace {
     }
 }
 
+struct ScreencastFrame {
+    sequence: u64,
+    binding_id: String,
+    browser_id: String,
+    target_id: String,
+    width: u64,
+    height: u64,
+    bytes: Vec<u8>,
+}
+
+type ScreencastWatch = Option<std::result::Result<Arc<ScreencastFrame>, &'static str>>;
+
+struct ScreencastHandle {
+    binding_id: String,
+    browser_id: String,
+    target_id: String,
+    quality: u8,
+    rx: watch::Receiver<ScreencastWatch>,
+    stop: watch::Sender<bool>,
+    last_poll_ms: Arc<AtomicU64>,
+}
+
+struct WorkspaceGuard<'a> {
+    browsers: &'a Browsers,
+    workspace_id: String,
+    initial_binding: String,
+    guard: OwnedMutexGuard<Workspace>,
+}
+
+impl Deref for WorkspaceGuard<'_> {
+    type Target = Workspace;
+    fn deref(&self) -> &Workspace {
+        &self.guard
+    }
+}
+
+impl DerefMut for WorkspaceGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Workspace {
+        &mut self.guard
+    }
+}
+
+impl Drop for WorkspaceGuard<'_> {
+    fn drop(&mut self) {
+        let binding = self.guard.binding();
+        if binding != self.initial_binding {
+            self.browsers.publish_binding(&self.workspace_id, binding);
+        }
+    }
+}
+
 pub struct Browsers {
     executable: Option<PathBuf>,
     root: PathBuf,
-    workspaces: Mutex<HashMap<String, Workspace>>,
+    workspaces: std::sync::Mutex<HashMap<String, Arc<Mutex<Workspace>>>>,
+    live_bindings: RwLock<HashMap<String, String>>,
+    input_activity: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    launch_lock: Mutex<()>,
+    browser_capacity: usize,
+    claim_lock: Mutex<()>,
+    screencasts: Mutex<HashMap<String, ScreencastHandle>>,
     revision: AtomicU64,
     adapters: Adapters,
     research_slots: Semaphore,
     canary_epoch: Option<String>,
     initial_profile: String,
+    private_epoch: Option<String>,
     pub action_backend: ActionBackend,
     pub scripts: script::Registry,
 }
 
 impl Browsers {
+    fn publish_binding(&self, workspace_id: &str, binding: String) {
+        if let Ok(mut bindings) = self.live_bindings.write() {
+            bindings.insert(workspace_id.to_owned(), binding);
+        }
+    }
+
+    fn binding_matches(&self, workspace_id: &str, binding_id: &str) -> bool {
+        self.live_bindings
+            .read()
+            .ok()
+            .and_then(|bindings| bindings.get(workspace_id).map(|b| b == binding_id))
+            .unwrap_or(false)
+    }
+
+    fn input_activity_for(&self, workspace_id: &str) -> Arc<AtomicU64> {
+        if let Ok(map) = self.input_activity.read() {
+            if let Some(counter) = map.get(workspace_id) {
+                return Arc::clone(counter);
+            }
+        }
+        let mut map = self
+            .input_activity
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(workspace_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
+    }
+
+    fn note_panel_input(&self, workspace_id: &str) {
+        self.input_activity_for(workspace_id)
+            .store(protocol::now_ms(), Ordering::Relaxed);
+    }
+
+    fn get_workspace_arc(&self, workspace_id: &str) -> Option<Arc<Mutex<Workspace>>> {
+        self.workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workspace_id)
+            .cloned()
+    }
+
+    fn get_or_create_workspace_arc(&self, workspace_id: &str) -> Arc<Mutex<Workspace>> {
+        let mut map = self.workspaces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(arc) = map.get(workspace_id) {
+            return Arc::clone(arc);
+        }
+        let ws = self.empty_workspace();
+        self.publish_binding(workspace_id, ws.binding());
+        let arc = Arc::new(Mutex::new(ws));
+        map.insert(workspace_id.to_owned(), Arc::clone(&arc));
+        arc
+    }
+
+    fn all_workspace_arcs(&self) -> Vec<(String, Arc<Mutex<Workspace>>)> {
+        self.workspaces
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
+    }
+
+    async fn lock_workspace(&self, workspace_id: &str) -> Option<WorkspaceGuard<'_>> {
+        let arc = self.get_workspace_arc(workspace_id)?;
+        let guard = arc.lock_owned().await;
+        let initial_binding = guard.binding();
+        Some(WorkspaceGuard {
+            browsers: self,
+            workspace_id: workspace_id.to_owned(),
+            initial_binding,
+            guard,
+        })
+    }
+
+    async fn lock_or_create_workspace(&self, workspace_id: &str) -> WorkspaceGuard<'_> {
+        let arc = self.get_or_create_workspace_arc(workspace_id);
+        let guard = arc.lock_owned().await;
+        let initial_binding = guard.binding();
+        WorkspaceGuard {
+            browsers: self,
+            workspace_id: workspace_id.to_owned(),
+            initial_binding,
+            guard,
+        }
+    }
+
+    fn try_workspace(&self, workspace_id: &str) -> Option<WorkspaceGuard<'_>> {
+        let guard = self.get_or_create_workspace_arc(workspace_id).try_lock_owned().ok()?;
+        let initial_binding = guard.binding();
+        Some(WorkspaceGuard { browsers: self, workspace_id: workspace_id.to_owned(), initial_binding, guard })
+    }
+
+    async fn other_targets(&self, exclude_workspace: &str) -> BTreeSet<(u16, String)> {
+        let mut targets = BTreeSet::new();
+        for (id, arc) in self.all_workspace_arcs() {
+            if id == exclude_workspace {
+                continue;
+            }
+            let ws = arc.lock().await;
+            for browser in ws.profiles.values() {
+                for target in &browser.targets {
+                    targets.insert((browser.port, target.clone()));
+                }
+            }
+        }
+        targets
+    }
+
+    pub(crate) fn private_session_retention(&self) -> bool {
+        self.private_epoch.is_some()
+    }
+
     pub(crate) fn research_http_transport(&self) -> Option<&'static str> {
         matches!(self.action_backend, ActionBackend::Application | ActionBackend::Standalone)
             .then_some(if self.adapters.curl.is_some() { "curl" } else { "native" })
     }
 
     pub(crate) async fn decision_evidence(&self,request:&protocol::Request,observation:Option<&str>)->Result<(Value,Value)> {
-        let workspaces=self.workspaces.lock().await;
-        let ws=workspaces.get(&request.workspace_id).ok_or("browser_not_launched")?;
+        let ws=self.lock_workspace(&request.workspace_id).await.ok_or("browser_not_launched")?;
         let browser=ws.selected().filter(|b|b.online).ok_or("cdp_unavailable")?;
         if request.method == "close_tab" {
             let target = request.params["target_id"].as_str().ok_or("invalid_params")?;
@@ -344,20 +530,34 @@ impl Browsers {
         action_backend: ActionBackend,
         adapters: Adapters,
         managed: Option<(String, String)>,
+        private_epoch: Option<String>,
     ) -> Self {
         let (canary_epoch, initial_profile) = managed.map_or_else(
             || (None, String::new()),
             |(epoch, profile)| (Some(epoch), profile),
         );
+        let browser_capacity = MAX_UNCONFIGURED_BROWSERS;
+        #[cfg(debug_assertions)]
+        let browser_capacity = std::env::var("KAGEHA_TEST_BROWSER_CAPACITY").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|capacity| (1..=MAX_UNCONFIGURED_BROWSERS).contains(capacity))
+            .unwrap_or(browser_capacity);
         Self {
             executable,
             root,
-            workspaces: Mutex::new(HashMap::new()),
+            workspaces: std::sync::Mutex::new(HashMap::new()),
+            live_bindings: RwLock::new(HashMap::new()),
+            input_activity: RwLock::new(HashMap::new()),
+            launch_lock: Mutex::new(()),
+            browser_capacity,
+            claim_lock: Mutex::new(()),
+            screencasts: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(0),
             adapters,
             research_slots: Semaphore::new(2),
             canary_epoch,
             initial_profile,
+            private_epoch,
             action_backend,
             scripts: script::Registry::default(),
         }
@@ -370,7 +570,7 @@ impl Browsers {
     fn empty_workspace(&self) -> Workspace {
         Workspace {
             active: self.initial_profile.clone(),
-            canary_epoch: self.canary_epoch.clone(),
+            canary_epoch: self.canary_epoch.clone().or_else(|| self.private_epoch.clone()),
             ..Workspace::default()
         }
     }
@@ -463,6 +663,156 @@ impl Browsers {
         .unwrap_or(Err("deadline_exceeded"))
     }
 
+    async fn stop_screencast(&self, workspace: &str) {
+        if let Some(handle) = self.screencasts.lock().await.remove(workspace) {
+            let _ = handle.stop.send(true);
+        }
+    }
+
+    async fn stream_preview(
+        &self,
+        request: &protocol::Request,
+        preview: PreviewRequest,
+    ) -> Result<(Value, Vec<u8>)> {
+        let since = preview.since_sequence.unwrap_or(0);
+        let quality = preview.quality.unwrap_or(78).clamp(50, 95);
+        let wait_ms = preview.wait_ms.unwrap_or(1500).min(2500);
+        let (port, path, document, size, owned) = {
+            let ws = self
+                .lock_workspace(&request.workspace_id)
+                .await
+                .ok_or("browser_not_launched")?;
+            self.publish_binding(&request.workspace_id, ws.binding());
+            let b = ws.selected().ok_or("browser_not_launched")?;
+            if ws.binding() != preview.binding_id
+                || !b.online
+                || b.id != preview.browser_id
+                || b.selected != preview.target_id
+                || !b.targets.contains(&preview.target_id)
+            {
+                return Err("browser_binding_changed");
+            }
+            (
+                b.port,
+                b.path.clone(),
+                b.selected_document.clone(),
+                b.viewport,
+                b.owned(),
+            )
+        };
+        let last_input_ms = self.input_activity_for(&request.workspace_id);
+        let mut rx = {
+            let mut screencasts = self.screencasts.lock().await;
+            let reuse = screencasts.get(&request.workspace_id).is_some_and(|h| {
+                h.binding_id == preview.binding_id
+                    && h.browser_id == preview.browser_id
+                    && h.target_id == preview.target_id
+                    && h.quality == quality
+                    && !*h.stop.borrow()
+                    && !matches!(&*h.rx.borrow(), Some(Err(_)))
+            });
+            if reuse {
+                let handle = screencasts.get(&request.workspace_id).unwrap();
+                handle.last_poll_ms.store(protocol::now_ms(), Ordering::Relaxed);
+                handle.rx.clone()
+            } else {
+                if let Some(old) = screencasts.remove(&request.workspace_id) {
+                    let _ = old.stop.send(true);
+                }
+                let (tx, rx) = watch::channel(None);
+                let (stop_tx, stop_rx) = watch::channel(false);
+                let last_poll_ms = Arc::new(AtomicU64::new(protocol::now_ms()));
+                let params = ScreencastConfig {
+                    port,
+                    path,
+                    document,
+                    expected_size: size,
+                    owned,
+                    binding_id: preview.binding_id.clone(),
+                    browser_id: preview.browser_id.clone(),
+                    target_id: preview.target_id.clone(),
+                    quality,
+                    last_poll_ms: Arc::clone(&last_poll_ms),
+                    last_input_ms: Arc::clone(&last_input_ms),
+                    tx,
+                    stop: stop_rx,
+                };
+                tokio::spawn(run_screencast(params));
+                screencasts.insert(
+                    request.workspace_id.clone(),
+                    ScreencastHandle {
+                        binding_id: preview.binding_id.clone(),
+                        browser_id: preview.browser_id.clone(),
+                        target_id: preview.target_id.clone(),
+                        quality,
+                        rx: rx.clone(),
+                        stop: stop_tx,
+                        last_poll_ms,
+                    },
+                );
+                rx
+            }
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let current = rx.borrow_and_update().clone();
+            match current {
+                Some(Ok(frame)) if frame.binding_id == preview.binding_id && frame.sequence > since => {
+                    if !self.binding_matches(&request.workspace_id, &preview.binding_id) {
+                        self.stop_screencast(&request.workspace_id).await;
+                        return Err("browser_binding_changed");
+                    }
+                    return Ok((
+                        json!({
+                            "binding_id": frame.binding_id,
+                            "browser_id": frame.browser_id,
+                            "target_id": frame.target_id,
+                            "width": frame.width,
+                            "height": frame.height,
+                            "content_type": "image/jpeg",
+                            "byte_length": frame.bytes.len(),
+                            "sequence": frame.sequence,
+                        }),
+                        frame.bytes.clone(),
+                    ));
+                }
+                Some(Err(code)) => {
+                    self.stop_screencast(&request.workspace_id).await;
+                    return Err(code);
+                }
+                _ => {}
+            }
+            if wait_ms == 0 {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+                break;
+            }
+            if rx.has_changed().is_err() && rx.borrow().is_none() {
+                break;
+            }
+        }
+        if !self.binding_matches(&request.workspace_id, &preview.binding_id) {
+            self.stop_screencast(&request.workspace_id).await;
+            return Err("browser_binding_changed");
+        }
+        Ok((
+            json!({
+                "binding_id": preview.binding_id,
+                "browser_id": preview.browser_id,
+                "target_id": preview.target_id,
+                "unchanged": true,
+                "sequence": since,
+                "byte_length": 0,
+            }),
+            Vec::new(),
+        ))
+    }
+
     async fn capture_preview(&self, request: &protocol::Request) -> Result<(Value, Vec<u8>)> {
         let (p, format, quality, max_width, maximum, full_page, clip) =
             if request.method == "capture_tab" {
@@ -484,14 +834,18 @@ impl Browsers {
                     capture.clip,
                 )
             } else {
-                let selection =
+                let preview: PreviewRequest =
                     serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-                let quality = request.params["quality"]
-                    .as_u64()
-                    .unwrap_or(82)
-                    .clamp(50, 95) as u8;
+                if preview.since_sequence.is_some() {
+                    return self.stream_preview(request, preview).await;
+                }
+                let quality = preview.quality.unwrap_or(82).clamp(50, 95);
                 (
-                    selection,
+                    SelectionRef {
+                        browser_id: preview.browser_id,
+                        target_id: preview.target_id,
+                        binding_id: preview.binding_id,
+                    },
                     ImageFormat::Jpeg,
                     quality,
                     0,
@@ -501,9 +855,9 @@ impl Browsers {
                 )
             };
         let (port, path, document, size) = {
-            let workspaces = self.workspaces.lock().await;
-            let ws = workspaces
-                .get(&request.workspace_id)
+            let ws = self
+                .lock_workspace(&request.workspace_id)
+                .await
                 .ok_or("browser_not_launched")?;
             let b = ws.selected().ok_or("browser_not_launched")?;
             if ws.binding() != p.binding_id
@@ -618,9 +972,9 @@ impl Browsers {
         {
             return Err("browser_binding_changed");
         }
-        let workspaces = self.workspaces.lock().await;
-        if workspaces
-            .get(&request.workspace_id)
+        if self
+            .lock_workspace(&request.workspace_id)
+            .await
             .is_none_or(|ws| ws.binding() != p.binding_id)
         {
             return Err("browser_binding_changed");
@@ -638,12 +992,35 @@ impl Browsers {
             return Err("deadline_exceeded");
         }
         let dispatched = AtomicBool::new(false);
+        let freed_slot = AtomicBool::new(false);
         let result = tokio::time::timeout(
             Duration::from_millis(remaining),
-            self.run(request, &dispatched),
+            async {
+                let method = request.method.as_str();
+                if self.private_session_retention() && (matches!(method,
+                    "open_tab" | "list_tabs" | "observe_tab" | "query_tab" | "select_tab"
+                    | "panel_action" | "run_script" | "submission_context" | "confirm_submission"
+                ) || actions::DISPATCH_METHODS.contains(&method)) {
+                    if let Some(ws) = self.lock_workspace(&request.workspace_id).await {
+                        if let Some(browser) = ws.selected() {
+                            browser.note_private_use(&request.workspace_id)?;
+                        }
+                    }
+                }
+                self.run(request, &dispatched, &freed_slot).await
+            },
         )
         .await
         .unwrap_or(Err("deadline_exceeded"));
+        if freed_slot.load(Ordering::Relaxed) {
+            return Ok(match result {
+                Ok(mut reply) => {
+                    reply["capacity_recovery"] = json!({"closed_sessions":1});
+                    reply
+                }
+                Err(error) => json!({"capacity_recovery":{"closed_sessions":1},"launch_error":error}),
+            });
+        }
         if result.is_err() && dispatched.load(Ordering::Relaxed) {
             eprintln!("browser uncertain method={} cause={}", request.method, result.as_ref().unwrap_err());
             Err("action_outcome_uncertain")
@@ -652,13 +1029,142 @@ impl Browsers {
         }
     }
 
-    async fn run(&self, request: &protocol::Request, dispatched: &AtomicBool) -> Result<Value> {
+    fn idle_private_candidates(&self, workspace: &str) -> Result<Vec<private_idle::Candidate>> {
+        let mut candidates = Vec::new();
+        for profile in PrivateProfile::profiles(&self.root).map_err(|_| "browser_profile_state_unavailable")? {
+            let Ok(activity) = profile.activity() else { continue };
+            if activity.workspace == workspace || activity.workspace.is_empty()
+                || activity.workspace.len() > protocol::limit("id_bytes")
+                || activity.workspace.chars().any(char::is_control) || !activity.idle(protocol::now_ms())
+                || !profile.running().unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(Some(saved)) = profile.load() else { continue };
+            candidates.push((activity.last_use_ms, private_idle::Candidate {
+                workspace_id: activity.workspace,
+                browser_id: saved.browser_id,
+            }));
+        }
+        candidates.sort_by_key(|(last_use, _)| *last_use);
+        Ok(candidates.into_iter().take(MAX_UNCONFIGURED_BROWSERS).map(|(_, candidate)| candidate).collect())
+    }
+
+    async fn suspend_idle_private(
+        &self,
+        request: &protocol::Request,
+        candidate: &private_idle::Candidate,
+        blank_only: bool,
+        dispatched: &AtomicBool,
+    ) -> Result<bool> {
+        let workspace = &candidate.workspace_id;
+        let Some(mut ws) = self.try_workspace(workspace) else { return Ok(false) };
+        let verified = tokio::time::timeout(PROFILE_PROBE_TIMEOUT, async {
+            let profile = PrivateProfile::for_workspace(&self.root, workspace, false).ok()?;
+            let saved = profile.load().ok()??;
+            let activity = profile.activity().ok()?;
+            if &activity.workspace != workspace || !activity.idle(protocol::now_ms())
+                || saved.browser_id != candidate.browser_id || !profile.running().ok()?
+                || ws.profiles.get("private").is_some_and(|browser|
+                    browser.id != saved.browser_id || browser.path != saved.debugger_path)
+                || profile.restore().ok()?.is_some()
+                || crate::draft_checkpoint::protects(&profile)
+            {
+                return None;
+            }
+            let (port, path) = endpoint(&profile.endpoint().ok()?)?;
+            if path != saved.debugger_path {
+                return None;
+            }
+            let mut cdp = Cdp::connect(port, &path, true).await.ok()?;
+            let pages = private_idle::pages(&mut cdp).await.ok()?;
+            if blank_only != pages.iter().all(private_idle::Page::blank)
+                || !private_idle::safe_to_suspend(&mut cdp, &pages).await.ok()?
+            {
+                return None;
+            }
+            let mut fingerprints: Vec<_> = pages.iter().filter(|page| page.restorable(&saved.targets))
+                .map(private_idle::Page::fingerprint).collect();
+            fingerprints.sort();
+            Some((profile, path, cdp, fingerprints))
+        }).await;
+        let Ok(Some((profile, path, mut cdp, fingerprints))) = verified else { return Ok(false) };
+        let Ok(journal) = action_journal::Journal::lock_read(&self.root) else { return Ok(false) };
+        if journal.protects_workspace(workspace, request).unwrap_or(true)
+            || crate::draft_checkpoint::protects(&profile)
+            || !request.params["binding_id"].as_str().is_some_and(|binding|
+                self.binding_matches(&request.workspace_id, binding))
+            || request.deadline_ms.saturating_sub(protocol::now_ms()) < 3_000
+        {
+            return Ok(false);
+        }
+        if !fingerprints.is_empty() {
+            profile.save_restore(&PrivateRestore { debugger_path: path, pages: fingerprints })
+                .map_err(|_| "browser_profile_state_unavailable")?;
+        }
+        dispatched.store(true, Ordering::Relaxed);
+        // Chromium commonly closes the socket before sending the close reply.
+        let _ = tokio::time::timeout(Duration::from_millis(400), cdp.call(None, "Browser.close", json!({}))).await;
+        drop(journal);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while profile.running().map_err(|_| "browser_profile_state_unavailable")? {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<_, &'static str>(())
+        }).await.map_err(|_| "browser_cleanup_unconfirmed")??;
+        dispatched.store(false, Ordering::Relaxed);
+        ws.profiles.remove("private");
+        if ws.active == "private" {
+            ws.revision = self.next_revision();
+        }
+        Ok(true)
+    }
+
+    async fn run(&self, request: &protocol::Request, dispatched: &AtomicBool, freed_slot: &AtomicBool) -> Result<Value> {
+        let recovering = request.method == private_idle::RECOVER;
+        if private_idle::LOCAL_METHODS.contains(&request.method.as_str()) {
+            let actor = if request.method == private_idle::VIEW { "user" } else { "agent" };
+            if !self.private_session_retention() || self.action_backend != ActionBackend::Standalone
+                || request.client_id != format!("native-{actor}-{}", request.workspace_id)
+            {
+                return Err("private_browser_cleanup_unavailable");
+            }
+            if request.method == private_idle::CANDIDATES {
+                if request.params != json!({}) {
+                    return Err("invalid_params");
+                }
+                return Ok(json!({"candidates": self.idle_private_candidates(&request.workspace_id)?}));
+            }
+            if request.method == private_idle::VIEW {
+                let selection: BindingRef = serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                if let Some(ws) = self.lock_workspace(&request.workspace_id).await {
+                    if ws.binding() == selection.binding_id {
+                        if let Some(browser) = ws.selected() {
+                            browser.note_private_use(&request.workspace_id)?;
+                        }
+                    }
+                }
+                return Ok(json!({}));
+            }
+        }
+        if request.method == "recover_private_drafts" {
+            if self.private_epoch.is_none()
+                || request.params != json!({})
+                || request.client_id != format!("native-user-{}", request.workspace_id)
+            {
+                return Err("draft_recovery_requires_owner");
+            }
+            let drafts = match PrivateProfile::for_workspace(&self.root, &request.workspace_id, false) {
+                Ok(profile) => crate::draft_checkpoint::read(&profile).map_err(|_| "browser_drafts_unavailable")?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(_) => return Err("browser_drafts_unavailable"),
+            };
+            return Ok(json!({"drafts":drafts,"input_sent":false}));
+        }
         let machine = MachineAdapter::load(&self.root, &request.workspace_id);
         // Retire stale browser bindings before any action, including requests from an older panel.
         {
-            let mut workspaces = self.workspaces.lock().await;
-            if let Some(ws) = workspaces.get_mut(&request.workspace_id) {
-                ws.last_used = Some(Instant::now());
+            if let Some(mut ws) = self.lock_workspace(&request.workspace_id).await {
                 if ws.active == "machine" && ws.before_machine.is_some() {
                     let endpoint_matches = machine.as_ref().is_some_and(|adapter| {
                         ws.selected().is_some_and(|browser| {
@@ -673,7 +1179,7 @@ impl Browsers {
                 }
             }
             if machine.is_some() && !matches!(request.method.as_str(), "browser_selection" | "browser_adapters" | "switch_profile")
-                && workspaces.get(&request.workspace_id).is_none_or(|ws| ws.active != "machine") {
+                && self.lock_workspace(&request.workspace_id).await.is_none_or(|ws| ws.active != "machine") {
                 return Err("machine_browser_unavailable");
             }
         }
@@ -749,18 +1255,35 @@ impl Browsers {
             }
             return Ok(selection);
         }
-        let mut workspaces = self.workspaces.lock().await;
         let workspace = &request.workspace_id;
         let method = request.method.as_str();
-        if method == "launch_browser" || method == "switch_profile" {
+        if method == "launch_browser" || method == "switch_profile" || recovering {
             if machine.is_some() && (method != "switch_profile" || request.params["profile"] != "machine") {
                 return Err("machine_browser_profile_required");
             }
-            let (profile, endpoint) = if method == "switch_profile" {
-                let p: ProfileRef =
-                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-                let binding = workspaces
-                    .get(workspace)
+            let _launch = self.launch_lock.lock().await;
+            let mut current_ws = self.lock_workspace(workspace).await;
+            let mut recovery = None;
+            let (profile, endpoint) = if method == "switch_profile" || recovering {
+                let p: ProfileRef = if recovering {
+                    let retry: private_idle::Recovery =
+                        serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                    if retry.candidates.len() > MAX_UNCONFIGURED_BROWSERS
+                        || retry.candidates.iter().any(|item|
+                            item.workspace_id == *workspace || item.workspace_id.is_empty()
+                            || item.workspace_id.len() > protocol::limit("id_bytes")
+                            || item.workspace_id.chars().any(char::is_control)
+                            || item.browser_id.is_empty() || item.browser_id.len() > protocol::limit("id_bytes"))
+                    {
+                        return Err("invalid_params");
+                    }
+                    recovery = Some(retry.candidates);
+                    ProfileRef { profile: "private".into(), binding_id: retry.binding_id, consent: false, endpoint: None }
+                } else {
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?
+                };
+                let binding = current_ws
+                    .as_deref()
                     .map_or_else(|| self.empty_workspace().binding(), Workspace::binding);
                 if p.binding_id != binding {
                     return Err("browser_binding_changed");
@@ -808,8 +1331,8 @@ impl Browsers {
             } else {
                 if self.canary_epoch.is_some()
                     && matches!(
-                        workspaces
-                            .get(workspace)
+                        current_ws
+                            .as_deref()
                             .map_or(self.initial_profile.as_str(), |ws| ws.active.as_str()),
                         "chrome" | "comet"
                     )
@@ -819,32 +1342,57 @@ impl Browsers {
                 ("private".into(), None)
             };
             if method == "launch_browser"
-                && workspaces
-                    .get(workspace)
-                    .and_then(Workspace::selected)
-                    .is_some()
+                && current_ws.as_deref().and_then(Workspace::selected).is_some()
             {
                 return Err("browser_already_launched");
             }
-            let existing = workspaces
-                .get(workspace)
-                .and_then(|ws| ws.profiles.get(&profile));
-            if existing.is_none()
+            let existing = match current_ws.as_deref_mut().and_then(|ws| ws.profiles.get_mut(&profile)) {
+                Some(browser) => browser.alive()?,
+                None => false,
+            };
+            drop(current_ws);
+            let private = self.private_epoch.is_some() && profile == "private" && endpoint.is_none();
+            let existing_private = if private && !existing {
+                match PrivateProfile::for_workspace(&self.root, workspace, false) {
+                    Ok(profile) => profile.running().map_err(|_| "browser_profile_state_unavailable")?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => return Err("browser_profile_state_unavailable"),
+                }
+            } else { false };
+            let (retained_private, private_ports) = if self.private_epoch.is_some() {
+                PrivateProfile::inventory(&self.root).map_err(|_| "browser_profile_state_unavailable")?
+            } else { (0, BTreeSet::new()) };
+            let mut unconfigured_ports = BTreeSet::new();
+            let mut same_profile_external_ports = BTreeSet::new();
+            let mut other_profiles: Vec<(String, String, u16, bool)> = Vec::new();
+            for (id, arc) in self.all_workspace_arcs() {
+                let ws = arc.lock().await;
+                for (name, browser) in &ws.profiles {
+                    if !hosted_profile(name) && browser.private.is_none() {
+                        unconfigured_ports.insert(browser.port);
+                    }
+                    if name == &profile && !browser.owned() {
+                        same_profile_external_ports.insert(browser.port);
+                    }
+                    other_profiles.push((id.clone(), name.clone(), browser.port, browser.owned()));
+                }
+            }
+            if !existing && !existing_private
                 && !hosted_profile(&profile)
-                && workspaces
-                    .values()
-                    .flat_map(|ws| ws.profiles.iter())
-                    .filter(|(name,_)| !hosted_profile(name))
-                    .map(|(_,browser)|browser.port)
-                    .collect::<BTreeSet<_>>().len()
-                    >= MAX_UNCONFIGURED_BROWSERS
-                && !endpoint.as_deref().and_then(cdp::endpoint_port).is_some_and(|port|workspaces.values().any(|ws|ws.profiles.get(&profile).is_some_and(|browser|browser.port==port&&browser.process.is_none())))
+                && unconfigured_ports.len() + retained_private >= self.browser_capacity
+                && !endpoint.as_deref().and_then(cdp::endpoint_port).is_some_and(|port| same_profile_external_ports.contains(&port))
             {
-                if machine.is_some()
-                    || endpoint.is_some()
-                    || self.executable.is_none()
-                    || !self.reclaim_empty_browser(&mut workspaces, workspace).await
-                {
+                if let Some(candidates) = recovery.as_ref().filter(|_| private) {
+                    'search: for blank_only in [true, false] {
+                        for candidate in candidates {
+                            if self.suspend_idle_private(request, candidate, blank_only, dispatched).await? {
+                                freed_slot.store(true, Ordering::Relaxed);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                if !freed_slot.load(Ordering::Relaxed) {
                     return Err("browser_capacity_exceeded");
                 }
             }
@@ -864,13 +1412,11 @@ impl Browsers {
                 Some(
                     tokio::time::timeout(timeout, async {
                         let (port, path) = cdp::discover(&endpoint).await?;
-                        if workspaces.iter().any(|(id, ws)| {
-                            ws.profiles.iter().any(|(name, browser)| {
-                                browser.port == port
-                                    && (name != &profile
-                                        || browser.process.is_some()
-                                        || (id != workspace && (self.canary_epoch.is_some() || !matches!(profile.as_str(),"chrome"|"comet"|"cdp"))))
-                            })
+                        if private_ports.contains(&port) || other_profiles.iter().any(|(id, name, bport, owned)| {
+                            *bport == port
+                                && (name != &profile
+                                    || *owned
+                                    || (id != workspace && (self.canary_epoch.is_some() || !matches!(profile.as_str(),"chrome"|"comet"|"cdp"))))
                         }) || (!hosted_profile(&profile)
                             && self.adapters.hosted.as_ref().is_some_and(|hosted| {
                                 hosted
@@ -910,10 +1456,11 @@ impl Browsers {
             } else {
                 None
             };
-            let ws = workspaces
-                .entry(workspace.clone())
-                .or_insert_with(|| self.empty_workspace());
-            ws.last_used = Some(Instant::now());
+            let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
+            let ws: &mut Workspace = &mut *_ws_guard;
+            if recovering && request.params["binding_id"] != ws.binding() {
+                return Err("browser_binding_changed");
+            }
             let mut changed = ws.active != profile;
             if let Some((port, path, transport, fixed_target)) = attachment {
                 match ws.profiles.get_mut(&profile) {
@@ -957,7 +1504,14 @@ impl Browsers {
                     None => false,
                 };
                 if !retained {
-                    let browser = Browser::launch(self.executable.as_deref().ok_or("local_chromium_unavailable")?, &self.root, allow_web).await?;
+                    let executable = self.executable.as_deref().ok_or("local_chromium_unavailable")?;
+                    let browser = if private {
+                        let directory = PrivateProfile::for_workspace(&self.root, workspace, true)
+                            .map_err(|_| "browser_profile_state_unavailable")?;
+                        Browser::private(directory, Some(executable)).await?.ok_or("browser_launch_failed")?
+                    } else {
+                        Browser::launch(executable, &self.root, allow_web).await?
+                    };
                     ws.profiles.insert(profile.clone(), browser);
                     changed = true;
                 }
@@ -971,23 +1525,29 @@ impl Browsers {
                     self.save_managed_profile(&profile)?;
                 }
                 if let Some(previous) = ws.profiles.get_mut(&ws.active) {
+                    if ws.active != profile && machine.is_none() {
+                        previous.set_private_active(false)?;
+                    }
                     previous.observations.clear();
                     if ws.active != profile {
                         previous.layout = None;
                     }
                 }
                 ws.active = profile;
+                if let Some(browser) = ws.profiles.get_mut(&ws.active) {
+                    browser.set_private_active(true)?;
+                }
                 ws.revision = self.next_revision();
             }
             let browser = ws.selected().ok_or("browser_not_launched")?;
+            browser.note_private_use(workspace)?;
             return Ok(json!({"browser_id": browser.id}));
         }
         if method == "detach_profile" {
             let p: BindingRef =
                 serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-            let ws = workspaces
-                .entry(workspace.clone())
-                .or_insert_with(|| self.empty_workspace());
+            let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
+            let ws: &mut Workspace = &mut *_ws_guard;
             if ws.binding() != p.binding_id {
                 return Err("browser_binding_changed");
             }
@@ -1007,9 +1567,11 @@ impl Browsers {
         if method == "select_tab" {
             let p: SelectionRef =
                 serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-            let ws = workspaces
-                .get_mut(workspace)
+            let mut _ws_guard = self
+                .lock_workspace(workspace)
+                .await
                 .ok_or("browser_not_launched")?;
+            let ws: &mut Workspace = &mut *_ws_guard;
             if ws.binding() != p.binding_id {
                 return Err("browser_binding_changed");
             }
@@ -1028,9 +1590,11 @@ impl Browsers {
                     browser.save_personal_selection(&self.root, &ws.active, &p.target_id, false)?;
                 }
                 browser.selected = p.target_id;
+                browser.save_private()?;
                 browser.selected_document.clear();
                 browser.viewport = None;
                 browser.layout = None;
+                browser.panel_transport = None;
                 ws.revision = self.next_revision();
             }
             return Ok(json!({"binding_id": ws.binding()}));
@@ -1052,27 +1616,33 @@ impl Browsers {
                 (p.browser_id, String::new(), false)
             }
         };
-        let ws = workspaces
-            .get_mut(workspace)
+        let mut _ws_guard = self
+            .lock_workspace(workspace)
+            .await
             .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *_ws_guard;
         let current = ws.selected().ok_or("browser_not_launched")?;
         if current.id != browser_id {
             return Err("browser_binding_changed");
         }
         if method == "close_browser" {
+            if let Some((profile, _)) = &current.private {
+                profile.clear_restore().map_err(|_| "browser_profile_state_unavailable")?;
+            }
             if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
                 crate::state::forget_personal_tabs(&self.root, &ws.active)
                     .map_err(|_| "browser_profile_state_unavailable")?;
             }
             self.save_managed_profile("private")?;
-            let browser = ws
+            let mut browser = ws
                 .profiles
                 .remove(&ws.active)
                 .ok_or("browser_not_launched")?;
-            ws.active = if browser.process.is_some() {
+            browser.set_private_active(false)?;
+            ws.active = if browser.owned() {
                 ws.profiles
                     .iter()
-                    .filter(|(_, b)| b.process.is_some())
+                    .filter(|(_, b)| b.owned())
                     .map(|(name, _)| name)
                     .min()
                     .cloned()
@@ -1090,6 +1660,7 @@ impl Browsers {
             .ok_or("browser_not_launched")?;
         if method == "disconnect_browser" {
             browser.transport = None;
+            browser.panel_transport = None;
             return Ok(json!({"browser_id": browser.id, "connected": false}));
         }
         if !browser.online {
@@ -1106,18 +1677,26 @@ impl Browsers {
             None => browser.connect().await?,
         };
         if method == "open_tab" { ws.revision = self.next_revision(); }
-        let result = browser
+        let mut result = browser
             .operation(&mut cdp, method, &argument, compact)
             .await;
+        if result == Err("cdp_disconnected") && matches!(method, "list_tabs" | "observe_tab") {
+            // A cached socket can close between calls. Retry reads on the same
+            // browser and target without repeating navigation or input.
+            cdp = browser.connect().await?;
+            result = browser.operation(&mut cdp, method, &argument, compact).await;
+        }
         if result.is_ok() {
             browser.transport = Some(cdp);
         }
         if let Ok(value) = &result {
             if method == "open_tab" {
                 browser.selected = field(value, "target_id")?.to_owned();
+                browser.save_private()?;
                 browser.selected_document.clear();
                 browser.viewport = None;
                 browser.layout = None;
+                browser.panel_transport = None;
                 ws.revision = self.next_revision();
             }
         }
@@ -1133,11 +1712,17 @@ impl Browsers {
             }
             None
         };
-        let mut workspaces = self.workspaces.lock().await;
-        let elsewhere: BTreeSet<_> = workspaces.iter().filter(|(id,_)|*id!=&request.workspace_id).flat_map(|(_,ws)|ws.profiles.values()).flat_map(|browser|browser.targets.iter().map(move|target|(browser.port,target.clone()))).collect();
-        let ws = workspaces
-            .get_mut(&request.workspace_id)
+        let _claim = if claim.is_some() {
+            Some(self.claim_lock.lock().await)
+        } else {
+            None
+        };
+        let elsewhere = self.other_targets(&request.workspace_id).await;
+        let mut _ws_guard = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *_ws_guard;
         if !matches!(ws.active.as_str(), "chrome" | "comet" | "cdp") {
             return Err("browser_profile_not_personal");
         }
@@ -1187,6 +1772,7 @@ impl Browsers {
             browser.selected_document.clear();
             browser.viewport = None;
             browser.layout = None;
+            browser.panel_transport = None;
             ws.revision = self.next_revision();
             return Ok(json!({"binding_id": ws.binding()}));
         }
@@ -1200,17 +1786,12 @@ impl Browsers {
             return Err("fixture_actions_unavailable");
         }
         let p: SelectionRef = serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-        let mut workspaces = self.workspaces.lock().await;
-        // Popup discovery may race another chat claiming the same external
-        // target. Conflicting ownership must fail closed, even if this chat's
-        // retained target set also contains it.
-        if let Some(port) = workspaces.get(&request.workspace_id).and_then(Workspace::selected).map(|browser|browser.port) {
-            if workspaces.iter().any(|(id,other)| id != &request.workspace_id &&
-                other.profiles.values().any(|browser| browser.port == port && browser.targets.contains(&p.target_id))) {
-                return Err("browser_tab_in_use");
-            }
+        let elsewhere = self.other_targets(&request.workspace_id).await;
+        let mut _ws_guard = self.lock_workspace(&request.workspace_id).await.ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *_ws_guard;
+        if ws.selected().is_some_and(|browser| elsewhere.contains(&(browser.port, p.target_id.clone()))) {
+            return Err("browser_tab_in_use");
         }
-        let ws = workspaces.get_mut(&request.workspace_id).ok_or("browser_not_launched")?;
         if ws.binding() != p.binding_id { return Err("browser_binding_changed"); }
         let browser = ws.profiles.get_mut(&ws.active).ok_or("browser_not_launched")?;
         if browser.id != p.browser_id { return Err("browser_binding_changed"); }
@@ -1243,12 +1824,14 @@ impl Browsers {
             browser.selected_document.clear();
             browser.viewport = None;
             browser.layout = None;
+            browser.panel_transport = None;
             browser.download_view = None;
         }
         if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
             let selected = browser.selected.clone();
             browser.save_personal_selection(&self.root, &ws.active, &selected, false)?;
         }
+        browser.save_private()?;
         ws.revision = self.next_revision();
         Ok(json!({"closed":true,"browser_id":p.browser_id,"target_id":p.target_id,
             "selected_target_id":ws.selected().and_then(|b| (!b.selected.is_empty()).then_some(&b.selected)),
@@ -1257,10 +1840,13 @@ impl Browsers {
 
     async fn submission_confirmation(&self,request:&protocol::Request)->Result<Value> {
         let p:crate::confirmation::Query=serde_json::from_value(request.params.clone()).map_err(|_|"invalid_params")?;
-        if request.method=="confirm_submission" && !cfg!(feature="submission-confirmation") {return Err("confirmation_disabled");}
+        let needs_native_confirmation = request.method == "confirm_submission"
+            || (!p.allow_generic && p.request_id.is_none());
+        if needs_native_confirmation && !cfg!(feature="submission-confirmation") {
+            return Err("confirmation_disabled");
+        }
         if !matches!(self.action_backend,ActionBackend::Standalone|ActionBackend::Fixture) {return Err("confirmation_backend_unsupported");}
-        let workspaces=self.workspaces.lock().await;
-        let ws=workspaces.get(&request.workspace_id).ok_or("browser_not_launched")?;
+        let ws=self.lock_workspace(&request.workspace_id).await.ok_or("browser_not_launched")?;
         let browser=ws.selected().filter(|b|b.online).ok_or("browser_not_connected")?;
         if ws.binding()!=p.binding_id || browser.id!=p.browser_id {return Err("browser_binding_changed");}
         if !browser.targets.contains(&p.target_id) {return Err("target_not_owned");}
@@ -1315,9 +1901,9 @@ impl Browsers {
         }
         let target = &query.selection;
         let (port, path, document, cached) = {
-            let workspaces = self.workspaces.lock().await;
-            let ws = workspaces
-                .get(&request.workspace_id)
+            let ws = self
+                .lock_workspace(&request.workspace_id)
+                .await
                 .ok_or("browser_not_launched")?;
             let b = ws.selected().ok_or("browser_not_launched")?;
             if ws.binding() != target.binding_id
@@ -1347,10 +1933,8 @@ impl Browsers {
                     .await?;
                 let url = actions::frame_url(&live["frameTree"]["frame"])?;
                 let valid = self
-                    .workspaces
-                    .lock()
+                    .lock_workspace(&request.workspace_id)
                     .await
-                    .get(&request.workspace_id)
                     .is_some_and(|ws| {
                         ws.binding() == target.binding_id
                             && ws.selected().is_some_and(|browser| {
@@ -1392,10 +1976,8 @@ impl Browsers {
                 crate::input_evidence::probe(&mut cdp, &page, &snapshot, &query.selector, probe)
                     .await?;
             let valid = self
-                .workspaces
-                .lock()
+                .lock_workspace(&request.workspace_id)
                 .await
-                .get(&request.workspace_id)
                 .is_some_and(|ws| ws.binding() == target.binding_id);
             page.detach(&mut cdp).await?;
             if !valid {
@@ -1407,10 +1989,8 @@ impl Browsers {
             let messages = cdp.console_messages(&page.session).await?;
             page.check_document(&mut cdp).await?;
             if self
-                .workspaces
-                .lock()
+                .lock_workspace(&request.workspace_id)
                 .await
-                .get(&request.workspace_id)
                 .is_none_or(|ws| ws.binding() != target.binding_id)
             {
                 return Err("browser_binding_changed");
@@ -1424,10 +2004,8 @@ impl Browsers {
                 .await?;
             page.check_document(&mut cdp).await?;
             if self
-                .workspaces
-                .lock()
+                .lock_workspace(&request.workspace_id)
                 .await
-                .get(&request.workspace_id)
                 .is_none_or(|ws| ws.binding() != target.binding_id)
             {
                 return Err("browser_binding_changed");
@@ -1454,8 +2032,8 @@ impl Browsers {
                 observation["dom"] = result.as_object_mut().unwrap().remove("observed_dom").unwrap_or(json!([]));
                 observation["ax"] = result.as_object_mut().unwrap().remove("observed_ax").unwrap_or(json!([]));
                 page.check_document(&mut cdp).await?;
-                let mut workspaces = self.workspaces.lock().await;
-                let ws = workspaces.get_mut(&request.workspace_id).ok_or("browser_binding_changed")?;
+                let mut _ws_guard = self.lock_workspace(&request.workspace_id).await.ok_or("browser_binding_changed")?;
+                let ws: &mut Workspace = &mut *_ws_guard;
                 if ws.binding() != target.binding_id { return Err("browser_binding_changed"); }
                 let browser = ws.profiles.get_mut(&ws.active).ok_or("browser_binding_changed")?;
                 browser.observations.insert(target.target_id.clone(), (Instant::now(), observation.clone()));
@@ -1490,7 +2068,7 @@ impl Browsers {
         if request.method == "batch_status" {
             let params: actions::ReceiptQuery =
                 serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-            let _workspaces = self.workspaces.lock().await;
+            let _ws = self.lock_workspace(workspace).await;
             return crate::batch::status(
                 &self.root,
                 self.action_backend,
@@ -1539,10 +2117,14 @@ impl Browsers {
             Operation::Batch(p) => (&p.browser_id, &p.target_id, &p.observation_id),
             Operation::Reconcile(p) => (&p.browser_id, &p.target_id, &p.observation_id),
         };
-        let mut workspaces = self.workspaces.lock().await;
-        let browser = workspaces
-            .get_mut(workspace)
-            .and_then(|ws| ws.profiles.get_mut(&ws.active))
+        let mut ws_guard = self
+            .lock_workspace(workspace)
+            .await
+            .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *ws_guard;
+        let browser = ws
+            .profiles
+            .get_mut(&ws.active)
             .ok_or("browser_not_launched")?;
         if &browser.id != binding {
             return Err("browser_binding_changed");
@@ -1585,7 +2167,7 @@ impl Browsers {
                     params,
                     &snapshot,
                     dispatched,
-                    || drop(workspaces),
+                    || drop(ws_guard),
                 )
                 .await;
             }
@@ -1658,52 +2240,27 @@ impl Browsers {
         result
     }
 
-    async fn reclaim_empty_browser(
-        &self,
-        workspaces: &mut HashMap<String, Workspace>,
-        current: &str,
-    ) -> bool {
-        let mut candidates: Vec<_> = workspaces.iter().filter_map(|(id, workspace)| {
-            let idle_since = workspace.last_used?;
-            let browser = workspace.profiles.get("private")?;
-            let downloading = browser.download_view.as_ref()
-                .is_some_and(|(active, _)| active.strong_count() > 0);
-            (id != current && browser.process.is_some() && !downloading
-                && idle_since.elapsed() >= EMPTY_BROWSER_IDLE).then_some((idle_since, id.clone()))
-        }).collect();
-        candidates.sort_unstable();
-        let candidate = tokio::time::timeout(Duration::from_secs(2), async {
-            for (_, id) in candidates {
-                let browser = &workspaces[&id].profiles["private"];
-                let empty = async {
-                    let mut connection = browser.connect().await?;
-                    let reply = connection.call(None, "Target.getTargets", json!({})).await?;
-                    Ok::<_, &'static str>(reply["targetInfos"].as_array().is_some_and(|targets| {
-                        targets.iter().all(|target| {
-                            target["type"] != "page" || target["url"] == "about:blank"
-                        })
-                    }))
-                };
-                if matches!(tokio::time::timeout(PROFILE_PROBE_TIMEOUT, empty).await, Ok(Ok(true))) {
-                    return Some(id);
+    async fn selection(&self, workspace: &str) -> Result<Value> {
+        let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
+        let ws: &mut Workspace = &mut *_ws_guard;
+        if self.private_epoch.is_some() && MachineAdapter::load(&self.root, workspace).is_none()
+            && ws.selected().is_none() && matches!(ws.active.as_str(), "" | "private")
+        {
+            let profile = match PrivateProfile::for_workspace(&self.root, workspace, false) {
+                Ok(profile) => Some(profile),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err("browser_profile_state_unavailable"),
+            };
+            if let Some(profile) = profile {
+                let recovered = tokio::time::timeout(PROFILE_PROBE_TIMEOUT, Browser::private(profile, None))
+                    .await.unwrap_or(Ok(None))?;
+                if let Some(browser) = recovered {
+                    ws.profiles.insert("private".into(), browser);
+                    ws.active = "private".into();
+                    ws.revision = self.next_revision();
                 }
             }
-            None
-        }).await.ok().flatten();
-        let Some(id) = candidate else { return false };
-        let workspace = workspaces.get_mut(&id).unwrap();
-        let browser = workspace.profiles.remove("private").unwrap();
-        if workspace.active == "private" {
-            workspace.revision = self.next_revision();
         }
-        browser.close().await.is_ok()
-    }
-
-    async fn selection(&self, workspace: &str) -> Result<Value> {
-        let mut workspaces = self.workspaces.lock().await;
-        let Some(ws) = workspaces.get_mut(workspace) else {
-            return Ok(self.empty_workspace().disconnected());
-        };
         if let Some((active, view)) = ws
             .selected()
             .and_then(|browser| browser.download_view.as_ref())
@@ -1721,21 +2278,28 @@ impl Browsers {
             ws.revision = self.next_revision();
             return Ok(ws.disconnected());
         }
-        let result = if browser.process.is_some() {
-            browser.read_selection().await
+        let owned = browser.owned();
+        let timeout = if browser.machine {
+            MACHINE_PROFILE_PROBE_TIMEOUT
         } else {
-            let timeout = if browser.machine {
-                MACHINE_PROFILE_PROBE_TIMEOUT
-            } else {
-                PROFILE_PROBE_TIMEOUT
-            };
-            tokio::time::timeout(timeout, browser.read_selection())
+            PROFILE_PROBE_TIMEOUT
+        };
+        let read_selection = async {
+            match browser.read_selection().await {
+                Err("cdp_disconnected") => browser.read_selection().await,
+                result => result,
+            }
+        };
+        let result = if owned {
+            read_selection.await
+        } else {
+            tokio::time::timeout(timeout, read_selection)
                 .await
                 .unwrap_or(Err("cdp_unavailable"))
         };
         let (result, target, document, viewport) = match result {
             Ok(result) => result,
-            Err(error) if browser.process.is_some() => return Err(error),
+            Err(error) if browser.owned() => return Err(error),
             Err(error) => {
                 if browser.online {
                     // Name the cause: "disconnected" alone cannot be diagnosed afterwards.
@@ -1763,14 +2327,17 @@ impl Browsers {
             browser.viewport = viewport;
             ws.revision = self.next_revision();
         }
+        browser.save_private()?;
         let layout = browser.layout.as_ref().map(|layout| layout.size);
         let document_id = browser.selected_document.clone();
+        let private_restore_pending = browser.private_restore.is_some();
         if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
             browser.save_personal_selection(&self.root, &ws.active, &target, false)?;
         }
         Ok(
             json!({"binding_id": ws.binding(), "revision": ws.revision, "profile": ws.active,
             "browser_id": result["browser_id"], "target_id": if target.is_empty() { None } else { Some(target) },
+            "private_restore_pending":private_restore_pending,
             "tabs": result["tabs"], "profiles": ws.profiles(), "viewport": viewport, "document_id": document_id,
             "layout": layout}),
         )
@@ -1796,9 +2363,9 @@ impl Browsers {
         binding: &str,
         target: Option<&str>,
     ) -> Result<()> {
-        let workspaces = self.workspaces.lock().await;
-        let ws = workspaces
-            .get(&request.workspace_id)
+        let ws = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
         let browser = ws.selected().ok_or("browser_not_launched")?;
         if ws.binding() != binding
@@ -1824,11 +2391,11 @@ impl Browsers {
         use script_artifact::Content;
         let mime_type = script_artifact::validate_name(name, &content)?;
         {
-            let workspaces = self.workspaces.lock().await;
-            let browser = workspaces
-                .get(&request.workspace_id)
-                .and_then(Workspace::selected)
+            let ws = self
+                .lock_workspace(&request.workspace_id)
+                .await
                 .ok_or("browser_not_launched")?;
+            let browser = ws.selected().ok_or("browser_not_launched")?;
             if browser.id != browser_id || browser.selected != target || !browser.online {
                 return Err("browser_binding_changed");
             }
@@ -1892,10 +2459,11 @@ impl Browsers {
         stop: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<script_artifact::Artifact> {
         let mime = script_artifact::validate_name(name, &script_artifact::Content::Download)?;
-        let mut workspaces = self.workspaces.lock().await;
-        let ws = workspaces
-            .get_mut(&request.workspace_id)
+        let mut ws_guard = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *ws_guard;
         let browser = ws
             .profiles
             .get_mut(&ws.active)
@@ -1904,7 +2472,7 @@ impl Browsers {
             return Err("browser_binding_changed");
         }
         let machine = MachineAdapter::load(&self.root, &request.workspace_id);
-        if browser.process.is_none() && machine.is_none() {
+        if !browser.owned() && machine.is_none() {
             return Err("script_download_requires_private");
         }
         let mut cdp = browser.connect().await?;
@@ -1955,7 +2523,7 @@ impl Browsers {
                 browser.download_view = Some((download.view(), view));
             }
         }
-        drop(workspaces);
+        drop(ws_guard);
         let bytes = match started {
             Ok(trigger) => {
                 download
@@ -1988,10 +2556,11 @@ impl Browsers {
         dispatched: &AtomicBool,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<Value> {
-        let mut workspaces = self.workspaces.lock().await;
-        let ws = workspaces
-            .get_mut(&request.workspace_id)
+        let mut _ws_guard = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *_ws_guard;
         let machine = MachineAdapter::load(&self.root, &request.workspace_id);
         if hosted_profile(&ws.active) && machine.is_none() {
             return Err("script_upload_adapter_unavailable");
@@ -2051,11 +2620,12 @@ impl Browsers {
             },
             other => other,
         };
-        let mut workspaces = self.workspaces.lock().await;
-        let elsewhere: BTreeSet<_> = workspaces.iter().filter(|(id,_)|*id!=&request.workspace_id).flat_map(|(_,ws)|ws.profiles.values()).flat_map(|browser|browser.targets.iter().map(move|target|(browser.port,target.clone()))).collect();
-        let ws = workspaces
-            .get_mut(&request.workspace_id)
+        let elsewhere = self.other_targets(&request.workspace_id).await;
+        let mut _ws_guard = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
+        let ws: &mut Workspace = &mut *_ws_guard;
         let browser = ws
             .profiles
             .get_mut(&ws.active)
@@ -2146,6 +2716,10 @@ impl Browsers {
                     .await?;
                 dispatched.store(true, Ordering::Relaxed);
                 ws.revision = self.next_revision();
+                let browser = ws
+                    .profiles
+                    .get_mut(&ws.active)
+                    .ok_or("browser_not_launched")?;
                 let tab = browser
                     .operation(&mut cdp, "open_tab", &url, false)
                     .await
@@ -2209,13 +2783,349 @@ impl Browsers {
                 result["tab_handle"] = json!(target);
                 return Ok(result);
             }
+            Operation::Inspect {
+                selector,
+                text,
+                offset,
+                limit,
+                frame_id,
+            } => {
+                if selector.trim().is_empty()
+                    || selector.len() > 512
+                    || offset > 100_000
+                    || limit.is_some_and(|l| !(1..=12).contains(&l))
+                    || text.as_ref().is_some_and(|t| t.len() > 512)
+                {
+                    return Err("invalid_params");
+                }
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (frame, loader) = main_frame(&mut cdp, &session).await?;
+                cdp.detach(&session).await?;
+                let cached = browser
+                    .observations
+                    .get(target)
+                    .map(|(_, value)| value.clone());
+                let snapshot = if frame_id.as_deref().is_some_and(|id| id != frame) {
+                    cached.ok_or("frame_scope_unavailable")?
+                } else {
+                    json!({"main_frame_id": frame, "frames": {(frame.clone()): loader}})
+                };
+                let page = actions::Page::from_scope(
+                    &mut cdp,
+                    target,
+                    &snapshot,
+                    frame_id.as_deref(),
+                )
+                .await?;
+                page.check_document(&mut cdp).await?;
+                let mut matches = page
+                    .inspect(
+                        &mut cdp,
+                        &selector,
+                        text.as_deref(),
+                        offset as usize,
+                        limit.unwrap_or(12) as usize,
+                    )
+                    .await?;
+                page.check_document(&mut cdp).await?;
+                let mut observation = snapshot.clone();
+                observation["browser_id"] = json!(browser_id);
+                observation["target_id"] = json!(target.as_str());
+                observation["document_id"] = json!(page.document.clone());
+                observation["tab_document_id"] = json!(page.tab_document.clone());
+                observation["observation_id"] = json!(Uuid::new_v4().simple().to_string());
+                if frame_id
+                    .as_deref()
+                    .is_none_or(|f| f == snapshot["main_frame_id"])
+                {
+                    observation["url"] =
+                        json!(actions::frame_url(&page.current_frame(&mut cdp).await?)?);
+                }
+                observation["dom"] = matches
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observed_dom")
+                    .unwrap_or(json!([]));
+                observation["ax"] = matches
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("observed_ax")
+                    .unwrap_or(json!([]));
+                browser
+                    .observations
+                    .insert(target.clone(), (Instant::now(), observation.clone()));
+                let mut expanded = observe::expanded(observation);
+                if let Some(controls) = expanded["controls"].as_array_mut() {
+                    for control in controls {
+                        control["ref"] = json!(format!(
+                            "backend={}@{}",
+                            control["backend_node_id"],
+                            control["document_id"].as_str().unwrap_or("")
+                        ));
+                    }
+                }
+                return Ok(json!({
+                    "tab_handle": target,
+                    "matches": matches,
+                    "observation_id": expanded["observation_id"],
+                    "observation": expanded
+                }));
+            }
+            Operation::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (frame_id, _) = main_frame(&mut cdp, &session).await?;
+                let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+                let cx = if x < 0.0 {
+                    (viewport.size.width as f64) * 0.5
+                } else {
+                    x
+                };
+                let cy = if y < 0.0 {
+                    (viewport.size.height as f64) * 0.5
+                } else {
+                    y
+                };
+                browser.observations.remove(target);
+                self.note_panel_input(&request.workspace_id);
+                let input = panel::Input::Wheel {
+                    x: cx,
+                    y: cy,
+                    delta_x,
+                    delta_y,
+                };
+                input
+                    .dispatch(&mut cdp, &session, &viewport, dispatched, None, None, false)
+                    .await?;
+                return Ok(json!({"tab_handle": target, "scrolled": true}));
+            }
+            Operation::Mouse {
+                kind,
+                x,
+                y,
+                to_x,
+                to_y,
+                button,
+            } => {
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let btn = match button.as_deref().unwrap_or("left") {
+                    "left" => panel::Button::Left,
+                    "middle" => panel::Button::Middle,
+                    "right" => panel::Button::Right,
+                    _ => return Err("invalid_params"),
+                };
+                let input = match kind.as_str() {
+                    "click" => panel::Input::Click { x, y, button: btn },
+                    "down" => panel::Input::MouseDown { x, y, button: btn },
+                    "up" => panel::Input::MouseUp { x, y, button: btn },
+                    "move" => panel::Input::Move {
+                        x,
+                        y,
+                        buttons: match button.as_deref() {
+                            Some("left") => 1,
+                            Some("right") => 2,
+                            Some("middle") => 4,
+                            _ => 0,
+                        },
+                    },
+                    "drag" => panel::Input::Drag {
+                        x,
+                        y,
+                        to_x: to_x.ok_or("invalid_params")?,
+                        to_y: to_y.ok_or("invalid_params")?,
+                    },
+                    _ => return Err("invalid_params"),
+                };
+                let session = cdp.attach(target).await?;
+                let (frame_id, _) = main_frame(&mut cdp, &session).await?;
+                let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+                browser.observations.remove(target);
+                self.note_panel_input(&request.workspace_id);
+                input
+                    .dispatch(&mut cdp, &session, &viewport, dispatched, None, None, false)
+                    .await?;
+                return Ok(json!({"tab_handle": target, "dispatched": kind}));
+            }
+            Operation::Type { text } => {
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (frame_id, _) = main_frame(&mut cdp, &session).await?;
+                let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+                browser.observations.remove(target);
+                self.note_panel_input(&request.workspace_id);
+                panel::Input::Type { text }
+                    .dispatch(&mut cdp, &session, &viewport, dispatched, None, None, false)
+                    .await?;
+                return Ok(json!({"tab_handle": target, "typed": true}));
+            }
+            Operation::Press { key } => {
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (frame_id, _) = main_frame(&mut cdp, &session).await?;
+                let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+                browser.observations.remove(target);
+                self.note_panel_input(&request.workspace_id);
+                panel::Input::Press { key }
+                    .dispatch(&mut cdp, &session, &viewport, dispatched, None, None, false)
+                    .await?;
+                return Ok(json!({"tab_handle": target, "pressed": true}));
+            }
+            Operation::Evaluate { expression } => {
+                if expression.trim().is_empty() || expression.len() > 16_384 {
+                    return Err("invalid_params");
+                }
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (_, before_loader) = main_frame(&mut cdp, &session).await?;
+                browser.observations.remove(target);
+                dispatched.store(true, Ordering::Relaxed);
+                self.note_panel_input(&request.workspace_id);
+                let reply = cdp
+                    .call(
+                        Some(&session),
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": expression,
+                            "returnByValue": true,
+                            "awaitPromise": true,
+                            "userGesture": true,
+                        }),
+                    )
+                    .await?;
+                if !reply["exceptionDetails"].is_null() {
+                    return Ok(json!({
+                        "tab_handle": target,
+                        "ok": false,
+                        "exception": reply["exceptionDetails"],
+                    }));
+                }
+                let value = reply["result"].get("value").cloned().unwrap_or(Value::Null);
+                let encoded = serde_json::to_vec(&value).map_err(|_| "cdp_invalid_reply")?;
+                if encoded.len() > protocol::limit("message_bytes").saturating_sub(512) {
+                    return Err("cdp_reply_too_large");
+                }
+                if let Ok((_, after_loader)) = main_frame(&mut cdp, &session).await {
+                    if after_loader != before_loader || after_loader != browser.selected_document {
+                        browser.selected_document = after_loader;
+                        browser.viewport = None;
+                        browser.layout = None;
+                        browser.panel_transport = None;
+                        ws.revision = self.next_revision();
+                    }
+                }
+                return Ok(json!({
+                    "tab_handle": target,
+                    "ok": true,
+                    "value": value,
+                }));
+            }
+            Operation::Cdp { method, params } => {
+                if !cdp_method_allowed(&method) {
+                    return Err("cdp_method_forbidden");
+                }
+                let params = params.unwrap_or_else(|| json!({}));
+                if !params.is_object() {
+                    return Err("invalid_params");
+                }
+                if method == "Page.navigate" {
+                    let url = params["url"].as_str().ok_or("invalid_params")?;
+                    cdp.check_url(url)?;
+                }
+                journal
+                    .check_navigation(request, browser_id, target)
+                    .await?;
+                browser.refresh(&mut cdp).await?;
+                if !browser.targets.contains(target) {
+                    return Err("target_not_owned");
+                }
+                let session = cdp.attach(target).await?;
+                let (_, before_loader) = main_frame(&mut cdp, &session).await?;
+                browser.observations.remove(target);
+                dispatched.store(true, Ordering::Relaxed);
+                self.note_panel_input(&request.workspace_id);
+                let result = cdp.call(Some(&session), &method, params).await?;
+                let encoded = serde_json::to_vec(&result).map_err(|_| "cdp_invalid_reply")?;
+                if encoded.len() > protocol::limit("message_bytes").saturating_sub(512) {
+                    return Err("cdp_reply_too_large");
+                }
+                if let Ok((frame_id, after_loader)) = main_frame(&mut cdp, &session).await {
+                    let viewport_changed = matches!(
+                        method.as_str(),
+                        "Emulation.setDeviceMetricsOverride"
+                            | "Emulation.clearDeviceMetricsOverride"
+                            | "Emulation.setPageScaleFactor"
+                    );
+                    if after_loader != before_loader
+                        || after_loader != browser.selected_document
+                        || viewport_changed
+                    {
+                        browser.selected_document = after_loader;
+                        browser.viewport = panel::Viewport::read(&mut cdp, &session, &frame_id)
+                            .await
+                            .ok()
+                            .map(|v| v.size);
+                        browser.layout = None;
+                        browser.panel_transport = None;
+                        ws.revision = self.next_revision();
+                    }
+                }
+                return Ok(json!({
+                    "tab_handle": target,
+                    "method": method,
+                    "result": result,
+                }));
+            }
             _ => return Err("invalid_script_operation"),
         };
+        let browser = ws
+            .profiles
+            .get_mut(&ws.active)
+            .ok_or("browser_not_launched")?;
         if *target != next {
             browser.selected.clone_from(&next);
             browser.selected_document.clear();
             browser.viewport = None;
             browser.layout = None;
+            browser.panel_transport = None;
             ws.revision = self.next_revision();
             *target = next;
         }
@@ -2260,16 +3170,26 @@ impl Browsers {
         }
         let p: PanelRequest =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-        let mut workspaces = self.workspaces.lock().await;
-        let ws = workspaces
-            .get_mut(&request.workspace_id)
+        self.dispatch_panel_action(request, p, dispatched).await
+    }
+
+    async fn dispatch_panel_action(
+        &self,
+        request: &protocol::Request,
+        p: PanelRequest,
+        dispatched: &AtomicBool,
+    ) -> Result<Value> {
+        let mut ws = self
+            .lock_workspace(&request.workspace_id)
+            .await
             .ok_or("browser_not_launched")?;
         if ws.binding() != p.selection.binding_id {
             return Err("browser_binding_changed");
         }
+        let active = ws.active.clone();
         let browser = ws
             .profiles
-            .get_mut(&ws.active)
+            .get_mut(&active)
             .ok_or("browser_not_launched")?;
         if !browser.online
             || browser.id != p.selection.browser_id
@@ -2277,70 +3197,72 @@ impl Browsers {
         {
             return Err("browser_binding_changed");
         }
-        let journal = ActionJournal::open(&self.root, self.action_backend, request, true).await?;
-        let mut cdp = browser.connect().await?;
+        let journal = ActionJournal::open_panel(&self.root, self.action_backend, request).await?;
+        if !matches!(&p.input, panel::Input::Layout { .. } | panel::Input::Wheel { .. }
+            | panel::Input::Move { .. } | panel::Input::Focus | panel::Input::TabNew) {
+            journal.check_navigation(request, &browser.id, &browser.selected).await?;
+        }
         let open_url = match &p.input {
             panel::Input::TabNew => Some("about:blank"),
             panel::Input::Navigate { url } if browser.selected.is_empty() => Some(url.as_str()),
             _ => None,
         };
         if let Some(url) = open_url {
-            cdp.check_url(url)?;
-            if !browser.selected.is_empty() {
-                let session = cdp.attach(&browser.selected).await?;
-                if main_frame(&mut cdp, &session).await?.1 != browser.selected_document {
-                    return Err("browser_binding_changed");
+            let result = {
+                let browser = ws.profiles.get_mut(&active).ok_or("browser_not_launched")?;
+                let mut cdp = browser.connect().await?;
+                cdp.check_url(url)?;
+                if !browser.selected.is_empty() {
+                    let session = cdp.attach(&browser.selected).await?;
+                    if main_frame(&mut cdp, &session).await?.1 != browser.selected_document {
+                        return Err("browser_binding_changed");
+                    }
                 }
-            }
-            journal.authorize(request).await?;
-            dispatched.store(true, Ordering::Relaxed);
-            ws.revision = self.next_revision();
-            let result = browser.operation(&mut cdp, "open_tab", url, false).await?;
-            browser.selected = field(&result, "target_id")?.to_owned();
-            browser.selected_document.clear();
-            browser.viewport = None;
-            browser.layout = None;
-            browser.observations.clear();
+                journal.authorize(request).await?;
+                dispatched.store(true, Ordering::Relaxed);
+                ws.revision = self.next_revision();
+                let browser = ws.profiles.get_mut(&active).ok_or("browser_not_launched")?;
+                let result = browser.operation(&mut cdp, "open_tab", url, false).await?;
+                browser.selected = field(&result, "target_id")?.to_owned();
+                browser.selected_document.clear();
+                browser.viewport = None;
+                browser.layout = None;
+                browser.panel_transport = None;
+                browser.observations.clear();
+                result
+            };
             ws.revision = self.next_revision();
             return Ok(result);
         }
         if !browser.targets.contains(&browser.selected) {
             return Err("target_not_owned");
         }
-        let session = cdp.attach(&browser.selected).await?;
-        let (frame_id, _) = main_frame(&mut cdp, &session).await?;
-        let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
-        if Some(viewport.size) != p.viewport
-            || Some(viewport.size) != browser.viewport
-            || main_frame(&mut cdp, &session).await?.1 != browser.selected_document
-        {
-            return Err("browser_binding_changed");
-        }
-        journal.authorize(request).await?;
-        if let panel::Input::Layout { size } = &p.input {
-            // A responsive panel may acknowledge the same size after a binding
-            // refresh. A no-op must not invalidate observations or bump binding.
-            if browser.layout.as_ref().map(|layout| layout.size) == *size {
-                return Ok(json!({"binding_id":ws.binding()}));
+        let private_scroll = browser.owned();
+        if matches!(&p.input, panel::Input::Layout { .. } | panel::Input::TabClose) {
+            let mut cdp = browser.connect().await?;
+            let session = cdp.attach(&browser.selected).await?;
+            let (frame_id, loader) = main_frame(&mut cdp, &session).await?;
+            let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+            if Some(viewport.size) != p.viewport
+                || Some(viewport.size) != browser.viewport
+                || loader != browser.selected_document
+            {
+                return Err("browser_binding_changed");
             }
-        }
-        if matches!(&p.input, panel::Input::Layout { .. }) {
-            // Locator actions check the live document, element, and layout.
-            // A coordinate gesture still needs a fresh viewport observation.
-            if let Some((_, snapshot)) = browser.observations.get_mut(&browser.selected) {
-                snapshot["viewport_changed"] = json!(true);
-            }
-        } else {
-            browser.observations.remove(&browser.selected);
-        }
-        match p.input {
-            panel::Input::Layout { size } => {
+            journal.authorize(request).await?;
+            if let panel::Input::Layout { size } = &p.input {
+                if browser.layout.as_ref().map(|layout| layout.size) == *size {
+                    return Ok(json!({"binding_id": ws.binding()}));
+                }
+                if let Some((_, snapshot)) = browser.observations.get_mut(&browser.selected) {
+                    snapshot["viewport_changed"] = json!(true);
+                }
                 browser
-                    .set_panel_layout(cdp, session, size, dispatched)
+                    .set_panel_layout(cdp, session, *size, dispatched)
                     .await?;
                 ws.revision = self.next_revision();
-            }
-            panel::Input::TabClose => {
+            } else {
+                browser.observations.remove(&browser.selected);
                 dispatched.store(true, Ordering::Relaxed);
                 let result = cdp
                     .call(
@@ -2358,39 +3280,470 @@ impl Browsers {
                 browser.selected_document.clear();
                 browser.viewport = None;
                 browser.layout = None;
+                browser.panel_transport = None;
                 ws.revision = self.next_revision();
             }
-            input => {
-                input
-                    .dispatch(&mut cdp, &session, &viewport, dispatched, None)
-                    .await?
-            }
+            return Ok(json!({"binding_id": ws.binding()}));
         }
+
+        let selected = browser.selected.clone();
+        let expected_document = browser.selected_document.clone();
+        let mut pt = match browser.panel_transport.take() {
+            Some(pt) if pt.target_id == selected => pt,
+            _ => {
+                let mut cdp = browser.connect().await?;
+                let session = cdp.attach(&selected).await?;
+                PanelTransport {
+                    cdp,
+                    target_id: selected.clone(),
+                    session,
+                    document_id: String::new(),
+                    context_id: None,
+                    front: false,
+                }
+            }
+        };
+        let (loader, viewport) = match async {
+            let (frame_id, loader) = main_frame(&mut pt.cdp, &pt.session).await?;
+            let cached_ctx = if pt.document_id == loader {
+                pt.context_id
+            } else {
+                None
+            };
+            let viewport =
+                panel::Viewport::read_with_context(&mut pt.cdp, &pt.session, &frame_id, cached_ctx)
+                    .await?;
+            Ok::<_, &'static str>((loader, viewport))
+        }
+        .await
+        {
+            Ok(read) => read,
+            Err("cdp_disconnected" | "cdp_command_failed") => {
+                let mut cdp = browser.connect().await?;
+                let session = cdp.attach(&selected).await?;
+                pt = PanelTransport {
+                    cdp,
+                    target_id: selected.clone(),
+                    session,
+                    document_id: String::new(),
+                    context_id: None,
+                    front: false,
+                };
+                let (frame_id, loader) = main_frame(&mut pt.cdp, &pt.session).await?;
+                let viewport = panel::Viewport::read(&mut pt.cdp, &pt.session, &frame_id).await?;
+                (loader, viewport)
+            }
+            Err(error) => return Err(error),
+        };
+        pt.document_id = loader.clone();
+        pt.context_id = Some(viewport.context());
+        if Some(viewport.size) != p.viewport
+            || Some(viewport.size) != browser.viewport
+            || loader != expected_document
+        {
+            browser.panel_transport = Some(pt);
+            return Err("browser_binding_changed");
+        }
+        journal.authorize(request).await?;
+        browser.observations.remove(&browser.selected);
+        let input = p.input;
+        if matches!(
+            &input,
+            panel::Input::Wheel { .. }
+                | panel::Input::Move { .. }
+                | panel::Input::MouseDown { .. }
+                | panel::Input::MouseUp { .. }
+                | panel::Input::Drag { .. }
+                | panel::Input::Click { .. }
+                | panel::Input::Type { .. }
+                | panel::Input::Press { .. }
+        ) {
+            self.note_panel_input(&request.workspace_id);
+        }
+        let private_wheel = private_scroll && matches!(&input, panel::Input::Wheel { .. });
+        let document = private_wheel.then_some(browser.selected_document.as_str());
+        let private_target = private_wheel.then_some(browser.selected.as_str());
+        let wheel = matches!(&input, panel::Input::Wheel { .. });
+        let bring_to_front = private_wheel && !pt.front;
+        let send = input.dispatch(
+            &mut pt.cdp,
+            &pt.session,
+            &viewport,
+            dispatched,
+            document,
+            private_target,
+            bring_to_front,
+        );
+        let outcome = if wheel {
+            // Allow the binding and viewport checks to finish before timing
+            // the renderer. A stalled wheel must release the workspace.
+            tokio::time::timeout(Duration::from_millis(1200), send)
+                .await
+                .unwrap_or(Err("deadline_exceeded"))
+        } else {
+            send.await
+        };
+        outcome?;
+        if bring_to_front {
+            pt.front = true;
+        }
+        browser.panel_transport = Some(pt);
         Ok(json!({"binding_id": ws.binding()}))
     }
 
     pub async fn shutdown(&self) {
-        let browsers = std::mem::take(&mut *self.workspaces.lock().await);
+        for handle in self.screencasts.lock().await.drain().map(|(_, h)| h) {
+            let _ = handle.stop.send(true);
+        }
+        let workspace_arcs = std::mem::take(
+            &mut *self.workspaces.lock().unwrap_or_else(|e| e.into_inner()),
+        );
         let mut tasks = tokio::task::JoinSet::new();
-        for browser in browsers
-            .into_values()
-            .flat_map(|workspace| workspace.profiles.into_values())
-        {
-            tasks.spawn(browser.close());
+        for arc in workspace_arcs.into_values() {
+            let mut ws = arc.lock().await;
+            for browser in ws.profiles.drain().map(|(_, b)| b) {
+                if browser.private.is_none() {
+                    tasks.spawn(browser.close());
+                }
+            }
         }
         while tasks.join_next().await.is_some() {}
     }
 }
 
+struct ScreencastConfig {
+    port: u16,
+    path: String,
+    document: String,
+    expected_size: Option<panel::Size>,
+    owned: bool,
+    binding_id: String,
+    browser_id: String,
+    target_id: String,
+    quality: u8,
+    last_poll_ms: Arc<AtomicU64>,
+    last_input_ms: Arc<AtomicU64>,
+    tx: watch::Sender<ScreencastWatch>,
+    stop: watch::Receiver<bool>,
+}
+
+async fn run_screencast(mut cfg: ScreencastConfig) {
+    let result = run_screencast_inner(&mut cfg).await;
+    if let Err(code) = result {
+        if !*cfg.stop.borrow() {
+            let _ = cfg.tx.send(Some(Err(code)));
+        }
+    }
+}
+
+async fn run_screencast_inner(cfg: &mut ScreencastConfig) -> Result<()> {
+    let mut cdp = Cdp::connect(cfg.port, &cfg.path, false).await?;
+    let session = cdp.attach(&cfg.target_id).await?;
+    let (frame_id, loader) = main_frame(&mut cdp, &session).await?;
+    if loader != cfg.document {
+        return Err("browser_binding_changed");
+    }
+    let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+    if Some(viewport.size) != cfg.expected_size {
+        return Err("browser_binding_changed");
+    }
+    if cfg.owned {
+        let _ = cdp.call(Some(&session), "Page.bringToFront", json!({})).await;
+    }
+    let _ = cdp.call(Some(&session), "Page.enable", json!({})).await;
+    let stream_quality = cfg.quality.min(72);
+    let sharp_quality = cfg.quality.max(90);
+    let screencast_ok = cdp
+        .call(
+            Some(&session),
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": stream_quality,
+                "maxWidth": 1600,
+                "maxHeight": 1600,
+                "everyNthFrame": 1
+            }),
+        )
+        .await
+        .is_ok();
+    let max_bytes = protocol::limit("frame_bytes");
+    let mut sequence: u64 = 0;
+    let mut got_first = false;
+    if !screencast_ok {
+        let mut interval = tokio::time::interval(Duration::from_millis(33));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cfg.stop.changed() => {
+                    if *cfg.stop.borrow() { break; }
+                }
+                _ = interval.tick() => {
+                    if protocol::now_ms().saturating_sub(cfg.last_poll_ms.load(Ordering::Relaxed)) > 5000 {
+                        break;
+                    }
+                    if main_frame(&mut cdp, &session).await?.1 != cfg.document {
+                        return Err("browser_binding_changed");
+                    }
+                    let shot = cdp.call(Some(&session), "Page.captureScreenshot", json!({"format": "jpeg", "quality": cfg.quality, "captureBeyondViewport": false})).await?;
+                    if let Some(bytes) = decode_valid_jpeg(shot["data"].as_str(), max_bytes) {
+                        sequence += 1;
+                        let _ = cfg.tx.send(Some(Ok(Arc::new(ScreencastFrame {
+                            sequence,
+                            binding_id: cfg.binding_id.clone(),
+                            browser_id: cfg.browser_id.clone(),
+                            target_id: cfg.target_id.clone(),
+                            width: viewport.size.width,
+                            height: viewport.size.height,
+                            bytes,
+                        }))));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let initial_fallback = tokio::time::sleep(Duration::from_millis(45));
+    tokio::pin!(initial_fallback);
+    let mut initial_capture_id: Option<u64> = None;
+    let mut sharp_capture_id: Option<u64> = None;
+    let mut last_settled_input: u64 = 0;
+    let mut last_frame_ms: u64 = 0;
+    let mut initial_meta: Option<(f64, f64)> = None;
+    let mut idle_tick = tokio::time::interval(Duration::from_millis(1000));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut settle_tick = tokio::time::interval(Duration::from_millis(100));
+    settle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = cfg.stop.changed() => {
+                if *cfg.stop.borrow() { break; }
+            }
+            _ = idle_tick.tick() => {
+                if protocol::now_ms().saturating_sub(cfg.last_poll_ms.load(Ordering::Relaxed)) > 5000 {
+                    break;
+                }
+            }
+            _ = settle_tick.tick() => {
+                if got_first && sharp_capture_id.is_none() {
+                    let input_ms = cfg.last_input_ms.load(Ordering::Relaxed);
+                    let now = protocol::now_ms();
+                    if input_ms > last_settled_input
+                        && now.saturating_sub(input_ms) >= 220
+                        && now.saturating_sub(last_frame_ms) >= 120
+                    {
+                        if let Ok(id) = cdp.send_call(
+                            Some(&session),
+                            "Page.captureScreenshot",
+                            json!({"format": "jpeg", "quality": sharp_quality, "captureBeyondViewport": false}),
+                        ).await {
+                            sharp_capture_id = Some(id);
+                            last_settled_input = input_ms;
+                        }
+                    }
+                }
+            }
+            _ = &mut initial_fallback, if !got_first && initial_capture_id.is_none() => {
+                if let Ok(id) = cdp.send_call(Some(&session), "Page.captureScreenshot", json!({"format": "jpeg", "quality": cfg.quality, "captureBeyondViewport": false})).await {
+                    initial_capture_id = Some(id);
+                }
+            }
+            event = cdp.next_event() => {
+                let event = event?;
+                if event["sessionId"].as_str() == Some(session.as_str()) {
+                    match event["method"].as_str() {
+                        Some("Page.screencastFrame") => {
+                            let sid = event["params"]["sessionId"].clone();
+                            let _ = cdp.send_call(Some(&session), "Page.screencastFrameAck", json!({"sessionId": sid})).await;
+                            let meta = &event["params"]["metadata"];
+                            if let (Some(dw), Some(dh)) = (meta["deviceWidth"].as_f64(), meta["deviceHeight"].as_f64()) {
+                                if dw > 0.0 && dh > 0.0 {
+                                    match initial_meta {
+                                        None => initial_meta = Some((dw, dh)),
+                                        Some((iw, ih)) if (dw - iw).abs() > 1.0 || (dh - ih).abs() > 1.0 => {
+                                            let current = panel::Viewport::read(&mut cdp, &session, &frame_id).await?;
+                                            if Some(current.size) != cfg.expected_size {
+                                                return Err("browser_binding_changed");
+                                            }
+                                            initial_meta = Some((dw, dh));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(scale) = meta["pageScaleFactor"].as_f64() {
+                                if (scale - 1.0).abs() > 0.01 {
+                                    return Err("browser_binding_changed");
+                                }
+                            }
+                            if let Some(bytes) = decode_valid_jpeg(event["params"]["data"].as_str(), max_bytes) {
+                                sequence += 1;
+                                got_first = true;
+                                last_frame_ms = protocol::now_ms();
+                                let _ = cfg.tx.send(Some(Ok(Arc::new(ScreencastFrame {
+                                    sequence,
+                                    binding_id: cfg.binding_id.clone(),
+                                    browser_id: cfg.browser_id.clone(),
+                                    target_id: cfg.target_id.clone(),
+                                    width: viewport.size.width,
+                                    height: viewport.size.height,
+                                    bytes,
+                                }))));
+                            }
+                        }
+                        Some("Page.frameNavigated") if event["params"]["frame"]["parentId"].is_null() => {
+                            if let Some(loader) = event["params"]["frame"]["loaderId"].as_str() {
+                                if loader != cfg.document {
+                                    return Err("browser_binding_changed");
+                                }
+                            } else {
+                                return Err("browser_binding_changed");
+                            }
+                        }
+                        Some("Inspector.detached") => {
+                            return Err("browser_binding_changed");
+                        }
+                        _ => {}
+                    }
+                }
+                let event_id = event["id"].as_u64();
+                if initial_capture_id.is_some() && event_id == initial_capture_id {
+                    initial_capture_id = None;
+                    if !got_first {
+                        if let Some(bytes) = decode_valid_jpeg(event["result"]["data"].as_str(), max_bytes) {
+                            sequence += 1;
+                            got_first = true;
+                            last_frame_ms = protocol::now_ms();
+                            let _ = cfg.tx.send(Some(Ok(Arc::new(ScreencastFrame {
+                                sequence,
+                                binding_id: cfg.binding_id.clone(),
+                                browser_id: cfg.browser_id.clone(),
+                                target_id: cfg.target_id.clone(),
+                                width: viewport.size.width,
+                                height: viewport.size.height,
+                                bytes,
+                            }))));
+                        }
+                    }
+                } else if sharp_capture_id.is_some() && event_id == sharp_capture_id {
+                    sharp_capture_id = None;
+                    if let Some(bytes) = decode_valid_jpeg(event["result"]["data"].as_str(), max_bytes) {
+                        sequence += 1;
+                        got_first = true;
+                        last_frame_ms = protocol::now_ms();
+                        let _ = cfg.tx.send(Some(Ok(Arc::new(ScreencastFrame {
+                            sequence,
+                            binding_id: cfg.binding_id.clone(),
+                            browser_id: cfg.browser_id.clone(),
+                            target_id: cfg.target_id.clone(),
+                            width: viewport.size.width,
+                            height: viewport.size.height,
+                            bytes,
+                        }))));
+                    }
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        cdp.call(Some(&session), "Page.stopScreencast", json!({})),
+    )
+    .await;
+    Ok(())
+}
+
+fn cdp_method_allowed(method: &str) -> bool {
+    if let Some(rest) = method.strip_prefix("DOM.") {
+        return !rest.is_empty() && rest != "setFileInputFiles";
+    }
+    if let Some(rest) = method.strip_prefix("Input.") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = method.strip_prefix("Accessibility.") {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = method.strip_prefix("Runtime.") {
+        return matches!(
+            rest,
+            "evaluate"
+                | "callFunctionOn"
+                | "getProperties"
+                | "releaseObject"
+                | "releaseObjectGroup"
+                | "enable"
+                | "disable"
+                | "discardConsoleEntries"
+        );
+    }
+    if let Some(rest) = method.strip_prefix("Page.") {
+        return matches!(
+            rest,
+            "navigate"
+                | "reload"
+                | "stopLoading"
+                | "getFrameTree"
+                | "getNavigationHistory"
+                | "navigateToHistoryEntry"
+                | "getLayoutMetrics"
+                | "captureScreenshot"
+                | "bringToFront"
+                | "enable"
+                | "setLifecycleEventsEnabled"
+        );
+    }
+    if let Some(rest) = method.strip_prefix("Emulation.") {
+        return matches!(
+            rest,
+            "setDeviceMetricsOverride"
+                | "clearDeviceMetricsOverride"
+                | "setTouchEmulationEnabled"
+                | "setEmulatedMedia"
+                | "setScrollbarsHidden"
+                | "setFocusEmulationEnabled"
+                | "setPageScaleFactor"
+                | "setDefaultBackgroundColorOverride"
+                | "setUserAgentOverride"
+        );
+    }
+    false
+}
+
+fn decode_valid_jpeg(encoded: Option<&str>, max_bytes: usize) -> Option<Vec<u8>> {
+    let encoded = encoded?;
+    if encoded.len() > max_bytes.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = data_encoding::BASE64.decode(encoded.as_bytes()).ok()?;
+    if bytes.len() <= max_bytes && bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+struct PanelTransport {
+    cdp: Cdp,
+    target_id: String,
+    session: String,
+    document_id: String,
+    context_id: Option<u64>,
+    front: bool,
+}
+
 struct Browser {
     id: String,
     process: Option<OwnedChromium>,
+    private: Option<(PrivateProfile, PrivateSession)>,
+    private_restore: Option<PrivateRestore>,
     machine: bool,
     online: bool,
     allow_web: bool,
     port: u16,
     path: String,
     transport: Option<Cdp>,
+    panel_transport: Option<PanelTransport>,
     targets: BTreeSet<String>,
     fixed_target: Option<String>,
     observations: HashMap<String, (Instant, Value)>,
@@ -2528,12 +3881,15 @@ impl Browser {
         Self {
             id: Uuid::new_v4().simple().to_string(),
             process,
+            private: None,
+            private_restore: None,
             machine: false,
             online: true,
             allow_web,
             port,
             path,
             transport: Some(transport),
+            panel_transport: None,
             targets: BTreeSet::new(),
             fixed_target: None,
             observations: HashMap::new(),
@@ -2548,7 +3904,110 @@ impl Browser {
         }
     }
 
+    async fn private(profile: PrivateProfile, executable: Option<&Path>) -> Result<Option<Self>> {
+        let saved = profile.load().map_err(|_| "browser_profile_state_unavailable")?;
+        let restore = profile.restore().map_err(|_| "browser_profile_state_unavailable")?;
+        let running = profile.running().map_err(|_| "browser_profile_state_unavailable")?;
+        if executable.is_none() && (!running || !saved.as_ref().is_some_and(|session| session.active)) {
+            return Ok(None);
+        }
+        let mut keeper = match (running, executable) {
+            (false, Some(executable)) => Some(profile.launch_keeper(executable).map_err(|_| "browser_launch_failed")?),
+            _ => None,
+        };
+        let (port, path, mut transport) = loop {
+            if let Some(child) = &mut keeper {
+                if child.try_wait().map_err(|_| "browser_process_error")?.is_some() {
+                    return Err("browser_launch_failed");
+                }
+            }
+            if profile.running().map_err(|_| "browser_profile_state_unavailable")? {
+                if let Some((port, path)) = profile.endpoint().ok().as_deref().and_then(endpoint) {
+                    if let Ok(transport) = Cdp::connect(port, &path, true).await {
+                        break (port, path, transport);
+                    }
+                }
+            } else if keeper.is_none() {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        transport.call(None, "Browser.setDownloadBehavior", json!({"behavior":"deny"})).await?;
+        let mut browser = Self::new(None, port, path, transport, true);
+        let mut current = PrivateSession {
+            browser_id: browser.id.clone(),
+            debugger_path: browser.path.clone(),
+            targets: Vec::new(),
+            selected: String::new(),
+            active: true,
+        };
+        if let Some(saved) = saved.filter(|saved| saved.debugger_path == browser.path && saved.targets.len() <= MAX_TABS) {
+            browser.id = saved.browser_id.clone();
+            browser.targets.extend(saved.targets.iter().cloned());
+            browser.selected = saved.selected.clone();
+            current = saved;
+        } else {
+            profile.save(&current).map_err(|_| "browser_profile_state_unavailable")?;
+        }
+        browser.private_restore = restore.filter(|state| state.debugger_path != browser.path);
+        browser.private = Some((profile, current));
+        browser.set_private_active(true)?;
+        if executable.is_some() && browser.private_restore.is_some() {
+            // Await tab discovery on the explicit reopen. The durable marker
+            // still survives a crash, slow restore, or browser redirect.
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+                let mut cdp = browser.connect().await?;
+                while browser.private_restore.is_some() {
+                    browser.refresh(&mut cdp).await?;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, &'static str>(())
+            }).await;
+        }
+        Ok(Some(browser))
+    }
+
+    fn note_private_use(&self, workspace: &str) -> Result<()> {
+        if let Some((profile, _)) = &self.private {
+            profile.note_use(workspace, protocol::now_ms()).map_err(|_| "browser_profile_state_unavailable")?;
+        }
+        Ok(())
+    }
+
+    fn save_private(&mut self) -> Result<()> {
+        if let Some((profile, previous)) = &mut self.private {
+            let next = PrivateSession {
+                selected: self.selected.clone(),
+                targets: self.targets.iter().cloned().collect(),
+                ..previous.clone()
+            };
+            if *previous != next {
+                profile.save(&next).map_err(|_| "browser_profile_state_unavailable")?;
+                *previous = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_private_active(&mut self, active: bool) -> Result<()> {
+        if let Some((profile, previous)) = &mut self.private {
+            if previous.active != active {
+                let next = PrivateSession { active, ..previous.clone() };
+                profile.save(&next).map_err(|_| "browser_profile_state_unavailable")?;
+                *previous = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn owned(&self) -> bool {
+        self.process.is_some() || self.private.is_some()
+    }
+
     fn alive(&mut self) -> Result<bool> {
+        if let Some((profile, _)) = &self.private {
+            return profile.running().map_err(|_| "browser_profile_state_unavailable");
+        }
         self.process.as_mut().map_or(Ok(true), OwnedChromium::alive)
     }
 
@@ -2607,13 +4066,14 @@ impl Browser {
         if self.unreadable.contains_key(&self.selected) {
             return Ok(self.drop_selected_tab(result));
         }
-        let limit = if self.process.is_some() || self.machine {
+        let limit = if self.owned() || self.machine {
             TAB_READ_OWNED
         } else {
             TAB_READ_ATTACHED
         };
         let selected = self.selected.clone();
-        let read = tokio::time::timeout(limit, async {
+        let deadline = tokio::time::Instant::now() + limit;
+        let read = tokio::time::timeout_at(deadline, async {
             let session = cdp.attach(&selected).await?;
             let frame = main_frame(&mut cdp, &session).await?;
             Ok::<_, &'static str>((session, frame))
@@ -2624,10 +4084,14 @@ impl Browser {
             Ok(Err("cdp_command_failed")) | Err(_) => return Ok(self.drop_selected_tab(result)),
             Ok(Err(error)) => return Err(error),
         };
-        let viewport = panel::Viewport::read(&mut cdp, &session, &frame_id)
-            .await
-            .ok()
-            .map(|v| v.size);
+        let viewport = tokio::time::timeout_at(
+            deadline,
+            panel::Viewport::read(&mut cdp, &session, &frame_id),
+        )
+        .await
+        .ok()
+        .and_then(std::result::Result::ok)
+        .map(|viewport| viewport.size);
         Ok((result, self.selected.clone(), document, viewport))
     }
 
@@ -2772,10 +4236,18 @@ impl Browser {
             .filter_map(|target| Some((target["targetId"].as_str()?, target)))
             .collect();
         self.targets.retain(|id| pages.contains_key(id.as_str()));
-        if self.machine {
-            for id in pages.keys() {
+        if self.machine || self.private.is_some() {
+            let restore_blank = self.private_restore.as_ref().is_some_and(|restore|
+                restore.pages.contains(&private_idle::fingerprint("about:blank")));
+            for (id, page) in &pages {
                 if self.targets.len() >= MAX_TABS { break; }
-                self.targets.insert((*id).to_owned());
+                // The private profile belongs exclusively to this workspace.
+                // Discover native Chrome-restored pages as they become available.
+                if self.machine || page["url"].as_str().is_some_and(|url|
+                    (restore_blank || url != "about:blank") && cdp.check_url(url).is_ok())
+                {
+                    self.targets.insert((*id).to_owned());
+                }
             }
         }
         self.uploads.retain(|id| self.targets.contains(id));
@@ -2796,12 +4268,46 @@ impl Browser {
                 }
             }
             if previous == self.targets.len() {
+                if let (Some(restore), Some((profile, _))) = (&self.private_restore, &self.private) {
+                    let mut found: Vec<_> = pages.iter().filter(|(id, _)| self.targets.contains(**id))
+                        .filter_map(|(_, page)| page["url"].as_str()).map(private_idle::fingerprint).collect();
+                    if restore.pages.iter().all(|wanted| {
+                        if let Some(position) = found.iter().position(|seen| seen == wanted) {
+                            found.swap_remove(position);
+                            true
+                        } else {
+                            false
+                        }
+                    }) {
+                        if self.selected.is_empty() {
+                            self.selected = targets.iter().filter_map(|page| page["targetId"].as_str())
+                                .find(|id| self.targets.contains(*id)).unwrap_or("").to_owned();
+                        }
+                        let profile = profile.clone();
+                        self.save_private()?;
+                        profile.clear_restore().map_err(|_| "browser_profile_state_unavailable")?;
+                        self.private_restore = None;
+                        return Ok(targets);
+                    }
+                }
+                self.save_private()?;
                 return Ok(targets);
             }
         }
     }
 
     async fn close(mut self) -> Result<()> {
+        if let Some((profile, _)) = &self.private {
+            let mut cdp = self.connect().await?;
+            let _ = cdp.call(None, "Browser.close", json!({})).await;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while profile.running().map_err(|_| "browser_profile_state_unavailable")? {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), &'static str>(())
+            }).await.map_err(|_| "browser_cleanup_pending")??;
+            return Ok(());
+        }
         let Some(mut process) = self.process.take() else {
             return Ok(());
         };
@@ -2844,7 +4350,7 @@ async fn main_frame(cdp: &mut Cdp, session: &str) -> Result<(String, String)> {
     ))
 }
 
-fn endpoint(value: &str) -> Option<(u16, String)> {
+pub(crate) fn endpoint(value: &str) -> Option<(u16, String)> {
     let mut lines = value.lines();
     let port: u16 = lines.next()?.parse().ok()?;
     let path = lines.next()?;

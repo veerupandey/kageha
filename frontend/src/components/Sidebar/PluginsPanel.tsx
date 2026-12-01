@@ -18,7 +18,7 @@ function HookDetails({ hook }: { hook: Hook }) {
 interface Plugin {
   name: string; status: string; preview_id?: string; owner?: string; source?: string; commit?: string; package_sha256?: string;
   skills?: { name: string; sha256?: string }[];
-  mcp?: { name: string; transport: string; configuration_status?: string; enabled?: boolean | null; recorded_connected?: boolean | null }[];
+  mcp?: { name: string; transport: string; configuration_status?: string; enabled?: boolean | null; recorded_connected?: boolean | null; settings_fields?: unknown[] }[];
   apps?: PluginApp[];
   agents?: { id: string; name: string; description?: string }[];
   commands?: { name: string; description?: string }[];
@@ -29,7 +29,7 @@ interface Plugin {
 interface Preview {
   preview_id: string; name: string; source: string; commit: string; package_sha256: string;
   skills: { name: string; sha256: string }[];
-  mcp: { name: string; transport: string; endpoint?: string; command?: string; args?: string[]; enabled: boolean; oauth?: { client_id?: string; callback_url?: string; client_secret_required?: boolean } }[];
+  mcp: { name: string; transport: string; endpoint?: string; command?: string; args?: string[]; enabled: boolean; oauth?: { client_id?: string; callback_url?: string; client_secret_required?: boolean }; settings_fields?: { title: string; type: string }[] }[];
   apps?: (PluginApp & { setup_required?: boolean })[];
   agents?: { id: string; name: string; description?: string }[];
   commands?: { name: string; description?: string }[];
@@ -46,7 +46,7 @@ function mcpStatus(server: NonNullable<Plugin["mcp"]>[number]): string {
   return "enabled · connection not checked";
 }
 
-export function PluginsPanel({ onClose, initialPlugin }: { onClose?: () => void; initialPlugin?: string }) {
+export function PluginsPanel({ onClose, initialPlugin, onConfigure }: { onClose?: () => void; initialPlugin?: string; onConfigure?: (id: string) => void }) {
   const [plugins, setPlugins] = useState<Plugin[]>([]);
   const [showCatalog, setShowCatalog] = useState(false);
   const [name, setName] = useState(initialPlugin ?? "");
@@ -104,6 +104,28 @@ export function PluginsPanel({ onClose, initialPlugin }: { onClose?: () => void;
       {onClose && <button onClick={onClose}>Close plugins</button>}
     </div>
     <div className="space-y-4 overflow-auto p-4">
+      <section aria-label="Installed plugins" className="space-y-3">
+        <h3 className="text-sm font-semibold">Installed plugins</h3>
+        {!plugins.length && <p className="text-sm text-muted">No plugins installed.</p>}
+        {plugins.map((plugin) => <article key={plugin.name} role="region" aria-label={`Plugin details: ${plugin.name}`} className="space-y-1 rounded border border-line p-3 text-sm">
+          <p className="font-medium">{plugin.name} · {plugin.status === "installing" ? "installation interrupted or in progress" : plugin.status}</p>
+          {plugin.status === "installing" && plugin.preview_id && plugin.owner === "operator" && <button type="button" disabled={busy} onClick={() => void reviewIncomplete(plugin)} className="text-accent">Review and resume</button>}
+          {plugin.status === "installing" && plugin.owner !== "operator" && <p className="text-muted">Return to the chat that started this installation to continue it.</p>}
+          {plugin.commit && <p className="text-xs text-muted">Commit: {plugin.commit}</p>}
+          {(plugin.skills ?? []).map((skill) => <p key={skill.name}>Skill: {skill.name}</p>)}
+          {(plugin.apps ?? []).map((app) => app.integration ? <p key={app.name}>App: {app.name} · {app.integration} · {(app.capabilities || []).join(", ")} (check account access in Integrations)</p> : plugin.package_sha256 && app.connector_id ? <PluginAppBridge key={app.name} plugin={plugin.name} packageHash={plugin.package_sha256} app={app} onChanged={refresh} /> : <p key={app.name}>App: {app.name} · compatible connection required</p>)}
+          {(plugin.agents ?? []).map((agent) => <p key={agent.id}>Specialist: {agent.name}</p>)}
+          {(plugin.commands ?? []).map((command) => <p key={command.name}>Command: {command.name}</p>)}
+          {(plugin.hooks ?? []).map((hook, index) => <div key={index}><p>Hook: {hook.event}{hook.matcher ? ` · ${hook.matcher}` : ""} · {plugin.hooks_enabled ? "enabled" : "disabled"}</p><HookDetails hook={hook} /></div>)}
+          {plugin.status === "installed" && (plugin.hooks?.length ?? 0) > 0 && <button type="button" disabled={busy} className="text-accent underline" onClick={() => void setHooks(plugin, !plugin.hooks_enabled)}>{plugin.hooks_enabled ? "Disable" : "Enable"} {plugin.name} hooks</button>}
+          {(plugin.mcp ?? []).map((server) => <div key={server.name} className="flex flex-wrap items-center gap-2">
+            <p>MCP: {server.name} · {mcpStatus(server)}</p>
+            {onConfigure && !!server.settings_fields?.length && server.configuration_status === "configured" &&
+              <button type="button" aria-label={`Configure ${plugin.name}`} className="text-accent underline" onClick={() => onConfigure(server.name)}>Configure</button>}
+          </div>)}
+          {(plugin.unsupported ?? []).map((item, index) => <p key={index} className="text-amber-500">Unsupported: {item}</p>)}
+        </article>)}
+      </section>
       <p className="text-sm text-muted">Review the package and its supported components before installing. A configured connection may require separate setup.</p>
       <button type="button" aria-expanded={showCatalog} onClick={() => setShowCatalog((value) => !value)} className="text-sm text-accent">{showCatalog ? "Hide plugin catalog" : "Browse plugin catalog"}</button>
       {showCatalog && <PluginCatalog installed={plugins.filter((plugin) => plugin.status === "installed").map((plugin) => plugin.name)} installing={plugins.filter((plugin) => plugin.status === "installing").map((plugin) => plugin.name)} busy={busy} onPreview={(pluginName) => void review(pluginName)} />}
@@ -128,6 +150,8 @@ export function PluginsPanel({ onClose, initialPlugin }: { onClose?: () => void;
         {preview.mcp.map((server) => <div key={server.name} className="space-y-1">
           <p>{server.name} · {server.transport}{server.endpoint ? ` · ${server.endpoint}` : ""} · disabled, requires setup</p>
           {server.oauth && <p>{server.oauth.client_id ? <>OAuth client: <code className="break-all">{server.oauth.client_id}</code></> : "OAuth client registration required"} · callback: <code className="break-all">{server.oauth.callback_url}</code> · user authorization required</p>}
+          {!!server.settings_fields?.length && <p>Settings: {server.settings_fields.map(field =>
+            field.type === "password" ? `${field.title} (secret)` : field.title).join(", ")}</p>}
           {server.transport === "stdio" && <div>
             <p>Command: <code className="break-all">{server.command}</code></p>
             <p>Arguments:</p>
@@ -139,24 +163,7 @@ export function PluginsPanel({ onClose, initialPlugin }: { onClose?: () => void;
         {!preview.installable && <p role="status">This package has no installable components.</p>}
         <div className="flex gap-3"><button type="button" disabled={busy || !preview.installable} onClick={() => void install()} className="rounded bg-accent px-3 py-1 text-white disabled:opacity-50">Install reviewed package</button><button type="button" disabled={busy} onClick={() => setPreview(null)}>Cancel</button></div>
       </section>}
-      <section aria-label="Installed plugins" className="space-y-3">
-        <h3 className="text-sm font-semibold">Installed plugins</h3>
-        {!plugins.length && <p className="text-sm text-muted">No plugins installed.</p>}
-        {plugins.map((plugin) => <article key={plugin.name} role="region" aria-label={`Plugin details: ${plugin.name}`} className="space-y-1 rounded border border-line p-3 text-sm">
-          <p className="font-medium">{plugin.name} · {plugin.status === "installing" ? "installation interrupted or in progress" : plugin.status}</p>
-          {plugin.status === "installing" && plugin.preview_id && plugin.owner === "operator" && <button type="button" disabled={busy} onClick={() => void reviewIncomplete(plugin)} className="text-accent">Review and resume</button>}
-          {plugin.status === "installing" && plugin.owner !== "operator" && <p className="text-muted">Return to the chat that started this installation to continue it.</p>}
-          {plugin.commit && <p className="text-xs text-muted">Commit: {plugin.commit}</p>}
-          {(plugin.skills ?? []).map((skill) => <p key={skill.name}>Skill: {skill.name}</p>)}
-          {(plugin.apps ?? []).map((app) => app.integration ? <p key={app.name}>App: {app.name} · {app.integration} · {(app.capabilities || []).join(", ")} (check account access in Integrations)</p> : plugin.package_sha256 && app.connector_id ? <PluginAppBridge key={app.name} plugin={plugin.name} packageHash={plugin.package_sha256} app={app} onChanged={refresh} /> : <p key={app.name}>App: {app.name} · compatible connection required</p>)}
-          {(plugin.agents ?? []).map((agent) => <p key={agent.id}>Specialist: {agent.name}</p>)}
-          {(plugin.commands ?? []).map((command) => <p key={command.name}>Command: {command.name}</p>)}
-          {(plugin.hooks ?? []).map((hook, index) => <div key={index}><p>Hook: {hook.event}{hook.matcher ? ` · ${hook.matcher}` : ""} · {plugin.hooks_enabled ? "enabled" : "disabled"}</p><HookDetails hook={hook} /></div>)}
-          {plugin.status === "installed" && (plugin.hooks?.length ?? 0) > 0 && <button type="button" disabled={busy} className="text-accent underline" onClick={() => void setHooks(plugin, !plugin.hooks_enabled)}>{plugin.hooks_enabled ? "Disable" : "Enable"} {plugin.name} hooks</button>}
-          {(plugin.mcp ?? []).map((server) => <p key={server.name}>MCP: {server.name} · {mcpStatus(server)}</p>)}
-          {(plugin.unsupported ?? []).map((item, index) => <p key={index} className="text-amber-500">Unsupported: {item}</p>)}
-        </article>)}
-      </section>
+
     </div>
   </div>;
 }

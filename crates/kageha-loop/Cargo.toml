@@ -7,14 +7,17 @@ publish = false
 
 [features]
 default = ["computer"]
-computer = ["dep:kageha-computer"]
+computer = []
 zvec = ["kageha-memory/zvec"]
 
 [dependencies]
+regex = "1"
 kageha-agents = { path = "../kageha-agents", features = ["sqlite"] }
+kageha-resources = { path = "../kageha-resources" }
 kageha-skills = { path = "../kageha-skills" }
 kageha-knowledge = { path = "../kageha-knowledge" }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 kageha-migration = { path = "../kageha-migration" }
 kageha-session-client = { path = "../kageha-session-client" }
 kageha-integrations = { path = "../kageha-integrations" }
@@ -31,6 +34,9 @@ reqwest = { workspace = true, features = ["blocking"] }
 fs2 = "0.4"
 libc = "0.2"
 data-encoding = "2"
+ego-tree = "0.10"
+encoding_rs = "0.8"
+scraper = { version = "0.24", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 kageha-contracts = { path = "../kageha-contracts" }
@@ -39,7 +45,8 @@ kageha-services = { path = "../kageha-services" }
 tokio = { workspace = true }
 kageha-runtime = { path = "../kageha-runtime" }
 
-kageha-computer = { path = "../kageha-computer", default-features = false, optional = true }
+# The Linux desktop uses the portable action translator in every build.
+kageha-computer = { path = "../kageha-computer", default-features = false }
 kageha-runtime-store = { path = "../kageha-runtime-store" }
 
 uuid = { workspace = true }
@@ -64,6 +71,8 @@ kageha-learning = { path = "../kageha-learning" }
 # Fresh temporary Task_Workspaces for learned skills' tests (ui_skill_promotion.rs).
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+fontdue = "0.9.3"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]
 tempfile = "3"

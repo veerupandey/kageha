@@ -74,11 +74,25 @@ export function MiniComposer({ home = false }: { home?: boolean }) {
     })();
   }, [ensureSession, liveVoice, sessionId, showToast]);
 
+  const lastAutosizeTextRef = useRef("");
   const autosize = useCallback(() => {
     const el = inputRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    const prev = lastAutosizeTextRef.current;
+    const next = el.value;
+    lastAutosizeTextRef.current = next;
+    if (!next) {
+      if (el.style.height) el.style.height = "";
+      return;
+    }
+    const mayHaveShrunk = next.length < prev.length || !next.startsWith(prev);
+    if (mayHaveShrunk) {
+      el.style.height = "auto";
+    }
+    const target = `${Math.min(el.scrollHeight, 160)}px`;
+    if (el.style.height !== target) {
+      el.style.height = target;
+    }
   }, []);
 
   useEffect(() => {
@@ -153,7 +167,7 @@ export function MiniComposer({ home = false }: { home?: boolean }) {
             ref={inputRef}
             id="message-input"
             aria-label="Message Kageha"
-            className="max-h-[160px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-sm leading-relaxed text-ink outline-none placeholder:text-faint focus-visible:!outline-none focus-visible:!ring-0"
+            className="max-h-[160px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-sm leading-relaxed text-ink outline-none placeholder:truncate placeholder:text-faint focus-visible:!outline-none focus-visible:!ring-0"
             rows={1}
             placeholder={home ? "Ask anything or start a task… / commands · @ agents · & teams" : "Add a follow-up… / commands · @ agents · & teams"}
             readOnly={uploading || recording || transcribing}

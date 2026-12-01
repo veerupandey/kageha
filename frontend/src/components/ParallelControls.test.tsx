@@ -1,10 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ApiError } from "../api/client";
 import { ParallelControls } from "./ParallelControls";
 
 const api = vi.hoisted(() => vi.fn());
-vi.mock("../api/client", () => ({ api }));
+vi.mock("../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/client")>();
+  return { ...actual, api };
+});
 
 afterEach(() => {
   cleanup();
@@ -31,4 +35,10 @@ it("shows capacity and saves settings through the parallelism API", async () => 
     "/api/parallelism",
     expect.objectContaining({ method: "POST", body: '{"max_agents":8}' }),
   ));
+});
+
+it("hides cleanly when /api/parallelism returns 501", async () => {
+  api.mockRejectedValue(new ApiError("Endpoint awaiting native implementation", 501));
+  const { container } = render(<ParallelControls />);
+  await waitFor(() => expect(container.firstChild).toBeNull());
 });

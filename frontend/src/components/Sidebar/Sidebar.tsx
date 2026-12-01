@@ -114,6 +114,15 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
     )
     : searchedSessions, [searchedSessions, selectedProjectId]);
 
+  const handleNewThread = () => {
+    withViewTransition(() => newChat().then(() => onClose?.()).catch(() => {}));
+  };
+  const selectAgent = (agentId: string, closeDrawer = false) => {
+    if (agentId === "command-center" && sessionId) void newChat().catch(() => {});
+    onAgentSelect?.(agentId);
+    if (closeDrawer) onClose?.();
+  };
+
   // Desktop collapsed rail — mobile always uses the slide-over drawer below.
   const collapsedRail = collapsed ? (
     <aside
@@ -157,11 +166,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
             type="button"
             className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted hover:bg-line/50 hover:text-ink transition-colors"
             title={agent.name}
-            onClick={() => {
-              if (agent.id === "command-center") {
-                // Go home
-              }
-            }}
+            onClick={() => selectAgent(agent.id)}
           >
             <RailIcon size={18} />
           </button>
@@ -193,11 +198,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
           onAgentSelect?.("command-center");
           if (isNarrowViewport()) onClose?.();
         }}
-        onNewThread={() => {
-          withViewTransition(() => {
-            return newChat().then(() => onClose?.()).catch(() => {});
-          });
-        }}
+        onNewThread={handleNewThread}
         onCollapse={() => {
           if (isNarrowViewport()) onClose?.();
           else onToggleCollapse?.();
@@ -209,13 +210,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
       <div className="ka-sidebar-nav shrink-0 overflow-y-auto">
         <AgentsList
           agents={agents}
-          onSelect={(agent) => {
-            if (agent.id === "command-center") {
-              // Go home — deselect session
-            }
-            onAgentSelect?.(agent.id);
-            onClose?.();
-          }}
+          onSelect={(agent) => selectAgent(agent.id, true)}
           onCreateNew={() => openPersonaEditor({ mode: "create" })}
           personas={personas}
           personasError={personasError}
@@ -242,7 +237,11 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
           }}
         />
         <div className="mx-3 my-0.5 border-t border-line/30" />
-        <ResourcesNav onNavigate={onAgentSelect} knowledgeEnabled={meta?.features?.knowledge !== false} />
+        <ResourcesNav
+          onNavigate={onAgentSelect}
+          knowledgeEnabled={meta?.features?.knowledge !== false}
+          peersEnabled={meta?.features?.peers !== false}
+        />
         <div className="mx-3 my-0.5 border-t border-line/30" />
         <ProjectsList sessions={searchedSessions} />
       </div>
@@ -251,6 +250,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
         <RecentThreadsList
           sessions={filteredSessions}
           activeSessionId={sessionId}
+          onNewThread={handleNewThread}
           onForked={() => {
             onAgentSelect?.("command-center");
             onClose?.();

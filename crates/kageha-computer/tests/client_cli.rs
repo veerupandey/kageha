@@ -8,7 +8,7 @@ static LIVE_NATIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn real_helper_handshake_permissions_and_reconnect_receipt_lookup() {
-    let _native = LIVE_NATIVE.lock().unwrap();
+    let _native = LIVE_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
     let root = std::env::temp_dir().join(format!(
         "kg-cli-client-{}",
         kageha_computer::instance_nonce()
@@ -30,15 +30,9 @@ fn real_helper_handshake_permissions_and_reconnect_receipt_lookup() {
     let permissions = first
         .call("permissions", json!({}), "check-permissions")
         .unwrap();
-    // Non-macOS builds report an unavailable adapter; neither path prompts.
-    #[cfg(all(target_os = "macos", feature = "native-macos"))]
-    {
-        assert_eq!(permissions["status"], "ok");
-        assert!(permissions["result"]["accessibility"].is_boolean());
-        assert!(permissions["result"]["screen_recording"].is_boolean());
-    }
-    #[cfg(not(all(target_os = "macos", feature = "native-macos")))]
-    assert_eq!(permissions["error"]["code"], "observation_failed");
+    assert_eq!(permissions["status"], "ok");
+    assert!(permissions["result"]["accessibility"].is_boolean());
+    assert!(permissions["result"]["screen_recording"].is_boolean());
     let missing = first
         .call(
             "receipt",
@@ -68,7 +62,7 @@ fn real_mcp_helper_lifecycle_has_protocol_only_stdout() {
         io::{BufRead, BufReader, Write},
         process::{Command, Stdio},
     };
-    let _native = LIVE_NATIVE.lock().unwrap();
+    let _native = LIVE_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
     let root =
         std::env::temp_dir().join(format!("kg-real-mcp-{}", kageha_computer::instance_nonce()));
     fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
@@ -129,6 +123,100 @@ fn real_mcp_helper_lifecycle_has_protocol_only_stdout() {
     let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(reply["id"], 3);
     assert!(reply["result"]["content"][0]["text"].is_string());
+
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}})).unwrap();
+    input.flush().unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let listed_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let tools = listed_reply["result"]["tools"].as_array().unwrap();
+    for expected in ["computer_activity", "computer_inspect", "computer_launch_app"] {
+        assert!(tools.iter().any(|t| t["name"] == expected), "missing MCP tool {expected}");
+    }
+
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"computer_activity","arguments":{"service_epoch":info["service_epoch"]}}})).unwrap();
+    input.flush().unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let act_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(act_reply["id"], 5);
+    let act_body: serde_json::Value =
+        serde_json::from_str(act_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(act_body["status"], "ok", "{act_body}");
+
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"computer_launch_app","arguments":{"request_id":"mcp-deny-1","service_epoch":info["service_epoch"],"bundle_id":"com.apple.Passwords"}}})).unwrap();
+    input.flush().unwrap();
+    line.clear();
+    output.read_line(&mut line).unwrap();
+    let deny_reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(deny_reply["id"], 6);
+    assert_eq!(deny_reply["result"]["isError"], true);
+    let deny_body: serde_json::Value =
+        serde_json::from_str(deny_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(deny_body["error"]["code"], "app_denied");
+    assert_eq!(deny_body["execution_phase"], "not_dispatched");
     drop(input);
     assert!(cleanup.child.wait().unwrap().success());
+}
+
+#[test]
+fn real_sdk_read_only_and_policy_refusals() {
+    use kageha_computer::sdk::{AcquireOptions, LaunchAppOptions, SdkError};
+
+    let _native = LIVE_NATIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("kg-sdk-e2e-{}", kageha_computer::instance_nonce()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let mut client =
+        ComputerClient::launch(Path::new(env!("CARGO_BIN_EXE_kageha-computer")), &root.join("journal.sqlite"), "sdk-test", "sdk-client").unwrap();
+    let mut sdk = client.sdk();
+    assert_eq!(sdk.info()["protocol"], 2);
+    sdk.activity().unwrap();
+    sdk.permissions().unwrap();
+
+    #[cfg(all(target_os = "macos", feature = "native-macos"))]
+    {
+        let apps = sdk.list_apps().unwrap();
+        assert!(!apps.is_empty(), "expected installed macOS apps");
+    }
+
+    let missing = sdk.receipt("never-dispatched").unwrap_err();
+    assert_eq!(missing.code(), Some("receipt_not_found"));
+    assert!(!missing.is_outcome_unknown());
+
+    let denied = sdk
+        .launch_app("sdk-deny-passwords", LaunchAppOptions::by_bundle_id("com.apple.Passwords"))
+        .unwrap_err();
+    assert_eq!(denied.code(), Some("app_denied"), "unexpected err: {denied}");
+
+    let unauth = sdk
+        .launch_app("sdk-unauth-te", LaunchAppOptions::by_bundle_id("com.apple.TextEdit"))
+        .unwrap_err();
+    assert_eq!(unauth.code(), Some("authorization_required"), "unexpected err: {unauth}");
+
+    match sdk.acquire(AcquireOptions::new(5_000).allow_bundles(vec!["com.apple.TextEdit".into()])) {
+        Ok(lease) => sdk.release(&lease.lease_id).unwrap(),
+        Err(SdkError::Protocol(err)) => {
+            assert!(
+                matches!(
+                    err.code.as_str(),
+                    "human_intervention"
+                        | "screen_locked"
+                        | "authorization_required"
+                        | "invalid_request"
+                        | "observation_failed"
+                ),
+                "unexpected acquire protocol error: {err:?}"
+            );
+        }
+        Err(other) => panic!("unexpected acquire error: {other}"),
+    }
+    client.close();
 }

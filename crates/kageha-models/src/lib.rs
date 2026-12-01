@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod codex;
 pub mod decisions;
+pub mod native_search;
 pub mod protocol;
 mod chat_stream;
 pub mod retry;
@@ -52,7 +53,7 @@ impl Provider {
                 "Provider credentials require HTTPS and valid endpoint configuration",
             ));
         }
-        if !matches!(self.protocol.as_str(), "openai_compat" | "anthropic_compat" | "openai_embeddings") && !decisions::is_typed_protocol(&self.protocol) {
+        if !catalog::supported(&self.protocol) && self.protocol != "openai_embeddings" && !decisions::is_typed_protocol(&self.protocol) {
             return Err(io::Error::other("Unsupported provider protocol"));
         }
         Ok(())
@@ -61,6 +62,13 @@ impl Provider {
 /// Local proxy tokens can cross literal loopback HTTP; remote secrets require TLS.
 pub fn literal_loopback(url:&reqwest::Url)->bool {
     url.host_str().and_then(|host|host.trim_matches(['[',']']).parse::<std::net::IpAddr>().ok()).is_some_and(|ip|ip.is_loopback())
+}
+pub fn direct_loopback_endpoint(protocol: &str, endpoint: &str) -> bool {
+    matches!(protocol, "openai_compat" | "openai_responses" | "anthropic_compat")
+        && reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && (literal_loopback(&url) || url.host_str() == Some("localhost"))
+        })
 }
 struct Transport {
     runtime: tokio::runtime::Runtime,
@@ -113,10 +121,11 @@ pub fn discover_models(
     }
     if !catalog::supported(protocol){return Err(io::Error::other("Typed decision backends use a fixed question API, not chat model discovery"));}
     let completion = catalog::completion_url(base, protocol)?;
-    let suffix = if protocol == "anthropic_compat" {
-        "/messages"
-    } else {
-        "/chat/completions"
+    let suffix = match protocol {
+        "anthropic_compat" => "/messages",
+        "openai_responses" => "/responses",
+        "openai_compat" => "/chat/completions",
+        _ => return Err(io::Error::other("Model discovery requires an HTTP chat provider")),
     };
     let url = format!("{}/models", completion.strip_suffix(suffix).unwrap());
     Provider {
@@ -126,7 +135,7 @@ pub fn discover_models(
         protocol: protocol.into(),
     }
     .validate()?;
-    let transport = transport()?;
+    let transport = transport(false)?;
     let deadline = control
         .deadline
         .unwrap_or(Instant::now() + Duration::from_secs(12))
@@ -156,9 +165,10 @@ pub fn discover_models(
         }
     })
 }
-fn transport() -> io::Result<Arc<Transport>> {
+fn transport(direct_loopback: bool) -> io::Result<Arc<Transport>> {
     static SHARED: OnceLock<Result<Arc<Transport>, String>> = OnceLock::new();
-    SHARED
+    static DIRECT: OnceLock<Result<Arc<Transport>, String>> = OnceLock::new();
+    (if direct_loopback { &DIRECT } else { &SHARED })
         .get_or_init(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -169,6 +179,13 @@ fn transport() -> io::Result<Arc<Transport>> {
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .pool_max_idle_per_host(8);
+            if direct_loopback {
+                let localhost = [
+                    std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                    std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+                ];
+                builder = builder.no_proxy().resolve_to_addrs("localhost", &localhost);
+            }
             // Retain operator-configured trust roots when replacing curl transport.
             let ca = std::env::var_os("KAGEHA_CA_BUNDLE")
                 .or_else(|| std::env::var_os("CURL_CA_BUNDLE"))
@@ -215,6 +232,7 @@ pub struct HttpModel {
     resolver: Option<Arc<dyn CredentialResolver>>,
     references: Vec<Option<CredentialBinding>>,
     activity: Option<ModelActivityObserver>,
+    search_routes: Option<Arc<native_search::Routes>>,
     routes: std::sync::Mutex<RouteState>,
     /// Smallest `context_window` of the configured chain, in tokens. `None` when unknown.
     context_window: Option<u64>,
@@ -232,6 +250,7 @@ fn failure_status(error: &io::Error) -> Option<u16> {
 pub type ModelActivityObserver = Arc<dyn Fn(ModelActivity) + Send + Sync>;
 
 pub enum ModelActivity {
+    FirstVisibleOutput { model: String, elapsed_ms: u64 },
     Requesting { model: String, fallback: bool },
     Backoff { seconds: u64 },
     Failed { model: String, status: Option<u16>, category: &'static str, elapsed_ms: u64, detail: Option<String> },
@@ -241,9 +260,39 @@ pub enum ModelActivity {
     Fallback { role: Role, from: String, to: String, cause: &'static str },
     Text { id: String, offset: usize, text: String },
     DiscardText { id: String },
-    ReasoningDelta { id: String, offset: usize, text: String },
-    CompleteReasoning { id: String, text: String },
+    ReasoningDelta { id: String, offset: usize, text: String, summary: bool },
+    CompleteReasoning { id: String, text: String, summary: bool },
     DiscardReasoning { id: String },
+}
+
+struct VisibleOutput<'a> {
+    observer: Option<&'a ModelActivityObserver>,
+    model: &'a str,
+    started: std::cell::Cell<Option<Instant>>,
+}
+
+impl<'a> VisibleOutput<'a> {
+    fn new(observer: Option<&'a ModelActivityObserver>, model: &'a str) -> Self {
+        Self { observer, model, started: std::cell::Cell::new(None) }
+    }
+
+    fn start(&self) {
+        self.started.set(Some(Instant::now()));
+    }
+
+    fn mark(&self, text: &str) {
+        self.mark_at(text, Instant::now());
+    }
+
+    fn mark_at(&self, text: &str, received: Instant) {
+        if text.trim().is_empty() { return; }
+        if let (Some(observer), Some(started)) = (self.observer, self.started.take()) {
+            observer(ModelActivity::FirstVisibleOutput {
+                model: self.model.to_owned(),
+                elapsed_ms: received.saturating_duration_since(started).as_millis().min(u128::from(u64::MAX)) as u64,
+            });
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct CredentialBinding {
@@ -262,16 +311,26 @@ impl HttpModel {
         }
         Ok(Self {
             providers,
-            transport: transport()?,
+            transport: transport(false)?,
             timeout: Duration::from_secs(120),
             budget: None,
             wait: Arc::new(retry::wait_for_model),
             resolver: None,
             references: Vec::new(),
             activity: None,
+            search_routes: None,
             routes: std::sync::Mutex::new(RouteState::default()),
             context_window: None,
         })
+    }
+    /// Restrict a media review to a configured direct loopback endpoint. This
+    /// keeps credentials and protocol adapters while bypassing proxies and DNS.
+    pub fn with_direct_loopback(mut self) -> io::Result<Self> {
+        if !self.providers.iter().all(|provider| direct_loopback_endpoint(&provider.protocol, &provider.url)) {
+            return Err(io::Error::other("A direct loopback model endpoint is required"));
+        }
+        self.transport = transport(true)?;
+        Ok(self)
     }
     /// Resolve a scoped lease per call. No credential value is retained in provider configuration.
     pub fn with_credentials(
@@ -338,7 +397,7 @@ impl HttpModel {
     /// Keep the configured transport and credential authority for one adapter.
     pub fn select_chat_adapter(&self, index: usize) -> Option<Self> {
         let provider = self.providers.get(index)?;
-        if !matches!(provider.protocol.as_str(), "openai_compat" | "anthropic_compat" | "codex_app_server") {
+        if !catalog::supported(&provider.protocol) {
             return None;
         }
         Some(Self {
@@ -350,6 +409,7 @@ impl HttpModel {
             resolver: self.resolver.clone(),
             references: vec![self.references.get(index).cloned().flatten()],
             activity: self.activity.clone(),
+            search_routes: self.search_routes.clone(),
             routes: std::sync::Mutex::new(RouteState::default()),
             context_window: self.context_window,
         })
@@ -392,15 +452,23 @@ impl HttpModel {
         self.wait = wait;
         self
     }
-    /// One tool-free, bounded call. Never walk the executor retry or fallback chain.
-    pub fn acknowledge(&self, messages: Vec<Value>, control: &Control<'_>) -> io::Result<AssistantMessage> {
+    /// One tool-free decision with short structured output, such as a routing
+    /// choice. The caller waits on a deadline of seconds, so the output is capped
+    /// at `max_tokens` and the model reasons at `effort` (one of the efforts its
+    /// catalog entry lists, normally the lowest). A late decision is worth less
+    /// than none, so this call skips the retry and fallback chain.
+    pub fn decide(&self, messages: Vec<Value>, effort: Option<&str>, max_tokens: u32, control: &Control<'_>) -> io::Result<AssistantMessage> {
+        self.brief(messages, control, Brief::Decision { effort, max_tokens })
+    }
+
+    fn brief(&self, messages: Vec<Value>, control: &Control<'_>, brief: Brief<'_>) -> io::Result<AssistantMessage> {
         control.check()?;
         let provider = &self.providers[0];
-        if !matches!(provider.protocol.as_str(), "openai_compat" | "anthropic_compat" | "codex_app_server") {
-            return Err(io::Error::other("Acknowledgment requires a chat adapter"));
+        if !catalog::supported(&provider.protocol) {
+            return Err(io::Error::other("A brief model call requires a chat adapter"));
         }
         let request = ModelRequest { messages, tools: vec![], role: Role::Executor };
-        self.call(provider, self.references.first().and_then(Option::as_ref), &request, control, true)
+        self.call(provider, self.references.first().and_then(Option::as_ref), &request, control, brief)
     }
 
     fn call(
@@ -409,11 +477,11 @@ impl HttpModel {
         binding: Option<&CredentialBinding>,
         request: &ModelRequest,
         control: &Control<'_>,
-        acknowledgment: bool,
+        brief: Brief<'_>,
     ) -> io::Result<AssistantMessage> {
         if provider.protocol == "codex_app_server" {
             kageha_contracts::request_budget::charge()?;
-            return codex::complete(&provider.model, request, self.activity.as_ref(), self.timeout, control, acknowledgment);
+            return codex::complete(&provider.model, request, self.activity.as_ref(), self.timeout, control);
         }
         let route = model_route(provider, binding);
         let mut body = if decisions::is_typed_protocol(&provider.protocol) {
@@ -427,31 +495,32 @@ impl HttpModel {
             }
         } else if provider.protocol == "anthropic_compat" {
             protocol::anthropic_request(&provider.model, &request.messages, &request.tools)?
+        } else if provider.protocol == "openai_responses" {
+            protocol::responses_request(&provider.model, request)?
         } else {
             openai_request(&provider.model, &route, request)?
         };
-        if acknowledgment {
-            if provider.protocol == "anthropic_compat" {
-                body["max_tokens"] = json!(48);
-            } else if provider.model.starts_with("gpt-5") || provider.model.starts_with("o3") || provider.model.starts_with("o4") {
-                body["max_completion_tokens"] = json!(48);
-                body["reasoning_effort"] = json!(if provider.model.starts_with("gpt-5.") { "none" } else { "low" });
-            } else {
-                body["max_tokens"] = json!(48);
-                if provider.model == "@cf/google/gemma-4-26b-a4b-it" {
-                    // Leave the short acknowledgment budget available for visible text.
-                    body["chat_template_kwargs"] = json!({"enable_thinking":false});
-                }
-            }
+        if self.activity.is_some() && provider.protocol == "openai_responses" {
+            body["reasoning"]["summary"] = json!("auto");
         }
-        if matches!(provider.protocol.as_str(), "openai_compat" | "anthropic_compat") && self.activity.is_some() {
+        if self.activity.is_some() && provider.protocol == "anthropic_compat"
+            && request.tools.is_empty() && !request.messages.iter().any(|message| message["role"] == "tool")
+            && ["claude-fable-5", "claude-opus-5", "claude-sonnet-5"].contains(&provider.model.as_str())
+        {
+            body["thinking"] = json!({"type":"adaptive","display":"summarized"});
+        }
+        limit_brief(&mut body, provider, brief);
+        if catalog::supported(&provider.protocol) && self.activity.is_some() {
             body["stream"] = json!(true);
             if provider.protocol == "openai_compat" {
                 // OpenAI-format streams report usage (including cached tokens) only on request.
                 body["stream_options"] = json!({"include_usage": true});
             }
         }
-        let mut value = self.request_json(provider, binding, body, control)?;
+        configure_gemini_thinking(&mut body, provider, request);
+        let visible = VisibleOutput::new(self.activity.as_ref(), &provider.model);
+        let mut value = self.request_json_with_output(provider, binding, body, control, Some(&visible))?;
+        let received = Instant::now();
         if provider.protocol == "gemini_decisions" {
             if let Some(usage) = value["usage"].as_object_mut() {
                 for (source, target) in [("total_input_tokens", "input_tokens"), ("total_output_tokens", "output_tokens"), ("total_cached_tokens", "cache_read_input_tokens")] {
@@ -461,24 +530,39 @@ impl HttpModel {
         }
         // Recorded per provider call (Requirement 11.7). Usage is a metric, so a
         // recording failure never fails the model call.
-        let _ = kageha_contracts::request_budget::record_usage(
-            &protocol::model_usage(&value).unwrap_or_default(),
-        );
+        let usage = if provider.protocol == "anthropic_compat" {
+            protocol::anthropic_usage(&value)
+        } else {
+            protocol::model_usage(&value)
+        };
+        let _ = kageha_contracts::request_budget::record_usage(&usage.unwrap_or_default());
         if decisions::is_typed_protocol(&provider.protocol) {
             let result = if provider.protocol == "openai_decisions" { decisions::openai_result(&value).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))? } else { value };
             return Ok(AssistantMessage { continuation: None, content: json!(result.to_string()), tool_calls: vec![] });
         }
+        let gemini = provider.protocol == "openai_compat" && native_search::gemini_chat_url(&provider.url);
+        let gemini_thought = if gemini {
+            value.pointer_mut("/choices/0/message").map(chat_stream::normalize_gemini_message).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let legacy = if provider.protocol == "anthropic_compat" {
             protocol::anthropic_response(&value)?
+        } else if provider.protocol == "openai_responses" {
+            protocol::responses_response(&value)?
         } else {
             openai_response(&value, &route)?
         };
         // Only the envelope is checked here: a malformed tool call reaches the
         // runtime, which answers it with `invalid_tool_call` (Requirement 10.4).
         let answer = AssistantMessage::from_model_output(&legacy).map_err(|_| failure(ModelFailureKind::InvalidResponse,"Invalid normalized assistant response"))?;
+        if let Some(text) = answer.content.as_str() {
+            visible.mark_at(text, received);
+        }
         if let Some(observer) = self.activity.as_ref() {
             let mut item = chat_stream::ChatStream::new(Some(observer), next_stream_id());
             if provider.protocol == "anthropic_compat" {
+                item = item.as_summary();
                 for block in value["content"].as_array().into_iter().flatten() {
                     if block["type"] == "thinking" {
                         if let Some(text) = block["thinking"].as_str() {
@@ -487,9 +571,13 @@ impl HttpModel {
                     }
                 }
             } else {
+                if gemini { item = item.as_summary(); }
                 let message = &value["choices"][0]["message"];
                 if let Some(text) = chat_stream::reasoning_text(message) {
                     item.publish_reasoning(text);
+                }
+                if chat_stream::reasoning_text(message) != Some(gemini_thought.as_str()) {
+                    item.publish_reasoning(&gemini_thought);
                 }
             }
             item.complete_reasoning();
@@ -503,6 +591,17 @@ impl HttpModel {
         binding: Option<&CredentialBinding>,
         body: Value,
         control: &Control<'_>,
+    ) -> io::Result<Value> {
+        self.request_json_with_output(provider, binding, body, control, None)
+    }
+
+    fn request_json_with_output(
+        &self,
+        provider: &Provider,
+        binding: Option<&CredentialBinding>,
+        body: Value,
+        control: &Control<'_>,
+        visible: Option<&VisibleOutput<'_>>,
     ) -> io::Result<Value> {
         let bytes = protocol::request_bytes(body, 8 * 1024 * 1024)?;
         // A reasoning model may stream useful output for longer than the idle
@@ -527,13 +626,14 @@ impl HttpModel {
                 if provider.protocol=="anthropic_compat" {
                     builder=builder.header("anthropic-version","2023-06-01");
                     if !key.is_empty(){builder=builder.header("x-api-key",key);}
-                } else if provider.protocol == "gemini_decisions" {
+                } else if matches!(provider.protocol.as_str(), "gemini_decisions" | "gemini_grounded_search") {
                     if !key.is_empty() { builder = builder.header("x-goog-api-key", key); }
                 } else if !key.is_empty(){builder=builder.bearer_auth(key);}
                 if let(Some(resolver),Some(binding),Some(lease))=(&self.resolver,binding,&lease){resolver.validate_lease(&binding.access,lease,control).await.map_err(|_|io::Error::new(io::ErrorKind::PermissionDenied,"Model credential changed before dispatch"))?;}
                 control.check()?;
                 // Error text never includes endpoint URLs, credentials or remote response bodies.
                 if let Some(budget) = &budget { budget.before_model_invocation()?; }
+                if let Some(visible) = visible { visible.start(); }
                 let mut response=builder.send().await.map_err(|_|failure(ModelFailureKind::Transport,"Model transport failed"))?;
                 last_activity.set(Instant::now());
                 if !response.status().is_success(){
@@ -561,8 +661,13 @@ impl HttpModel {
                     .is_some_and(|value| value.split(';').next() == Some("text/event-stream"));
                 let mut stream = streamed.then(|| {
                     let stream = chat_stream::ChatStream::new(self.activity.as_ref(),
-                        next_stream_id());
-                    if provider.protocol == "anthropic_compat" { stream.anthropic() } else { stream }
+                        next_stream_id()).with_visible_output(visible);
+                    match provider.protocol.as_str() {
+                        "anthropic_compat" => stream.anthropic(),
+                        "openai_responses" => stream.responses(),
+                        "openai_compat" if native_search::gemini_chat_url(&provider.url) => stream.gemini(),
+                        _ => stream,
+                    }
                 });
                 let mut bytes=Vec::new();
                 let mut received = 0;
@@ -586,7 +691,14 @@ impl HttpModel {
                     else { bytes.extend_from_slice(&chunk); }
                 }
                 if let Some(stream) = stream { return stream.finish(); }
-                serde_json::from_slice(&bytes).map_err(|_| failure(ModelFailureKind::InvalidResponse,"Invalid model response JSON"))
+                let response = serde_json::from_slice(&bytes)
+                    .map_err(|_| failure(ModelFailureKind::InvalidResponse,"Invalid model response JSON"))?;
+                if provider.protocol == "openai_responses" && self.activity.is_some() {
+                    protocol::responses_response(&response)?;
+                    chat_stream::ChatStream::new(self.activity.as_ref(), next_stream_id())
+                        .as_summary().complete_reasoning_with(&chat_stream::responses_summary(&response));
+                }
+                Ok(response)
             };
             tokio::select! {
                 result=operation => result,
@@ -664,10 +776,13 @@ impl ModelPort for HttpModel {
                 control.check()?;
                 observe(ModelActivity::Requesting { model: name(provider), fallback: index > 0 });
                 let started = Instant::now();
-                let error = match self.call(provider, self.references.get(index).and_then(Option::as_ref), &request, control, false) {
+                let error = match self.call(provider, self.references.get(index).and_then(Option::as_ref), &request, control, Brief::Full) {
                     Ok(reply) => {
                         self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?.preferred = index;
                         control.check()?;
+                        if let Some(routes) = &self.search_routes {
+                            routes.record(self, index, &reply.tool_calls);
+                        }
                         return Ok(reply);
                     }
                     Err(error) => error,
@@ -736,9 +851,76 @@ fn model_route(provider: &Provider, binding: Option<&CredentialBinding>) -> Stri
     format!("{:x}", hash.finalize())
 }
 
+fn configure_gemini_thinking(
+    body: &mut Value,
+    provider: &Provider,
+    request: &ModelRequest,
+) {
+    if provider.protocol != "openai_compat" || !native_search::gemini_chat_url(&provider.url) {
+        return;
+    }
+    let direct = provider.model.starts_with("gemini-4-") && request.tools.is_empty()
+        && request.messages.iter().any(|message| message["role"] == "system"
+            && message["content"] == kageha_contracts::execution::DIRECT_ANSWER_INSTRUCTION);
+    let summaries = body["stream"] == true
+        && ["gemini-4-", "gemini-3.", "gemini-2.5-"].iter().any(|prefix| provider.model.starts_with(prefix));
+    if summaries {
+        let mut config = json!({"include_thoughts": true});
+        if direct {
+            config["thinking_level"] = json!("low");
+        }
+        body["extra_body"]["google"]["thinking_config"] = config;
+    } else if direct {
+        body["reasoning_effort"] = json!("low");
+    }
+}
+
+/// How much a single call may spend outside an agent turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Brief<'a> {
+    /// An agent turn: the provider's own defaults.
+    Full,
+    /// One structured decision on a short deadline.
+    Decision { effort: Option<&'a str>, max_tokens: u32 },
+}
+
+fn limit_brief(body: &mut Value, provider: &Provider, brief: Brief<'_>) {
+    let reasoning_model = provider.model.starts_with("gpt-5") || provider.model.starts_with("o3") || provider.model.starts_with("o4");
+    match brief {
+        Brief::Full => {}
+        Brief::Decision { effort, max_tokens } => {
+            if provider.protocol == "anthropic_compat" {
+                // No thinking block is requested, so none is spent.
+                body["max_tokens"] = json!(max_tokens);
+            } else if provider.protocol == "openai_responses" {
+                body["max_output_tokens"] = json!(max_tokens);
+                if let Some(effort) = effort { body["reasoning"] = json!({"effort":effort}); }
+            } else if !decisions::is_typed_protocol(&provider.protocol) {
+                body[if reasoning_model { "max_completion_tokens" } else { "max_tokens" }] = json!(max_tokens);
+                if let Some(effort) = effort {
+                    body["reasoning_effort"] = json!(effort);
+                    if effort == "none" && provider.model == "@cf/google/gemma-4-26b-a4b-it" {
+                        body["chat_template_kwargs"] = json!({"enable_thinking":false});
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn openai_request(model: &str, route: &str, request: &ModelRequest) -> io::Result<Value> {
-    let mut messages = request.messages.clone();
-    for message in &mut messages {
+    fn plain_system_text(message: &mut Value) -> Option<&mut String> {
+        let fields = message.as_object_mut()?;
+        if fields.len() == 2 && fields.get("role").and_then(Value::as_str) == Some("system") {
+            if let Value::String(text) = fields.get_mut("content")? {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    let mut messages = Vec::with_capacity(request.messages.len());
+    for mut message in request.messages.iter().cloned() {
         let fields = message
             .as_object_mut()
             .ok_or_else(|| io::Error::other("Invalid conversation message"))?;
@@ -750,20 +932,31 @@ fn openai_request(model: &str, route: &str, request: &ModelRequest) -> io::Resul
         if let Some(calls) = fields.get("tool_calls").and_then(Value::as_array) {
             if calls.is_empty() {
                 fields.remove("tool_calls");
-                continue;
+            } else {
+                let calls: Vec<_> = calls.iter().map(|call| {
+                    let mut wire = json!({"id":call["id"],"type":"function","function":{
+                        "name":call["name"],"arguments":call["arguments"].to_string()
+                    }});
+                    if let Some(signature) = continuation.as_ref()
+                        .and_then(|state| state.tool_signatures.get(call["id"].as_str()?))
+                    {
+                        wire["extra_content"] = json!({"google":{"thought_signature":signature}});
+                    }
+                    wire
+                }).collect();
+                fields.insert("tool_calls".into(), json!(calls));
             }
-            let calls: Vec<_> = calls.iter().map(|call| {
-                let mut wire = json!({"id":call["id"],"type":"function","function":{
-                    "name":call["name"],"arguments":call["arguments"].to_string()
-                }});
-                if let Some(signature) = continuation.as_ref()
-                    .and_then(|state| state.tool_signatures.get(call["id"].as_str()?))
-                {
-                    wire["extra_content"] = json!({"google":{"thought_signature":signature}});
-                }
-                wire
-            }).collect();
-            fields.insert("tool_calls".into(), json!(calls));
+        }
+        // Some Chat Completions templates reject consecutive system messages.
+        // Keep each instruction at the same point in the conversation.
+        if let (Some(previous), Some(text)) = (
+            messages.last_mut().and_then(plain_system_text),
+            plain_system_text(&mut message),
+        ) {
+            previous.push_str("\n\n");
+            previous.push_str(text);
+        } else {
+            messages.push(message);
         }
     }
     let mut body=json!({"model":model,"messages":messages});
@@ -827,6 +1020,69 @@ fn openai_response(response: &Value, route: &str) -> io::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_completions_combines_adjacent_worker_instructions_in_place() {
+        let system = |content: &str| json!({"role":"system","content":content});
+        let objective = json!({"role":"user","content":"Research the matcha bowl setup."});
+        let named = json!({"role":"system","name":"evidence","content":"Review verified facts."});
+        let reply = json!({"role":"assistant","tool_calls":[{"id":"read","name":"read_file","arguments":{"path":"notes.md"}}]});
+        let result = json!({"role":"tool","tool_call_id":"read","content":"Cream ceramic bowl."});
+        let request = ModelRequest {
+            messages: vec![
+                system("Complete the assigned objective."),
+                system("Use the worker's workspace."),
+                objective.clone(),
+                system("Check available sources."),
+                system("Verify findings before reporting."),
+                reply,
+                result.clone(),
+                named.clone(),
+                system("Report the new evidence."),
+            ],
+            tools: vec![],
+            role: Role::Executor,
+        };
+
+        let wire = openai_request("model", "", &request).unwrap();
+        assert_eq!(wire["messages"], json!([
+            system("Complete the assigned objective.\n\nUse the worker's workspace."),
+            objective,
+            system("Check available sources.\n\nVerify findings before reporting."),
+            {"role":"assistant","tool_calls":[{"id":"read","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"notes.md\"}"}}]},
+            result,
+            named,
+            system("Report the new evidence."),
+        ]));
+    }
+
+    #[test]
+    fn gemini_stream_requests_thought_summaries_and_preserves_direct_effort() {
+        let mut provider = Provider {
+            url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+            model: "gemini-4-neon".into(),
+            key: String::new(),
+            protocol: "openai_compat".into(),
+        };
+        let mut request = ModelRequest { messages: vec![], tools: vec![], role: Role::Executor };
+        let apply = |provider: &Provider, request: &ModelRequest, stream| {
+            let mut body = json!({"stream": stream});
+            configure_gemini_thinking(&mut body, provider, request);
+            body
+        };
+        let config = |body: &Value| body["extra_body"]["google"]["thinking_config"].clone();
+        assert_eq!(config(&apply(&provider, &request, true)), json!({"include_thoughts":true}));
+        request.messages.push(json!({"role":"system","content":kageha_contracts::execution::DIRECT_ANSWER_INSTRUCTION}));
+        let direct = apply(&provider, &request, true);
+        assert_eq!(config(&direct), json!({"include_thoughts":true,"thinking_level":"low"}));
+        assert!(direct.get("reasoning_effort").is_none());
+        let nonstreaming = apply(&provider, &request, false);
+        assert_eq!(nonstreaming["reasoning_effort"], "low");
+        assert!(config(&nonstreaming).is_null());
+        provider.url = "https://example.com/v1/chat/completions".into();
+        assert!(config(&apply(&provider, &request, true)).is_null());
+    }
+
     #[test]
     fn provider_control_tokens_do_not_become_the_final_answer() {
         let response = |content| json!({"choices":[{"message":{"role":"assistant","content":content}}]});

@@ -73,6 +73,45 @@ pub(crate) fn owned(db: &Database) -> ApiResult<Registry> {
     }
     Ok(registry)
 }
+
+/// Loads the shipped catalog locally, keeping user edits and lifecycle choices intact.
+pub(crate) fn sync_creative_tool_catalog(db: &Database, root: &Path) -> std::io::Result<()> {
+    const NAME: &str = "creative-tool-catalog";
+    const ORIGIN: &str = "bundled:creative-tool-catalog@";
+    let resources = kageha_resources::Resources::open(root)?;
+    let directory = match resources.directory(Path::new("skills").join(NAME).as_path()) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let package = Package::read(
+        &directory,
+        &kageha_contracts::execution::Control {
+            cancelled: &AtomicBool::new(false),
+            deadline: None,
+        },
+    )?;
+    if package.skill.name != NAME {
+        return Err(std::io::Error::other("Invalid creative tool catalog skill name"));
+    }
+    let mut registry = owned(db).map_err(|(_, error)| std::io::Error::other(error))?;
+    let revision = match registry.get(NAME)? {
+        None => 0,
+        Some(record)
+            if !record.deleted
+                && !record.degraded
+                && record.package_sha256 != package.sha256
+                // Edits retain the source but change the package digest.
+                && record.source.strip_prefix(ORIGIN) == Some(record.package_sha256.as_str()) =>
+        {
+            record.revision
+        }
+        Some(_) => return Ok(()),
+    };
+    registry.install(&package, &format!("{ORIGIN}{}", package.sha256), Some(revision))?;
+    Ok(())
+}
+
 fn row(registry: &Registry, record: Record) -> ApiResult<Value> {
     let text = registry_instruction(registry, &record)?;
     Ok(

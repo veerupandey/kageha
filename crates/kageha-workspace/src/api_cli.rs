@@ -62,13 +62,14 @@ Usage:
   kageha [--json] [--refresh] gmail message <id>
   kageha [--json] [--refresh] gmail thread <id>
   kageha [--json] <integration> status
-  kageha [--json] [--refresh] <integration> path <path>   (github, linkedin)
+  kageha [--json] [--refresh] [--account <id>] <integration> path <path>
   kageha --help
 
 Options (anywhere on the line; use -- before an argument that starts with --):
   --json      Print the result as compact single-line JSON (for scripts).
               The default is pretty-printed JSON.
   --refresh   Bypass the read cache and read from the connector again.
+  --account   Read an account label or ID returned by <integration> status.
   -h, --help  Show this help.
 
 Output: the read's result JSON on stdout. Several search words are joined with spaces.
@@ -95,6 +96,7 @@ pub enum Invocation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub integration: String,
+    pub account: Option<String>,
     pub operation: &'static str,
     pub query: Option<String>,
     pub id: Option<String>,
@@ -105,20 +107,29 @@ pub struct Request {
 /// Parses the arguments after the program name. `Err` is a usage message.
 pub fn parse(args: &[String]) -> Result<Invocation, String> {
     let (mut compact, mut refresh, mut help, mut literal) = (false, false, false, false);
+    let mut account = None;
     let mut words: Vec<&str> = Vec::new();
-    for arg in args {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
         if literal {
             words.push(arg);
             continue;
         }
-        match arg.as_str() {
+        match arg {
             "--" => literal = true,
             "--json" => compact = true,
             "--refresh" => refresh = true,
+            "--account" => {
+                if account.is_some() { return Err("Use --account once per read.".into()); }
+                let id = args.next().filter(|id| (1..=64).contains(&id.trim().chars().count()) && !id.starts_with("--")
+                    && !id.chars().any(char::is_control))
+                    .ok_or("--account needs an account ID or label from status.")?;
+                account = Some(id.to_owned());
+            }
             "-h" | "--help" => help = true,
             // A single dash is a normal argument: Gmail queries use `-label:x` for negation.
             option if option.starts_with("--") => {
-                return Err(format!("Unknown option {option}. Options are --json, --refresh and --help."))
+                return Err(format!("Unknown option {option}. Options are --json, --refresh, --account and --help."))
             }
             word => words.push(word),
         }
@@ -144,6 +155,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, String> {
     };
     let mut request = Request {
         integration: integration.to_string(),
+        account,
         operation,
         query: None,
         id: None,
@@ -181,7 +193,7 @@ pub fn request_line(request: &Request, token: &str) -> String {
         quote(&request.integration),
         quote(request.operation)
     );
-    for (name, value) in [("query", &request.query), ("id", &request.id), ("path", &request.path)] {
+    for (name, value) in [("account", &request.account), ("query", &request.query), ("id", &request.id), ("path", &request.path)] {
         if let Some(value) = value {
             line.push_str(&format!(",\"{name}\":{}", quote(value)));
         }
@@ -764,7 +776,7 @@ mod tests {
         assert!(compact);
         assert_eq!(request, Request {
             integration: "gmail".into(), operation: "search", query: Some("from:alice is:unread".into()),
-            id: None, path: None, refresh: false,
+            account: None, id: None, path: None, refresh: false,
         });
         // Flags anywhere; unquoted search words are joined; a single dash is a query word.
         let (request, compact) = read(&["--refresh", "gmail", "search", "-in:spam", "invoice"]);
@@ -796,6 +808,7 @@ mod tests {
             (&["gmail", "status", "x"], "takes no arguments"),
             (&["github", "path"], "needs one path"),
             (&["gmail", "status", "--verbose"], "Unknown option --verbose"),
+            (&["github", "status", "--account"], "--account needs an account ID"),
             (&["../x", "status"], "not an integration name"),
             (&["-x", "status"], "not an integration name"),
         ] {
@@ -815,6 +828,12 @@ mod tests {
         let (request, _) = read(&["github", "path", "repos/o/r"]);
         let value: serde_json::Value = serde_json::from_str(&request_line(&request, "t")).unwrap();
         assert_eq!(value, serde_json::json!({"token":"t","integration":"github","operation":"path","path":"repos/o/r"}));
+        let (request, _) = read(&["--account", "google-drive-fixture", "google-drive", "path", "files"]);
+        let value: serde_json::Value = serde_json::from_str(&request_line(&request, "t")).unwrap();
+        assert_eq!(value, serde_json::json!({"token":"t","integration":"google-drive","operation":"path",
+            "account":"google-drive-fixture","path":"files"}));
+        let (request, _) = read(&["gmail", "search", "invoice", "--account", "Work team"]);
+        assert_eq!(request.account.as_deref(), Some("Work team"));
     }
 
     #[test]

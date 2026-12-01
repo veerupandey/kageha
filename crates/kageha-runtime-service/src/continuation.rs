@@ -69,19 +69,7 @@ impl<'a> Observer<'a> {
                 )?;
             }
             Some("tool_results") => {
-                let assistant = frame.get("assistant").filter(|message| {
-                    message["role"] == "assistant" && message["tool_calls"] == self.calls
-                });
-                self.messages.push(assistant.cloned().unwrap_or_else(|| {
-                    json!({"role":"assistant","content":null,"tool_calls":self.calls})
-                }));
-                self.messages.extend(
-                    frame["results"]
-                        .as_array()
-                        .ok_or_else(|| io::Error::other("Checkpoint results missing"))?
-                        .iter()
-                        .cloned(),
-                );
+                kageha_runtime::turn::append_checkpoint_results(&mut self.messages, &self.calls, frame)?;
                 kageha_runtime::turn::compact_tool_output(&mut self.messages);
                 save(
                     self.store,
@@ -131,6 +119,21 @@ pub(crate) fn previous_calls(store: &dyn RunStore, run: &RunRecord) -> Result<Ha
         .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
         .filter_map(|c| c["id"].as_str().map(str::to_owned))
         .collect())
+}
+
+/// Approval reuse follows the confirmed checkpoint ancestry, never message text.
+pub(crate) fn previous_approval_turns(store: &dyn RunStore, run: &RunRecord) -> Result<Vec<String>> {
+    let mut previous = Vec::new();
+    let mut next = run.spec.input["resume_from"].as_str().map(str::to_owned);
+    let mut seen = HashSet::new();
+    while let Some(id) = next {
+        if !seen.insert(id.clone()) { return Err(bad("Cyclic continuation source")); }
+        let source = store.get(&id)?.filter(|source| source.spec.session == run.spec.session)
+            .ok_or_else(|| bad("Continuation source missing"))?;
+        previous.push(source.spec.turn);
+        next = source.spec.input["resume_from"].as_str().map(str::to_owned);
+    }
+    Ok(previous)
 }
 impl ExecutionHost {
     pub fn resume(&self, id: &str, command: &str, confirmed: bool) -> Result<RunRecord> {
@@ -314,16 +317,24 @@ mod tests {
         let assistant = json!({"role":"assistant","content":null,
             "tool_calls":[{"id":"known","name":"read_file","arguments":{"path":"proof"}}],
             "continuation":{"route":"a".repeat(64),"tool_signatures":{"known":"opaque"}}});
+        let attachment = json!({"role":"user","content":[{"type":"image_url",
+            "image_url":{"url":"data:image/png;base64,AA=="}}]});
         observer.observe(&json!({"kind":"tool_results","assistant":assistant,
-            "results":[{"role":"tool","tool_call_id":"known","content":"confirmed proof"}]})).unwrap();
+            "results":[{"role":"tool","tool_call_id":"known","content":"confirmed proof"}],
+            "after":[attachment]})).unwrap();
         let messages = checkpoint(&store, &run).unwrap();
-        assert_eq!(messages.len(), 3);
+        assert_eq!(messages.len(), 4);
         assert_eq!(messages[1], assistant);
         assert_eq!(messages[2]["content"], "confirmed proof");
+        assert_eq!(messages[3], attachment);
         observer
             .observe(&json!({"kind":"model","step":2,"messages":messages}))
             .unwrap();
         observer.observe(&json!({"kind":"tools","calls":[{"id":"unknown","name":"mutation","arguments":{}}]})).unwrap();
+        observer.observe(&json!({"kind":"tools_dispatched","calls":[{"id":"unknown","name":"mutation","arguments":{}}]})).unwrap();
+        drop(observer);
+        drop(store);
+        let store = SqliteRunStore::open(&root.path().join("runtime.sqlite")).unwrap();
         assert!(checkpoint(&store, &run)
             .unwrap_err()
             .message

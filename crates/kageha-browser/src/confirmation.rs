@@ -3,6 +3,9 @@ use crate::{
     actions::Page,
     cdp::{Cdp, Result},
 };
+use kageha_browser_decisions::submission::{
+    AshbyApplication, ASHBY_CONFIRMATION_HEADING, ASHBY_CONFIRMATION_KIND,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -43,6 +46,9 @@ pub struct Query {
     pub legacy_source: Option<Value>,
 }
 pub fn job_id(value: &str, fixture: bool) -> Result<String> {
+    if let Some(application) = AshbyApplication::from_url(value) {
+        return Ok(application.job_id);
+    }
     let url = url::Url::parse(value).map_err(|_| "confirmation_identity_missing")?;
     if !url.username().is_empty() || url.password().is_some() { return Err("confirmation_identity_missing"); }
     let host = url.host_str().unwrap_or("");
@@ -174,6 +180,7 @@ pub async fn inspect(
     }
     cdp.detach(&tab).await?;
     let page = Page::from_observation(cdp, target, &json!({"frames":{frame_id:document}})).await?;
+    let ashby = AshbyApplication::from_url(source_url);
     let workday = url::Url::parse(frame["url"].as_str().unwrap_or("")).ok()
         .is_some_and(|u| u.host_str().is_some_and(|h| u.scheme()=="https" && h.ends_with(".myworkdayjobs.com")
             || fixture && matches!(h,"127.0.0.1"|"localhost")) && u.path().contains("/job/"));
@@ -181,7 +188,7 @@ pub async fn inspect(
         .call(
             Some(&page.session),
             "Runtime.evaluate",
-            json!({"contextId":page.context,"returnByValue":true,"expression":if bridge.is_some() {WORKDAY_COMPLETION} else if workday {WORKDAY_INSPECT} else {INSPECT}}),
+            json!({"contextId":page.context,"returnByValue":true,"expression":if bridge.is_some() {WORKDAY_COMPLETION} else if ashby.is_some() {ASHBY_INSPECT} else if workday {WORKDAY_INSPECT} else {INSPECT}}),
         )
         .await?;
     page.check_document(cdp).await?;
@@ -202,12 +209,21 @@ pub async fn inspect(
             .map(|text|("workday_completion".into(),text.into()));
         return Ok((context,confirmation));
     }
-    let job_id = job_id(&url, fixture)?;
-    let employer = v["employer"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 300)
-        .ok_or("confirmation_identity_missing")?
-        .to_owned();
+    let (job_id, employer) = if let Some(application) = ashby {
+        if !AshbyApplication::matches(&url, &application.job_id, &application.employer) {
+            return Err("submission_identity_changed");
+        }
+        if original.is_none() && !allow_generic && v["form"] != true && v["confirmation"].is_null() {
+            return Err("confirmation_identity_missing");
+        }
+        (application.job_id, application.employer)
+    } else {
+        let employer = v["employer"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 300)
+            .ok_or("confirmation_identity_missing")?;
+        (job_id(&url, fixture)?, employer.to_owned())
+    };
     let account = v["account"].as_str().unwrap_or("");
     let context = Context {
         url,
@@ -227,9 +243,13 @@ pub async fn inspect(
         .as_str()
         .zip(v["confirmation"]["text"].as_str())
         .filter(|(kind, text)| {
-            matches!(*kind, "sent_modal" | "application_status" | "workday_confirmation")
-                && !text.is_empty()
-                && text.len() <= 512
+            if *kind == ASHBY_CONFIRMATION_KIND {
+                *text == ASHBY_CONFIRMATION_HEADING
+            } else {
+                matches!(*kind, "sent_modal" | "application_status" | "workday_confirmation")
+                    && !text.is_empty()
+                    && text.len() <= 512
+            }
         })
         .map(|(kind, text)| (kind.into(), text.into()));
     Ok((context, confirmation))
@@ -242,6 +262,28 @@ pub fn workday_success_text(text: &str) -> bool {
         .iter().any(|prefix| value.strip_prefix(prefix).is_some_and(|rest|
             rest.is_empty() || rest.starts_with(['.', '!', ' ', '\n'])))
 }
+// Ashby's hosted UI renders this status for an accepted application. The paragraph
+// is employer-configurable, so only the component and its fixed heading are proof.
+const ASHBY_INSPECT: &str = r#"(()=>{
+ const visible = node => node && !node.closest('[hidden],[aria-hidden="true"],[inert]') &&
+     node.checkVisibility({opacityProperty:true,visibilityProperty:true});
+ const anyVisible = selector => [...document.querySelectorAll(selector)].some(visible);
+ const form = anyVisible('.ashby-application-form-container') &&
+     anyVisible('button.ashby-application-form-submit-button');
+ const status = {url:location.href, form, confirmation:null};
+ if (anyVisible('.ashby-application-form-container,.ashby-application-form-submit-button,.ashby-application-form-failure-container,.ashby-application-form-blocked-application-container')) {
+     return status;
+ }
+ const banners = [...document.querySelectorAll('.ashby-application-form-success-container[role="status"][aria-live="polite"][data-highlight="positive"]')].filter(visible);
+ if (banners.length !== 1) return status;
+ const heading = banners[0].querySelector(':scope > h2');
+ const message = banners[0].querySelector(':scope > p');
+ if (visible(heading) && heading.innerText.trim() === 'Success' && visible(message) && message.innerText.trim()) {
+     status.confirmation = {kind:'ashby_confirmation',text:'Success'};
+ }
+ return status;
+})()"#;
+
 const WORKDAY_INSPECT: &str = r#"(()=>{
  const clean=s=>(s||'').replace(/\s+/g,' ').trim();
  const visible=n=>n&&n.checkVisibility({opacityProperty:true,visibilityProperty:true});

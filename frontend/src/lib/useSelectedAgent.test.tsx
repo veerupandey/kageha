@@ -1,5 +1,10 @@
 // Presentation/restore cases retain legacy transport coverage; native streaming is exercised in sessionEvents.test.ts.
-vi.mock("./workerConnection", async () => import("./legacyWorkerConnection"));
+vi.mock("./sessionEvents", () => ({
+  subscribeSessionEvents: (_session: string, receiver: { onUnsupported?: () => void }) => {
+    receiver.onUnsupported?.();
+    return () => {};
+  },
+}));
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useSelectedAgent } from "./useSelectedAgent";

@@ -52,6 +52,10 @@ impl BrowserTools {
                 _ if call.name == "browser_select" && key == "option" => {
                     selection_value(value).is_ok()
                 }
+                Some("object") if call.name == "browser_select" && key == "commit_assertion" => {
+                    value.as_object().is_some_and(|fields| fields.len() == 2
+                        && ["selector","text"].iter().all(|key| value[*key].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 512)))
+                }
                 _ => {
                     value.as_str().is_some_and(|s| s.len() <= 65536)
                         || value.as_array().is_some_and(|a| {
@@ -373,6 +377,11 @@ pub fn specs() -> Vec<Value> {
     ] {
         let mut props = json!({"target":s(),"observation_id":s(),"frame_id":s()});
         props[key] = rule;
+        if name == "browser_select" {
+            props["search"] = json!({"type":"string","maxLength":512});
+            props["commit_assertion"] = json!({"type":"object","properties":{"selector":s(),"text":s()},
+                "required":["selector","text"],"additionalProperties":false});
+        }
         let mut required = vec!["target", "observation_id"];
         if name == "browser_press" {
             // Native keyboard input acts on the focused control in the observation.
@@ -479,6 +488,9 @@ pub fn observed_action(
         }
         "browser_select" => {
             params["option"] = selection_value(&args["option"])?;
+            for key in ["search", "commit_assertion"] {
+                if let Some(value) = args.get(key) { params[key] = value.clone(); }
+            }
             "select_observed"
         }
         "browser_check" => {

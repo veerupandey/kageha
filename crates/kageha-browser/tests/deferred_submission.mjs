@@ -12,6 +12,16 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));let daemon,c;const counts={};
 const site=http.createServer((req,res)=>{
  const u=new URL(req.url,'http://fixture');
  if(u.pathname==='/submit'){const id=u.searchParams.get('id');counts[id]=(counts[id]||0)+1;res.end('ok');return;}
+ if (u.pathname === '/review-form') {
+   res.setHeader('content-type', 'text/html');
+   res.end(`<form id="review">
+     <label for="consent">Required consent</label>
+     <button id="submit" onclick="event.preventDefault();fetch('/submit?id=review-form')">Submit</button>
+   </form>
+   <input form="review" id="consent" type="checkbox" required>
+   <form><input required aria-label="Unrelated missing value"></form>`);
+   return;
+ }
  const id=u.pathname.match(/AI_(R\d+(?:-\d+)?)/)?.[1]||'generic';const rejected=u.searchParams.has('reject');const completion=u.searchParams.has('completion');const crossTenant=u.searchParams.has('crossTenant');const spoof=u.searchParams.has('spoof');
  res.setHeader('content-type','text/html');res.end(`<main><section data-automation-id="jobPostingDescription"><h2>Your application has been submitted.</h2></section><section id="result"></section><form data-automation-id="jobApplicationReviewPage"><h1>Review</h1><button id="submit" onclick="event.preventDefault();fetch('/submit?id=${id}');${rejected?"document.querySelector('#result').innerHTML='<h2>Errors found</h2><p>Title is required.</p>'":(completion?`this.form.remove();history.pushState({},'', '/en-US/${crossTenant?'OtherTenant':'Careers'}/jobTasks/completed/application');document.querySelector('#result').innerHTML='${spoof?'<section data-automation-id=jobPostingDescription>':'<section role=dialog>'}<h2>Application Submitted</h2><p>Thank you for your application.</p></section>'`:"this.form.remove();document.querySelector('#result').innerHTML='<h2>Your application has been successfully submitted.</h2>'")}">Submit</button></form><button id="other" onclick="fetch('/submit?id=${id}')">Another action</button></main>`);
 });await new Promise(r=>site.listen(0,'127.0.0.1',r));
@@ -53,6 +63,36 @@ try{
   if(reject||mode.includes('crossTenant')||mode.includes('spoof')){assert(['postcondition_unobserved','confirmation_identity_missing'].includes(result.error?.code),JSON.stringify(result));assert.equal(ok(await c.call('action_receipt',{request_id:request})).receipt.resolution,undefined);}
   else {const proof=ok(result);assert.equal(proof.input_sent,false);assert.equal(proof.receipt.state,'verified');assert.equal(proof.receipt.confirmation.kind,mode?'workday_completion':'workday_confirmation');assert.equal(proof.receipt.confirmation.context.job_id,id);assert.equal(proof.original_receipt.state,'returned');assert.equal(proof.original_receipt.expected,undefined);assert.equal(ok(await c.call('confirm_submission',args)).receipt.request_id,proof.receipt.request_id);}
  }
+ // Consent on one review tab must not authorize dispatch from a duplicate tab.
+ const firstTab = ok(await c.call('open_tab', {browser_id: browser, url: base + '/review-form'})).target_id;
+ const firstObservation = ok(await c.call('observe_tab', {browser_id: browser, target_id: firstTab, compact: false}));
+ const firstConsent = firstObservation.controls.find(control => control.id === 'consent');
+ assert(firstConsent);
+ const reviewAuthority = ok(await c.call('claim_control', {ttl_ms: 60000})).authority;
+ ok(await c.call('check_observed', {
+   browser_id: browser, target_id: firstTab, observation_id: firstObservation.observation_id,
+   target: firstConsent.ref, checked: true,
+ }, reviewAuthority));
+ const secondTab = ok(await c.call('open_tab', {browser_id: browser, url: base + '/review-form'})).target_id;
+ async function submitReview(target, requestId) {
+   const observation = ok(await c.call('observe_tab', {browser_id: browser, target_id: target, compact: false}));
+   const submit = observation.controls.find(control => control.id === 'submit');
+   const authority = ok(await c.call('claim_control', {ttl_ms: 60000})).authority;
+   return c.call('click_observed', {
+     browser_id: browser, target_id: target, observation_id: observation.observation_id,
+     target: submit.ref, review_form: true,
+   }, authority, requestId);
+ }
+ const invalidReview = await submitReview(secondTab, 'invalid-review');
+ assert.equal(invalidReview.error?.code, 'submission_review_failed', JSON.stringify(invalidReview));
+ assert.equal(counts['review-form'], undefined);
+ assert.equal((await c.call('action_receipt', {request_id: 'invalid-review'})).status, 'error');
+ const selection = ok(await c.call('browser_selection'));
+ ok(await c.call('select_tab', {browser_id: browser, target_id: firstTab, binding_id: selection.binding_id}));
+ ok(await submitReview(firstTab, 'valid-review'));
+ await sleep(100);
+ assert.equal(counts['review-form'], 1, 'unrelated invalid form must not block a reviewed submission');
+
  const generic=ok(await c.call('open_tab',{browser_id:browser,url:base+'/other-provider/application'})).target_id;
  let gs=ok(await c.call('browser_selection'));
  const gc=ok(await c.call('submission_context',{browser_id:browser,target_id:generic,binding_id:gs.binding_id,allow_generic:true}));

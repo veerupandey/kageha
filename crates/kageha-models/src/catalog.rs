@@ -68,7 +68,7 @@ pub fn default_env_paths(workspace: &Path) -> Vec<PathBuf> {
 }
 
 pub fn supported(protocol: &str) -> bool {
-    matches!(protocol, "openai_compat" | "anthropic_compat" | "codex_app_server")
+    matches!(protocol, "openai_compat" | "openai_responses" | "anthropic_compat" | "codex_app_server")
 }
 
 /// Resolve a base URL or an already complete completion endpoint without vendor-name branches.
@@ -100,6 +100,12 @@ pub fn completion_url(base: &str, protocol: &str) -> io::Result<String> {
             path.to_owned()
         } else {
             format!("{path}/systemone")
+        }
+    } else if protocol == "openai_responses" {
+        if path.ends_with("/responses") {
+            path.to_owned()
+        } else {
+            format!("{path}/responses")
         }
     } else if protocol == "anthropic_compat" {
         if path.ends_with("/messages") {

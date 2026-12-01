@@ -250,7 +250,7 @@ describe("ComposerModelMenu", () => {
     openMenu();
     fireEvent.click(screen.getByText("Executor"));
     fireEvent.click(screen.getByText("Codex Runtime"));
-    expect(screen.getByText("Live web")).toBeInTheDocument();
+    expect(screen.queryByText("Live web")).not.toBeInTheDocument();
     expect(screen.getByText("GPT 5.6 Sol")).toBeInTheDocument();
     expect(screen.getByText("GPT 5.6 Terra")).toBeInTheDocument();
     expect(screen.queryByText("OAuth + web search")).not.toBeInTheDocument();

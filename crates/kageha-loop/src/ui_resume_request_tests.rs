@@ -289,7 +289,12 @@ fn resume_continues_the_same_request_and_dispatches_in_flight_task_state_again()
     let requests = fixture.provider.requests();
     assert!(!requests.is_empty());
     let messages = requests[0]["messages"].as_array().unwrap();
-    assert_eq!(messages.iter().filter(|m| m["content"] == "Saved turn context").count(), 1, "{messages:?}");
+    // The provider can receive adjacent system instructions in a single message.
+    let saved_contexts = messages.iter().filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str()).flat_map(str::lines)
+        .filter(|line| *line == "Saved turn context").count();
+    let original_requests = messages.iter().filter(|m| m["role"] == "user" && m["content"] == PROMPT).count();
+    assert_eq!((saved_contexts, original_requests), (1, 1), "{messages:?}");
     assert!(!messages.iter().any(|m| m["content"] == "Resume task"), "the button text is not a new objective");
     let result: Vec<&Value> = messages.iter().filter(|m| m["role"] == "tool" && m["tool_call_id"] == "rec-1").collect();
     assert_eq!(result.len(), 1, "{messages:?}");
@@ -341,8 +346,6 @@ fn typed_resume_text_starts_a_new_request() {
     assert!(configuration["request_budget_id"].is_string());
     assert!(configuration["chat_resume_source"].is_null() && configuration["resume_checkpoint"].is_null(), "{configuration}");
     let requests = fixture.provider.requests();
-    // The acknowledgment uses the same provider concurrently and may arrive
-    // first. Check the actual executor request, not that diagnostic preamble.
     let messages = requests.iter().filter_map(|r|r["messages"].as_array()).find(|messages|
         messages.iter().rev().find(|m|m["role"]=="user").is_some_and(|m|m["content"]=="Resume task"))
         .expect("executor received the new objective");

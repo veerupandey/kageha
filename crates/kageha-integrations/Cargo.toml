@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish = false
 [dependencies]
+httpdate = "1"
 kageha-contracts = { path = "../kageha-contracts" }
 reqwest = { workspace = true, features = ["socks"] }
 tokio.workspace = true

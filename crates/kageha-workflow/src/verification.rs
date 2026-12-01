@@ -17,6 +17,7 @@ pub enum Verification {
     BrowserSubmission { target_id: String, document_id: String, source_url: String },
     BrowserPostcondition { target_id: String, document_id: String, selector: String, text: String },
     BrowserFields { target_id: String, document_id: String, assertions: Vec<FieldCheck> },
+    BrowserSavedFields { target_id: String, source_url: String, assertions: Vec<FieldCheck> },
     /// A completed local credential rotation, not a site reset confirmation.
     CredentialRotation { origin: String, account: String, candidate: String },
     Command { command: String },
@@ -31,11 +32,18 @@ impl Verification {
         match (self,prior) {
             (Self::BrowserFields{target_id,document_id,assertions},Self::BrowserFields{target_id:old_target,document_id:old_document,assertions:old}) =>
                 target_id==old_target && document_id==old_document && old.iter().all(|a|assertions.contains(a)),
+            (Self::BrowserSavedFields{target_id,source_url,assertions},Self::BrowserSavedFields{target_id:old_target,source_url:old_url,assertions:old}) =>
+                target_id==old_target && source_url==old_url && old.iter().all(|a|assertions.contains(a)),
             _=>self==prior,
         }
     }
     pub fn valid(&self) -> bool {
         let text = |s: &str, max| !s.trim().is_empty() && s.len() <= max && !s.contains('\0');
+        let valid_fields = |assertions: &[FieldCheck]| !assertions.is_empty() && assertions.len() <= 32
+                && assertions.iter().all(|a| text(&a.selector,512)
+                    && matches!(a.property.as_str(),"value"|"checked"|"text"|"selected_text"|"selected_label"|"validity.valid")
+                    && !a.expected.is_null() && a.expected.to_string().len() <= 4096)
+                && assertions.iter().enumerate().all(|(i,a)| !assertions[..i].contains(a));
         match self {
             Self::BrowserSubmission { target_id, document_id, source_url } =>
                 text(target_id,256) && text(document_id,256) && text(source_url,2048)
@@ -43,11 +51,10 @@ impl Verification {
             Self::BrowserPostcondition { target_id, document_id, selector, text: expected } =>
                 text(target_id,256) && text(document_id,256) && text(selector,512) && text(expected,512),
             Self::BrowserFields { target_id, document_id, assertions } => text(target_id,256) && text(document_id,256)
-                && !assertions.is_empty() && assertions.len() <= 32
-                && assertions.iter().all(|a| text(&a.selector,512)
-                    && matches!(a.property.as_str(),"value"|"checked"|"text"|"validity.valid")
-                    && !a.expected.is_null() && a.expected.to_string().len() <= 4096)
-                && assertions.iter().enumerate().all(|(i,a)| !assertions[..i].contains(a)),
+                && valid_fields(assertions),
+            Self::BrowserSavedFields { target_id, source_url, assertions } => text(target_id,256)
+                && text(source_url,2048) && (source_url.starts_with("https://") || source_url.starts_with("http://"))
+                && valid_fields(assertions),
             Self::Command { command } => text(command,16384),
             Self::RemoteFile { host_id, path, sha256 } => text(host_id,128) && text(path,4096)
                 && !path.chars().any(char::is_control)

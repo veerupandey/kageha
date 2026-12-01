@@ -260,6 +260,24 @@ describe("ask_human UI", () => {
 
 describe("chat-scoped permission decisions", () => {
   afterEach(() => { cleanup(); useAppStore.setState({pendingApproval:null}); });
+  it("shows the exact skill package as a one-use import", () => {
+    const source = "https://github.com/example/skills/tree/123/release-review";
+    const digest = "f".repeat(64);
+    const detail = "Install the inspected skill package: " + JSON.stringify({
+      name: "release-review", source, package_sha256: digest, file_count: 2,
+      has_scripts: true, required_runtimes: ["python"], existing: { revision: 4 },
+    });
+    useAppStore.setState({pendingApproval:{approval_id:"skill-import", action:"skill_install", detail}});
+    render(<ApprovalBanner />);
+    const review = screen.getByText(/Package SHA-256/);
+    expect(review).toHaveTextContent(source);
+    expect(review).toHaveTextContent(digest);
+    expect(review).toHaveTextContent("Replaces installed revision 4");
+    expect(review).toHaveTextContent("2 package files including helper scripts");
+    expect(screen.getByRole("button",{name:"Install this skill"})).toBeInTheDocument();
+    expect(screen.queryByRole("button",{name:"All routine permissions"})).toBeNull();
+  });
+
   it("keeps a one-off decision from granting permissions to other chats", () => {
     useAppStore.setState({sessionId:"scoped-chat",pendingApproval:{approval_id:"scoped-one",action:"browser_click",detail:"Open sign-in",profile_scoped:true}});
     render(<ApprovalBanner/>);

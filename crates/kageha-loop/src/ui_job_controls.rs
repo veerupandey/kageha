@@ -108,13 +108,16 @@ pub(crate) fn record(db: &Database, chat: &str, turn: &str, frame: &Value, annot
             if !matches!(previous.phase.as_str(), "dispatching" | "blocked_dispatching") {
                 return Err(io::Error::other("Invalid checkpoint transition"));
             }
-            let dispatched: Vec<Value> = frame["calls"]
+            let mut dispatched = if previous.step == "tools_dispatched" {
+                serde_json::from_str::<Value>(&previous.state)?["dispatched"]
+                    .as_array().cloned().ok_or_else(|| io::Error::other("Invalid prior tool checkpoint"))?
+            } else { Vec::new() };
+            dispatched.extend(frame["calls"]
                 .as_array()
                 .ok_or_else(|| io::Error::other("Invalid tool checkpoint"))?
                 .iter()
                 .map(|call| json!({"id":call["id"],"name":call["name"],
-                    "effect":annotations["effects"][call["id"].as_str().unwrap_or("")]}))
-                .collect();
+                    "effect":annotations["effects"][call["id"].as_str().unwrap_or("")]})));
             let phase = if previous.phase == "blocked_dispatching" { "blocked_dispatching" } else { "dispatching" };
             (
                 previous.messages,
@@ -150,19 +153,7 @@ pub(crate) fn record(db: &Database, chat: &str, turn: &str, frame: &Value, annot
             }
             let mut messages: Vec<Value> = serde_json::from_str(&messages)?;
             let calls: Value = serde_json::from_str(&calls)?;
-            let results = frame["results"]
-                .as_array()
-                .ok_or_else(|| io::Error::other("Invalid tool checkpoint"))?;
-            let assistant = frame.get("assistant").filter(|message| {
-                message["role"] == "assistant" && message["tool_calls"] == calls
-            });
-            messages.push(assistant.cloned().unwrap_or_else(|| {
-                json!({"role":"assistant","content":null,"tool_calls":calls})
-            }));
-            messages.extend(results.iter().cloned());
-            if let Some(after) = frame["after"].as_array() {
-                messages.extend(after.iter().cloned());
-            }
+            let results = kageha_runtime::turn::append_checkpoint_results(&mut messages, &calls, frame)?;
             crate::ui_turn_checkpoints::store_images(&db, chat, &mut messages)?;
             let uncertain = results.iter().any(|r| {
                 r["is_error"] == true

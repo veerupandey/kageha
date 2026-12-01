@@ -1,4 +1,5 @@
 //! Required outcomes and trusted proof references shared by all task hosts.
+use crate::verification::Verification;
 use kageha_contracts::execution::{BlockedOutcome, CompletionCheck, CompletionStatus, OutcomeSummary};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, io};
@@ -24,7 +25,7 @@ pub struct RequiredOutcome {
     /// The precise host-checkable obligation. Legacy outcomes load without one;
     /// hosts must request it before accepting action or validation evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof: Option<crate::verification::Verification>,
+    pub proof: Option<Verification>,
 }
 /// A recorded change to an outcome. Amendments never remove outcomes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -148,6 +149,12 @@ impl Contract {
     /// user requirement into an agent one (whatever `next.origin` says).
     /// Feasibility of the new kind and acceptance of the reason are Host concerns.
     pub fn amend(&mut self, id: &str, next: RequiredOutcome, reason: &str) -> io::Result<Amendment> {
+        self.amend_with_reload_source(id, next, reason, None)
+    }
+
+    /// The host may provide the source document from verified same-tab reload evidence.
+    pub fn amend_with_reload_source(&mut self, id: &str, next: RequiredOutcome, reason: &str,
+        reload_source: Option<&str>) -> io::Result<Amendment> {
         if !bounded_text(reason, MAX_TEXT) {
             return Err(io::Error::other("An amendment needs a non-empty bounded reason"));
         }
@@ -163,7 +170,7 @@ impl Contract {
         let after = RequiredOutcome { origin: before.origin, ..next };
         if after == before { return Err(io::Error::other("An amendment must change the outcome")); }
         if self.history.len() >= MAX_HISTORY { return Err(io::Error::other("Outcome amendment history exceeds limit")); }
-        let amendment = Amendment { id: id.to_owned(), weakened: weakens(&before, &after), before,
+        let amendment = Amendment { id: id.to_owned(), weakened: weakens(&before, &after, reload_source), before,
             after: after.clone(), reason: reason.to_owned(), at: now() };
         self.outcomes[index] = after;
         // Proof and blockers were accepted against the previous requirement.
@@ -227,12 +234,12 @@ fn validate_outcome(outcome: &RequiredOutcome) -> io::Result<()> {
         let matched = matches!(
             (&outcome.kind, proof),
             (OutcomeKind::Action, crate::verification::Verification::BrowserSubmission {..} | crate::verification::Verification::BrowserPostcondition {..} | crate::verification::Verification::ComputerAction {..} | crate::verification::Verification::CredentialRotation {..})
-            | (OutcomeKind::Validation, crate::verification::Verification::BrowserFields {..} | crate::verification::Verification::Command {..})
+            | (OutcomeKind::Validation, crate::verification::Verification::BrowserFields {..} | crate::verification::Verification::BrowserSavedFields {..} | crate::verification::Verification::Command {..})
             | (OutcomeKind::Artifact, crate::verification::Verification::RemoteFile {..})
         );
         if !matched {
             return Err(io::Error::other(format!(
-                "Outcome kind {:?} does not match proof type: action outcomes require browser_submission, browser_postcondition, credential_rotation or computer_action; validation outcomes require browser_fields or command",
+                "Outcome kind {:?} does not match proof type. Actions use browser_submission, browser_postcondition, credential_rotation or computer_action. Validation uses browser_fields, browser_saved_fields or command. Remote file artifacts use remote_file.",
                 outcome.kind
             )));
         }
@@ -240,18 +247,23 @@ fn validate_outcome(outcome: &RequiredOutcome) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-fn valid_outcome(outcome: &RequiredOutcome) -> bool {
-    validate_outcome(outcome).is_ok()
-}
 /// Strength order used to detect weakening: `action > validation > artifact > answer`.
 fn strength(kind: OutcomeKind) -> u8 {
     match kind { OutcomeKind::Answer => 0, OutcomeKind::Artifact => 1, OutcomeKind::Validation => 2, OutcomeKind::Action => 3 }
 }
-/// An amendment weakens an outcome when its kind moves down the strength order or its
-/// `verify` text shrinks below half its previous length (counted in characters).
-fn weakens(before: &RequiredOutcome, after: &RequiredOutcome) -> bool {
-    before.proof.as_ref().is_some_and(|prior|after.proof.as_ref().is_none_or(|next|!next.covers(prior)))
+/// A weaker kind, proof, or verification method must be disclosed.
+fn weakens(before: &RequiredOutcome, after: &RequiredOutcome, reload_source: Option<&str>) -> bool {
+    let strengthened_by_reload = matches!(
+        (&before.proof, &after.proof),
+        (Some(Verification::BrowserFields {target_id, document_id, assertions}),
+         Some(Verification::BrowserSavedFields {target_id: saved_tab, assertions: saved_assertions, ..}))
+            if before.kind == OutcomeKind::Validation && after.kind == OutcomeKind::Validation
+                && before.description == after.description && before.verify == after.verify
+                && reload_source == Some(document_id.as_str()) && saved_tab == target_id
+                && assertions.iter().all(|assertion| saved_assertions.contains(assertion))
+    );
+    (!strengthened_by_reload && before.proof.as_ref().is_some_and(|prior|
+        after.proof.as_ref().is_none_or(|next| !next.covers(prior))))
         || strength(after.kind) < strength(before.kind)
         || after.verify.chars().count() * 2 < before.verify.chars().count()
 }
@@ -610,6 +622,28 @@ mod tests {
         // Empty prior verify text cannot shrink.
         let mut empty=recorded(vec![outcome("o")]);
         assert!(!empty.amend("o",RequiredOutcome{description:"New".into(),..outcome("o")},"reword").unwrap().weakened);
+    }
+    #[test]
+    fn reload_refinement_requires_the_original_document_and_all_assertions() {
+        use crate::verification::FieldCheck;
+        let weekly = FieldCheck {selector:"#weekly".into(),property:"checked".into(),expected:serde_json::json!(true)};
+        let name = FieldCheck {selector:"#name".into(),property:"text".into(),expected:serde_json::json!("Maple")};
+        let before = RequiredOutcome {
+            proof:Some(Verification::BrowserFields {target_id:"tab".into(),document_id:"before".into(),
+                assertions:vec![weekly.clone(),name.clone()]}),
+            ..verified("o",OutcomeKind::Validation,"Verify the preferences")
+        };
+        let saved = |target: &str, assertions| RequiredOutcome {
+            proof:Some(Verification::BrowserSavedFields {target_id:target.into(),
+                source_url:"https://example.test/preferences".into(),assertions}),
+            ..before.clone()
+        };
+        let complete = saved("tab",vec![name.clone(),weekly.clone()]);
+        assert!(!weakens(&before,&complete,Some("before")));
+        assert!(weakens(&before,&complete,Some("other")));
+        assert!(weakens(&before,&complete,None));
+        assert!(weakens(&before,&saved("other",vec![name,weekly.clone()]),Some("before")));
+        assert!(weakens(&before,&saved("tab",vec![weekly]),Some("before")));
     }
     #[test]
     fn weakened_amendments_for_user_lists_only_weakened_user_outcomes() {

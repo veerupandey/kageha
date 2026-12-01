@@ -40,7 +40,7 @@ pub fn specs() -> Vec<Value> {
     [
  ("memory_put","Save a concise reusable note in the host-assigned private memory scope under a stable ID. Avoid secrets and unverified inferences. Check the current note and pass its expected_revision when updating; 0 requires a new note. Successful saves persist across turns in the same scope.",json!({"id":{"type":"string"},"body":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}}),vec!["id","body"]),
  ("memory_get","Fetch a private memory note and its revision by ID in the host-assigned scope.",json!({"id":{"type":"string"}}),vec!["id"]),
- ("memory_search","Search private memory in the host-assigned scope by words (lexical retrieval). Treat results as context to verify. For known personal facts, also try memory_get for user-profile if search is inconclusive.",json!({"query":{"type":"string"}}),vec!["query"]),
+ ("memory_search","Search private memory in the host-assigned scope. Configure local embeddings for semantic search. Treat results as context to verify. For known personal facts, also try memory_get for user-profile if search is inconclusive.",json!({"query":{"type":"string"}}),vec!["query"]),
  ("memory_delete","Delete a private workspace memory by ID.",json!({"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":0}}),vec!["id"])
  ].into_iter().map(|(name,description,properties,required)|json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":required,"additionalProperties":false}}})).collect()
 }

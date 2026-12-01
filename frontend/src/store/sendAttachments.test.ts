@@ -173,7 +173,7 @@ describe("opening history without waiting for replay", () => {
       options?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
     }));
     const opening = useAppStore.getState().openSession("unreachable");
-    const rejected = expect(opening).rejects.toThrow("aborted");
+    const rejected = expect(opening).rejects.toThrow("timed out");
     await vi.advanceTimersByTimeAsync(20_000);
     await rejected;
     expect(useAppStore.getState().sessionLoading).toBe(false);

@@ -39,9 +39,10 @@ const model = http.createServer(async (req, res) => {
     req.url === "/unavailable/chat/completions"
   ) {
     fallbackCalls++;
-    // Exercise bounded transient retries before fallback without relying on the
-    // production default backoff to fit inside a fixture's polling deadline.
-    res.writeHead(503, { "retry-after": "1" });
+    // Allow two transient retries, then make the fixture route permanently
+    // unavailable. The full production backoff exceeds this test's poll deadline.
+    if (fallbackCalls <= 2) res.writeHead(503, { "retry-after": "1" });
+    else res.writeHead(404);
     res.end("{}");
     return;
   }
@@ -238,7 +239,7 @@ try {
   const result = await done(standalone.id);
   assert.equal(result.state, "succeeded");
   assert.equal(result.completion.result.message, "Read proof.");
-  assert(fallbackCalls >= 2, "Configured fallback supplies complete replies");
+  assert(fallbackCalls >= 3, "The router retries transient failures before falling back");
   const count = requests.length,
     beforeRetryFallbacks = fallbackCalls;
   await api(runtimeBase, "/v1/runs", standalone);

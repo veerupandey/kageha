@@ -94,6 +94,9 @@ pub(crate) fn handle(
         Some(request) => request,
         None => return Ok(()),
     };
+    if crate::commerce_adapter::public(&request) {
+        return crate::commerce_adapter::handle(request).map_err(Into::into);
+    }
     if request.method() == &tiny_http::Method::Get {
         if let Some(id) = crate::native_auth::callback_id(request.url()) {
             let result = crate::native_auth::callback(db, id, request.url());
@@ -104,11 +107,14 @@ pub(crate) fn handle(
             return Ok(());
         }
     }
+    let path = request.url().split('?').next().unwrap_or("").to_owned();
+    if matches!(path.as_str(), "/api/capture-device/claim" | "/api/capture-device/complete") {
+        return crate::ui_capture_devices::worker_route(request, db, &path).map_err(Into::into);
+    }
     if !authorized(&request, token) {
         response(request, 401, json!({"error":"auth_required"}));
         return Ok(());
     }
-    let path = request.url().split('?').next().unwrap_or("").to_owned();
     if path.starts_with("/api/") {
         return crate::webui::handle(request, Arc::clone(db), Arc::clone(controls), workspace);
     }
@@ -288,6 +294,11 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
 
     let server = Arc::new(Server::http(bind).map_err(|error| io::Error::other(error.to_string()))?);
     let db = crate::agent_host::DatabaseState::open(db)?;
+    if let Some(root) = std::env::var_os("KAGEHA_RESOURCE_DIR") {
+        if let Err(error) = crate::ui_skills::sync_creative_tool_catalog(&db, Path::new(&root)) {
+            eprintln!("Could not load the bundled creative tool catalog: {error}");
+        }
+    }
     // Run_Journal store (task 21.2) and the background reflection worker (task 23.1),
     // before any turn can run. Failure leaves them off.
     crate::ui_learning::install_default(&db);
@@ -299,6 +310,8 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
     crate::component_restarts::install(&db);
     eprintln!("Rust chat service listening on {}", server.server_addr());
     crate::native_channels::start(Arc::clone(&db), Arc::clone(&controls), &workspace);
+    crate::ui_schedules::start(Arc::clone(&db), workspace.clone())?;
+    crate::ui_email::start(Arc::clone(&db), server.server_addr(), &token)?;
     std::thread::scope(|scope| {
         // Streaming preview and chat responses must leave capacity for Stop and approvals.
         for _ in 0..16 {

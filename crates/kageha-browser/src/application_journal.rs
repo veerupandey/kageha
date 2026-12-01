@@ -120,6 +120,19 @@ impl<'a> ActionJournal<'a> {
             Self::Application(_) => Err("application_input_recovery_unavailable"),
         }
     }
+    pub async fn open_panel(
+        root: &Path,
+        backend: ActionBackend,
+        request: &'a Request,
+    ) -> Result<Self> {
+        match backend {
+            ActionBackend::Fixture | ActionBackend::Standalone => {
+                Ok(Self::Local(Journal::lock_read(root)?))
+            }
+            _ => Self::open(root, backend, request, true).await,
+        }
+    }
+
     pub async fn open(
         root: &Path,
         backend: ActionBackend,
@@ -243,6 +256,17 @@ impl<'a> ActionJournal<'a> {
             Self::Application(journal) => {
                 decode_receipt(journal.call("read", json!({"request_id": id})).await?)
             }
+        }
+    }
+
+    pub fn supports_combobox_search_retry(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    pub fn retry_combobox_search(&mut self, request: &Request, receipt: &Receipt) -> Result<()> {
+        match self {
+            Self::Local(journal) => journal.retry_combobox_search(request, receipt),
+            Self::Application(_) => Err("application_input_recovery_unavailable"),
         }
     }
 

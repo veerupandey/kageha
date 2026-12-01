@@ -69,13 +69,11 @@ impl OwnedChromium {
     }
 }
 
-pub async fn watch(executable: &Path, root: &Path) -> io::Result<()> {
-    let profile = tempfile::Builder::new()
-        .prefix("chromium-")
-        .tempdir_in(root)?;
+pub(crate) fn chrome_command(executable: &Path, profile: &Path) -> Command {
     let mut user_data = std::ffi::OsString::from("--user-data-dir=");
-    user_data.push(profile.path());
-    let mut child = Command::new(executable)
+    user_data.push(profile);
+    let mut command = Command::new(executable);
+    command
         .args([
             "--headless",
             "--no-first-run",
@@ -89,11 +87,19 @@ pub async fn watch(executable: &Path, root: &Path) -> io::Result<()> {
             "--remote-debugging-port=0",
         ])
         .arg(user_data)
-        .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    command
+}
+
+pub async fn watch(executable: &Path, root: &Path) -> io::Result<()> {
+    let profile = tempfile::Builder::new()
+        .prefix("chromium-")
+        .tempdir_in(root)?;
+    let mut child = chrome_command(executable, profile.path())
+        .arg("about:blank")
         .spawn()?;
     let name = profile
         .path()

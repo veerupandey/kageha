@@ -13,6 +13,7 @@ export const LOOP_EVENT_KINDS = new Set([
   "outcome_amended",
   "outcome_blocked",
   "escalation",
+  "budget_wrap_up",
   "recovery",
   "continuation",
   "component_restarted",

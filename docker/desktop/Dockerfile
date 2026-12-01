@@ -9,7 +9,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     && cp target/release/kageha-shell-service /kageha-shell-service
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb openbox scrot xdotool xterm socat curl fonts-liberation ca-certificates && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb openbox scrot xdotool wmctrl xclip at-spi2-core xterm socat curl fonts-liberation ca-certificates && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home desktop
 LABEL kageha.desktop.version="3"
 COPY --from=build /kageha-shell-service /usr/local/bin/

@@ -6,10 +6,7 @@ case "${1:-}" in
   runtime|memory|approvals|policy-import) scenario="$1" ;;
   *) echo 'usage: check_migration_hosts.sh runtime|memory|approvals|policy-import' >&2; exit 2 ;;
 esac
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/migration-acceptance}"
-export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
-export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
-export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+source "$PWD/scripts/rust_acceptance_env.sh"
 export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"
 export KAGEHA_RUNTIME_BIN="$CARGO_TARGET_DIR/debug/kageha-runtime-service"
 export KAGEHA_MEMORY_BIN="$CARGO_TARGET_DIR/debug/kageha-memory"

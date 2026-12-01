@@ -20,6 +20,57 @@ pub struct Cdp {
     downloads: Option<VecDeque<Value>>,
     dialogs: Option<VecDeque<Value>>,
     console: Option<(String, VecDeque<Value>)>,
+    personal_post: Option<PersonalPostWatch>,
+}
+
+struct PersonalPostWatch {
+    session: String,
+    frame: String,
+    events: VecDeque<Value>,
+    overflow: bool,
+}
+
+impl PersonalPostWatch {
+    fn observe(&mut self, event: &Value) {
+        if event["sessionId"] != self.session || self.overflow {
+            return;
+        }
+        let params = &event["params"];
+        let projection = match event["method"].as_str() {
+            Some("Page.frameRequestedNavigation") if params["frameId"] == self.frame =>
+                json!({"kind":"requested","url":params["url"],"reason":params["reason"]}),
+            Some("Page.navigatedWithinDocument") if params["frameId"] == self.frame =>
+                json!({"kind":"same_document"}),
+            Some("Page.frameNavigated") if params["frame"]["id"] == self.frame =>
+                json!({"kind":"committed","url":params["frame"]["url"],"loader":params["frame"]["loaderId"],
+                    "unreachable":params["frame"].get("unreachableUrl").is_some() || params["type"] != "Navigation"}),
+            Some("Network.requestWillBeSent") if params["frameId"] == self.frame && params["type"] == "Document" => {
+                let redirect = &params["redirectResponse"];
+                json!({"kind":"request","id":params["requestId"],"loader":params["loaderId"],
+                    "url":params["request"]["url"],"method":params["request"]["method"],"gesture":params["hasUserGesture"],
+                    "redirect":redirect["status"],"redirect_url":redirect["url"],"redirect_cached":cached(redirect)})
+            }
+            Some("Network.responseReceived") if params["frameId"] == self.frame && params["type"] == "Document" => {
+                let response = &params["response"];
+                json!({"kind":"response","id":params["requestId"],"loader":params["loaderId"],
+                    "url":response["url"],"status":response["status"],"mime":response["mimeType"],"cached":cached(response)})
+            }
+            _ => return,
+        };
+        if self.events.len() >= 24
+            || ["url", "redirect_url"].iter().any(|key| projection[*key].as_str().is_some_and(|value| value.len() > 2048))
+        {
+            self.overflow = true;
+            self.events.clear();
+        } else {
+            self.events.push_back(projection);
+        }
+    }
+}
+
+fn cached(response: &Value) -> bool {
+    ["fromDiskCache", "fromServiceWorker", "fromPrefetchCache"]
+        .iter().any(|key| response[*key] == true)
 }
 
 fn local_port(uri: &Uri) -> Option<u16> {
@@ -120,6 +171,7 @@ impl Cdp {
         let tcp = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .map_err(|_| "cdp_unavailable")?;
+        let _ = tcp.set_nodelay(true);
         let config = WebSocketConfig::default()
             .max_message_size(Some(8 * 1024 * 1024))
             .max_frame_size(Some(8 * 1024 * 1024));
@@ -134,6 +186,7 @@ impl Cdp {
             downloads: None,
             dialogs: None,
             console: None,
+            personal_post: None,
         })
     }
 
@@ -246,6 +299,11 @@ impl Cdp {
                 }
                 continue;
             }
+            if response["error"]["code"] == -32602
+                && response["error"]["message"] == "Position out of bounds"
+            {
+                return Err("cdp_input_position_out_of_bounds");
+            }
             if response.get("error").is_some() {
                 return Err("cdp_command_failed");
             }
@@ -272,7 +330,11 @@ impl Cdp {
         while let Some(message) = self.socket.next().await {
             match message.map_err(|_| "cdp_disconnected")? {
                 Message::Text(text) => {
-                    return serde_json::from_str(&text).map_err(|_| "cdp_invalid_reply")
+                    let event = serde_json::from_str(&text).map_err(|_| "cdp_invalid_reply")?;
+                    if let Some(watch) = &mut self.personal_post {
+                        watch.observe(&event);
+                    }
+                    return Ok(event);
                 }
                 Message::Close(_) => break,
                 _ => {}
@@ -281,12 +343,37 @@ impl Cdp {
         Err("cdp_disconnected")
     }
 
+    pub async fn next_event(&mut self) -> Result<Value> {
+        self.receive().await
+    }
+
     pub fn watch_downloads(&mut self) {
         self.downloads = Some(VecDeque::new());
     }
 
     pub fn watch_dialogs(&mut self) {
         self.dialogs = Some(VecDeque::new());
+    }
+
+    pub(crate) fn watch_personal_post(&mut self, session: &str, frame: &str) {
+        self.personal_post = Some(PersonalPostWatch {
+            session: session.to_owned(),
+            frame: frame.to_owned(),
+            events: VecDeque::new(),
+            overflow: false,
+        });
+    }
+
+    pub(crate) fn personal_post_event(&mut self) -> Result<Option<Value>> {
+        let watcher = self.personal_post.as_mut().ok_or("personal_checkout_proof_unavailable")?;
+        if watcher.overflow {
+            return Err("personal_checkout_proof_unavailable");
+        }
+        Ok(watcher.events.pop_front())
+    }
+
+    pub(crate) fn stop_watching_personal_post(&mut self) {
+        self.personal_post = None;
     }
 
     pub fn stop_watching_dialogs(&mut self) {

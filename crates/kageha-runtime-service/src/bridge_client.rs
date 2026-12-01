@@ -1,7 +1,7 @@
 //! Reusable client-side model/tool adapters for the standalone runtime bridge.
 mod inline_images;
 use inline_images::InlineImages;
-use crate::bridge::{encode, Command};
+use crate::bridge::{encode, Command, HOST_TOOL_BATCH_PROTOCOL};
 use kageha_contracts::execution::*;
 use kageha_runtime::{lifecycle::RunSpec, turn::Start};
 use serde_json::{json, Value};
@@ -154,9 +154,15 @@ impl Client {
         let images = Mutex::new(images);
         spec.id = spec.turn.clone();
         let id = spec.id.clone();
-        spec.input = json!({"owner":self.owner(&id),"start":start,"recovery_protocol":1});
+        let protocol = if self.info()?["host_tool_batches"] == true {
+            HOST_TOOL_BATCH_PROTOCOL
+        } else {
+            1
+        };
+        spec.input = json!({"owner":self.owner(&id),"start":start,"recovery_protocol":protocol});
         let initial = self.request("/v1/runs", Some(&id), Some(&serde_json::to_value(&spec)?))?;
         let active = AtomicUsize::new(0);
+        let pending_batch_replies = AtomicUsize::new(0);
         let fatal = Mutex::new(None::<String>);
         let local_cancel = std::sync::atomic::AtomicBool::new(false);
         struct CancelOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
@@ -175,6 +181,10 @@ impl Client {
             loop {
                 if let Err(error) = control.check() {
                     let _ = self.cancel(&id);
+                    if error.kind() != io::ErrorKind::Interrupted
+                        && pending_batch_replies.load(Ordering::Acquire) != 0 {
+                        return Err(uncertain_stop("Run ended with a tool batch in flight; inspect its original receipts"));
+                    }
                     return Err(error);
                 }
                 if let Some(message) = fatal
@@ -206,6 +216,8 @@ impl Client {
                             io::Error::new(io::ErrorKind::PermissionDenied, message)
                         } else if current["completion"]["result"]["failure_code"] == "runtime_disconnected" {
                             io::Error::new(io::ErrorKind::ConnectionAborted, message)
+                        } else if current["completion"]["result"]["failure_code"] == "request_budget_exhausted" {
+                            io::Error::other(kageha_contracts::request_budget::BudgetExceeded::new(message))
                         } else {
                             io::Error::other(message.to_owned())
                         });
@@ -217,6 +229,9 @@ impl Client {
                     Ok(packet) => packet,
                     Err(error) => {
                         let _ = self.cancel(&id);
+                        if pending_batch_replies.load(Ordering::Acquire) != 0 {
+                            return Err(uncertain_stop("Runtime connection failed with a tool batch in flight; inspect its original receipts"));
+                        }
                         return Err(error);
                     }
                 };
@@ -261,6 +276,11 @@ impl Client {
                     let active = &active;
                     let images = &images;
                     let fatal = &fatal;
+                    let pending_batch_replies = &pending_batch_replies;
+                    let is_batch = command.kind == "tool_batch";
+                    if is_batch {
+                        pending_batch_replies.fetch_add(1, Ordering::AcqRel);
+                    }
                     let control = &callback_control;
                     let budget = kageha_contracts::request_budget::current();
                     active.fetch_add(1, Ordering::AcqRel);
@@ -285,6 +305,11 @@ impl Client {
                                                     .map_err(io::Error::other)
                                             }
                                             "recovery_revision" => serde_json::to_value(tools.recovery_revision(&serde_json::from_value(command.payload)?)?).map_err(io::Error::other),
+                                            "recovery_context" => serde_json::to_value(tools.recovery_context(&serde_json::from_value(command.payload)?)?).map_err(io::Error::other),
+                                            "objective_revision" => serde_json::to_value(tools.objective_revision()?).map_err(io::Error::other),
+                                            "progress_inputs" => serde_json::to_value(tools.progress_inputs()?).map_err(io::Error::other),
+                                            "accepts_unlisted" => Ok(json!(tools.accepts_unlisted(command.payload.as_str()
+                                                .ok_or_else(|| io::Error::other("Missing tool name"))?))),
                                             "persistence_policy" => serde_json::to_value(tools.persistence_policy()?).map_err(io::Error::other),
                                             "recovery_checkpoint" => tools.recovery_checkpoint(),
                                             "save_recovery" => tools.save_recovery(&command.payload).map(|_|Value::Null),
@@ -307,6 +332,11 @@ impl Client {
                                                 control,
                                             )?)
                                             .map_err(io::Error::other),
+                                            "tool_batch" => {
+                                                let calls = serde_json::from_value::<Vec<ToolCall>>(command.payload)?;
+                                                serde_json::to_value(tools.execute_batch(&calls, control)?)
+                                                    .map_err(io::Error::other)
+                                            }
                                             _ => Err(io::Error::other(
                                                 "Unknown runtime port request",
                                             )),
@@ -329,6 +359,9 @@ impl Client {
                                     Some(&reply),
                                 ) {
                                     Ok(_) => {
+                                        if is_batch {
+                                            pending_batch_replies.fetch_sub(1, Ordering::AcqRel);
+                                        }
                                         error = None;
                                         break;
                                     }

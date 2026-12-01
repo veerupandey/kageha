@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../../api/client";
+import { api, ApiError } from "../../api/client";
 import { cn } from "../../lib/cn";
 
 interface HookItem {
@@ -40,14 +40,24 @@ export function HooksPanel({ onClose, onOpenPlugin }: { onClose?: () => void; on
   const [matcher, setMatcher] = useState("");
   const [denyMessage, setDenyMessage] = useState("");
   const [creating, setCreating] = useState(false);
+  const [readOnly, setReadOnly] = useState(false);
 
   const fetchHooks = useCallback(async () => {
     try {
       const data = await api<HooksResponse>("/api/hooks");
       setHooks(data.hooks || []);
       setHookEvents(data.events || []);
-    } catch {
-      /* ignore */
+      setReadOnly(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 501) {
+        setReadOnly(true);
+        try {
+          const project = await api<{ hooks?: HookItem[] }>("/api/project");
+          setHooks(project.hooks || []);
+        } catch {
+          setHooks([]);
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -111,13 +121,15 @@ export function HooksPanel({ onClose, onOpenPlugin }: { onClose?: () => void; on
       <div className="flex items-center justify-between border-b border-line px-4 py-3">
         <h2 className="text-sm font-semibold text-ink">Hooks</h2>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            className="rounded-md bg-accent/15 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/25 transition-colors"
-            onClick={() => setShowCreate(!showCreate)}
-          >
-            + New
-          </button>
+          {!readOnly && (
+            <button
+              type="button"
+              className="rounded-md bg-accent/15 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent/25 transition-colors"
+              onClick={() => setShowCreate(!showCreate)}
+            >
+              + New
+            </button>
+          )}
           {onClose && <button
             type="button"
             className="rounded-md px-2 py-1 text-xs text-muted hover:text-ink hover:bg-line/50"
@@ -281,7 +293,7 @@ export function HooksPanel({ onClose, onOpenPlugin }: { onClose?: () => void; on
       {/* Footer hint */}
       <div className="border-t border-line px-4 py-2">
         <p className="text-[0.6rem] text-faint">
-          Hooks saved to .kageha/hooks.json
+          {readOnly ? "Hooks loaded read-only from .kageha/hooks.json" : "Hooks saved to .kageha/hooks.json"}
         </p>
       </div>
     </div>

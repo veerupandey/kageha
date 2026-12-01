@@ -1,0 +1,883 @@
+//! Once-only Gmail sends. Automatic scheduled delivery stays within the sending mailbox.
+use crate::{
+    native_auth, native_io, server, ui_credentials, ui_settings, ui_store as store, ui_uploads,
+    webui::Database,
+};
+use data_encoding::{BASE64, BASE64URL_NOPAD};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::atomic::AtomicBool};
+use tiny_http::Method;
+
+mod format;
+pub(crate) use format::{report as render_report, REPORT_GUIDANCE};
+
+pub(crate) const SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+pub(crate) const KIND: &str = "gmail-reviewed-send";
+pub(crate) const MAX_ATTACHMENTS: usize = 8;
+pub(crate) const MAX_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DRAFT_BYTES: usize = 65536;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScheduledAddress {
+    pub account: Option<String>,
+    pub to: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ScheduledBinding {
+    account: String,
+    to: String,
+    fingerprint: String,
+    owner: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    inline_report: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    media_followup: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_pdfs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_pair: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin_thread: Option<crate::ui_email::Thread>,
+}
+
+fn sender(db: &Connection, account: &str) -> store::ApiResult<(String, String)> {
+    let grant = permitted(db, account, Some("main"))?.ok_or((
+        403,
+        "Enable Gmail sending for Kageha in Settings → Integrations → Gmail".into(),
+    ))?;
+    let info = ui_credentials::account_metadata(db, account)?;
+    let from = info["email"]
+        .as_str()
+        .filter(|value| address(value))
+        .ok_or((409, "Verify the Gmail sender account first".into()))?;
+    Ok((grant, from.to_owned()))
+}
+
+fn fingerprint(account: &str, grant: &str, from: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(format!("{account}\0{grant}\0{from}"))
+    )
+}
+
+pub(crate) fn scheduled_binding(
+    db: &Connection,
+    options: Option<&ScheduledAddress>,
+) -> store::ApiResult<String> {
+    let args = options
+        .and_then(|value| value.account.as_ref())
+        .map_or_else(|| json!({}), |account| json!({"account":account}));
+    let account = native_auth::gmail_account(&args)?;
+    let (grant, from) = sender(db, account)?;
+    let to = options
+        .and_then(|value| value.to.as_deref())
+        .unwrap_or(&from);
+    if !address(to) {
+        return Err((400, "Enter one recipient email address".into()));
+    }
+    serde_json::to_string(&ScheduledBinding {
+        account: account.into(),
+        to: to.into(),
+        fingerprint: fingerprint(account, &grant, &from),
+        owner: from == to,
+        inline_report: false,
+        media_followup: false,
+        required_pdfs: Vec::new(),
+        origin_pair: None,
+        origin_thread: None,
+    })
+    .map_err(store::db_error)
+}
+
+pub(crate) fn scheduled_id(turn: &str) -> String {
+    format!(
+        "mail-{:x}",
+        Sha256::digest(format!("scheduled-email\0{turn}"))
+    )
+}
+
+pub(crate) fn scheduled_destination(binding: &str) -> Option<Value> {
+    let target: ScheduledBinding = serde_json::from_str(binding).ok()?;
+    Some(json!({"account":target.account,"to":target.to,"approval_required":!target.owner}))
+}
+
+pub(crate) fn permitted(
+    connection: &rusqlite::Connection,
+    account: &str,
+    agent: Option<&str>,
+) -> store::ApiResult<Option<String>> {
+    let row = store::get(connection, "integration", account)
+        .map_err(store::db_error)?
+        .unwrap_or_default();
+    let grant = ui_credentials::oauth_authority(connection, account)?;
+    Ok(grant.filter(|grant| {
+        row["send_authority"].as_str() == Some(grant.as_str())
+            && row["authorization_id"].as_str() == Some(grant.as_str())
+            && agent.is_none_or(|agent| {
+                ["agents", "write_agents"].into_iter().all(|key| {
+                    row[key]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|entry| entry == agent))
+                })
+            })
+    }))
+}
+
+pub(crate) fn address(value: &str) -> bool {
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    value.len() <= 254
+        && !local.is_empty()
+        && domain.contains('.')
+        && local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+        && domain.split('.').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn prepare(db: &Database, agent: &str, args: &Value) -> store::ApiResult<Value> {
+    prepare_for_chat(db, agent, args, None)
+}
+
+pub(crate) fn prepare_for_chat(
+    db: &Database,
+    agent: &str,
+    args: &Value,
+    origin: Option<(&str, &str)>,
+) -> store::ApiResult<Value> {
+    let to = store::text(args, "to", 254)?;
+    let subject = store::text(args, "subject", 180)?;
+    let body = store::text(args, "body", 12000)?;
+    let key = store::text(args, "request_key", 120)?;
+    if !address(to) || subject.chars().any(char::is_control) || body.contains('\0') {
+        return Err((
+            400,
+            "Enter one recipient email address, a single-line subject and a plain-text body".into(),
+        ));
+    }
+    let mut connection = db.lock().map_err(store::db_error)?;
+    let tx = connection.transaction().map_err(store::db_error)?;
+    let origin_account = origin
+        .map(|(chat, turn)| crate::ui_email::origin_account(&tx, chat, turn))
+        .transpose()?
+        .flatten();
+    if let Some((chat, turn)) = origin {
+        if crate::ui_email::automatic_recipient_matches(
+            &tx, chat, turn, to, args["account"].as_str(), origin_account.as_deref(),
+        )? {
+            return Ok(json!({
+                "status":"handled_by_backend",
+                "instruction":"Finish the result and save requested attachments in outputs/. The backend handles this recipient's delivery and any required approval when the run finishes."
+            }));
+        }
+    }
+    let account_id = origin_account
+        .as_deref()
+        .filter(|_| args.get("account").is_none())
+        .map_or_else(|| native_auth::gmail_account(args), Ok)?;
+    let request_key = origin
+        .filter(|_| origin_account.is_some())
+        .map(|(_, turn)| format!("email:{}", crate::webui::turn_id(turn, key)));
+    let id = format!(
+        "mail-{:x}",
+        Sha256::digest(format!("{agent}\0{}", request_key.as_deref().unwrap_or(key)).as_bytes())
+    );
+    let authority = permitted(&tx, account_id, Some(agent))?.ok_or((
+        403,
+        "Connect Gmail with send permission and grant this agent send preparation in Settings"
+            .into(),
+    ))?;
+    let account = ui_credentials::account_metadata(&tx, account_id)?;
+    let from = account["email"]
+        .as_str()
+        .filter(|value| address(value))
+        .ok_or((409, "Verify the Gmail sender account first".into()))?;
+    let message = json!({"to":to,"subject":subject,"body":body,"from":from});
+    if let Some(previous) = store::get(&tx, KIND, &id).map_err(store::db_error)? {
+        let saved = ui_settings::secret(&tx, &id)?;
+        if serde_json::from_str::<Value>(&saved).ok().as_ref() != Some(&message)
+            || previous["authority"] != authority
+            || review_account(&previous) != account_id
+        {
+            return Err((
+                409,
+                "This request key belongs to a different email or Gmail authorization".into(),
+            ));
+        }
+        return Ok(json!({"id":id,"status":previous["status"]}));
+    }
+    ui_settings::save_secret(&tx, &id, &message.to_string())?;
+    let binding = crate::ui_email::outside_review_binding(&tx, to)?;
+    store::put(&tx, KIND, &id, json!({"id":id,"account":account_id,"agent":agent,"authority":authority,"status":"pending_review","created":store::now(),
+        "email_binding":binding,"origin_chat":origin.map(|(chat,_)|chat),"origin_turn":origin.map(|(_,turn)|turn)}))
+        .map_err(store::db_error)?;
+    tx.commit().map_err(store::db_error)?;
+    Ok(
+        json!({"id":id,"status":"pending_review","instruction":if binding.is_some() {
+            "Review the exact draft and reply with the approval code in Gmail."
+        } else {"Review and send the exact email in Settings → Integrations → Gmail."}}),
+    )
+}
+
+fn encoded_lines(encoded: &str) -> String {
+    encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+fn text_part(subtype: &str, content: &str) -> String {
+    let encoded = encoded_lines(&BASE64.encode(content.as_bytes()));
+    format!("Content-Type: text/{subtype}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n")
+}
+
+fn message_body(message: &Value, id: &str) -> String {
+    let body = message["body"].as_str().unwrap_or("");
+    if message["formatted"] != true || body.trim().is_empty() {
+        return text_part("plain", body);
+    }
+    let plain = text_part("plain", &format::plain(body));
+    let html = text_part("html", &format::email(body));
+    let boundary = format!("kageha-alternative-{id}");
+    format!("Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{plain}--{boundary}\r\n{html}--{boundary}--\r\n")
+}
+
+fn mime(
+    message: &Value,
+    id: &str,
+    attachments: &[(String, String)],
+    thread: Option<&crate::ui_email::Thread>,
+) -> String {
+    let line = message["subject"].as_str().unwrap_or("");
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for (index, _) in line.char_indices() {
+        if index - start >= 40 {
+            chunks.push(&line[start..index]);
+            start = index;
+        }
+    }
+    chunks.push(&line[start..]);
+    let subject = chunks
+        .into_iter()
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| format!("=?UTF-8?B?{}?=", BASE64.encode(chunk.as_bytes())))
+        .collect::<Vec<_>>()
+        .join("\r\n ");
+    // Use a stable Message-ID so a user can look for the original on an ambiguous response.
+    let mut headers = format!("From: {}\r\nTo: {}\r\nSubject: {subject}\r\nMessage-ID: <{id}@kageha.local>\r\nMIME-Version: 1.0\r\n",
+        message["from"].as_str().unwrap_or(""), message["to"].as_str().unwrap_or(""));
+    if let Some(thread) = thread {
+        let references = thread
+            .references
+            .iter()
+            .filter(|value| *value != &thread.parent)
+            .chain(std::iter::once(&thread.parent))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\r\n ");
+        headers.push_str(&format!(
+            "In-Reply-To: {}\r\nReferences: {references}\r\n",
+            thread.parent
+        ));
+    }
+    let text = message_body(message, id);
+    if attachments.is_empty() {
+        return headers + &text;
+    }
+    let boundary = format!("kageha-{id}");
+    let mut result = format!("{headers}Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\n{text}");
+    for (filename, data) in attachments {
+        let media_type = if filename.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("html")) {
+            "text/html; charset=utf-8"
+        } else {
+            ui_uploads::mime(filename)
+        };
+        let disposition = if filename.is_ascii() {
+            format!("filename=\"{filename}\"")
+        } else {
+            filename
+                .as_bytes()
+                .chunks(16)
+                .enumerate()
+                .map(|(index, bytes)| {
+                    let encoded = bytes
+                        .iter()
+                        .map(|byte| format!("%{byte:02X}"))
+                        .collect::<String>();
+                    let charset = if index == 0 { "UTF-8''" } else { "" };
+                    format!("filename*{index}*={charset}{encoded}")
+                })
+                .collect::<Vec<_>>()
+                .join(";\r\n ")
+        };
+        result.push_str(&format!("--{boundary}\r\nContent-Type: {media_type}\r\nContent-Disposition: attachment;\r\n {disposition}\r\nContent-Transfer-Encoding: base64\r\n\r\n{data}\r\n"));
+    }
+    result + &format!("--{boundary}--\r\n")
+}
+
+fn review_account(row: &Value) -> &str {
+    row["account"].as_str().unwrap_or("gmail")
+}
+
+pub(crate) fn scheduled_delivery(
+    db: &Database,
+    turn: &str,
+    session: &str,
+    request: &str,
+    name: &str,
+    binding: &str,
+    missed: bool,
+    reason: Option<&str>,
+) -> store::ApiResult<&'static str> {
+    let id = scheduled_id(turn);
+    let binding: ScheduledBinding = serde_json::from_str(binding).map_err(store::db_error)?;
+    let current = {
+        let mut connection = db.lock().map_err(store::db_error)?;
+        let tx = connection.transaction().map_err(store::db_error)?;
+        if let Some(row) = store::get(&tx, KIND, &id).map_err(store::db_error)? {
+            row
+        } else {
+            let result: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
+                    params![session, request],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(store::db_error)?;
+            let status = result.as_ref().map(|(status, _)| status.as_str());
+            if !missed && matches!(status, None | Some("running" | "waiting_for_unlock")) {
+                return Ok("pending");
+            }
+            let completed = !missed && status == Some("completed");
+            if !completed && !binding.owner {
+                return Err((
+                    409,
+                    reason
+                        .unwrap_or("The scheduled run did not produce a completed report")
+                        .into(),
+                ));
+            }
+            let (authority, from) = sender(&tx, &binding.account)?;
+            if binding.fingerprint != fingerprint(&binding.account, &authority, &from)
+                || binding.owner != (from == binding.to)
+            {
+                return Err((
+                    409,
+                    "The Gmail account changed. Select email delivery again in the schedule."
+                        .into(),
+                ));
+            }
+            let (subject, body, attachments) = if completed {
+                let attachments = scheduled_attachments(&tx, session, turn, &binding.required_pdfs)?;
+                let report = if binding.owner && binding.inline_report {
+                    crate::ui_workspace::inline_report_source(&tx, session, turn)
+                        .map_err(store::db_error)?
+                } else {
+                    None
+                };
+                let body = report.or_else(|| result.and_then(|(_, body)| body)).unwrap_or_default();
+                if binding.inline_report && !binding.required_pdfs.is_empty() && body.trim().is_empty() {
+                    return Err((409, "The scheduled report is missing its email summary".into()));
+                }
+                if body.trim().is_empty() && attachments.is_empty() {
+                    return Err((409, "The scheduled run produced an empty report".into()));
+                }
+                let body = if binding.owner { report_email_body(name, body, &attachments, binding.inline_report) } else { body };
+                (name.to_owned(), body, attachments)
+            } else {
+                (format!("{name} did not run"), reason.unwrap_or(
+                    "Kageha could not complete the scheduled run. See the job status in Kageha."
+                ).into(), Vec::new())
+            };
+            let message = json!({"to":binding.to,"subject":subject,"body":body,"from":from,
+                "formatted":binding.owner,"session_id":session,"attachments":attachments})
+            .to_string();
+            if message.len() > MAX_DRAFT_BYTES {
+                return Err((
+                    413,
+                    "The scheduled report exceeds the email body limit. Open the run in Kageha."
+                        .into(),
+                ));
+            }
+            let initial = if binding.owner {
+                "ready"
+            } else {
+                "pending_review"
+            };
+            let email_binding = if binding.owner {
+                None
+            } else {
+                crate::ui_email::outside_review_binding(&tx, &binding.to)?
+            };
+            let row = json!({"id":id,"account":binding.account,"agent":"main","authority":authority,
+                "status":initial,"scheduled":true,"created":store::now(),"email_binding":email_binding,
+                "media_turn":(completed && binding.owner && binding.media_followup).then_some(turn),
+                "origin_pair":binding.origin_pair,"origin_thread":binding.origin_thread});
+            ui_settings::save_secret(&tx, &id, &message)?;
+            store::put(&tx, KIND, &id, row.clone()).map_err(store::db_error)?;
+            tx.commit().map_err(store::db_error)?;
+            row
+        }
+    };
+    let state = match current["status"].as_str() {
+        Some("pending_review") => "pending_review",
+        Some("sent") => "sent",
+        Some("ready") if binding.owner => {
+            let receipt = dispatch(db, &binding.account, &id, true)?;
+            if receipt["status"] == "sent" {
+                "sent"
+            } else {
+                "uncertain"
+            }
+        }
+        Some("dispatching")
+            if store::now() - current["dispatch_started"].as_f64().unwrap_or(0.0) < 60.0 =>
+        {
+            "pending"
+        }
+        _ => "uncertain",
+    };
+    Ok(state)
+}
+
+pub(crate) fn scheduled_media_parent(
+    db: &Connection, binding: &str, turn: &str,
+) -> store::ApiResult<Option<crate::ui_media_queue::Parent>> {
+    let binding: ScheduledBinding = serde_json::from_str(binding).map_err(store::db_error)?;
+    if !binding.owner || !binding.media_followup {
+        return Ok(None);
+    }
+    let id = scheduled_id(turn);
+    let Some(row) = store::get(db, KIND, &id).map_err(store::db_error)? else { return Ok(None) };
+    let Some(provider) = row["message_id"].as_str().filter(|id| crate::server::identifier(id)) else {
+        return Ok(None);
+    };
+    if row["status"] != "sent" || row["media_turn"] != turn || row["account"] != binding.account {
+        return Ok(None);
+    }
+    let (authority, from) = sender(db, &binding.account)?;
+    let message: Value = serde_json::from_str(&ui_settings::secret(db, &id)?).map_err(store::db_error)?;
+    if row["authority"] != authority || binding.fingerprint != fingerprint(&binding.account, &authority, &from)
+        || message["from"] != from || message["to"] != from || binding.to != from {
+        return Err((409, "The original report's Gmail authorization changed.".into()));
+    }
+    let Some(subject) = message["subject"].as_str() else { return Ok(None) };
+    Ok(Some(crate::ui_media_queue::Parent {
+        account:binding.account, authority, from, to:binding.to, subject:subject.into(),
+        message_id:provider.into(), thread_id:row["provider_thread"].as_str().map(str::to_owned),
+    }))
+}
+
+pub(crate) fn report_email_body(name: &str, answer: String, attachments: &[Value], inline: bool) -> String {
+    if inline && !answer.trim().is_empty() {
+        return answer;
+    }
+    let has_format = |format| attachments.iter().any(|file| {
+        file["filename"].as_str()
+            .and_then(|name| Path::new(name).extension())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(format))
+    });
+    let formats = match (has_format("html"), has_format("pdf")) {
+        (true, true) => "HTML and PDF",
+        (true, false) => "HTML",
+        (false, true) => "PDF",
+        (false, false) => return answer,
+    };
+    format!("## {name}\n\nYour report is ready. Open the attached {formats} for the full edition.")
+}
+
+pub(crate) fn inline_report_fits(source: &str) -> bool {
+    // Leave room for the draft's recipient, subject and attachment metadata.
+    serde_json::to_string(source).is_ok_and(|content| content.len() <= MAX_DRAFT_BYTES - 8192)
+}
+
+pub(crate) fn validate_required_pdfs(names: &[String]) -> Result<(), &'static str> {
+    if names.len() > MAX_ATTACHMENTS {
+        return Err("Choose at most eight required PDFs");
+    }
+    for (index, name) in names.iter().enumerate() {
+        let valid = name.strip_suffix(".pdf").is_some_and(|stem| {
+            stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+        if !valid || name.len() > 100 || names[..index].contains(name) {
+            return Err("Required PDFs must have distinct filenames such as 01-summary.pdf");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn scheduled_attachments(
+    db: &Connection,
+    session: &str,
+    turn: &str,
+    required_pdfs: &[String],
+) -> store::ApiResult<Vec<Value>> {
+    let files = turn_attachments(db, session, turn)?;
+    if required_pdfs.is_empty() {
+        return Ok(files);
+    }
+    let mut ordered = Vec::with_capacity(required_pdfs.len());
+    let mut missing = Vec::new();
+    for name in required_pdfs {
+        let expected = format!("workspace/outputs/{name}");
+        if let Some(file) = files.iter().find(|file| file["path"] == expected && file["filename"] == *name) {
+            let mut file = file.clone();
+            file["require_pdf"] = json!(true);
+            ordered.push(file);
+        } else {
+            missing.push(name.as_str());
+        }
+    }
+    if !missing.is_empty() {
+        return Err((409, format!("Missing PDFs: {}.", missing.join(", "))));
+    }
+    if files.len() != ordered.len() {
+        return Err((409, "The run produced extra files beyond the required PDFs.".into()));
+    }
+    Ok(ordered)
+}
+
+pub(crate) fn turn_attachments(
+    db: &Connection,
+    session: &str,
+    turn: &str,
+) -> store::ApiResult<Vec<Value>> {
+    let mut query = db.prepare(
+        "SELECT a.path,u.filename,u.sha256,u.size FROM ui_turn_artifacts a
+         JOIN ui_uploads u ON u.chat_id=a.chat_id AND u.path=a.path
+         WHERE a.chat_id=? AND a.turn_id=? AND (a.path LIKE 'workspace/outputs/%' OR a.path LIKE 'artifacts/%')
+         ORDER BY a.path LIMIT ?",
+    ).map_err(store::db_error)?;
+    let rows = query
+        .query_map(params![session, turn, MAX_ATTACHMENTS + 1], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u64>(3)?,
+            ))
+        })
+        .map_err(store::db_error)?;
+    let mut attachments = Vec::new();
+    let mut total = 0u64;
+    for row in rows {
+        let (path, filename, sha256, size) = row.map_err(store::db_error)?;
+        total = total.saturating_add(size);
+        if attachments.len() >= MAX_ATTACHMENTS || total > MAX_ATTACHMENT_BYTES {
+            return Err((413, "Scheduled email supports up to 8 attachments totaling 8 MiB. Open the files in Kageha.".into()));
+        }
+        attachments.push(
+            json!({"path":path,"filename":ui_uploads::safe_filename(&filename),
+            "sha256":sha256,"bytes":size}),
+        );
+    }
+    Ok(attachments)
+}
+
+pub(crate) fn attachment_content(
+    db: &Database,
+    message: &Value,
+) -> store::ApiResult<Vec<(String, String)>> {
+    let mut attachments = Vec::new();
+    for attachment in message["attachments"].as_array().into_iter().flatten() {
+        let session = message["session_id"].as_str().ok_or_else(invalid_attachment)?;
+        let (name, bytes) = verified_attachment_bytes(db, session, attachment)?;
+        if attachment["require_pdf"] == true && !bytes.starts_with(b"%PDF-") {
+            return Err((409, format!("{name} is not a valid PDF.")));
+        }
+        attachments.push((name, encoded_lines(&BASE64.encode(&bytes))));
+    }
+    Ok(attachments)
+}
+
+fn invalid_attachment() -> (u16, String) {
+    (409, "An attachment changed or is unavailable. Open the scheduled run in Kageha.".into())
+}
+
+pub(crate) fn verified_attachment_bytes(
+    db: &Database,
+    session: &str,
+    attachment: &Value,
+) -> store::ApiResult<(String, Vec<u8>)> {
+    let path = attachment["path"].as_str().ok_or_else(invalid_attachment)?;
+    let name = attachment["filename"].as_str().ok_or_else(invalid_attachment)?;
+    let hash = attachment["sha256"].as_str().ok_or_else(invalid_attachment)?;
+    let (file, current) = ui_uploads::pinned(db, session, path).map_err(|_| invalid_attachment())?;
+    if current["sha256"] != hash || current["bytes"] != attachment["bytes"] {
+        return Err(invalid_attachment());
+    }
+    let cancel = AtomicBool::new(false);
+    let bytes = kageha_workspace::file_snapshot(
+        &file,
+        Some(hash),
+        &kageha_contracts::execution::Control { cancelled: &cancel, deadline: None },
+    ).map_err(|_| invalid_attachment())?.bytes;
+    Ok((ui_uploads::safe_filename(name), bytes))
+}
+
+pub(crate) fn route(
+    db: &Database,
+    account: &str,
+    action: &str,
+    method: &Method,
+) -> store::ApiResult<Value> {
+    if action == "outbox" && method == &Method::Get {
+        let connection = db.lock().map_err(store::db_error)?;
+        let mut rows = store::list(&connection, KIND).map_err(store::db_error)?;
+        rows.sort_by(|a, b| {
+            b["created"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&a["created"].as_f64().unwrap_or(0.0))
+        });
+        let mut results = Vec::new();
+        // Keep pending approvals visible even when frequent self-deliveries fill the recent history.
+        rows.sort_by_key(|row| row["status"] != "pending_review");
+        for row in rows
+            .into_iter()
+            .filter(|row| review_account(row) == account && row["status"] != "ready")
+            .take(25)
+        {
+            let id = row["id"].as_str().unwrap_or("");
+            let message: Value =
+                serde_json::from_str(&ui_settings::secret(&connection, id)?).unwrap_or_default();
+            results.push(
+                json!({"id":id,"status":row["status"],"agent":row["agent"],"message":message,
+                "message_id":row["message_id"],"approval_by_email":row["email_binding"].is_string()}),
+            );
+        }
+        return Ok(json!({"messages":results}));
+    }
+    let id = action
+        .strip_prefix("outbox/")
+        .filter(|id| {
+            server::identifier(id)
+                || (id.len() == 69
+                    && id.starts_with("mail-")
+                    && id[5..].bytes().all(|v| v.is_ascii_hexdigit()))
+        })
+        .ok_or((404, "Gmail outbox item not found".into()))?;
+    if method != &Method::Post {
+        return Err((405, "Use POST to approve the exact queued message".into()));
+    }
+    dispatch(db, account, id, false)
+}
+
+fn dispatch(db: &Database, account: &str, id: &str, automatic: bool) -> store::ApiResult<Value> {
+    dispatch_review(db, account, id, automatic, None)
+}
+
+pub(crate) fn approve_from_email(
+    db: &Database,
+    account: &str,
+    id: &str,
+    approval: &crate::ui_email::Approval,
+) -> store::ApiResult<Value> {
+    dispatch_review(db, account, id, false, Some(approval))
+}
+
+fn dispatch_review(
+    db: &Database,
+    account: &str,
+    id: &str,
+    automatic: bool,
+    approval: Option<&crate::ui_email::Approval>,
+) -> store::ApiResult<Value> {
+    let (expected_grant, message, media_turn) = {
+        let connection = db.lock().map_err(store::db_error)?;
+        let row = dispatchable(&connection, account, id, automatic)?;
+        if row["email_binding"].is_string() && approval.is_none() {
+            return Err((
+                409,
+                "Approve this exact draft by replying to Kageha in Gmail.".into(),
+            ));
+        }
+        let authority = row["authority"].as_str().unwrap_or("").to_owned();
+        let message: Value = serde_json::from_str(&ui_settings::secret(&connection, id)?)
+            .map_err(store::db_error)?;
+        if automatic {
+            let (_, from) = sender(&connection, account)?;
+            if message["from"] != from || message["to"] != from {
+                return Err((
+                    403,
+                    "Automatic scheduled email must go to the verified Gmail mailbox".into(),
+                ));
+            }
+        }
+        let media_turn = row["media_turn"].as_str().filter(|_| automatic).map(str::to_owned);
+        (authority, message, media_turn)
+    };
+    let mut attachments = attachment_content(db, &message)?;
+    let bundle = media_turn.as_deref().and_then(|turn|
+        crate::ui_media_queue::append_ready(db, turn, &message, &mut attachments).map(|file| (turn, file)));
+    let raw = raw_message(&message, id, &attachments, None)?;
+    let token = zeroize::Zeroizing::new(native_auth::bearer_with_authorization(
+        db,
+        account,
+        Some(&expected_grant),
+    )?);
+    {
+        let mut connection = db.lock().map_err(store::db_error)?;
+        let tx = connection.transaction().map_err(store::db_error)?;
+        let mut row = dispatchable(&tx, account, id, automatic)?;
+        if let Some(approval) = approval {
+            crate::ui_email::claim_approval(&tx, approval, id, &row, &message)?;
+        } else if row["email_binding"].is_string() {
+            return Err((
+                409,
+                "Approve this exact draft by replying to Kageha in Gmail.".into(),
+            ));
+        }
+        if row["authority"] != expected_grant {
+            return Err((
+                403,
+                "The original Gmail sending grant is no longer active".into(),
+            ));
+        }
+        row["status"] = json!("dispatching");
+        row["dispatch_started"] = json!(store::now());
+        if let Some((turn, file)) = &bundle {
+            crate::ui_media_queue::reserve_bundle(&tx, turn, file).map_err(store::db_error)?;
+        }
+        store::put(&tx, KIND, id, row).map_err(store::db_error)?;
+        tx.commit().map_err(store::db_error)?;
+    }
+    let result = post_raw(raw, &token, None);
+    let connection = db.lock().map_err(store::db_error)?;
+    let mut row = store::get(&connection, KIND, id)
+        .map_err(store::db_error)?
+        .ok_or((404, "Email review not found".into()))?;
+    if let Some(message_id) = result
+        .as_ref()
+        .ok()
+        .and_then(|row| row["id"].as_str())
+        .filter(|v| !v.is_empty())
+    {
+        row["status"] = json!("sent");
+        row["message_id"] = json!(message_id);
+        row["provider_thread"] = json!(result.as_ref().ok().and_then(|row| row["threadId"].as_str())
+            .filter(|id| crate::server::identifier(id)));
+    } else {
+        row["status"] = json!("unverified");
+    }
+    store::put(&connection, KIND, id, row.clone()).map_err(store::db_error)?;
+    Ok(json!({"id":id,"status":row["status"],"message_id":row["message_id"]}))
+}
+
+pub(crate) fn raw_message(
+    message: &Value,
+    id: &str,
+    attachments: &[(String, String)],
+    thread: Option<&crate::ui_email::Thread>,
+) -> store::ApiResult<String> {
+    if thread.is_some_and(|thread| !thread.valid()) {
+        return Err((409, "The Gmail reply thread is invalid.".into()));
+    }
+    Ok(BASE64URL_NOPAD.encode(mime(message, id, attachments, thread).as_bytes()))
+}
+
+pub(crate) fn post_raw(
+    raw: String,
+    token: &str,
+    thread: Option<&crate::ui_email::Thread>,
+) -> std::io::Result<Value> {
+    let mut payload = json!({"raw":raw});
+    if let Some(thread) = thread {
+        payload["threadId"] = json!(thread.id);
+    }
+    native_io::json(
+        &native_auth::gmail_send_endpoint(),
+        "POST",
+        &[("Authorization".into(), format!("Bearer {token}"))],
+        &payload,
+        &AtomicBool::new(false),
+    )
+}
+
+fn dispatchable(
+    db: &Connection,
+    account: &str,
+    id: &str,
+    automatic: bool,
+) -> store::ApiResult<Value> {
+    let row = store::get(db, KIND, id)
+        .map_err(store::db_error)?
+        .filter(|row| review_account(row) == account)
+        .ok_or((404, "Email review not found".into()))?;
+    if row["status"] != if automatic { "ready" } else { "pending_review" } {
+        return Err((
+            409,
+            "This email is not awaiting this send. Check Gmail Sent if delivery is uncertain."
+                .into(),
+        ));
+    }
+    let agent = row["agent"].as_str().unwrap_or("");
+    if !permitted(db, account, Some(agent))?.is_some_and(|grant| row["authority"] == grant) {
+        return Err((
+            403,
+            "The original Gmail sending grant is no longer active".into(),
+        ));
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_recipient_header_injection_and_multiple_addresses() {
+        assert!(address("person+project@example.test"));
+        for candidate in [
+            "one@example.test,two@example.test",
+            "a@example.test\r\nBcc:b@example.test",
+            "Display Name <a@example.test>",
+            "a@-example.test",
+        ] {
+            assert!(!address(candidate), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn constructs_plain_text_mime_with_independently_decodable_subject_words() {
+        let subject = "é🍵".repeat(22);
+        let body = "Plain text\nSecond line";
+        let rendered = mime(
+            &json!({"from":"a@example.test","to":"b@example.test","subject":subject,"body":body}),
+            "example",
+            &[],
+            None,
+        );
+        let (headers, encoded) = rendered.split_once("\r\n\r\n").unwrap();
+        let actual = headers
+            .split_whitespace()
+            .filter_map(|word| {
+                let data = word.strip_prefix("=?UTF-8?B?")?.strip_suffix("?=")?;
+                Some(String::from_utf8(BASE64.decode(data.as_bytes()).unwrap()).unwrap())
+            })
+            .collect::<String>();
+        assert_eq!(actual, subject);
+        assert_eq!(
+            BASE64.decode(encoded.trim().as_bytes()).unwrap(),
+            body.as_bytes()
+        );
+        assert!(headers.contains("Message-ID: <example@kageha.local>"));
+    }
+}

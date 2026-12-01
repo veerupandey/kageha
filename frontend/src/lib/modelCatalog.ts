@@ -6,6 +6,7 @@ const PROVIDER_ORDER = [
   "opencode-go",
   "commandcode",
   "commandcode-messages",
+  "cheapllm",
   "kiro",
   "cloudflare",
   "zai",
@@ -28,22 +29,72 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
+function isCommandCodeProvider(provider: string | undefined): boolean {
+  return provider === "commandcode" || provider === "commandcode-messages" || provider === "commandgo";
+}
+
+function commandCodeProviderFromId(id: string): string | undefined {
+  const slash = id.indexOf("/");
+  const prefix = slash > 0 ? id.slice(0, slash) : undefined;
+  return isCommandCodeProvider(prefix) ? prefix : undefined;
+}
+
+function commandCodeDisplayLabel(model: string): string {
+  const name = (model.split("/").pop() || model)
+    .replace(/:free$/i, "")
+    .replace(/^claude-(haiku|opus|sonnet)-(\d+)-(\d+)(?=-|$)/i, "claude-$1-$2.$3")
+    .replace(/^qwen(?=\d)/i, "Qwen-");
+  if (/^(?:reflection-)?beam(?:-free)?$/i.test(name)) return "Beam 1.0";
+  const casing: Record<string, string> = {
+    deepseek: "DeepSeek",
+    glm: "GLM",
+    gpt: "GPT",
+    hy: "HY",
+    mimo: "MiMo",
+    minimax: "MiniMax",
+    flashx: "FlashX",
+    vl: "VL",
+  };
+  return name
+    .split("-")
+    .map((word) => {
+      const lower = word.toLowerCase();
+      if (Object.hasOwn(casing, lower)) return casing[lower];
+      if (/^\d/.test(word)) return word.toUpperCase();
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(" ");
+}
+
 export function parseModelInfo(raw: unknown): ModelInfo | null {
   if (typeof raw === "string") {
     const id = raw.trim();
-    return id ? { id, label: id, ready: true } : null;
+    if (!id) return null;
+    const provider = commandCodeProviderFromId(id);
+    return provider
+      ? { id, provider, label: commandCodeDisplayLabel(id), ready: true }
+      : { id, label: id, ready: true };
   }
   const row = asRecord(raw);
   if (!row) return null;
   const id = String(row.id || row.name || "").trim();
   if (!id) return null;
+  const provider = typeof row.provider === "string" ? row.provider : commandCodeProviderFromId(id);
+  const model = typeof row.model === "string" ? row.model : undefined;
+  const savedLabel = typeof row.label === "string" ? row.label.trim() : "";
+  const labelProvider = commandCodeProviderFromId(savedLabel);
+  const savedRoutingLabel = savedLabel === id || savedLabel === model
+    || (labelProvider !== undefined && savedLabel.slice(labelProvider.length + 1) === model);
+  const label = isCommandCodeProvider(provider) && (!savedLabel || savedRoutingLabel)
+    ? commandCodeDisplayLabel(model || id)
+    : savedLabel || id;
   return {
     id,
     free: row.free === true,
     pricing_note: typeof row.pricing_note === "string" ? row.pricing_note : undefined,
-    provider: typeof row.provider === "string" ? row.provider : undefined,
-    model: typeof row.model === "string" ? row.model : undefined,
-    label: typeof row.label === "string" && row.label.trim() ? row.label : id,
+    provider,
+    model,
+    label,
     family: typeof row.family === "string" && row.family.trim() ? row.family : undefined,
     ready: row.ready !== false,
     latest: Boolean(row.latest),
@@ -60,6 +111,9 @@ export function parseModelInfo(raw: unknown): ModelInfo | null {
     web_search:
       Boolean(row.web_search) ||
       (Array.isArray(row.capabilities) && row.capabilities.some((item) => item === "web_search")),
+    native_search: row.native_search === "gemini" || row.native_search === "openai" || row.native_search === "anthropic"
+      ? row.native_search
+      : undefined,
     capabilities: Array.isArray(row.capabilities)
       ? row.capabilities.filter((item): item is string => typeof item === "string")
       : undefined,
@@ -120,7 +174,7 @@ export function groupModelsByFamily(catalog: ModelInfo[]): { family: string; mod
 /** Catalog host id: models.yaml provider, else inferred from family. */
 export function modelProviderId(row: ModelInfo): string {
   const explicit = String(row.provider || "").trim().toLowerCase();
-  if (explicit) return explicit === "commandcode-messages" ? "commandcode" : explicit;
+  if (explicit) return isCommandCodeProvider(explicit) ? "commandcode" : explicit;
   const family = String(row.family || "").toLowerCase();
   if (family === "glm") return "zai";
   if (family === "gemini") return "gemini";
@@ -171,9 +225,9 @@ export function groupModelsByProvider(
   }));
 }
 
-export function modelDisplayLabel(catalog: ModelInfo[], modelId: string): string {
+export function modelDisplayLabel(catalog: ModelInfo[], modelId: string, fallback?: ModelInfo): string {
   const hit = catalog.find((row) => row.id === modelId);
-  return hit?.label || modelId;
+  return hit?.label || parseModelInfo(fallback ?? modelId)?.label || modelId;
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -187,6 +241,9 @@ const PROVIDER_LABELS: Record<string, string> = {
   "opencode-go": "OpenCode Go",
   commandcode: "Command Code",
   "commandcode-messages": "Command Code",
+  commandgo: "Command Code",
+  cheapllm: "CheapLLM",
+  reflection: "Reflection",
   kiro: "Kiro",
   cloudflare: "Cloudflare Workers AI",
 };
@@ -251,32 +308,23 @@ export function isCodexRuntimeModel(catalog: ModelInfo[], modelId: string): bool
   return row?.provider === "openai-codex-app" || id === "gpt-codex-app" || id.startsWith("gpt-codex-");
 }
 
-/** Model answers can use built-in grounded/hosted web search (Codex, Gemini, OpenAI). */
 export function modelHasNativeSearch(catalog: ModelInfo[], modelId: string): boolean {
-  const id = modelId.trim();
-  if (!id) return false;
-  const row = catalog.find((candidate) => candidate.id === id);
-  if (!row) return false;
-  return (
-    Boolean(row.web_search) ||
-    Boolean(row.capabilities?.includes("web_search"))
-  );
+  const row = catalog.find((candidate) => candidate.id === modelId.trim());
+  return Boolean(row?.native_search && row.ready !== false);
 }
 
 export function modelNativeSearchLabel(catalog: ModelInfo[], modelId: string): string {
-  const id = modelId.trim();
-  if (isCodexRuntimeModel(catalog, id)) return "Codex hosted search";
-  const row = catalog.find((candidate) => candidate.id === id);
-  const provider = String(row?.provider || "").toLowerCase();
-  if (provider === "gemini") return "Gemini live web search";
-  if (provider === "openai") return "OpenAI live web search";
-  return "Live web search";
+  const provider = catalog.find((row) => row.id === modelId.trim())?.native_search;
+  if (provider === "gemini") return "Google Search via Gemini";
+  if (provider === "openai") return "OpenAI web search";
+  if (provider === "anthropic") return "Anthropic web search";
+  return "Web search";
 }
 
 /** Short capability summary for model row tooltips. */
 export function modelCapabilityTitle(row: ModelInfo): string {
   const bits: string[] = [];
-  if (row.web_search || row.capabilities?.includes("web_search")) bits.push("live web search");
+  if (row.native_search) bits.push("native web search");
   if (row.vision) bits.push(row.video ? "vision + video" : "vision");
   else if (row.reasoning) bits.push("reasoning");
   return bits.length ? bits.join(" · ") : "";

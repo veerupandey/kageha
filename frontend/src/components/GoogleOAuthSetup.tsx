@@ -55,7 +55,10 @@ export function GoogleOAuthSetup({ onSaved, integration = "gmail" }: { onSaved: 
       <label className="block text-xs text-muted" htmlFor={`${integration}-google-redirect-uri`}>Authorized redirect URI</label>
       <input id={`${integration}-google-redirect-uri`} required type="url" className={field} value={redirect} onChange={e => setRedirect(e.target.value)} spellCheck={false} />
       <p className="text-xs leading-relaxed text-muted">Copy this exact URL into the OAuth client’s Authorized redirect URIs in Google Cloud. Use the public HTTPS address if you access Kageha remotely.</p>
-      {config?.client_id && client !== config.client_id && <p className="text-xs text-muted">Changing the Client ID disconnects the current {serviceName} account and clears its agent assignments.</p>}
+      {config?.client_id && client !== config.client_id && <p className="text-xs text-muted">
+        Changing the Client ID requires reconnecting every {serviceName} account.
+        {integration === "gmail" && " Calendar and Drive accounts using this client also need to reconnect."}
+      </p>}
       <p className="text-xs text-muted">Saved values override environment configuration and are encrypted on this server. The saved secret is never displayed.</p>
       <button type="submit" className="ka-github-primary rounded-lg border px-3 py-2 text-xs font-medium disabled:opacity-50">{busy ? "Saving…" : "Save Google setup"}</button>
     </fieldset>

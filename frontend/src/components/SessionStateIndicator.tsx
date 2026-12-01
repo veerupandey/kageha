@@ -10,10 +10,21 @@ export function SessionStateIndicator({ sessionId }: { sessionId: string | null 
     const state = useAppStore.getState();
     if (state.sessionId !== sessionId || state.executionTargetPending) return;
     const target = snapshot.data.selected_target;
-    const fields = { machineActive: target === "machine", remoteActive: target === "remote",
-      remoteHostId: target === "remote" ? snapshot.data.remote_host_id || state.remoteHostId : "" };
-    useAppStore.setState({ ...fields, runs: state.runs[sessionId] ? {
-      ...state.runs, [sessionId]: { ...state.runs[sessionId], ...fields },
+    const machineActive = target === "machine";
+    const remoteActive = target === "remote";
+    const remoteHostId = remoteActive ? snapshot.data.remote_host_id || state.remoteHostId : "";
+    const run = state.runs[sessionId];
+    if (
+      state.machineActive === machineActive &&
+      state.remoteActive === remoteActive &&
+      state.remoteHostId === remoteHostId &&
+      (!run || (run.machineActive === machineActive && run.remoteActive === remoteActive && run.remoteHostId === remoteHostId))
+    ) {
+      return;
+    }
+    const fields = { machineActive, remoteActive, remoteHostId };
+    useAppStore.setState({ ...fields, runs: run ? {
+      ...state.runs, [sessionId]: { ...run, ...fields },
     } : state.runs });
   }, [snapshot, sessionId]);
   return null;

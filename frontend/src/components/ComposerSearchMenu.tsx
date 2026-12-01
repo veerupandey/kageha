@@ -14,7 +14,6 @@ import {
 } from "../lib/searchSetup";
 import {
   currentModelId,
-  isCodexRuntimeModel,
   modelHasNativeSearch,
   modelNativeSearchLabel,
 } from "../lib/modelCatalog";
@@ -60,26 +59,21 @@ export function ComposerSearchMenu() {
   }, [setup, loadSearch]);
 
   const selectedModel = currentModelId(modelOverride, prefs.mainModel, defaultModel);
-  const codexSearch = isCodexRuntimeModel(catalog, selectedModel) && modelHasNativeSearch(catalog, selectedModel);
-  const grounded = modelHasNativeSearch(catalog, selectedModel);
+  const selectedSearch = setup?.configured || "auto";
+  const grounded = Boolean(setup) && selectedSearch === "auto" && modelHasNativeSearch(catalog, selectedModel);
   const groundedLabel = modelNativeSearchLabel(catalog, selectedModel);
   const toolPill = searchPillLabel(setup);
   const toolPillDisplay = toolPill === "Z.AI" ? "Z.AI search" : toolPill;
   const loading = !setup;
   const pillLabel = loading
     ? "Search"
-    : codexSearch
-      ? "Codex"
-      : grounded
-        ? `${toolPillDisplay} · live web`
-        : toolPillDisplay;
+    : grounded ? groundedLabel : toolPillDisplay;
   const visionShort = (() => {
     const selectedModelRow = catalog.find((row) => row.id === selectedModel);
     if (selectedModelRow?.vision || selectedModelRow?.video) return "Model vision";
     return visionPillLabel(setup);
   })();
   const hopActive =
-    !codexSearch &&
     visionShort !== "Auto" &&
     visionShort !== "Model vision" &&
     visionShort !== "Native" &&
@@ -87,24 +81,18 @@ export function ComposerSearchMenu() {
 
   const pillTitle = loading
     ? "Loading search settings…"
-    : codexSearch
-      ? "Web search: Codex hosted search (takes over while this model is selected)"
-      : grounded
-        ? `${groundedLabel} on this model · tool search ${searchPillTitle(setup).replace(/^Web search:\s*/i, "")}${hopActive ? ` · vision hop ${visionShort}` : ""}`
-        : `${searchPillTitle(setup)}${hopActive ? ` · vision hop ${visionShort}` : ""}`;
+    : `${grounded ? `Auto uses ${groundedLabel} when available` : searchPillTitle(setup)}${hopActive ? ` · vision hop ${visionShort}` : ""}`;
 
   const searchOptions = setup?.options?.length ? setup.options : DEFAULT_SEARCH_OPTIONS;
   const visionOptions = setup?.vision?.options?.length
     ? setup.vision.options
     : DEFAULT_VISION_OPTIONS;
-  const searchLocked = Boolean(setup?.source === "env" || codexSearch);
+  const searchLocked = setup?.source === "env";
   const visionLocked = setup?.vision?.source === "env";
-  const selectedSearch = codexSearch ? "codex" : setup?.configured || "auto";
   const selectedVision = setup?.vision?.configured || "auto";
   const selectedSearchReady =
     searchOptions.find((row) => row.id === selectedSearch)?.ready !== false ||
     selectedSearch === "auto" ||
-    selectedSearch === "codex" ||
     selectedSearch === "ddg";
   const selectedSearchNeedsConnection = selectedSearch === "antigravity";
   const selectedModelRow = catalog.find((row) => row.id === selectedModel);
@@ -150,12 +138,12 @@ export function ComposerSearchMenu() {
           id="composer-search-menu"
           className={cn(
             "inline-flex h-7 max-w-[13.5rem] items-center gap-1 rounded-full border bg-surface/80 px-2 text-xs font-medium text-ink shadow-sm hover:border-line-strong hover:bg-line/40",
-            !selectedSearchReady && !codexSearch && !loading
+            !selectedSearchReady && !loading
               ? "border-warn/50 text-warn"
               : "border-line",
           )}
           title={
-            !selectedSearchReady && !codexSearch && !loading
+            !selectedSearchReady && !loading
               ? `${pillTitle} — ${selectedSearchNeedsConnection ? "needs a signed-in CLI" : "needs an API key in Settings → Search"}`
               : pillTitle
           }
@@ -165,7 +153,7 @@ export function ComposerSearchMenu() {
           <Icon.Globe size={13} className="shrink-0 text-muted" />
           <span className="min-w-0 truncate">{pillLabel}</span>
           {hopActive ? <Icon.Eye size={12} className="shrink-0 text-faint" aria-hidden /> : null}
-          {!selectedSearchReady && !codexSearch && !loading ? (
+          {!selectedSearchReady && !loading ? (
             <span className="shrink-0 text-[0.58rem] font-medium uppercase tracking-wide text-warn">
               {selectedSearchNeedsConnection ? "Connect" : "Key"}
             </span>
@@ -236,38 +224,21 @@ export function ComposerSearchMenu() {
                 <Icon.Back size={14} className="text-faint" />
                 Search
               </DropdownMenu.Item>
-              {codexSearch ? (
-                <p className="px-2.5 py-1.5 text-[0.68rem] leading-relaxed text-muted">
-                  Codex hosted search is active. Switch models to restore your tool search engine.
-                </p>
-              ) : searchLocked ? (
+              {searchLocked ? (
                 <p className="px-2.5 py-1.5 text-[0.68rem] leading-relaxed text-warn">
                   Pinned by KAGEHA_WEB_SEARCH. Clear the env var to change it here.
                 </p>
               ) : grounded ? (
                 <p className="px-2.5 py-1.5 text-[0.68rem] leading-relaxed text-muted">
-                  <span className="font-medium text-ink">{groundedLabel}</span> is on for this
-                  model. Pick a tool engine below for multi-source research and citations.
+                  Auto uses <span className="font-medium text-ink">{groundedLabel}</span> when available.
                 </p>
               ) : (
                 <p className="px-2.5 py-1.5 text-[0.68rem] leading-relaxed text-muted">
                   Auto picks the first engine with a key. Needs key opens Search settings.
                 </p>
               )}
-              {grounded && !codexSearch ? (
-                <div className="mx-1 mb-1 flex items-center gap-2 rounded-xl bg-accent-soft/40 px-2.5 py-1.5 text-[0.7rem] text-ink">
-                  <Icon.Globe size={13} className="shrink-0 text-accent" aria-hidden />
-                  <span className="min-w-0 flex-1 truncate">{groundedLabel}</span>
-                  <span className="shrink-0 text-[0.58rem] font-medium uppercase tracking-wide text-accent">
-                    On
-                  </span>
-                </div>
-              ) : null}
               <div className="min-h-0 flex-1 overflow-y-auto">
-                {(codexSearch
-                  ? [{ id: "codex", label: "Codex hosted search", ready: true }]
-                  : searchOptions
-                ).map((option) => (
+                {searchOptions.map((option) => (
                   <DropdownMenu.Item
                     key={option.id}
                     className={cn(itemClass, option.ready === false && "opacity-80")}

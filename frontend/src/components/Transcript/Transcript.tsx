@@ -1,7 +1,7 @@
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import type { BrowserActivityTarget, TranscriptBlock } from "../../api/types";
 import { friendlyActivityLabel } from "../../lib/activityUi";
-import { browserToolBlocked, isSubagentSpawn } from "../../lib/transcript";
+import { browserToolBlocked, capabilitySearchHasNoMatches, isSubagentSpawn } from "../../lib/transcript";
 import { NarrativeBlock } from "./NarrativeBlock";
 import { AskHumanBlock } from "./AskHumanBlock";
 import { ReasoningBlock } from "./ReasoningBlock";
@@ -60,6 +60,8 @@ export function coalesceNarrativeBlocks(blocks: TranscriptBlock[]): TranscriptBl
       // Keep the first ID stable so an expanded group stays open during streaming.
       out[out.length - 1] = {
         ...prior,
+        summary: prior.text?.trim() && block.text?.trim() ? prior.summary && block.summary
+          : prior.text?.trim() ? prior.summary : block.summary,
         durationMs: (prior.durationMs || 0) + (block.durationMs || 0),
         text: [prior.text, block.text].filter(Boolean).join("\n\n"),
         streaming: Boolean(prior.streaming || block.streaming),
@@ -82,6 +84,7 @@ function quietTool(block: TranscriptBlock): block is ToolBlock {
     !block.card.connectorOutcome?.recovery &&
     !block.card.researchRecovery?.recovered &&
     !browserToolBlocked(block.card) &&
+    !capabilitySearchHasNoMatches(block.card) &&
     !isSubagentSpawn(block.card.name) &&
     ["done", "success", "completed", "ok"].includes(block.card.status || "");
 }
@@ -135,7 +138,6 @@ export const Transcript = memo(function Transcript({
   onOpenBrowser,
   onOpenComputer,
   compactCompleted = true,
-  openLiveReasoning = false,
 }: {
   blocks: TranscriptBlock[];
   streaming?: boolean;
@@ -145,16 +147,28 @@ export const Transcript = memo(function Transcript({
   onOpenBrowser?: (url?: string, target?: BrowserActivityTarget) => void;
   onOpenComputer?: () => void;
   compactCompleted?: boolean;
-  openLiveReasoning?: boolean;
 }) {
-  const visibleBlocks = coalesceNarrativeBlocks(blocks).filter((block) =>
-    block.type !== "tool" || block.card.name !== "ask_human" ||
-      ["failed", "error", "interrupted"].includes(block.card.status || ""));
-  const items = compactCompleted ? groupActivity(visibleBlocks) : visibleBlocks;
-  const lastNarrativeId = [...visibleBlocks]
-    .reverse()
-    .find((block) => block.type === "narrative")?.id;
-  const thinking = blocks.some((block) => block.type === "reasoning" && block.streaming);
+  const visibleBlocks = useMemo(
+    () =>
+      coalesceNarrativeBlocks(blocks).filter((block) =>
+        block.type !== "tool" || block.card.name !== "ask_human" ||
+          ["failed", "error", "interrupted"].includes(block.card.status || "")),
+    [blocks],
+  );
+  const items = useMemo(
+    () => (compactCompleted ? groupActivity(visibleBlocks) : visibleBlocks),
+    [compactCompleted, visibleBlocks],
+  );
+  const lastNarrativeId = useMemo(() => {
+    for (let i = visibleBlocks.length - 1; i >= 0; i--) {
+      if (visibleBlocks[i].type === "narrative") return visibleBlocks[i].id;
+    }
+    return undefined;
+  }, [visibleBlocks]);
+  const thinking = useMemo(
+    () => blocks.some((block) => block.type === "reasoning" && block.streaming),
+    [blocks],
+  );
   const friendly = friendlyActivityLabel(liveLabel || "") || liveLabel || "";
   // Keep an actionable phase visible separately from the expandable thought.
   // The thought chip already represents generic waiting/thinking pulses.
@@ -174,7 +188,7 @@ export const Transcript = memo(function Transcript({
               onOpenBrowser={onOpenBrowser}
             >
               {block.blocks.map((item) => item.type === "reasoning"
-                ? <div key={item.id} className="px-3 py-1 text-xs text-faint"><span className="font-medium">Thought</span><p className="mt-1 whitespace-pre-wrap break-words">{item.text}</p></div>
+                ? <ReasoningBlock key={item.id} durationMs={item.durationMs} text={item.text} summary={item.summary} />
                 : item.type === "shell"
                 ? <ShellBlock key={item.id} card={item.card} />
                 : <ToolCallPill key={item.id} card={item.card} onOpenBrowser={onOpenBrowser} onOpenComputer={onOpenComputer} />)}
@@ -187,9 +201,8 @@ export const Transcript = memo(function Transcript({
               key={block.id}
               durationMs={block.durationMs}
               text={block.text}
-              activityLabel={undefined}
               streaming={block.streaming}
-              openLiveByDefault={openLiveReasoning}
+              summary={block.summary}
               streamingDetail={block.streaming ? liveDetail : undefined}
             />
           );
@@ -199,7 +212,7 @@ export const Transcript = memo(function Transcript({
             <ToolCallPill
               key={block.id}
               card={block.card}
-              compact={compactCompleted && (["failed", "error", "denied", "blocked", "unconfirmed"].includes(block.card.status || "") || Boolean(block.card.connectorOutcome?.recovery) || browserToolBlocked(block.card))}
+              compact={compactCompleted && (["failed", "error", "denied", "blocked", "unconfirmed"].includes(block.card.status || "") || Boolean(block.card.connectorOutcome?.recovery) || browserToolBlocked(block.card) || capabilitySearchHasNoMatches(block.card))}
               onOpenBrowser={onOpenBrowser}
               onOpenComputer={onOpenComputer}
             />
@@ -244,7 +257,7 @@ export const Transcript = memo(function Transcript({
         return null;
       })}
       {live ? (
-        <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-line bg-surface/80 px-2.5 py-1 text-[0.72rem] text-muted shadow-sm backdrop-blur">
+        <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-line bg-surface/95 px-2.5 py-1 text-[0.72rem] text-muted shadow-sm">
           <span className="ka-thinking-dots" aria-hidden="true">
             <span className="ka-thinking-dot" />
             <span className="ka-thinking-dot" />

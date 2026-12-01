@@ -12,12 +12,17 @@ use zeroize::Zeroize;
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Comparison { #[default] Text, NumericDecimalV1 }
+pub enum Comparison { #[default] Text, NumericDecimalV1, RichTextV1 }
 impl Comparison {
     fn is_text(&self)->bool {matches!(self,Self::Text)}
     fn value(self,value:&Value)->Result<Value> {
-        match self {Self::Text=>Ok(value.clone()),Self::NumericDecimalV1=>
-            crate::numeric::canonical(value.as_str().ok_or("numeric_value_unavailable")?).map(Value::String).ok_or("numeric_value_unavailable")}
+        match self {
+            Self::Text => Ok(value.clone()),
+            Self::NumericDecimalV1 => crate::numeric::canonical(value.as_str().ok_or("numeric_value_unavailable")?)
+                .map(Value::String).ok_or("numeric_value_unavailable"),
+            // Chromium uses nonbreaking spaces to preserve ordinary spaces at line boundaries.
+            Self::RichTextV1 => Ok(Value::String(value.as_str().ok_or("input_readback_unavailable")?.replace('\u{00a0}', " "))),
+        }
     }
 }
 
@@ -64,11 +69,13 @@ fn identity(node: &Value) -> Value {
 impl Evidence {
     pub fn new(backend: u64, node: &Value, url: &Value, value: &Value, comparison:Comparison) -> Self {
         let salt = Uuid::new_v4().simple().to_string();
-        let normalized=comparison.value(value).unwrap_or_else(|_|value.clone());
+        let mut normalized=comparison.value(value).unwrap_or_else(|_|value.clone());
+        let value_digest = digest(&salt, &normalized);
+        erase(&mut normalized);
         Self {
             backend_node_id: backend,
             identity_digest: digest(&salt, &identity(node)),
-            value_digest: digest(&salt, &normalized),
+            value_digest,
             comparison,
             url_digest: digest(&salt, url),
             salt,
@@ -89,6 +96,9 @@ impl Evidence {
             return Err("receipt_field_changed");
         }
         let object = page.object(cdp, self.backend_node_id).await?;
+        if self.comparison == Comparison::RichTextV1 {
+            return self.matches_rich_text(cdp, page, &object).await;
+        }
         if self.comparison==Comparison::NumericDecimalV1 && !page.test_object(cdp,&object,"function(){return this instanceof HTMLInputElement && this.type==='number';}",json!([])).await? {return Err("receipt_field_changed");}
         let mut value = state(cdp, page, &object, action, true).await?;
         let mut matched = digest(&self.salt, &self.comparison.value(&value)?) == self.value_digest;
@@ -101,6 +111,56 @@ impl Evidence {
         erase(&mut value);
         Ok(matched)
     }
+
+    pub async fn matches_rich_text(&self, cdp: &mut Cdp, page: &Page, object: &str) -> Result<bool> {
+        rich_text_matches(cdp, page, object, &self.salt, &self.value_digest).await
+    }
+}
+
+async fn rich_text_matches(cdp: &mut Cdp, page: &Page, object: &str, salt: &str, expected: &str) -> Result<bool> {
+    // Read the editor without moving focus or selection. Chromium represents
+    // line breaks as blocks or BRs, with a trailing placeholder BR for a caret.
+    let declaration = format!(r#"function() {{
+        if (!({}).call(this) || !this.checkVisibility({{opacityProperty:true,visibilityProperty:true}})) return null;
+        const blocks = 'address,blockquote,div,h1,h2,h3,h4,h5,h6,li,ol,p,pre,section,ul';
+        function read(container) {{
+            const lines = [];
+            let inline = '', pending = false, trailingBreak = false;
+            function flush() {{
+                if (pending) lines.push(trailingBreak ? inline.slice(0, -1) : inline);
+                inline = '';
+                pending = trailingBreak = false;
+            }}
+            function visit(node) {{
+                if (node.nodeType === Node.TEXT_NODE && node.data) {{
+                    inline += node.data;
+                    pending = true;
+                    trailingBreak = false;
+                }} else if (node instanceof HTMLBRElement) {{
+                    inline += '\n';
+                    pending = trailingBreak = true;
+                }} else if (node instanceof Element && node.matches(blocks)) {{
+                    flush();
+                    lines.push(read(node));
+                }} else {{
+                    node.childNodes.forEach(visit);
+                }}
+            }}
+            container.childNodes.forEach(visit);
+            flush();
+            return lines.join('\n');
+        }}
+        return read(this);
+    }}"#, actions::RICH_TEXT_HOST);
+    let mut reply = cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
+        "objectId":object,"functionDeclaration":declaration,"returnByValue":true,
+    })).await?;
+    let mut actual = reply["result"]["value"].take();
+    let mut normalized = Comparison::RichTextV1.value(&actual)?;
+    let matches = digest(salt, &normalized) == expected;
+    erase(&mut actual);
+    erase(&mut normalized);
+    Ok(matches)
 }
 async fn select_labels(cdp: &mut Cdp, page: &Page, object: &str) -> Result<Value> {
     let result = cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
@@ -171,9 +231,14 @@ pub async fn probe(
     actions::observed_identity(snapshot, &page.frame, backend)?;
     let object = page.object(cdp, backend).await?;
     if expected.comparison==Comparison::NumericDecimalV1 && !page.test_object(cdp,&object,"function(){return this instanceof HTMLInputElement && this.type==='number';}",json!([])).await? {return Err("receipt_field_changed");}
-    let mut value = state(cdp, page, &object, Action::Fill, false).await?;
-    let matched = digest(&expected.salt, &expected.comparison.value(&value)?) == expected.value_digest;
-    erase(&mut value);
+    let matched = if expected.comparison == Comparison::RichTextV1 {
+        rich_text_matches(cdp, page, &object, &expected.salt, &expected.value_digest).await?
+    } else {
+        let mut value = state(cdp, page, &object, Action::Fill, false).await?;
+        let matched = digest(&expected.salt, &expected.comparison.value(&value)?) == expected.value_digest;
+        erase(&mut value);
+        matched
+    };
     page.check_document(cdp).await?;
     Ok(
         json!({"value_matches":matched,"backend_node_id":backend,"document_id":page.document,

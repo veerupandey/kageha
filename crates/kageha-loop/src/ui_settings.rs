@@ -73,7 +73,14 @@ fn sync_environment_model(
     }
     Ok(())
 }
+const RETIRED_MODEL_ROLE: &str = "acknowledgment";
+
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    if let Some(Value::Object(mut roles)) = store::get(db, "setting", "roles")? {
+        if roles.remove(RETIRED_MODEL_ROLE).is_some() {
+            store::put(db, "setting", "roles", Value::Object(roles))?;
+        }
+    }
     if let (Ok(model), Ok(url)) = (
         std::env::var("KAGEHA_MODEL"),
         std::env::var("KAGEHA_PROVIDER_URL"),
@@ -166,7 +173,8 @@ pub(crate) fn model_key(db: &rusqlite::Connection, model: &Value) -> ApiResult<S
     Ok(kageha_models::catalog::credential(name, model_env))
 }
 fn codex_available(model: &Value) -> bool {
-    model["provider"] == "openai-codex-app"
+    std::env::var("KAGEHA_DISABLE_LOCAL_CODEX").as_deref() != Ok("1")
+        && model["provider"] == "openai-codex-app"
         && model["model"].as_str().is_some_and(kageha_models::codex::available)
 }
 fn available(db: &rusqlite::Connection, model: &Value) -> ApiResult<bool> {
@@ -257,6 +265,9 @@ pub(crate) fn models(db: &Database) -> ApiResult<Vec<Value>> {
         // Availability varies by connection and endpoint. Model names only
         // affect readiness when they fail validation.
         let model = row["model"].as_str().unwrap_or("unknown");
+        let protocol = row["protocol"].as_str().unwrap_or("openai_compat");
+        let native_search = kageha_models::catalog::completion_url(row["base_url"].as_str().unwrap_or(""), protocol)
+            .ok().and_then(|url| kageha_models::native_search::advertised(&url, protocol, model));
         let valid_name = !model.trim().is_empty() && model.len() <= 256
             && !model.chars().any(char::is_control);
         let key = (["provider", "protocol", "base_url", "api_key_env", "oauth_id"]
@@ -274,12 +285,30 @@ pub(crate) fn models(db: &Database) -> ApiResult<Vec<Value>> {
             }
         };
         row["ready"] = json!(ready);
+        row["native_search"] = json!(native_search.map(|backend| backend.id()));
         row["supported"] = json!(kageha_models::catalog::supported(
             row["protocol"].as_str().unwrap_or("openai_compat")
         ));
     }
     Ok(rows)
 }
+/// The stored model record a role resolves to. Records saved before catalog
+/// fields were copied lack `request_capabilities`; those come from the catalog
+/// entry of the same id while it still names the same model.
+pub(crate) fn configured_record(db: &Database, role: &str) -> ApiResult<Value> {
+    let connection = db.lock().map_err(db_error)?;
+    let id = selected_id(&connection, "", role)?;
+    let mut record = store::get(&connection, "model", &id).map_err(db_error)?.ok_or((400, "The selected model is not configured".into()))?;
+    if record.get("request_capabilities").is_none() {
+        if let Some(catalog) = store::get(&connection, "catalog-model", &id).map_err(db_error)? {
+            if catalog["model"] == record["model"] && catalog["request_capabilities"].is_object() {
+                record["request_capabilities"] = catalog["request_capabilities"].clone();
+            }
+        }
+    }
+    Ok(record)
+}
+
 pub(crate) fn configured(db: &Database, requested: &str, role: &str) -> ApiResult<Provider> {
     let connection = db.lock().map_err(db_error)?;
     let id = selected_id(&connection, requested, role)?;
@@ -288,6 +317,9 @@ pub(crate) fn configured(db: &Database, requested: &str, role: &str) -> ApiResul
         .map_err(db_error)?
         .ok_or((400, "The selected model is not configured".into()))?;
     if model["protocol"] == "codex_app_server" {
+        if std::env::var("KAGEHA_DISABLE_LOCAL_CODEX").as_deref() == Ok("1") {
+            return Err((400, "Local Codex is disabled on this instance".into()));
+        }
         if !available(&connection, &model)? {
             return Err((400, "This model is unavailable in the local Codex account".into()));
         }
@@ -348,11 +380,30 @@ fn public_model(mut row: Value) -> Value {
     }
     row
 }
-fn search_status(db: &rusqlite::Connection) -> ApiResult<Value> {
-    setting(db, "search", json!({"backend":"none","order":[],"engines":[],"available":false}))
+fn search_status(db: &rusqlite::Connection, workspace: &std::path::Path) -> ApiResult<Value> {
+    use crate::ui_web_search::{api_key, Backend, Config};
+    let mut saved = setting(db, "search", json!({}))?;
+    let config = Config::for_workspace(workspace, saved["backend"].as_str());
+    let backend = config.backend.to_ascii_lowercase();
+    let backend = if backend == "duckduckgo" { "ddg" } else { &backend };
+    let label = Backend::ALL.into_iter().find(|engine| engine.id() == backend)
+        .map(Backend::label).unwrap_or(if backend == "auto" { "Auto" } else { &config.backend });
+    saved["configured"] = json!(backend);
+    saved["label"] = json!(label);
+    let options = std::iter::once(json!({"id":"auto","label":"Auto (native search when supported)","ready":true}))
+        .chain(Backend::ALL.into_iter().map(|engine| json!({
+            "id":engine.id(),"label":engine.label(),
+            "ready":engine == Backend::Ddg || api_key(db, engine, model_env).is_some()
+        })))
+        .collect::<Vec<_>>();
+    saved["options"] = json!(options);
+    if model_env("KAGEHA_WEB_SEARCH").is_some_and(|value| !value.trim().is_empty()) {
+        saved["source"] = json!("env");
+    }
+    Ok(saved)
 }
 
-fn setup(db: &Database) -> ApiResult<Value> {
+fn setup(db: &Database, workspace: &std::path::Path) -> ApiResult<Value> {
     let rows = models(db)?;
     let connection = db.lock().map_err(db_error)?;
     let mut providers = std::collections::BTreeSet::<String>::new();
@@ -382,7 +433,7 @@ fn setup(db: &Database) -> ApiResult<Value> {
         roles["default"] = json!(default);
     }
     Ok(
-        json!({"ok":true,"credentials":crate::ui_credentials::keychain_status(&connection),"connections":connections,"models":rows.into_iter().map(public_model).collect::<Vec<_>>(),"default_model":roles["default"],"roles":roles,"tools":{},"search":search_status(&connection)?}),
+        json!({"ok":true,"credentials":crate::ui_credentials::keychain_status(&connection),"connections":connections,"models":rows.into_iter().map(public_model).collect::<Vec<_>>(),"default_model":roles["default"],"roles":roles,"tools":{},"search":search_status(&connection, workspace)?}),
     )
 }
 pub(crate) fn handles(path: &str) -> bool {
@@ -399,7 +450,7 @@ pub(crate) fn handles(path: &str) -> bool {
     .iter()
     .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
-fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiResult<Value> {
+fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Method, payload: Value) -> ApiResult<Value> {
     if path == "/api/provider-setup/browser-credentials" {
         if method != &Method::Get { return Err((405, "Method not allowed".into())); }
         let mut client = crate::browser_client::Client::connect("settings", "user")
@@ -437,16 +488,16 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
         }
         return Ok(
             json!({"harness":{"recovery_version":kageha_runtime::recovery::RECOVERY_VERSION,
-                "features":["bounded_semantic_reads","terminal_submission_recovery","observed_reference_membership","click_delivery_is_not_progress"]},
+                "features":["bounded_semantic_reads","terminal_submission_recovery","observed_reference_membership","click_delivery_is_not_progress","submission_review_checks","exact_submission_continuation","outcome_specific_evidence_recovery","research_and_form_evidence_guidance"]},
                 "providers":providers.into_iter().map(|id| { let ready = rows.iter().any(|v|v["provider"]==id && v["ready"]==true); json!({"id":id,"ready":ready,"capabilities":if ready {vec!["tool_calling"]} else {vec![]}}) }).collect::<Vec<_>>()}),
         );
     }
     if path == "/api/provider-setup/search" && method == &Method::Get {
         let connection = db.lock().map_err(db_error)?;
-        return Ok(json!({"search":search_status(&connection)?}));
+        return Ok(json!({"search":search_status(&connection, workspace)?}));
     }
     if path == "/api/provider-setup" && method == &Method::Get {
-        return setup(db);
+        return setup(db, workspace);
     }
     if path == "/api/mcp/oauth/mtls-credential" && method == &Method::Post {
         let payload=crate::ui_credentials::SecretJson::new(payload);
@@ -475,8 +526,8 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
     if path == "/api/mcp" && matches!(method, Method::Post | Method::Put) {
         return crate::ui_mcp::save(db, &payload, false);
     }
-    if path == "/api/mcp/test" {
-        return crate::ui_mcp::save(db, &payload, true);
+    if path == "/api/mcp/test" && method == &Method::Post {
+        return crate::ui_mcp::test_connection(db, &payload);
     }
     if path == "/api/provider-setup/test" {
         let id = payload["model_id"].as_str().unwrap_or("");
@@ -518,7 +569,7 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
             return Err((400, "Invalid provider id".into()));
         }
         let protocol = payload["protocol"].as_str().unwrap_or("openai_compat");
-        if !matches!(protocol, "openai_compat" | "anthropic_compat") && !kageha_models::decisions::is_typed_protocol(protocol) {
+        if !matches!(protocol, "openai_compat" | "openai_responses" | "anthropic_compat") && !kageha_models::decisions::is_typed_protocol(protocol) {
             return Err((
                 400,
                 "Choose a supported chat or decision protocol".into(),
@@ -545,7 +596,11 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{provider}/{model}"));
-            definitions.push(json!({"id":id,"provider":provider,"model":model,"base_url":base,"protocol":protocol,"api_key_env":payload["api_key_env"]}));
+            let mut definition=json!({"id":id,"provider":provider,"model":model,"base_url":base,"protocol":protocol,"api_key_env":payload["api_key_env"]});
+            if let Some(value)=item.get("vision").or_else(||payload.get("vision")) {
+                definition["vision"]=json!(value.as_bool().ok_or((400,"Expected a boolean vision capability".into()))?);
+            }
+            definitions.push(definition);
         }
         {
             let mut connection = db.lock().map_err(db_error)?;
@@ -604,6 +659,9 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
             .as_object()
             .ok_or((400, "An object is required".into()))?
         {
+            if key == "roles" && k == RETIRED_MODEL_ROLE {
+                continue;
+            }
             if key == "roles"
                 && !v.as_str().is_some_and(|id| {
                     id.is_empty() || store::get(&tx, "model", id).ok().flatten().is_some()
@@ -613,7 +671,10 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
             }
             value[k] = v.clone();
         }
-        let saved = store::put(&tx, "setting", key, value).map_err(db_error)?;
+        let mut saved = store::put(&tx, "setting", key, value).map_err(db_error)?;
+        if key == "search" {
+            saved = search_status(&tx, workspace)?;
+        }
         tx.commit().map_err(db_error)?;
         return Ok(json!({"ok":true,key:saved,"message":"Settings saved. Applies to new runs."}));
     }
@@ -760,6 +821,10 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
     if !server::identifier(id) {
         return Err((400, "Invalid settings identity".into()));
     }
+    if collection == "mcp" && (payload.get("extension_fields").is_some()
+        || store::get(&connection,&namespace,id).map_err(db_error)?.is_some_and(|v| v["extension_fields"].is_array())) {
+        return Err((409,"Configure this plugin in Extensions".into()));
+    }
     if method == &Method::Delete {
         connection
             .execute(
@@ -816,7 +881,7 @@ fn operation(db: &Database, path: &str, method: &Method, payload: Value) -> ApiR
     let rows = store::list(&connection, &namespace).map_err(db_error)?;
     Ok(json!({"ok":true,key:rows,"message":"Configuration saved; adapter is not installed."}))
 }
-pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()> {
+pub(crate) fn handle(mut request: Request, db: &Database, workspace: &std::path::Path) -> std::io::Result<()> {
     let path = request.url().split('?').next().unwrap_or("").to_owned();
     let method = request.method().clone();
     let input = if matches!(method, Method::Post | Method::Put | Method::Patch) {
@@ -824,7 +889,7 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()>
     } else {
         Ok(json!({}))
     };
-    match input.and_then(|p| operation(db, &path, &method, p)) {
+    match input.and_then(|p| operation(db, workspace, &path, &method, p)) {
         Ok(v) => server::response(request, 200, v),
         Err((code, error)) => server::response(request, code, json!({"error":error})),
     }
@@ -950,10 +1015,26 @@ pub(crate) fn advise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_retires_the_saved_model_role_once() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        store::initialize(&db).unwrap();
+        store::put(&db, "setting", "roles", json!({
+            "default":"executor", "planner":"planner", "route":"router", "acknowledgment":"retired"
+        })).unwrap();
+
+        initialize(&db).unwrap();
+        let roles = store::get(&db, "setting", "roles").unwrap().unwrap();
+        assert_eq!(roles, json!({"default":"executor","planner":"planner","route":"router","revision":2}));
+        initialize(&db).unwrap();
+        assert_eq!(store::get(&db, "setting", "roles").unwrap(), Some(roles));
+    }
+
     #[test]
     fn capabilities_identify_the_compiled_harness_guards() {
         let db=crate::agent_host::DatabaseState::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
-        let value=operation(&db,"/api/capabilities",&Method::Get,json!({})).unwrap();
+        let value=operation(&db,std::path::Path::new("."),"/api/capabilities",&Method::Get,json!({})).unwrap();
         assert_eq!(value["harness"]["recovery_version"],kageha_runtime::recovery::RECOVERY_VERSION);
         assert!(value["harness"]["features"].as_array().unwrap().contains(&json!("click_delivery_is_not_progress")));
     }
@@ -961,9 +1042,9 @@ mod tests {
     fn browser_vault_authorization_requires_an_explicit_post() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let error = operation(&db, "/api/provider-setup/browser-credentials/authorize", &Method::Get, json!({})).unwrap_err();
+        let error = operation(&db, std::path::Path::new("."), "/api/provider-setup/browser-credentials/authorize", &Method::Get, json!({})).unwrap_err();
         assert_eq!(error.0, 405);
-        let error = operation(&db, "/api/provider-setup/browser-credentials", &Method::Post, json!({})).unwrap_err();
+        let error = operation(&db, std::path::Path::new("."), "/api/provider-setup/browser-credentials", &Method::Post, json!({})).unwrap_err();
         assert_eq!(error.0, 405);
     }
     #[test]

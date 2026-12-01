@@ -1,10 +1,13 @@
-use crate::action_journal::{Action, BatchStep, Expected, Receipt, ReceiptState};
+use crate::action_journal::{
+    Action, BatchStep, Expected, PersonalCheckout, PersonalCheckoutConfirmation, Receipt, ReceiptState,
+};
 use crate::application_journal::{ActionBackend, ActionJournal};
 use crate::cdp::{field, Cdp, Result};
 use crate::keyboard::Key;
 use crate::protocol::{now_ms, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,14 +100,22 @@ pub struct Input {
     pub option: Option<Selection>,
     pub checked: Option<bool>,
     pub otp_origin: Option<String>,
+    pub search: Option<String>,
+    pub commit_assertion: Option<Expected>,
 }
+
+#[path = "combobox.rs"]
+mod combobox;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Click {
     #[serde(default)]
     pub await_confirmation: bool,
+    #[serde(default)]
+    pub review_form: bool,
     pub submission_context: Option<Value>,
+    pub(crate) personal_checkout_review: Option<Value>,
     pub browser_id: String,
     pub target_id: String,
     pub observation_id: String,
@@ -122,6 +133,70 @@ pub struct Click {
     pub frame_id: Option<String>,
     pub(crate) dialog: Option<crate::dialog::Dialog>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersonalCheckoutReview {
+    url: String,
+    document: String,
+    digest: String,
+    checked: Vec<String>,
+}
+
+fn personal_restaurant_url(raw: &str) -> Option<url::Url> {
+    let url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("www.tbdine.com")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.fragment().is_some()
+        || !url.path().strip_prefix("/book/restaurant/").is_some_and(|slug| {
+            !slug.is_empty() && slug.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn personal_checkout_url(raw: &str) -> bool {
+    personal_restaurant_url(raw).is_some_and(|url| {
+        ["date", "time", "people"].into_iter().all(|key| url.query_pairs().filter(|(name, _)| name == key).count() == 1)
+    })
+}
+
+fn visible_text_digest(text: &str) -> String {
+    data_encoding::HEXLOWER.encode(&Sha256::digest(text.as_bytes()))
+}
+
+fn canonical_checkboxes(boxes: &mut [String]) -> bool {
+    if boxes.len() > 32 || boxes.iter().any(|id| id.is_empty() || id.len() > 180 || id.chars().any(char::is_control)) {
+        return false;
+    }
+    boxes.sort_unstable();
+    boxes.windows(2).all(|pair| pair[0] != pair[1])
+}
+
+// The original review and the final dispatch use the same visible text and
+// consent source. Neither reads the values entered in form controls.
+const CHECKOUT_MATERIAL: &str = r#"function(body, rawText) {
+    if (!body || location.origin !== 'https://www.tbdine.com'
+        || !location.pathname.startsWith('/book/restaurant/')
+        || !document.querySelector('form#reservation-form')
+        || !body.checkVisibility({opacityProperty:true, visibilityProperty:true})) return {};
+    const text = rawText ?? (body.innerText || '').trim();
+    if (text.length > 65536) return {};
+    const boxes = Array.from(body.querySelectorAll('input[type=checkbox]:checked')).map(box => box.id);
+    const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const material = /[$€£¥₹]|\b(?:CAD|USD|GBP|EUR|AUD|NZD|dollars?|fees?|charges?|charged|payments?|prepaid|deposits?|refunds?|refundable|cancell?ations?|cancelled|canceled|no[ -]?shows?|minimum (?:spend|purchase|charge)|credit card|pay(?:able|ment| now)|terms|privacy|consent)\b/i;
+    const continuation = /^(?:[$€£¥₹\d]|CAD\b|USD\b|GBP\b|EUR\b|per\b|for\b|if\b|unless\b|within\b|before\b|after\b|up to\b|will\b|applies?\b)/i;
+    const terms = lines.filter((line, index) => material.test(line)
+        || (index > 0 && material.test(lines[index - 1]) && continuation.test(line))
+        || (index < lines.length - 1 && material.test(lines[index + 1]) && continuation.test(line)));
+    return {digest_input:text, selected_checkboxes:boxes.length <= 32 ? boxes : null,
+        checkout_material_terms:terms.length <= 12 && terms.every(line => line.length <= 300) ? terms : null};
+}"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +223,8 @@ pub struct Reconcile {
     pub request_id: String,
     #[serde(default)]
     pub attachment_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub personal_checkout: bool,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +251,26 @@ struct FrameOwner {
 }
 
 impl Page {
+    async fn context_eval(&self, cdp: &mut Cdp, expression: &str) -> Result<Value> {
+        let reply = cdp.call(Some(&self.session), "Runtime.evaluate", json!({
+            "expression": expression, "contextId": self.context, "returnByValue": true,
+        })).await?;
+        if reply.get("exceptionDetails").is_some() {
+            return Err("element_state_unavailable");
+        }
+        reply["result"].get("value").cloned().ok_or("cdp_invalid_reply")
+    }
+
+    async fn on_personal_checkout(&self, cdp: &mut Cdp, snapshot: &Value) -> Result<bool> {
+        let Some(url) = snapshot["url"].as_str().filter(|url| personal_restaurant_url(url).is_some())
+        else { return Ok(false); };
+        if personal_checkout_url(url) {
+            return Ok(true);
+        }
+        let form = self.context_eval(cdp, "Boolean(document.querySelector('form#reservation-form'))").await?;
+        Ok(form == true)
+    }
+
     pub(crate) async fn inspect(
         &self,
         cdp: &mut Cdp,
@@ -229,8 +326,11 @@ impl Page {
                         || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement || isOption);
                     const active = document.activeElement === node;
                     items.push({{
+                    ...(node === document.body && query.selector === 'body'
+                        ? ({checkout_material})(node, rawText) : {{}}),
                     node, tag: node.localName, visible: shown, text: label, text_offset: textStart, text_truncated: rawText.length > textStart + 800 || textStart > 0,
                     focused: active,
+                    contenteditable: node.getAttribute('contenteditable')?.slice(0, 16).toLowerCase(),
                     ...(isOption ? {{
                         selected: node.selected,
                         value: (node.value || '').slice(0, 2048)
@@ -285,6 +385,7 @@ impl Page {
                     type: input ? node.type : node.getAttribute('type')?.slice(0, 80),
                     ...(input && ['radio','checkbox'].includes(node.type) ? {{
                         checked: node.checked,
+                        indeterminate: node.indeterminate === true,
                         visible_labels: Array.from(node.labels || [])
                             .filter(label => label.checkVisibility({{opacityProperty:true, visibilityProperty:true}}))
                             .slice(0, 4).map(label => label.innerText.trim().slice(0, 160)),
@@ -309,6 +410,7 @@ impl Page {
                 viewport: {{width: innerWidth, height: innerHeight}}}};
         }})({args})"#,
             verification_field = VERIFICATION_FIELD,
+            checkout_material = CHECKOUT_MATERIAL,
         );
         let reply = cdp
             .call(
@@ -331,7 +433,16 @@ impl Page {
         let mut dom = Vec::new();
         let mut ax = Vec::new();
         for (index, item) in result["items"].as_array_mut().ok_or("cdp_invalid_reply")?.iter_mut().enumerate() {
-            if item["visible"] != true { continue; }
+            if let Some(raw) = item.as_object_mut().and_then(|obj|obj.remove("digest_input")) {
+                if let Some(text) = raw.as_str() {
+                    item["visible_text_sha256"] = json!(visible_text_digest(text));
+                }
+            }
+            // Styled checkboxes can be transparent while their associated label is the
+            // visible click surface. Keep the input's own AX identity and document ref.
+            let labeled_toggle = matches!(item["type"].as_str(), Some("checkbox" | "radio"))
+                && item["disabled"] == false && item["visible_labels"].as_array().is_some_and(|labels| labels.len() == 1);
+            if item["visible"] != true && !labeled_toggle { continue; }
             let node = cdp.call(Some(&self.session), "Runtime.callFunctionOn", json!({
                 "objectId":object,"functionDeclaration":"function(index) { return this.items[index].node; }",
                 "arguments":[{"value":index}]
@@ -354,11 +465,18 @@ impl Page {
                 item["ref"] = json!(format!("backend={backend}@{}", self.document));
                 item["frame_id"] = json!(self.frame);
                 dom.push(json!({"backend_node_id":backend,"document_id":self.document,"frame_id":self.frame,
-                    "id":item["id"], "input_type":if item["tag"] == "input" { item["type"].clone() } else { Value::Null }}));
+                    "id":item["id"], "tag":item["tag"], "contenteditable":item["contenteditable"],
+                    "input_type":if item["tag"] == "input" { item["type"].clone() } else { Value::Null }}));
+                let mut states = serde_json::Map::new();
+                for property in identity["properties"].as_array().into_iter().flatten() {
+                    if let Some(name @ ("disabled" | "readonly" | "expanded")) = property["name"].as_str() {
+                        states.insert(name.into(), property["value"]["value"].clone());
+                    }
+                }
                 ax.push(json!({"backend_node_id":backend,"document_id":self.document,"frame_id":self.frame,
                     "role":crate::observe::bounded_text(&identity["role"]["value"]),
                     "name":crate::observe::bounded_text(&identity["name"]["value"]),
-                    "identity_digest":crate::observe::accessibility_identity_digest(identity),"states":{},"focused":focused}));
+                    "identity_digest":crate::observe::accessibility_identity_digest(identity),"states":states,"focused":focused}));
             }
         }
         let _ = cdp.call(Some(&self.session), "Runtime.releaseObject", json!({"objectId":object})).await;
@@ -643,6 +761,7 @@ impl Page {
                 // the single click; never probe by clicking an obstruction.
                 const candidates = [[.5,.5],[.25,.5],[.75,.5],[.5,.25],[.5,.75],
                     [.1,.1],[.9,.1],[.1,.9],[.9,.9]];
+                let obscured = false;
                 for (const [u,v] of candidates) {
                     const x = left + (right-left)*u, y = top + (bottom-top)*v;
                     let hit = document.elementFromPoint(x, y);
@@ -652,14 +771,18 @@ impl Page {
                         if (!inner || inner === hit) break;
                         hit = inner;
                     }
-                    if (!hit || !surface.contains(hit)) continue;
+                    if (!hit) continue;
+                    if (!surface.contains(hit)) {
+                        obscured = true;
+                        continue;
+                    }
                     // A nested link/control can intercept label activation.
                     if (surface !== this && hit !== this && hit.closest(
                         'a[href],button,input,select,textarea,summary,[role=button],[role=link],[contenteditable]'
                     )) continue;
                     return {x,y};
                 }
-                return null;
+                return obscured ? {obscured:true} : null;
             }"#
         })).await
     }
@@ -769,6 +892,9 @@ async fn scroll_object(cdp: &mut Cdp, session: &str, object: &str) -> Result<()>
 
 fn coordinates(result: &Value) -> Result<(f64, f64)> {
     let point = &result["result"]["value"];
+    if point["obscured"] == true {
+        return Err("element_obscured");
+    }
     point["x"]
         .as_f64()
         .zip(point["y"].as_f64())
@@ -999,6 +1125,47 @@ const EDITABLE: &str = r#"function(multiline, length) {
         && (this instanceof HTMLTextAreaElement || (!multiline && this instanceof HTMLInputElement
             && ['text','search','email','tel','url','number'].includes(this.type)));
 }"#;
+// Target the editing host itself. Selecting an editable descendant could
+// replace only part of a field or deliver input to its ancestor.
+pub(crate) const RICH_TEXT_HOST: &str = r#"function() {
+    return this instanceof HTMLElement && this.isConnected && this.ownerDocument === document
+        && this.isContentEditable && !this.parentElement?.isContentEditable;
+}"#;
+const RICH_TEXT_SELECTION: &str = r#"function(prepare) {
+    if (prepare) this.focus();
+    const root = this.getRootNode();
+    if (!this.isConnected || this.ownerDocument !== document || root.activeElement !== this || !this.isContentEditable
+        || !this.checkVisibility({opacityProperty:true,visibilityProperty:true})
+        || this.parentElement?.isContentEditable) return false;
+    for (let node = this; node; node = node.parentElement || node.getRootNode().host) {
+        if (node.matches(':disabled,[aria-disabled=true],[inert]')) return false;
+    }
+    if (this.matches('[aria-readonly=true]')) return false;
+    const selection = root.getSelection();
+    if (!selection) return false;
+    if (prepare) {
+        const range = document.createRange();
+        range.selectNodeContents(this);
+        selection.removeAllRanges();
+        selection.addRange(range);
+    }
+    if (selection.rangeCount !== 1 || root.activeElement !== this) return false;
+    const chosen = selection.getRangeAt(0);
+    // An editor can move the range endpoints into its first and last descendants.
+    // Accept those equivalent boundaries only if no siblings or text are excluded.
+    const atEdge = (node, offset, end) => {
+        if (!this.contains(node)) return false;
+        while (node !== this) {
+            const length = node.nodeType === Node.TEXT_NODE ? node.length : node.childNodes.length;
+            if (offset !== (end ? length : 0) || (end ? node.nextSibling : node.previousSibling)) return false;
+            node = node.parentNode;
+            offset = end ? node.childNodes.length : 0;
+        }
+        return offset === (end ? this.childNodes.length : 0);
+    };
+    return atEdge(chosen.startContainer, chosen.startOffset, false)
+        && atEdge(chosen.endContainer, chosen.endOffset, true);
+}"#;
 const PASSWORD_INPUT: &str = r#"function() {
     return this.isConnected && this instanceof HTMLInputElement && this.type === 'password';
 }"#;
@@ -1130,6 +1297,8 @@ enum InputKind {
     Select {
         target: String,
         option: Selection,
+        search: Option<String>,
+        commit_assertion: Option<Expected>,
     },
     Check {
         target: String,
@@ -1155,6 +1324,9 @@ impl InputKind {
         }
     }
     fn parse(method: &str, input: Input) -> Result<(Self, String, String, Option<String>)> {
+        if (input.search.is_some() || input.commit_assertion.is_some()) && method != "select_observed" {
+            return Err("invalid_params");
+        }
         if let Some(origin) = &input.otp_origin {
             if method != "fill_observed" || crate::credentials::origin(origin)? != *origin
                 || input.text.as_ref().is_none_or(|text| !(4..=12).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -1181,7 +1353,7 @@ impl InputKind {
                 }
             }
             ("select_observed", Some(target), None, None, Some(option), None) if option.valid() => {
-                Self::Select { target, option }
+                Self::Select { target, option, search: input.search, commit_assertion: input.commit_assertion }
             }
             ("check_observed", Some(target), None, None, None, Some(checked)) => {
                 Self::Check { target, checked }
@@ -1215,7 +1387,7 @@ impl InputKind {
         Ok(backend)
     }
 
-    async fn check(&self, cdp: &mut Cdp, page: &Page, object: &str) -> Result<()> {
+    async fn check(&self, cdp: &mut Cdp, page: &Page, object: &str) -> Result<bool> {
         if matches!(self,Self::Fill{otp_origin:None,credential_origin:None,..}) {
             if page.test_object(cdp,object,"function(){return !!this.closest(':disabled,[aria-disabled=true],[inert]');}",json!([])).await? {return Err("input_disabled");}
             if page.test_object(cdp,object,"function(){return !!this.readOnly;}",json!([])).await? {return Err("input_readonly");}
@@ -1226,6 +1398,17 @@ impl InputKind {
             .await?
         {
             return Err("element_not_actionable");
+        }
+        if matches!(self, Self::Fill { otp_origin: None, credential_origin: None, .. })
+            && page.test_object(cdp, object, RICH_TEXT_HOST, json!([])).await?
+        {
+            if page.test_object(cdp, object, "function(){return this.matches('[aria-readonly=true]');}", json!([])).await? {
+                return Err("input_readonly");
+            }
+            if !page.test_object(cdp, object, "function(){return this.checkVisibility({opacityProperty:true,visibilityProperty:true});}", json!([])).await? {
+                return Err("element_not_actionable");
+            }
+            return Ok(true);
         }
         let group = verification_group();
         let verification_check = format!(r#"function(origin, length, numeric) {{
@@ -1311,7 +1494,7 @@ impl InputKind {
             let numeric_check=format!("function(value) {{ if(this.type!=='number')return true; const canonical=({});return canonical(value)!==null; }}",crate::numeric::CANONICAL_JS);
             if !page.test_object(cdp,object,&numeric_check,json!([{"value":text.as_str()}])).await? {return Err("numeric_input_invalid");}
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn focus_error(cdp: &mut Cdp, page: &Page, object: &str) -> &'static str {
@@ -1322,7 +1505,13 @@ impl InputKind {
         }
     }
 
-    async fn prepare(&self, cdp: &mut Cdp, page: &Page, object: &str) -> Result<()> {
+    async fn prepare(&self, cdp: &mut Cdp, page: &Page, object: &str, rich_text: bool) -> Result<()> {
+        if rich_text {
+            if !page.test_object(cdp, object, RICH_TEXT_SELECTION, json!([{"value":true}])).await? {
+                return Err(Self::focus_error(cdp, page, object).await);
+            }
+            return Ok(());
+        }
         if let Self::Check { checked, .. } = self {
             if !page
                 .test_object(cdp, object, MATCHES_CHECKED, json!([{ "value": checked }]))
@@ -1380,6 +1569,7 @@ impl InputKind {
         page: &Page,
         object: &str,
         sent: &AtomicBool,
+        rich_text: bool,
     ) -> Result<()> {
         match self {
             Self::Fill { text, otp_origin, credential_origin, .. } => {
@@ -1420,7 +1610,10 @@ impl InputKind {
                         return Ok(());
                     }
                 }
-                if page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? {
+                if rich_text && !page.test_object(cdp, object, RICH_TEXT_SELECTION, json!([{"value":false}])).await? {
+                    return Err(Self::focus_error(cdp, page, object).await);
+                }
+                if !rich_text && page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? {
                     if !page.test_object(cdp,object,FOCUSED,json!([])).await? {return Err("focused_element_changed");}
                     // Email and number inputs have no selectionStart/selectionEnd API. Use
                     // Chromium's trusted editor selection command after the
@@ -1432,7 +1625,7 @@ impl InputKind {
                     if !page.test_object(cdp,object,FOCUSED,json!([])).await? {return Err("focused_element_changed");}
                 }
                 if text.is_empty() {
-                    if page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? || !page
+                    if rich_text || page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? || !page
                         .test_object(cdp, object, MATCHES_VALUE, json!([{"value": ""}]))
                         .await?
                     {
@@ -1609,12 +1802,26 @@ async fn input_step(
 ) -> Result<Value> {
     journal.authorize(request).await?;
     let page = Page::from_scope(cdp, &target_id, snapshot, frame_id.as_deref()).await?;
+    if matches!(&kind, InputKind::Press(key) if key.activates_control())
+        && page.on_personal_checkout(cdp, snapshot).await?
+    {
+        return Err("personal_checkout_review_required");
+    }
     let (frame_id, frame_document_id) = page.receipt_frame();
     let backend = kind.resolve(cdp, &page, snapshot).await?;
     let observed = observed_identity(snapshot, &page.frame, backend)?;
     page.check_label(cdp, backend, observed).await?;
     let object = page.object(cdp, backend).await?;
-    kind.check(cdp, &page, &object).await?;
+    if let InputKind::Select { option, search, commit_assertion, .. } = &kind {
+        if page.test_object(cdp, &object, "function(){return this.matches('input[role=combobox]');}", json!([])).await? {
+            let Selection::One(label) = option else { return Err("combobox_requires_one_option"); };
+            if batch.is_some() { return Err("combobox_requires_direct_selection"); }
+            return combobox::select(cdp, journal, request, &page, &object, backend, observed,
+                browser_id, target_id, label, search.as_deref(), commit_assertion.as_ref(), dispatched).await;
+        }
+        if search.is_some() || commit_assertion.is_some() { return Err("invalid_params"); }
+    }
+    let rich_text = kind.check(cdp, &page, &object).await?;
     // A digest of a short code can be brute-forced even with a random salt.
     // Do not persist any value-derived evidence for protected OTP input.
     let resolved_expected = match &kind {
@@ -1637,7 +1844,8 @@ async fn input_step(
         .then(|| resolved_expected.or_else(|| kind.expected_value())).flatten().map(|mut value| {
         let evidence =
             crate::input_evidence::Evidence::new(backend, observed, &snapshot["url"], &value,
-                if snapshot["dom"].as_array().is_some_and(|nodes|nodes.iter().any(|node|node["backend_node_id"]==backend && node["frame_id"]==page.frame && node["input_type"]=="number")) {crate::input_evidence::Comparison::NumericDecimalV1}else{crate::input_evidence::Comparison::Text});
+                if rich_text {crate::input_evidence::Comparison::RichTextV1}
+                else if snapshot["dom"].as_array().is_some_and(|nodes|nodes.iter().any(|node|node["backend_node_id"]==backend && node["frame_id"]==page.frame && node["input_type"]=="number")) {crate::input_evidence::Comparison::NumericDecimalV1}else{crate::input_evidence::Comparison::Text});
         if let Value::String(v) = &mut value {
             use zeroize::Zeroize;
             v.zeroize();
@@ -1669,7 +1877,7 @@ async fn input_step(
         upload_evidence: None,
         batch,
         plan: None,
-        submission_context: None, confirmation: None, resolution: None, confirmation_source: None,
+        submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
         state: ReceiptState::Dispatching,
     };
     let scope = (&receipt.workspace_id, &receipt.request_id);
@@ -1677,7 +1885,7 @@ async fn input_step(
     // A new fill must deliver input events even when the DOM already has the
     // same value: reactive application state can differ from the DOM property.
     // Lost-acknowledgment recovery remains a separate read-only operation.
-    kind.prepare(cdp, &page, &object).await?;
+    kind.prepare(cdp, &page, &object, rich_text).await?;
     let preflight = async {
         page.check_document(cdp).await?;
         if kind.resolve(cdp, &page, snapshot).await? != backend {
@@ -1685,7 +1893,9 @@ async fn input_step(
         }
         page.check_label(cdp, backend, observed).await?;
         journal.authorize(request).await?;
-        kind.check(cdp, &page, &object).await?;
+        if kind.check(cdp, &page, &object).await? != rich_text {
+            return Err("input_postcondition_changed");
+        }
         if request.deadline_ms <= now_ms() {
             return Err("deadline_exceeded");
         }
@@ -1702,7 +1912,7 @@ async fn input_step(
     dispatched.store(true, Ordering::Relaxed);
     let sent = AtomicBool::new(false);
     {
-        if let Err(error) = kind.send(cdp, &page, &object, &sent).await {
+        if let Err(error) = kind.send(cdp, &page, &object, &sent, rich_text).await {
             if !sent.load(Ordering::Relaxed) {
                 journal
                     .finish(scope.0, scope.1, ReceiptState::NotDispatched)
@@ -1716,6 +1926,16 @@ async fn input_step(
         .finish(scope.0, scope.1, ReceiptState::Returned)
         .await?;
     let verification = match &kind {
+        InputKind::Fill { .. } if rich_text => {
+            page.check_document(cdp).await?;
+            if !receipt.input_evidence.as_ref().ok_or("input_readback_unavailable")?
+                .matches_rich_text(cdp, &page, &object).await?
+            {
+                return Err("fill_value_unverified");
+            }
+            page.check_document(cdp).await?;
+            "value_readback"
+        }
         InputKind::Fill { text, otp_origin, .. } => {
             page.check_document(cdp).await?;
             let check = if otp_origin.is_some() {
@@ -1863,7 +2083,10 @@ pub async fn click(
     let mut journal = ActionJournal::open(root, backend, request, true).await?;
     if let Some(gesture) = click.gesture.take() {
         use crate::panel::Input;
-        if click.await_confirmation || click.target.is_some()
+        if click.personal_checkout_review.is_some() {
+            return Err("invalid_personal_checkout_review");
+        }
+        if click.await_confirmation || click.review_form || click.target.is_some()
             || click.backend_node_id.is_some()
             || click.frame_id.is_some()
             || !click.expected_selector.is_empty()
@@ -1883,6 +2106,9 @@ pub async fn click(
             return Err("observation_stale");
         }
         let page = Page::from_observation(cdp, &click.target_id, snapshot).await?;
+        if matches!(&gesture.input, Input::Click { .. }) && page.on_personal_checkout(cdp, snapshot).await? {
+            return Err("personal_checkout_review_required");
+        }
         let viewport = crate::panel::Viewport::read(cdp, &page.session, &page.frame).await?;
         if viewport.size != gesture.viewport {
             return Err("browser_binding_changed");
@@ -1904,7 +2130,7 @@ pub async fn click(
             upload_evidence: None,
             batch: None,
             plan: None,
-            submission_context: None, confirmation: None, resolution: None, confirmation_source: None,
+            submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
             state: ReceiptState::Dispatching,
         };
         journal.check_new(&receipt).await?;
@@ -1919,6 +2145,8 @@ pub async fn click(
                 &viewport,
                 dispatched,
                 Some(&page.document),
+                None,
+                false,
             )
             .await;
         if let Err(error) = result {
@@ -1949,6 +2177,172 @@ pub async fn click(
     .await
 }
 
+// Read native validity without firing invalid events or asking the page to submit.
+// Include controls associated through the form attribute, but leave unrelated
+// forms, disabled fields, and custom controls to their own explicit checks.
+const SUBMISSION_FORM_READY: &str = r#"function() {
+    if (!this.isConnected || this.ownerDocument !== document) return false;
+    const form = this.form || this.closest('form');
+    if (!form) return true;
+    return Array.from(form.elements).every(control => !control.willValidate || control.validity.valid);
+}"#;
+
+const PERSONAL_SUBMIT_CONTROL: &str = r#"function() {
+    if (this.form?.id !== 'reservation-form') return false;
+    return (this instanceof HTMLButtonElement && this.type === 'submit')
+        || (this instanceof HTMLInputElement && ['submit','image'].includes(this.type));
+}"#;
+
+async fn check_personal_checkout(cdp: &mut Cdp, page: &Page, review: &PersonalCheckoutReview) -> Result<()> {
+    if page.tab_document != review.document || !page.owners.is_empty() {
+        return Err("personal_checkout_changed");
+    }
+    let expression = format!("({{url:location.href,...({CHECKOUT_MATERIAL})(document.body)}})");
+    let facts = page.context_eval(cdp, &expression).await.map_err(|_| "personal_checkout_changed")?;
+    let mut checked: Vec<String> = serde_json::from_value(facts["selected_checkboxes"].clone())
+        .map_err(|_| "personal_checkout_changed")?;
+    if facts["url"] != review.url
+        || !facts["digest_input"].as_str().is_some_and(|text| visible_text_digest(text) == review.digest)
+        || !canonical_checkboxes(&mut checked)
+        || review.checked != checked
+    {
+        return Err("personal_checkout_changed");
+    }
+    Ok(())
+}
+
+fn personal_checkout_approval(request_id: &str) -> Option<&str> {
+    let id = request_id.strip_prefix("personal-checkout:")?;
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    (uuid.to_string() == id).then_some(id)
+}
+
+const PERSONAL_CONFIRMATION: &str = r#"(() => {
+    const visible = node => node.getClientRects().length > 0 && node.checkVisibility({
+        checkOpacity: true, checkVisibilityCSS: true,
+    }) && !node.closest('[aria-hidden="true"], [inert]');
+    const affirmative = /^(?:(?:your |the )?(?:reservation|booking)(?: (?:is|has been))? (?:confirmed|successfully booked)|you(?:'re| are) booked)[.!]?$/i;
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3, [role="heading"]'))
+        .filter(heading => visible(heading) && affirmative.test(heading.innerText.trim()));
+    if (headings.length !== 1) return null;
+    const heading = headings[0];
+    const region = heading.closest('[role="dialog"], dialog, [role="status"], [data-reservation-confirmation], main, [role="main"]')
+        || heading.parentElement;
+    return {url: location.href, active_checkout: Array.from(document.querySelectorAll('form#reservation-form')).some(visible),
+        text: region?.innerText?.trim().slice(0, 1801) || ''};
+})()"#;
+
+async fn personal_checkout_confirmation(cdp: &mut Cdp, page: &Page) -> Result<Value> {
+    page.context_eval(cdp, PERSONAL_CONFIRMATION).await
+}
+
+const PERSONAL_DIRECT_FORM: &str = r#"function(url) {
+    const submitter = this.closest('button,input');
+    const form = submitter?.form;
+    if (!form || form.id !== 'reservation-form'
+        || document.querySelectorAll('form#reservation-form').length !== 1
+        || submitter.type !== 'submit') return false;
+    const method = submitter.hasAttribute('formmethod') ? submitter.formMethod : form.method;
+    const action = submitter.hasAttribute('formaction') ? submitter.formAction : form.action;
+    const target = submitter.getAttribute('formtarget') ?? form.getAttribute('target') ?? '';
+    return method === 'post' && action === url && (!target || target.toLowerCase() === '_self')
+        && !document.querySelector('base[target]');
+}"#;
+
+const DIRECT_CHECKOUT_WITNESS: &str = "direct_form_post_redirect_v1";
+const DIRECT_CHECKOUT_POST_START_WAIT: Duration = Duration::from_millis(1500);
+
+fn personal_reservation_id(source: &str, destination: &str) -> Option<String> {
+    let source = personal_restaurant_url(source)?;
+    let destination = url::Url::parse(destination).ok()?;
+    if destination.origin() != source.origin()
+        || !destination.username().is_empty() || destination.password().is_some()
+        || destination.port().is_some() || destination.query().is_some()
+        || destination.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = format!("{}/confirmation/", source.path());
+    let id = destination.path().strip_prefix(&prefix)?;
+    (8..=128).contains(&id.len())
+        .then_some(id)
+        .filter(|id| id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+        .map(str::to_owned)
+}
+
+async fn await_direct_checkout(
+    cdp: &mut Cdp,
+    source: &str,
+    document: &str,
+    deadline: Instant,
+) -> Option<PersonalCheckoutConfirmation> {
+    let mut event_deadline = deadline.min(Instant::now() + DIRECT_CHECKOUT_POST_START_WAIT);
+    let mut requested = false;
+    let mut post: Option<(String, String)> = None;
+    let mut witness: Option<PersonalCheckoutConfirmation> = None;
+    let mut responded = false;
+    let mut committed = false;
+    loop {
+        let event = match cdp.personal_post_event().ok()? {
+            Some(value) => value,
+            None => {
+                if Instant::now() >= event_deadline {
+                    return None;
+                }
+                tokio::time::timeout_at(event_deadline, cdp.next_event()).await.ok()?.ok()?;
+                continue;
+            }
+        };
+        match event["kind"].as_str()? {
+            "requested" if !requested && post.is_none()
+                && event["url"] == source && event["reason"] == "formSubmissionPost" =>
+            {
+                requested = true;
+            }
+            "request" if requested && post.is_none() && event["redirect"].is_null()
+                && event["url"] == source && event["method"] == "POST" && event["gesture"] == true =>
+            {
+                let loader = field(&event, "loader").ok()?;
+                if loader == document || loader.len() > 180 {
+                    return None;
+                }
+                post = Some((field(&event, "id").ok()?.to_owned(), loader.to_owned()));
+                event_deadline = deadline;
+            }
+            "request" if witness.is_none() && post.as_ref().is_some_and(|(id, loader)|
+                event["id"] == *id && event["loader"] == *loader)
+                && event["redirect"].as_u64().is_some_and(|status| matches!(status, 302 | 303))
+                && event["redirect_url"] == source && event["redirect_cached"] == false
+                && event["method"] == "GET" =>
+            {
+                let url = field(&event, "url").ok()?;
+                witness = Some(PersonalCheckoutConfirmation {
+                    kind: DIRECT_CHECKOUT_WITNESS.to_owned(),
+                    url: url.to_owned(),
+                    document_id: field(&event, "loader").ok()?.to_owned(),
+                    reservation_id: personal_reservation_id(source, url)?,
+                });
+            }
+            "response" if !responded && witness.as_ref().zip(post.as_ref()).is_some_and(|(proof, (id, _))|
+                event["id"] == *id && event["loader"] == proof.document_id && event["url"] == proof.url
+                && event["status"] == 200 && event["mime"] == "text/html" && event["cached"] == false) =>
+            {
+                responded = true;
+            }
+            "committed" if !committed && witness.as_ref().is_some_and(|proof|
+                event["loader"] == proof.document_id && event["url"] == proof.url)
+                && event["unreachable"] == false =>
+            {
+                committed = true;
+            }
+            _ => return None,
+        }
+        if responded && committed {
+            return witness;
+        }
+    }
+}
+
 pub(crate) async fn click_step(
     cdp: &mut Cdp,
     journal: &mut ActionJournal<'_>,
@@ -1962,6 +2356,7 @@ pub(crate) async fn click_step(
     let expected = Expected {
         selector: click.expected_selector,
         text: click.expected_text,
+        selection_control: None,
         url: click.expected_url,
     };
     if (expected.selector.trim().is_empty() && !expected.text.is_empty())
@@ -2027,7 +2422,7 @@ pub(crate) async fn click_step(
     if let Some(context)=&click.submission_context {
         if context["document_id"]!=page.tab_document || context["url"]!=snapshot["url"] {return Err("submission_identity_changed");}
     }
-    let receipt = Receipt {
+    let mut receipt = Receipt {
         request_id: request.request_id.clone(),
         workspace_id: request.workspace_id.clone(),
         client_id: request.client_id.clone(),
@@ -2044,7 +2439,7 @@ pub(crate) async fn click_step(
         upload_evidence: None,
         batch,
         plan: None,
-        submission_context: click.submission_context.map(serde_json::from_value).transpose().map_err(|_|"submission_identity_changed")?, confirmation: None, resolution: None, confirmation_source: None,
+        submission_context: click.submission_context.map(serde_json::from_value).transpose().map_err(|_|"submission_identity_changed")?, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None,
         state: ReceiptState::Dispatching,
     };
     journal.check_new(&receipt).await?;
@@ -2063,6 +2458,50 @@ pub(crate) async fn click_step(
         return Err("postcondition_already_satisfied");
     }
     let object = page.object(cdp, backend_node_id).await?;
+    let personal_restaurant = snapshot["url"].as_str().is_some_and(|url| personal_restaurant_url(url).is_some());
+    let personal_submit = personal_restaurant && (
+        observed["name"].as_str().is_some_and(|name| name.trim().eq_ignore_ascii_case("Complete reservation"))
+        || page.test_object(cdp, &object, PERSONAL_SUBMIT_CONTROL, json!([])).await?
+    );
+    let personal_review = match (personal_submit, click.personal_checkout_review) {
+        (false, None) => None,
+        (true, None) => return Err("personal_checkout_review_required"),
+        (false, Some(_)) => return Err("invalid_personal_checkout_review"),
+        (true, Some(value)) => {
+            let mut review: PersonalCheckoutReview = serde_json::from_value(value)
+                .map_err(|_| "invalid_personal_checkout_review")?;
+            if !personal_checkout_url(&review.url)
+                || review.document.is_empty()
+                || review.document.len() > 180
+                || review.digest.len() != 64
+                || !review.digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || !canonical_checkboxes(&mut review.checked)
+                || button != "left"
+                || click_count != 1
+                || click.dialog.is_some()
+                || receipt.batch.is_some()
+                || verify_outcome
+                || click.review_form
+                || click.await_confirmation
+                || receipt.submission_context.is_some()
+            {
+                return Err("invalid_personal_checkout_review");
+            }
+            let approval_id = personal_checkout_approval(&request.request_id)
+                .ok_or("invalid_personal_checkout_review")?;
+            receipt.personal_checkout = Some(PersonalCheckout {
+                approval_id: approval_id.to_owned(),
+                source_url: review.url.clone(),
+                source_digest: review.digest.clone(),
+                confirmation: None,
+            });
+            Some(review)
+        }
+    };
+    let review_form = click.review_form || click.await_confirmation;
+    if review_form && !page.test_object(cdp, &object, SUBMISSION_FORM_READY, json!([])).await? {
+        return Err("submission_review_failed");
+    }
     let allow_label = button == "left" && click_count == 1 && click.dialog.is_none();
     page.scroll_to(cdp, &object, allow_label).await?;
     let point = page.point(cdp, &object, allow_label).await?;
@@ -2077,6 +2516,7 @@ pub(crate) async fn click_step(
     journal.begin(receipt.clone()).await?;
     // A crash or cancellation from this point preserves the durable hold.
     dispatched.store(true, Ordering::Relaxed);
+    let mut direct_checkout = false;
     let final_check = async {
         page.check_document(cdp).await?;
         if let Some(target) = click.target.as_deref() {
@@ -2092,6 +2532,9 @@ pub(crate) async fn click_step(
             return Err("element_moved");
         }
         journal.authorize(request).await?;
+        if review_form && !page.test_object(cdp, &object, SUBMISSION_FORM_READY, json!([])).await? {
+            return Err("submission_review_failed");
+        }
         if Instant::now() >= deadline {
             return Err("deadline_exceeded");
         }
@@ -2103,17 +2546,30 @@ pub(crate) async fn click_step(
                 .await?;
             cdp.watch_dialogs();
         }
+        if let Some(review) = &personal_review {
+            if personal_checkout_confirmation(cdp, &page).await?.is_object() {
+                return Err("personal_checkout_confirmation_already_visible");
+            }
+            direct_checkout = receipt.frame_id.is_none() && matches!(journal, ActionJournal::Local(_))
+                && page.test_object(cdp, &object, PERSONAL_DIRECT_FORM, json!([{"value": review.url}])).await.unwrap_or(false)
+                && cdp.call(Some(&page.tab_session), "Page.enable", json!({})).await.is_ok()
+                && cdp.call(Some(&page.tab_session), "Network.enable", json!({"maxPostDataSize":0})).await.is_ok();
+            check_personal_checkout(cdp, &page, review).await?;
+            if Instant::now() >= deadline {
+                return Err("deadline_exceeded");
+            }
+        }
         Ok(())
     }
     .await;
     if let Err(error) = final_check {
-        journal
-            .finish(
-                &receipt.workspace_id,
-                &receipt.request_id,
-                ReceiptState::NotDispatched,
-            )
-            .await?;
+            journal
+                .finish(
+                    &receipt.workspace_id,
+                    &receipt.request_id,
+                    ReceiptState::NotDispatched,
+                )
+                .await?;
         dispatched.store(false, Ordering::Relaxed);
         return Err(error);
     }
@@ -2125,14 +2581,16 @@ pub(crate) async fn click_step(
             if event == "mouseReleased" || count > 1 {
                 page.check_document(cdp).await?;
             }
+            if direct_checkout && event == "mouseReleased" {
+                cdp.watch_personal_post(&page.tab_session, &page.frame);
+            }
             if count > 1 && event == "mousePressed" {
                 journal.authorize(request).await?;
                 if page.point(cdp, &object, allow_label).await? != (x, y) {
                     return Err("element_moved");
                 }
             }
-            let params =
-                json!({"type": event, "x": x, "y": y, "button": button, "clickCount": count});
+            let params = crate::panel::mouse_click(event, x, y, button, count.into(), 0);
             if let Some(dialog) = &click.dialog {
                 dialog
                     .input(
@@ -2154,10 +2612,13 @@ pub(crate) async fn click_step(
     }
     .await;
     cdp.stop_watching_dialogs();
+    if input.is_err() {
+        cdp.stop_watching_personal_post();
+    }
     input?;
     // Hold the whole workspace if a crash interrupts the pointer sequence.
     // Once release is acknowledged, the unresolved outcome belongs to this tab.
-    journal
+    let mut pending = journal
         .finish(
             &receipt.workspace_id,
             &receipt.request_id,
@@ -2165,6 +2626,28 @@ pub(crate) async fn click_step(
         )
         .await?;
     after_dispatch();
+    if let Some(provenance) = &receipt.personal_checkout {
+        if let (true, ActionJournal::Local(local)) = (direct_checkout, &mut *journal) {
+            // The returned receipt fences this attempt while the merchant responds.
+            let fence = local.release_checkout_confirmation_lock()?;
+            let proof = await_direct_checkout(
+                cdp,
+                &provenance.source_url,
+                &receipt.document_id,
+                deadline,
+            )
+            .await;
+            cdp.stop_watching_personal_post();
+            if let Some(proof) = proof {
+                pending = local
+                    .record_personal_checkout_confirmation(fence, &pending, proof, deadline)
+                    .await?
+                    .unwrap_or(pending);
+            }
+        }
+        page.detach(cdp).await?;
+        return Ok(json!({"receipt":pending,"input_sent":true,"verification":"awaiting_site_confirmation"}));
+    }
     if click.await_confirmation {
         // Keep Returned durable: an acknowledged click is not an accepted
         // application. Further input remains fenced until read-only confirmation.
@@ -2329,7 +2812,7 @@ pub(crate) async fn recover_pending(
         .filter(|r| r.client_id == request.client_id)
         .take(8)
     {
-        let input = receipt.input_evidence.is_some()
+        let input = (receipt.input_evidence.is_some() || receipt.action == Action::Select && receipt.expected.is_some())
             && matches!(
                 receipt.action,
                 Action::Fill | Action::Select | Action::Check
@@ -2354,6 +2837,7 @@ pub(crate) async fn recover_pending(
             observation_id: snapshot["observation_id"].as_str().unwrap_or("").into(),
             request_id: receipt.request_id,
             attachment_names: None,
+            personal_checkout: false,
         };
         let result = reconcile(cdp, root, backend, &repair, p, snapshot).await;
         if result
@@ -2382,6 +2866,43 @@ pub async fn reconcile(
     // Application mode retains its existing metadata-only authorization path.
     let mut journal = ActionJournal::open(root, backend, request, matches!(backend,ActionBackend::Standalone|ActionBackend::Fixture)).await?;
     let receipt = journal.receipt(workspace, &params.request_id).await?;
+    if params.personal_checkout {
+        journal.authorize(request).await?;
+        let provenance = receipt.personal_checkout.as_ref().ok_or("personal_checkout_receipt_missing")?;
+        if request.method != "reconcile_click" || receipt.action != Action::Click
+            || personal_checkout_approval(&receipt.request_id) != Some(provenance.approval_id.as_str())
+            || receipt.client_id != request.client_id || receipt.browser_id != params.browser_id
+            || receipt.target_id != params.target_id || receipt.frame_id.is_some()
+            || receipt.state != ReceiptState::Returned
+        {
+            return Err("personal_checkout_receipt_mismatch");
+        }
+        let witness = provenance.confirmation.as_ref().filter(|proof|
+            proof.kind == DIRECT_CHECKOUT_WITNESS && proof.document_id != receipt.document_id
+                && personal_reservation_id(&provenance.source_url, &proof.url).as_deref() == Some(&proof.reservation_id))
+            .ok_or("postcondition_unobserved")?;
+        let page = Page::from_scope(cdp, &params.target_id, snapshot, None).await?;
+        let evidence = personal_checkout_confirmation(cdp, &page).await?;
+        let url = evidence["url"].as_str().filter(|url| url.len() <= 2048 && snapshot["url"] == *url
+            && *url == witness.url && page.tab_document == witness.document_id).ok_or("postcondition_unobserved")?;
+        let visible = evidence["text"].as_str().filter(|text| !text.is_empty() && text.len() <= 1800)
+            .ok_or("postcondition_unobserved")?;
+        if evidence["active_checkout"] != false || params.observation_id.is_empty() || params.observation_id.len() > 128
+            || !visible.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+                .any(|value| value == witness.reservation_id)
+        {
+            return Err("postcondition_unobserved");
+        }
+        page.check_document(cdp).await?;
+        page.detach(cdp).await?;
+        return Ok(json!({"input_sent":false,"personal_checkout_receipt":{
+            "approval_id":provenance.approval_id,"request_id":receipt.request_id,"browser_id":receipt.browser_id,
+            "target_id":receipt.target_id,"source_document_id":receipt.document_id,"document_id":page.tab_document,
+            "source_url":provenance.source_url,"source_digest":provenance.source_digest,"url":url,"origin":"https://www.tbdine.com",
+            "observation_id":params.observation_id,"visible_text":visible,"verification":"tbdine_direct_submission_confirmation",
+            "witness":witness
+        }}));
+    }
     if request.method == "reconcile_upload" {
         return crate::upload::reconcile(cdp, &mut journal, request, &params, snapshot, &receipt)
             .await;
@@ -2403,10 +2924,6 @@ pub async fn reconcile(
         ) {
             return Err("action_receipt_not_pending");
         }
-        let evidence = receipt
-            .input_evidence
-            .as_ref()
-            .ok_or("input_evidence_missing")?;
         let page = Page::from_scope(
             cdp,
             &params.target_id,
@@ -2422,10 +2939,19 @@ pub async fn reconcile(
         {
             return Err("receipt_document_changed");
         }
-        let matched = evidence
-            .matches(cdp, &page, snapshot, receipt.action)
-            .await?;
+        let combobox = receipt.expected.as_ref().filter(|_| receipt.action == Action::Select);
+        let matched = if let Some(expected) = combobox {
+            combobox::committed(cdp, &page, expected).await?
+        } else {
+            receipt.input_evidence.as_ref().ok_or("input_evidence_missing")?
+                .matches(cdp, &page, snapshot, receipt.action).await?
+        };
         page.check_document(cdp).await?;
+        if combobox.is_some() && !matched {
+            page.detach(cdp).await?;
+            return Ok(json!({"receipt":receipt,"postcondition_matches":false,"input_sent":false,
+                "verification":"selection_unconfirmed","next_step":"Inspect the original committed value again. Selection may have been sent and remains fenced."}));
+        }
         let result = journal
             .finish(
                 workspace,

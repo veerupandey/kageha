@@ -40,7 +40,7 @@ const page = http.createServer((req,res)=>{
   if(req.url==='/draft-edited'){draftEdits++;res.end('ok');return;}
   if(req.url==='/started'){markStarted();res.end('ok');return;}
   res.setHeader('content-type','text/html');
-  res.end(`<title>Standalone API fixture</title><label>Draft name<input id="draft-name" oninput="fetch('/draft-edited')"></label><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no" onchange="document.querySelector('#count').textContent=Number(document.querySelector('#count').textContent)+1">No</label><p id="count">0</p><label><input type="checkbox">Confirm</label><button onclick="fetch('/started').then(()=>setTimeout(()=>document.querySelector('#done').textContent='Done',300))">Delayed</button><p id="done"></p>`);
+  res.end(`<title>Standalone API fixture</title><label>Draft name<input id="draft-name" oninput="fetch('/draft-edited')"></label><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no" onchange="document.querySelector('#count').textContent=Number(document.querySelector('#count').textContent)+1">No</label><p id="count">0</p><label><input type="checkbox">Confirm</label><button onclick="fetch('/started').then(()=>setTimeout(()=>document.querySelector('#done').textContent='Done',300))">Delayed</button><p id="done"></p><div style="margin-top:180vh"><input type="checkbox" id="vendor-consent" style="opacity:0;pointer-events:none"><label for="vendor-consent">Accept the reservation terms</label></div>`);
 });
 page.listen(0,'127.0.0.1');await once(page,'listening');
 try {
@@ -81,7 +81,14 @@ try {
   const browser_id=launch.result.browser_id;
   const tab=(await rpc('open_tab',{browser_id,url:`http://127.0.0.1:${page.address().port}/`})).body;
   assert.equal(tab.status,'ok',JSON.stringify(tab));
-  const observation=(await rpc('observe_tab',{browser_id,target_id:tab.result.target_id,compact:true})).body;
+  // Opening a tab can return while its initial document is still loading.
+  const observe=async()=>(await rpc('observe_tab',{browser_id,target_id:tab.result.target_id,compact:true})).body;
+  let observation=await observe();
+  const loadedBy=Date.now()+5000;
+  while (observation.status==='ok' && !observation.result.controls?.some(c=>c.name==='Yes') && Date.now()<loadedBy) {
+    await new Promise(resolve=>setTimeout(resolve,50));
+    observation=await observe();
+  }
   assert.equal(observation.status,'ok',JSON.stringify(observation));
   assert(JSON.stringify(observation.result).includes('Yes'));
   const decisionInfo=(await rpc('browser_decision_info')).body.result;
@@ -113,6 +120,15 @@ try {
   const confirmed=(await rpc('check_observed',{browser_id,target_id:tab.result.target_id,observation_id:afterRefusal.observation_id,target:checkbox.ref,checked:true},{authority:grant.result.authority})).body;
   assert.equal(confirmed.status,'ok',JSON.stringify(confirmed));
   const selection=(await rpc('browser_selection')).body.result;
+  const formSelection={browser_id,target_id:tab.result.target_id,binding_id:selection.binding_id};
+  const inspectConsent=async()=>(await rpc('query_tab',{selection:formSelection,selector:'#vendor-consent'})).body.result;
+  const consent=await inspectConsent();
+  assert.equal(consent.matches.items[0].visible,false);
+  assert.match(consent.matches.items[0].ref,/^backend=/);
+  const picked=(await rpc('check_observed',{browser_id,target_id:tab.result.target_id,observation_id:consent.observation_id,
+    target:consent.matches.items[0].ref,checked:true},{authority:grant.result.authority})).body;
+  assert.equal(picked.status,'ok',JSON.stringify(picked));
+  assert.equal((await inspectConsent()).matches.items[0].checked,true);
   const count=(await rpc('query_tab',{selection:{browser_id,target_id:tab.result.target_id,binding_id:selection.binding_id},selector:'#count'})).body;
   assert.equal(count.status,'ok',JSON.stringify(count));
   assert.equal(count.result.matches.items[0].text,'1',JSON.stringify(count));
@@ -126,8 +142,12 @@ try {
   const dropped=fetch(base+'/v1/rpc',{method:'POST',signal:controller.signal,headers:{...headers,'content-type':'application/json'},body:JSON.stringify({...scope,request_id:delayedId,method:'click_observed',params:{browser_id,target_id:tab.result.target_id,observation_id:beforeDelay.observation_id,target:delayed.ref,expected_selector:'#done',expected_text:'Done',timeout_ms:3000},authority:grant.result.authority})}).catch(()=>null);
   await Promise.race([started,new Promise((_,reject)=>setTimeout(()=>reject(Error('Delayed click did not dispatch')),4000))]);
   controller.abort();await dropped;
-  await new Promise(resolve=>setTimeout(resolve,500));
-  const receipt=(await rpc('action_receipt',{request_id:delayedId})).body;
+  const receiptBy=Date.now()+5000;
+  let receipt;
+  do {
+    await new Promise(resolve=>setTimeout(resolve,100));
+    receipt=(await rpc('action_receipt',{request_id:delayedId})).body;
+  } while (receipt.status==='ok' && ['returned','dispatched','prepared'].includes(receipt.result.receipt?.state) && Date.now()<receiptBy);
   assert.equal(receipt.status,'ok',JSON.stringify(receipt));
   assert(JSON.stringify(receipt.result).includes('verified'),JSON.stringify(receipt.result));
   const other=(await rpc('list_tabs',{browser_id},{workspace_id:'different-workflow'})).body;

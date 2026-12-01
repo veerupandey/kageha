@@ -20,7 +20,9 @@ const children = [];
 const token = "disposable-research-recovery-fixture-token";
 const curlCalls = path.join(root, "curl-calls");
 const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-let controlChat;
+let controlChat, authChat, handoffTab, gmailArtifact;
+const gmailFile = Buffer.from([37, 80, 68, 70, 0, 255]);
+const gmailReads = [];
 let base, url, sourceId, sourceRequests = 0, providerRequests = 0;
 const sourceText = "é".repeat(45000) + "🌲needle café終";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -36,13 +38,13 @@ function start(bin, args, env, name) {
   const child = spawn(bin, args, { env, stdio: ["ignore", fs.openSync(log, "a"), fs.openSync(log, "a")] });
   children.push(child); return { child, log };
 }
-async function api(route, body) {
-  const response = await fetch(base + route, {signal:AbortSignal.timeout(60000),method:body ? "POST" : "GET",
+async function api(route, body, method) {
+  const response = await fetch(base + route, {signal:AbortSignal.timeout(60000),method:method || (body ? "POST" : "GET"),
     headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
     body:body ? JSON.stringify(body) : undefined});
   const value = await response.json(); assert.equal(response.status, 200, JSON.stringify(value)); return value;
 }
-execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
   "-keyout", path.join(root,"key.pem"), "-out", path.join(root,"cert.pem")], {stdio:"ignore"});
 // The oversized adapter deterministically exercises the exact screenshot error.
 const curl = path.join(root, "oversized-curl");
@@ -51,6 +53,39 @@ fs.writeFileSync(curl, `#!/bin/sh\necho attempt >> ${quote(curlCalls)}\n/usr/bin
 const chromium = path.join(root, "fixture-chromium");
 fs.writeFileSync(chromium, `#!/bin/sh\nexec ${quote(chrome)} --ignore-certificate-errors "$@"\n`, {mode:0o700});
 const source = https.createServer({key:fs.readFileSync(path.join(root,"key.pem")),cert:fs.readFileSync(path.join(root,"cert.pem"))}, (req,res) => {
+  if (req.url.startsWith("/gmail/")) {
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers.authorization, "Bearer fixture-gmail-access");
+    gmailReads.push(req.url);
+    res.setHeader("Content-Type", "application/json");
+    const fixtures = {
+      "/gmail/profile": { emailAddress: "fixture@example.test" },
+      "/gmail/messages/msg-fixture?format=full": { payload: { parts: [
+        { partId: "0", filename: "fixture.pdf", mimeType: "application/pdf",
+          body: { size: gmailFile.length, attachmentId: "opaque_attachment" } },
+      ] } },
+      "/gmail/messages/msg-fixture/attachments/opaque_attachment": { size: gmailFile.length, data: gmailFile.toString("base64url") },
+    };
+    if (!fixtures[req.url]) { res.writeHead(404); res.end("{}"); return; }
+    res.end(JSON.stringify(fixtures[req.url])); return;
+  }
+  if (req.url === "/account/start") {
+    res.writeHead(302, { Location: "/account/signin" }); res.end(); return;
+  }
+  if (req.url === "/account/signin" || req.url === "/account/finish") {
+    res.setHeader("Content-Type","text/html");
+    if (req.url === "/account/finish") {
+      res.writeHead(302, { "Set-Cookie": "fixture_signed_in=1; Path=/account; HttpOnly; Secure; SameSite=Lax", Location: "/account" });
+      res.end(); return;
+    }
+    res.end('<!doctype html><title>Fixture sign in</title><h1>Sign in</h1>'); return;
+  }
+  if (req.url === "/account") {
+    res.setHeader("Content-Type","text/html");
+    res.end(req.headers.cookie?.includes("fixture_signed_in=1")
+      ? '<!doctype html><title>Signed-in fixture</title><h1>Private workspace fixture confirmed</h1>'
+      : '<!doctype html><title>Signed out</title>'); return;
+  }
   if(req.url === "/form") {res.setHeader("Content-Type","text/html");res.end('<!doctype html><title>Validation fixture</title><input id="email" type="email" required value="test@example.com"><input id="secret" type="password" value="do-not-expose">');return;}
   if(req.url !== "/source") {res.writeHead(404);res.end();return;}
   sourceRequests++;
@@ -62,30 +97,98 @@ const model = http.createServer(async (req,res) => {
     let bytes="";for await(const part of req) bytes+=part;
     const input=JSON.parse(bytes);
     providerRequests++;
-    const user=input.messages.filter(message=>message.role==="user").at(-1)?.content || "";
+    const user=input.messages.find(message=>message.role==="user")?.content || "";
     const results=input.messages.filter(message=>message.role==="tool");
     let call, answer;
-    if(user.includes("Control fixture")) {
+    if (!input.tools?.length) {
+      answer = JSON.stringify({lessons:[]});
+    } else if (user.includes("Gmail attachment fixture")) {
+      if (!results.length) {
+        assert(input.tools.some(tool=>tool.function.name==="gmail_download_attachment"));
+        call = {name:"integration_read",arguments:{integration:"gmail",operation:"attachments",id:"msg-fixture"}};
+      } else if (results.length === 1) {
+        const content = String(results[0].content);
+        const metadata = JSON.parse(content);
+        assert.equal(metadata.data.attachments[0].filename, "fixture.pdf");
+        assert(!content.includes("opaque_attachment"));
+        assert(!content.includes(gmailFile.toString("base64url")));
+        call = {name:"gmail_download_attachment",arguments:{message_id:"msg-fixture",part_id:metadata.data.attachments[0].part_id}};
+      } else {
+        const downloaded = JSON.parse(results.at(-1).content);
+        gmailArtifact = downloaded.artifact_path;
+        assert(gmailArtifact.endsWith("/fixture.pdf"));
+        assert.equal(downloaded.size, gmailFile.length);
+        answer = "Gmail binary attachment saved.";
+      }
+    } else if (user.includes("Failed search fixture")) {
+      if (!results.length) call = {name:"web_search",arguments:{query:"x"}};
+      else {
+        assert(results.at(-1).content.includes("2 to 400 characters"));
+        answer = "The search tool failed.";
+      }
+    } else if (user.includes("Signed-in fallback fixture")) {
+      if (!results.length) {
+        call = {name:"browser_open", arguments:{profile:"personal",url:url.replace("/source","/account/start")}};
+      } else if (results.length === 1) {
+        assert(!results[0].content.startsWith("Tool failed:"), results[0].content);
+        const opened = JSON.parse(results[0].content);
+        assert.equal(opened.profile_resolution.requested, "personal");
+        assert.equal(opened.profile_resolution.used, "private");
+        assert.equal(opened.browser_access.kind, "sign_in");
+        assert.equal(opened.browser_access.account_open, undefined);
+        handoffTab = opened.target_id;
+        call = {name:"browser_sign_in_handoff",arguments:{tab_handle:handoffTab}};
+      } else {
+        assert(!results.at(-1).content.startsWith("Tool failed:"), results.at(-1).content);
+        const resumed = JSON.parse(results.at(-1).content);
+        assert.equal(resumed.target_id, handoffTab);
+        assert.equal(resumed.handoff.state, "returned");
+        assert(resumed.text.includes("Private workspace fixture confirmed"));
+        answer = "Verified the signed-in fixture on its original tab.";
+      }
+    } else if(user.includes("Control fixture")) {
       if(!results.length) call={name:"browser_open",arguments:{url:url.replace("/source","/form")}};
       else if(results.length===1) call={name:"record_required_outcomes",arguments:{outcomes:[{id:"input",kind:"action",description:"Perform the requested browser input with verified evidence"}]}};
       else if(results.length===2) {
         const browserState=await api(`/api/sessions/${controlChat}/browser`);
         await api(`/api/sessions/${controlChat}/browser/lease`,{action:"take",bindingId:browserState.bindingId});
         call={name:"browser_click",arguments:{target:"unused-preflight",observation_id:"unused-preflight"}};
-      } else {
+      } else if (results.length === 3) {
         assert(results.at(-1).content.includes("browser_user_control"));
-        assert.equal(input.tools?.length || 0,0,"Human handoff must remove tools on the next model decision");
-        answer="Unverified input remains blocked.";
+        call = {name:"report_blocker", arguments:{
+          outcome_id:"input", category:"missing_access",
+          reason:"Return control to the agent in the Browser panel to continue the saved task.",
+          references:[results.at(-1).tool_call_id],
+        }};
+      } else {
+        assert.equal(JSON.parse(results.at(-1).content).blocked, true);
+        answer = "Browser input is awaiting handoff.";
       }
     } else if(user.includes("Validate fixture")) {
-      if(!results.length) call={name:"browser_open",arguments:{url:url.replace("/source","/form")}};
-      else if(results.length===1) call={name:"record_required_outcomes",arguments:{outcomes:[{id:"fields",kind:"validation",description:"Check the explicitly requested email and native validity"}]}};
-      else if(results.length===2) call={name:"browser_validate",arguments:{assertions:[{selector:"#email",property:"value",expected:"test@example.com"},{selector:"#email",property:"validity.valid",expected:true}]}};
-      else if(results.length===3) {
-        const checked=JSON.parse(results.at(-1).content);assert.equal(checked.validation.passed,true);assert.equal(checked.validation.checks.length,2);
+      const assertions = [
+        {selector:"#email", property:"value", expected:"test@example.com"},
+        {selector:"#email", property:"validity.valid", expected:true},
+      ];
+      if (!results.length) call = {name:"browser_open", arguments:{url:url.replace("/source","/form")}};
+      else if (results.length === 1) call = {name:"browser_validate", arguments:{assertions}};
+      else if (results.length === 2) {
+        const checked = JSON.parse(results.at(-1).content);
+        assert.equal(checked.validation.passed, true);
+        assert.equal(checked.validation.checks.length, 2);
         assert(!JSON.stringify(checked).includes("do-not-expose"));
-        call={name:"record_outcome_evidence",arguments:{outcome_id:"fields",reference:"read-2"}};
-      } else {assert.equal(JSON.parse(results.at(-1).content).verified_reference,"read-2");answer="Explicit browser field checks verified.";}
+        call = {name:"record_required_outcomes", arguments:{outcomes:[{
+          id:"fields", kind:"validation", description:"Check the explicitly requested email and native validity",
+          verify:"Both assertions pass on the observed form.",
+          proof:{type:"browser_fields", target_id:checked.page.target_id, document_id:checked.page.document_id, assertions},
+        }]}};
+      } else if (results.length === 3) {
+        const checked = JSON.parse(results[1].content);
+        call = {name:"record_outcome_evidence", arguments:{outcome_id:"fields", reference:checked.validation_evidence_reference}};
+      } else {
+        const checked = JSON.parse(results[1].content);
+        assert.equal(JSON.parse(results.at(-1).content).verified_reference, checked.validation_evidence_reference);
+        answer = "Explicit browser field checks verified.";
+      }
     } else if(user.includes("Cross-scope")) {
       if(!results.length) call={name:"web_fetch",arguments:{source_id:sourceId}};
       else { assert(results.at(-1).content.includes("research_source_expired")); answer="Expected source scope rejection verified."; }
@@ -131,10 +234,15 @@ try {
     });
     runtimeEnv.KAGEHA_RUNTIME_SERVICE_TOKEN_FILE=runtimeToken;
   }
+  const fixtureOrigin = new URL(url).origin;
   const host=start(binary,["serve",path.join(root,"workspace"),path.join(root,"state"),"127.0.0.1:0"], {
     PATH:"/usr/bin:/bin",...credentialFixture(root),...isolatedModelFixture(root),
     ...runtimeEnv,
     KAGEHA_SERVER_TOKEN:token,KAGEHA_BROWSER_STATE_DIR:daemonRoot,KAGEHA_MODEL:"fixture",
+    KAGEHA_CHROME_CDP_ENDPOINT:"http://127.0.0.1:1", KAGEHA_COMET_CDP_ENDPOINT:"http://127.0.0.1:1",
+    KAGEHA_CA_BUNDLE:path.join(root,"cert.pem"),
+    KAGEHA_OAUTH_GMAIL_PROFILE_URL:fixtureOrigin.replace("127.0.0.1","localhost")+"/gmail/profile",
+    KAGEHA_OAUTH_GMAIL_API_URL:fixtureOrigin.replace("127.0.0.1","localhost")+"/gmail",
     KAGEHA_PROVIDER_URL:`http://127.0.0.1:${model.address().port}/v1/chat/completions`,
   },"host");
   base=await until(()=>{
@@ -170,6 +278,54 @@ try {
   const blockedCards=controlEvents.filter(event=>event.tool_card?.name==="browser_click" && event.tool_card?.status==="failed");
   assert.equal(blockedCards.length,1,"Browser input retried after handoff");
   assert(blockedCards[0].tool_card.result_preview.includes("not_dispatched"));
+  await api("/api/integrations/gmail/connect",{token:"fixture-gmail-access"});
+  await api("/api/integrations/gmail/access",{agents:["main"]},"PUT");
+  const gmailChat=(await api("/api/sessions",{})).session_id;
+  const received=await api("/api/chat/send",{session_id:gmailChat,client_request_id:"gmail-download",message:"Gmail attachment fixture: download the original PDF."});
+  assert.equal(received.status, "success", JSON.stringify(received));
+  assert.equal(received.message, "Gmail binary attachment saved.");
+  assert(received.artifacts.includes(gmailArtifact));
+  assert.deepEqual(gmailReads.filter(route=>route.includes("/messages/")),[
+    "/gmail/messages/msg-fixture?format=full",
+    "/gmail/messages/msg-fixture?format=full",
+    "/gmail/messages/msg-fixture/attachments/opaque_attachment",
+  ]);
+
+  const failedChat=(await api("/api/sessions",{})).session_id;
+  const failed=await api("/api/chat/send",{session_id:failedChat,client_request_id:"failed-search",message:"Failed search fixture: run the tool once and report the outcome."});
+  assert.equal(failed.status, "error", JSON.stringify(failed));
+  assert.equal(failed.failure_code, "tools_failed");
+  assert.equal(failed.message, "The search tool failed.");
+  const failedEvents=(await api(`/api/sessions/${failedChat}/events`)).events;
+  assert(failedEvents.some(event=>event.kind==="done" && event.payload?.status==="error"));
+
+  authChat=(await api("/api/sessions",{})).session_id;
+  const authRun = api("/api/chat/send",{session_id:authChat,client_request_id:"signed-in-fallback",
+    message:"Signed-in fallback fixture: read the account page in a personal browser."});
+  try {
+    await until(async()=>{
+      const events=(await api(`/api/sessions/${authChat}/events`)).events;
+      return events.find(event=>event.kind==="browser_manual_handoff" &&
+        event.payload?.tool_name==="browser_sign_in_handoff");
+    });
+  } catch (error) {
+    const result = await Promise.race([authRun, sleep(100).then(()=>null)]);
+    throw Error(`${error.message} ${JSON.stringify(result)}`);
+  }
+  const before=await api(`/api/sessions/${authChat}/browser`);
+  assert.equal(before.tabs.find(tab=>tab.active).tabHandle, handoffTab);
+  const handoffId = before.manualHandoff?.id;
+  assert(handoffId);
+  assert.equal(before.manualHandoff.tabHandle, handoffTab);
+  await api(`/api/sessions/${authChat}/browser/paint`,{bindingId:before.bindingId,displayed:true});
+  const taken=await api(`/api/sessions/${authChat}/browser/lease`,{action:"take",bindingId:before.bindingId,handoffId});
+  const navigated=await api(`/api/sessions/${authChat}/browser/action`,{action:"navigate",bindingId:taken.bindingId,
+    controlGeneration:taken.controlGeneration,url:url.replace("/source","/account/finish")});
+  assert.equal(navigated.tabs.find(tab=>tab.active).tabHandle, handoffTab);
+  await api(`/api/sessions/${authChat}/browser/lease`,{action:"return",handoffId,controlGeneration:taken.controlGeneration});
+  const signedIn=await authRun;
+  assert.equal(signedIn.status, "success", JSON.stringify(signedIn));
+  assert.equal(signedIn.message, "Verified the signed-in fixture on its original tab.");
   console.log(JSON.stringify({ok:true,bridge:process.env.KAGEHA_RESEARCH_BRIDGE==="1",sourceRequests,httpAttempts:1,selectiveReads:3,scopeRejected:true,providerRequests,fixture:root}));
 } finally {
   for(const child of children.reverse())if(child.exitCode===null)child.kill("SIGTERM");

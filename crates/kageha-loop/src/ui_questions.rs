@@ -16,7 +16,13 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS ui_questions(
         id TEXT PRIMARY KEY, chat TEXT NOT NULL, turn TEXT NOT NULL,
         question TEXT NOT NULL, options TEXT NOT NULL, response TEXT
-    )",
+    );
+    CREATE TABLE IF NOT EXISTS ui_question_calls(
+        chat TEXT NOT NULL, turn TEXT NOT NULL, call_id TEXT NOT NULL,
+        question_id TEXT NOT NULL UNIQUE, PRIMARY KEY(chat,turn,call_id)
+    );
+    CREATE TRIGGER IF NOT EXISTS ui_question_call_removed AFTER DELETE ON ui_questions
+    BEGIN DELETE FROM ui_question_calls WHERE question_id=OLD.id; END;",
     )
 }
 
@@ -56,7 +62,7 @@ pub(crate) fn pending(db: &Connection, chat: &str) -> rusqlite::Result<Option<Va
     )))
 }
 
-fn active(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<bool> {
+pub(crate) fn active(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<bool> {
     let mut query = db
         .prepare("SELECT request_id FROM native_chat_turns WHERE chat_id=? AND status='running'")?;
     let ids = query
@@ -102,6 +108,7 @@ pub(crate) fn ask(
     db: &Database,
     chat: &str,
     turn: &str,
+    call_id: Option<&str>,
     args: &Value,
     cancel: &AtomicBool,
 ) -> io::Result<String> {
@@ -128,8 +135,10 @@ pub(crate) fn ask(
             })
             .collect::<io::Result<Vec<_>>>()?
     };
-    let id = format!("question-{}", uuid::Uuid::new_v4().simple());
-    {
+    let choices = json!(options);
+    let encoded_choices = choices.to_string();
+    let call_id = call_id.filter(|id| !id.is_empty());
+    let id = {
         let mut c = db
             .lock()
             .map_err(|_| io::Error::other("Database unavailable"))?;
@@ -140,40 +149,78 @@ pub(crate) fn ask(
                 "Turn no longer active",
             ));
         }
-        tx.execute(
-            "INSERT INTO ui_questions VALUES (?,?,?,?,?,NULL)",
-            params![id, chat, turn, question, json!(options).to_string()],
-        )
-        .map_err(io::Error::other)?;
-        webui::insert_event(&tx, chat, turn, "event", json!({"kind":"approval_required",
-            "label":"Waiting for your answer","payload":payload(&id,chat,turn,question,json!(options))})).map_err(io::Error::other)?;
+        let bound: Option<(String, String, String)> = match call_id {
+            Some(call_id) => tx.query_row(
+                "SELECT q.id,q.question,q.options FROM ui_question_calls c JOIN ui_questions q ON q.id=c.question_id
+                 AND q.chat=c.chat AND q.turn=c.turn WHERE c.chat=? AND c.turn=? AND c.call_id=?",
+                params![chat, turn, call_id],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional().map_err(io::Error::other)?,
+            None => None,
+        };
+        let id = if let Some((id, stored_question, stored_choices)) = bound {
+            if stored_question != question || stored_choices != encoded_choices {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Saved question does not match this tool call"));
+            }
+            id
+        } else {
+            // Adopt an unanswered question from older releases. Answered legacy rows
+            // have no tool-call identity and could belong to a different question call.
+            let pending: Option<String> = tx.query_row(
+                "SELECT q.id FROM ui_questions q WHERE q.chat=? AND q.turn=? AND q.question=? AND q.options=?
+                 AND q.response IS NULL AND NOT EXISTS (SELECT 1 FROM ui_question_calls c WHERE c.question_id=q.id)
+                 ORDER BY q.rowid DESC LIMIT 1",
+                params![chat, turn, question, encoded_choices],
+                |row| row.get(0),
+            ).optional().map_err(io::Error::other)?;
+            let id = if let Some(id) = pending {
+                id
+            } else {
+                let id = format!("question-{}", uuid::Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO ui_questions VALUES (?,?,?,?,?,NULL)",
+                    params![id, chat, turn, question, encoded_choices],
+                ).map_err(io::Error::other)?;
+                webui::insert_event(&tx, chat, turn, "event", json!({"kind":"approval_required",
+                    "label":"Waiting for your answer","payload":payload(&id,chat,turn,question,choices)})).map_err(io::Error::other)?;
+                id
+            };
+            if let Some(call_id) = call_id {
+                tx.execute("INSERT INTO ui_question_calls VALUES (?,?,?,?)", params![chat, turn, call_id, id])
+                    .map_err(io::Error::other)?;
+            }
+            id
+        };
         tx.commit().map_err(io::Error::other)?;
-    }
+        id
+    };
     crate::ui_session_events::notify();
     kageha_contracts::request_budget::waiting(|| {
-    while !cancel.load(Ordering::Relaxed) {
-        {
-            let c = db
-                .lock()
-                .map_err(|_| io::Error::other("Database unavailable"))?;
-            let response: Option<String> = c
-                .query_row("SELECT response FROM ui_questions WHERE id=?", [&id], |r| {
-                    r.get(0)
-                })
-                .map_err(io::Error::other)?;
-            if let Some(response) = response {
-                return Ok(response);
+        kageha_runtime::lifecycle::while_waiting(|| {
+            while !cancel.load(Ordering::Relaxed) {
+                {
+                    let c = db
+                        .lock()
+                        .map_err(|_| io::Error::other("Database unavailable"))?;
+                    let response: Option<String> = c
+                        .query_row("SELECT response FROM ui_questions WHERE id=?", [&id], |r| {
+                            r.get(0)
+                        })
+                        .map_err(io::Error::other)?;
+                    if let Some(response) = response {
+                        return Ok(response);
+                    }
+                    if !active(&c, chat, turn).map_err(io::Error::other)? {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-            if !active(&c, chat, turn).map_err(io::Error::other)? {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::Interrupted,
-        "Question cancelled",
-    ))
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Question cancelled",
+            ))
+        })
     })
 }
 
@@ -261,7 +308,7 @@ mod tests {
         let worker_turn = turn.clone();
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         let worker_cancel = cancelled.clone();
-        let worker = std::thread::spawn(move || ask(&worker_db, "chat", &worker_turn,
+        let worker = std::thread::spawn(move || ask(&worker_db, "chat", &worker_turn, Some("question-call"),
             &json!({"question":"What are your home address and postal code?"}), &worker_cancel));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let question = loop {
@@ -278,12 +325,56 @@ mod tests {
         assert_eq!(response["answer"], "123 Example St, Vancouver, BC V1A 2B3");
         assert!(pending(&db.lock().unwrap(), "chat").unwrap().is_none());
         assert_eq!(history(&db.lock().unwrap(), "chat", &turn).unwrap().len(), 1);
+        let mismatch = ask(&db, "chat", &turn, Some("question-call"),
+            &json!({"question":"Which city should I use?"}), &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_legacy_pending_question_keeps_its_reply_slot_without_sharing_it_with_another_call() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
+        webui::initialize(&connection).unwrap();
+        connection.execute("INSERT INTO native_chat_turns(chat_id,request_id,status) VALUES ('chat','request','running')", []).unwrap();
+        let turn = webui::turn_id("chat", "request");
+        let question = "Which preview should I keep?";
+        connection.execute("INSERT INTO ui_questions VALUES ('legacy','chat',?,?,'[]',NULL)", params![turn,question]).unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| ask(&db, "chat", &turn, Some("first"), &json!({"question":question}), &cancel));
+            let binding = |call: &str| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let id = db.lock().unwrap().query_row("SELECT question_id FROM ui_question_calls WHERE call_id=?", [call],
+                        |row| row.get::<_, String>(0)).optional().unwrap();
+                    if let Some(id) = id { return id; }
+                    if std::time::Instant::now() >= deadline {
+                        cancel.store(true, Ordering::Relaxed);
+                        panic!("question call did not bind");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let first_id = binding("first");
+            let second = scope.spawn(|| ask(&db, "chat", &turn, Some("second"), &json!({"question":question}), &cancel));
+            let second_id = binding("second");
+            answer(&db, "chat", &first_id, &json!({"answer":"Keep the approved preview"})).unwrap();
+            answer(&db, "chat", &second_id, &json!({"skip":true})).unwrap();
+            assert_eq!(first_id,"legacy");
+            assert_ne!(second_id,first_id);
+            assert_eq!(serde_json::from_str::<Value>(&first.join().unwrap().unwrap()).unwrap()["answer"], "Keep the approved preview");
+            assert_eq!(serde_json::from_str::<Value>(&second.join().unwrap().unwrap()).unwrap()["status"], "skipped");
+        });
+        let connection = db.lock().unwrap();
+        connection.execute("DELETE FROM ui_questions WHERE chat='chat'", []).unwrap();
+        assert_eq!(connection.query_row("SELECT count(*) FROM ui_question_calls", [], |row| row.get::<_, i64>(0)).unwrap(),0);
     }
 
     #[test]
     fn invalid_secret_options_explain_the_fix_without_showing_a_question() {
         let db=crate::agent_host::DatabaseState::open(Connection::open_in_memory().unwrap()).unwrap();
-        let error=ask(&db,"chat","turn",&json!({"question":"How should I proceed?",
+        let error=ask(&db,"chat","turn",Some("question-call"),&json!({"question":"How should I proceed?",
             "options":["Sign in in the browser", "Use my account credentials"]}),&AtomicBool::new(false)).unwrap_err();
         let body:Value=serde_json::from_str(&error.to_string()).unwrap();
         assert_eq!(body["error_code"],"invalid_arguments");

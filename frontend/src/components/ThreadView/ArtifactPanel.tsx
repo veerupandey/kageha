@@ -11,7 +11,7 @@ import {
 import { cn } from "../../lib/cn";
 import { Icon } from "../../lib/icons";
 import { initMermaidBlocks } from "../../lib/codeEnhancer";
-import { renderMarkdownHtml } from "../../lib/markdownHtml";
+import { renderMarkdownCached } from "../../lib/markdownHtml";
 import { useShallow } from "zustand/react/shallow";
 import { useAppStore } from "../../store";
 import { CodeBlock } from "../shared/CodeBlock";
@@ -22,9 +22,6 @@ import { matchesFilter, resolveArtifactSelection } from "./artifactFilter";
 import { ArtifactThumb } from "./ArtifactThumb";
 import { deliveredPaths } from "../../lib/deliverables";
 
-function renderMd(text: string): string {
-  return renderMarkdownHtml(text);
-}
 
 interface ArtifactPanelProps {
   filter: ArtifactFilter;
@@ -86,6 +83,10 @@ function InlinePreview({
   const [text, setText] = useState("");
   const [loading, setLoading] = useState(false);
   const markdownRef = useRef<HTMLDivElement | null>(null);
+  const markdownHtml = useMemo(
+    () => (item.kind === "markdown" && text ? renderMarkdownCached(`artifact:${item.path}`, text, sessionId) : ""),
+    [item.kind, item.path, text, sessionId],
+  );
 
   // Fetch file content — and poll every 2s while agent is running
   useEffect(() => {
@@ -247,7 +248,7 @@ function InlinePreview({
             <div
               ref={markdownRef}
               className="markdown p-4 overflow-auto h-full"
-              dangerouslySetInnerHTML={{ __html: renderMd(text) }}
+              dangerouslySetInnerHTML={{ __html: markdownHtml }}
             />
           )
         ) : item.kind === "text" ? (

@@ -73,7 +73,17 @@ fn skill_candidates(db: &Database, persona: &Value, shell: bool) -> Vec<SkillCan
 
 /// The learned-context system message for the request of `host`'s turn, or `None` when
 /// nothing qualifies or the learning store is unavailable. Records what it shows.
+#[cfg(test)]
 pub(crate) fn message(host: &Tools<'_>, messages: &[Value]) -> Option<Value> {
+    message_with_budget(host, messages, None, false)
+}
+
+pub(crate) fn message_with_budget(
+    host: &Tools<'_>,
+    messages: &[Value],
+    objective: Option<&str>,
+    compact: bool,
+) -> Option<Value> {
     let (db, chat, turn, persona) = (host.db, host.chat, host.turn, &host.persona);
     let store = crate::ui_learning::store(db)?;
     let agent = persona["id"].as_str().filter(|id| !id.is_empty()).unwrap_or("main");
@@ -82,7 +92,17 @@ pub(crate) fn message(host: &Tools<'_>, messages: &[Value]) -> Option<Value> {
         crate::ui_task_completion::load(&connection, chat, &key).ok()?.task_type
     });
     let skills = skill_candidates(db, persona, host.shell_listed());
-    let context = match store.context_with(agent, &request_text(messages), task_type.as_deref(), &skills) {
+    let latest = request_text(messages);
+    let query = match objective.filter(|value| !value.is_empty() && *value != latest) {
+        Some(value) => format!("{latest}\n{value}"),
+        None => latest,
+    };
+    let ranked = if compact {
+        store.context_with_budget(agent, &query, task_type.as_deref(), &skills, 1024)
+    } else {
+        store.context_with(agent, &query, task_type.as_deref(), &skills)
+    };
+    let context = match ranked {
         Ok(context) => context,
         Err(error) => {
             eprintln!("kageha: learned context unavailable: {error}");

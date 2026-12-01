@@ -104,7 +104,7 @@ impl Download {
                 request_id: request.request_id.clone(), workspace_id: request.workspace_id.clone(),
                 client_id: request.client_id.clone(), service_epoch: request.service_epoch.clone().ok_or("stale_service_epoch")?,
                 browser_id: browser.into(), target_id: target.into(), document_id: page.document.clone(), frame_id: None, frame_document_id: None, result_document_id: None,
-                action: Action::Download, expected: None, batch: None, plan: None, submission_context: None, confirmation: None, resolution: None, confirmation_source: None, state: ReceiptState::Dispatching,
+                action: Action::Download, expected: None, batch: None, plan: None, submission_context: None, confirmation: None, resolution: None, confirmation_source: None, personal_checkout: None, state: ReceiptState::Dispatching,
             };
             journal.check_new(&receipt).await?;
             self.armed = true;
