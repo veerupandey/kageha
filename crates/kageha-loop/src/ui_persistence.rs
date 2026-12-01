@@ -732,6 +732,7 @@ mod tests {
         assert_eq!(policy_for(&connection, "plan").max_model_calls, 160);
 
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let real_start = Instant::now();
         let (budget, lease) = begin(&db, &config, "goal-first", "lease-first").unwrap();
         let budget = budget.unwrap();
         let first = clock(&db, "root").unwrap();
@@ -758,7 +759,12 @@ mod tests {
         assert_eq!(active["max_duration_ms"], 6 * HOUR);
         assert_eq!(active["max_model_calls"], 160);
         assert_eq!(active["used_model_calls"], GOAL_SEGMENT_MODEL_CALLS + 1);
-        assert!((5 * HOUR..=5 * HOUR + 1000).contains(&active["active_duration_ms"].as_u64().unwrap()));
+        // The two advances contribute exactly five hours. The live clock also
+        // charges time spent doing real work, which varies with runner load.
+        let active_ms = active["active_duration_ms"].as_u64().unwrap();
+        let real_ms = real_start.elapsed().as_millis() as u64;
+        assert!((5 * HOUR..=5 * HOUR + real_ms).contains(&active_ms),
+            "recorded {active_ms} ms with {real_ms} ms of elapsed real time");
         assert_eq!(policy_for(&db.lock().unwrap(), "goal").max_model_calls, GOAL_SEGMENT_MODEL_CALLS);
         advance(&second, HOUR);
         assert!(kageha_contracts::request_budget::is_exceeded(&budget.before_model_invocation().unwrap_err()));

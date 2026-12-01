@@ -2077,25 +2077,33 @@ mod tests {
         shell.close();
     }
 
-    /// Text recognition with Vision in a Swift script that draws its own image.
+    /// The host renders a fixed input image and the sandboxed Swift tool recognizes it.
     const VISION_SCRIPT: &str = r#"
 import CoreGraphics
 import CoreML
 import CoreText
 import Foundation
+import ImageIO
 import Vision
-let context = CGContext(data: nil, width: 640, height: 160, bitsPerComponent: 8, bytesPerRow: 0,
-    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-context.fill(CGRect(x: 0, y: 0, width: 640, height: 160))
-let text = NSAttributedString(string: "KAGEHA 42", attributes: [
-    NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 72, nil),
-    NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
-])
-context.textPosition = CGPoint(x: 40, y: 50)
-CTLineDraw(CTLineCreateWithAttributedString(text), context)
+let path = URL(fileURLWithPath: "ocr-input.png")
+if CommandLine.arguments.dropFirst().first == "--render" {
+    let context = CGContext(data: nil, width: 640, height: 160, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 640, height: 160))
+    let text = NSAttributedString(string: "KAGEHA 42", attributes: [
+        NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Helvetica" as CFString, 72, nil),
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1),
+    ])
+    context.textPosition = CGPoint(x: 40, y: 50)
+    CTLineDraw(CTLineCreateWithAttributedString(text), context)
+    let png = CGImageDestinationCreateWithURL(path as CFURL, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(png, context.makeImage()!, nil)
+    precondition(CGImageDestinationFinalize(png))
+    exit(0)
+}
 let request = VNRecognizeTextRequest()
-// Hosted macOS guests may not have acceleration for Vision's image scaler.
+// Use the CPU devices offered by Vision so the test also runs on virtual Macs.
 if #available(macOS 14.0, *) {
     for (stage, devices) in try request.supportedComputeStageDevices {
         if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
@@ -2105,7 +2113,7 @@ if #available(macOS 14.0, *) {
 } else {
     request.usesCPUOnly = true
 }
-try VNImageRequestHandler(cgImage: context.makeImage()!, options: [:]).perform([request])
+try VNImageRequestHandler(url: path).perform([request])
 print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " "))
 "#;
 
@@ -2146,24 +2154,15 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
             let sdk = single_quoted(String::from_utf8_lossy(&sdk.stdout).trim());
             fs::write(paths.workspace.join("ocr.swift"), VISION_SCRIPT).unwrap();
             run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr"), 600);
+            let rendered = Command::new(paths.workspace.join("ocr"))
+                .arg("--render")
+                .current_dir(&paths.workspace)
+                .env_clear()
+                .envs(shell_environment(&host_environment(), &paths))
+                .output().unwrap();
+            assert!(rendered.status.success(), "{rendered:?}");
             let out = run("./ocr", 120);
-            if !out.stdout.contains("KAGEHA") {
-                // A macOS guest can be missing the scaler Vision uses even for CPU
-                // requests. Compare the same executable outside Seatbelt before
-                // treating empty results as a host limitation.
-                let host = Command::new(paths.workspace.join("ocr"))
-                    .current_dir(&paths.workspace)
-                    .env_clear()
-                    .envs(shell_environment(&host_environment(), &paths))
-                    .output().unwrap();
-                let scaler = "AppleM2ScalerParavirtDriver";
-                assert!(host.status.success() && out.stdout.trim().is_empty()
-                    && String::from_utf8_lossy(&host.stdout).trim().is_empty()
-                    && out.stderr.contains(scaler)
-                    && String::from_utf8_lossy(&host.stderr).contains(scaler),
-                    "sandboxed: {out:?}; host: {host:?}");
-                eprintln!("Vision OCR unavailable on this host, inside and outside the sandbox");
-            }
+            assert!(out.stdout.contains("KAGEHA"), "{out:?}");
             // Framework caches land in the per-chat HOME.
             assert!(paths.home.join("Library/Caches").is_dir());
         } else {
