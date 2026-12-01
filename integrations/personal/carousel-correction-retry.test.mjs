@@ -35,9 +35,10 @@ async function fixture(t,{photo = null,failureDelivery = "delivered",ownerAuthen
   const desk = createServer(async (req,res)=>{
     let raw = "";
     for await (const chunk of req) raw += chunk;
-    deskCalls.push([req.url,JSON.parse(raw)]);
+    const call = JSON.parse(raw);
+    deskCalls.push([req.url,call]);
     res.writeHead(200,{"content-type":"application/json"});
-    res.end(JSON.stringify({errands:[]}));
+    res.end(JSON.stringify(call.op === "notifications" ? {events:[],unresolved:[]} : {errands:[]}));
   });
   desk.listen(0,"127.0.0.1");
   await once(desk,"listening");
@@ -145,7 +146,7 @@ async function fixture(t,{photo = null,failureDelivery = "delivered",ownerAuthen
     await new Promise(resolve=>desk.close(resolve));
     rmSync(directory,{recursive:true,force:true});
     assert.deepEqual(unexpected,[]);
-    assert.ok(deskCalls.every(([route,call])=>route==="/desk" && call.op==="list"));
+    assert.ok(deskCalls.every(([route,call])=>route==="/desk" && ["list","notifications"].includes(call.op)));
   });
   await open();
   async function call(route,body,token=cfg.hosted.token) {

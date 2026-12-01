@@ -2145,8 +2145,25 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
             let swiftc = single_quoted(String::from_utf8_lossy(&swiftc.stdout).trim());
             let sdk = single_quoted(String::from_utf8_lossy(&sdk.stdout).trim());
             fs::write(paths.workspace.join("ocr.swift"), VISION_SCRIPT).unwrap();
-            let out = run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr 2>&1 && ./ocr"), 600);
-            assert!(out.stdout.contains("KAGEHA"), "{out:?}");
+            run(&format!("{swiftc} -sdk {sdk} -O ocr.swift -o ocr"), 600);
+            let out = run("./ocr", 120);
+            if !out.stdout.contains("KAGEHA") {
+                // A macOS guest can be missing the scaler Vision uses even for CPU
+                // requests. Compare the same executable outside Seatbelt before
+                // treating empty results as a host limitation.
+                let host = Command::new(paths.workspace.join("ocr"))
+                    .current_dir(&paths.workspace)
+                    .env_clear()
+                    .envs(shell_environment(&host_environment(), &paths))
+                    .output().unwrap();
+                let scaler = "AppleM2ScalerParavirtDriver";
+                assert!(host.status.success() && out.stdout.trim().is_empty()
+                    && String::from_utf8_lossy(&host.stdout).trim().is_empty()
+                    && out.stderr.contains(scaler)
+                    && String::from_utf8_lossy(&host.stderr).contains(scaler),
+                    "sandboxed: {out:?}; host: {host:?}");
+                eprintln!("Vision OCR unavailable on this host, inside and outside the sandbox");
+            }
             // Framework caches land in the per-chat HOME.
             assert!(paths.home.join("Library/Caches").is_dir());
         } else {

@@ -50,9 +50,10 @@ async function fixture(t) {
     let raw = "";
     for await (const data of req) raw += data;
     assert.equal(req.url, "/desk");
-    assert.equal(JSON.parse(raw).op, "list");
+    const { op } = JSON.parse(raw);
+    assert.ok(["list", "notifications"].includes(op), `Unexpected desk operation ${op}`);
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ errands: [] }));
+    res.end(JSON.stringify(op === "notifications" ? { events: [], unresolved: [] } : { errands: [] }));
   });
   const cfg = {
     ownerPhone: owner,
