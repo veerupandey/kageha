@@ -27,6 +27,7 @@ const root = fs.mkdtempSync("/tmp/kageha-native-browser-");
 const children = [];
 const liveProfiles = process.argv.includes("--live-profiles");
 const liveRecovery = process.argv.includes("--live-recovery-eval");
+const privateOnly = process.argv.includes("--private-only");
 const personalChannels = process.argv.includes("--personal-channels");
 const personalNavigation = process.argv.includes("--personal-navigation");
 const searchableSelect = process.argv.includes("--searchable-select");
@@ -1122,8 +1123,8 @@ async function run() {
     path.join(root, "bin/curl"),
   );
   const endpoints = {};
-  // Live recovery uses only the disposable Chromium owned by the private daemon.
-  for (const name of liveRecovery || capacityRecovery ? [] : ["chrome", "comet"]) {
+  // Only profile-switching scenarios need the two externally managed browsers.
+  for (const name of privateOnly || liveRecovery || capacityRecovery ? [] : ["chrome", "comet"]) {
     const profile = path.join(root, name);
     fs.mkdirSync(profile);
     start(chrome, [

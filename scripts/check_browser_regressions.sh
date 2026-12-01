@@ -10,9 +10,9 @@ if [[ -z "${KAGEHA_LOOP_BIN:-}" || -z "${KAGEHA_BROWSER_BIN:-}" || -z "${KAGEHA_
   export KAGEHA_RUNTIME_BIN="$CARGO_TARGET_DIR/debug/kageha-runtime-service"
 fi
 for suite in searchable-select late-saved-proof form-handoff submission-review ashby-submission; do
-  node crates/kageha-loop/tests/webui_browser_e2e.mjs "--$suite"
+  node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only "--$suite"
 done
-node crates/kageha-loop/tests/webui_browser_e2e.mjs --durable-handoff --restart-handoff-host
+node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only --durable-handoff --restart-handoff-host
 for scenario in independent stall restart; do
   KAGEHA_DENIAL_CASE="$scenario" node crates/kageha-runtime-service/tests/approvals_e2e.mjs --unchanged-denial
 done
