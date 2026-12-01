@@ -118,19 +118,18 @@ impl Server {
         let executable = std::env::var_os("KAGEHA_CODEX_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("codex"));
-        Self::start_with_limits(executable, Duration::from_secs(120), Duration::from_secs(600), control)
+        Self::start_with_limits(Command::new(executable), Duration::from_secs(120), Duration::from_secs(600), control)
     }
 
     #[cfg(test)]
-    fn start_with(executable: PathBuf, control: &Control<'_>) -> io::Result<Self> {
-        Self::start_with_limits(executable, Duration::from_secs(120), Duration::from_secs(600), control)
+    fn start_with(command: Command, control: &Control<'_>) -> io::Result<Self> {
+        Self::start_with_limits(command, Duration::from_secs(120), Duration::from_secs(600), control)
     }
 
-    fn start_with_limits(executable: PathBuf, idle_timeout: Duration, max_duration: Duration, control: &Control<'_>) -> io::Result<Self> {
+    fn start_with_limits(mut command: Command, idle_timeout: Duration, max_duration: Duration, control: &Control<'_>) -> io::Result<Self> {
         control.check()?;
         let attempt_deadline = Instant::now() + max_duration;
         let directory = tempfile::tempdir()?;
-        let mut command = Command::new(executable);
         command.args([
             "app-server",
             "--listen",
@@ -347,7 +346,7 @@ pub(crate) fn complete(
 ) -> io::Result<AssistantMessage> {
     let executable = std::env::var_os("KAGEHA_CODEX_BIN")
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("codex"));
-    complete_with_server(Server::start_with_limits(executable, idle_timeout, Duration::from_secs(600), control)?, model, request, observer, control)
+    complete_with_server(Server::start_with_limits(Command::new(executable), idle_timeout, Duration::from_secs(600), control)?, model, request, observer, control)
 }
 
 fn complete_with_server(
@@ -533,11 +532,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fixture(mode: &str) -> (tempfile::TempDir, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
+    fn fixture(mode: &str) -> (tempfile::TempDir, Command) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mock-codex");
-        let program = r##"#!/usr/bin/env python3
+        let path = dir.path().join("mock-codex.py");
+        let program = r##"
 import base64, json, sys, os, time
 mode = 'MODE_PLACEHOLDER'
 with open(os.path.join(os.path.dirname(__file__), 'argv.json'), 'w') as f: json.dump(sys.argv[1:], f)
@@ -579,8 +577,10 @@ for line in sys.stdin:
    time.sleep(0.05)
 "##.replace("MODE_PLACEHOLDER", mode);
         std::fs::write(&path, program).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (dir, path)
+        // Use the interpreter directly so parallel tests never exec a freshly written file.
+        let mut command = Command::new("/usr/bin/env");
+        command.arg("python3").arg(path);
+        (dir, command)
     }
 
     #[cfg(unix)]
@@ -594,7 +594,7 @@ for line in sys.stdin:
     fn codex_receives_ordered_private_local_images_separate_from_history_json() {
         const FIRST_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGO4fXYLEDFAKABCuglx9S1g/QAAAABJRU5ErkJggg==";
         const SECOND_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGNI7YkGIgYIBQAkhgUxxuWGGQAAAABJRU5ErkJggg==";
-        let (dir, binary) = fixture("vision");
+        let (dir, command) = fixture("vision");
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_secs(5)) };
         let request = ModelRequest { role: Role::Executor, messages: vec![
@@ -608,7 +608,7 @@ for line in sys.stdin:
                 {"type":"image_url","image_url":{"url":"https://example.invalid/not-an-authorized-input.png"}},
                 {"type":"image_url","image_url":{"url":format!("data:image/gif;base64,{FIRST_PNG}")}},
             ]})], tools: vec![] };
-        let server = Server::start_with(binary, &control).unwrap();
+        let server = Server::start_with(command, &control).unwrap();
         let scratch = server._directory.path().to_path_buf();
         complete_with_server(server, "fixture", &request, None, &control).unwrap();
         let sent = saved_requests(&dir);
@@ -638,14 +638,14 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn codex_tool_batch_and_results_round_trip_without_execution() {
-        let (dir, binary) = fixture("dispatch");
+        let (dir, command) = fixture("dispatch");
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_secs(5)) };
         let request = ModelRequest { role: Role::Executor, messages: vec![
             json!({"role":"system","content":"Follow the user request."}),
             json!({"role":"user","content":"Review both parts."})],
             tools: vec![json!({"type":"function","function":{"name":"agent_spawn","parameters":{"type":"object"}}})] };
-        let server = Server::start_with(binary, &control).unwrap();
+        let server = Server::start_with(command, &control).unwrap();
         let reply = complete_with_server(server, "fixture", &request, None, &control).unwrap();
         assert_eq!(reply.content, "Starting workers.");
         assert_eq!(reply.tool_calls.len(), 2);
@@ -663,7 +663,7 @@ for line in sys.stdin:
         assert_eq!(input["conversation"], json!(request.messages));
         assert_eq!(input["available_tools"], json!(request.tools));
 
-        let (next_dir, next_binary) = fixture("finish");
+        let (next_dir, next_command) = fixture("finish");
         let mut continued = request.clone();
         continued.messages.push(reply.legacy());
         continued.messages.push(json!({"role":"tool","tool_call_id":"call-unique-0","content":"worker one finished"}));
@@ -675,7 +675,7 @@ for line in sys.stdin:
                 saved.lock().unwrap().push(text);
             }
         });
-        let next = complete_with_server(Server::start_with(next_binary, &control).unwrap(), "fixture", &continued, Some(&observer), &control).unwrap();
+        let next = complete_with_server(Server::start_with(next_command, &control).unwrap(), "fixture", &continued, Some(&observer), &control).unwrap();
         assert_eq!(next.content, "Both workers reported results.");
         assert_eq!(*summaries.lock().unwrap(), ["Compared the results.\n\nChecked both reports."]);
         assert!(next.tool_calls.is_empty());
@@ -687,23 +687,23 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn codex_wait_honors_deadline() {
-        let (_dir, binary) = fixture("hang");
+        let (_dir, command) = fixture("hang");
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_millis(500)) };
         let request = ModelRequest { role: Role::Executor, messages: vec![json!({"role":"user","content":"hello"})], tools: vec![] };
-        let error = complete_with_server(Server::start_with(binary, &control).unwrap(), "fixture", &request, None, &control).unwrap_err();
+        let error = complete_with_server(Server::start_with(command, &control).unwrap(), "fixture", &request, None, &control).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[cfg(unix)]
     #[test]
     fn codex_preserves_a_tool_request_before_turn_start_ack() {
-        let (_dir, binary) = fixture("early");
+        let (_dir, command) = fixture("early");
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_secs(5)) };
         let request = ModelRequest { role: Role::Executor, messages: vec![json!({"role":"user","content":"delegate"})],
             tools: vec![json!({"function":{"name":"agent_spawn"}})] };
-        let reply = complete_with_server(Server::start_with(binary, &control).unwrap(), "fixture", &request, None, &control).unwrap();
+        let reply = complete_with_server(Server::start_with(command, &control).unwrap(), "fixture", &request, None, &control).unwrap();
         assert_eq!(reply.tool_calls[0].id, "early-call-0");
         assert_eq!(reply.tool_calls[0].arguments["objective"], "early");
     }
@@ -711,11 +711,11 @@ for line in sys.stdin:
     #[cfg(unix)]
     #[test]
     fn codex_wait_honors_cancellation() {
-        let (_dir, binary) = fixture("hang");
+        let (_dir, command) = fixture("hang");
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_secs(5)) };
         let request = ModelRequest { role: Role::Executor, messages: vec![json!({"role":"user","content":"hello"})], tools: vec![] };
-        let server = Server::start_with(binary, &control).unwrap();
+        let server = Server::start_with(command, &control).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| { std::thread::sleep(Duration::from_millis(150)); cancelled.store(true, std::sync::atomic::Ordering::Release); });
             let error = complete_with_server(server, "fixture", &request, None, &control).unwrap_err();
@@ -729,15 +729,15 @@ for line in sys.stdin:
         let cancelled = AtomicBool::new(false);
         let control = Control { cancelled: &cancelled, deadline: None };
         let request = ModelRequest { role: Role::Executor, messages: vec![json!({"role":"user","content":"hello"})], tools: vec![] };
-        let (_dir, binary) = fixture("hang");
-        let server = Server::start_with_limits(binary, Duration::from_millis(300), Duration::from_secs(5), &control).unwrap();
+        let (_dir, command) = fixture("hang");
+        let server = Server::start_with_limits(command, Duration::from_millis(300), Duration::from_secs(5), &control).unwrap();
         let start = Instant::now();
         let error = complete_with_server(server, "fixture", &request, None, &control).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(3));
 
-        let (_dir, binary) = fixture("stream");
-        let server = Server::start_with_limits(binary, Duration::from_millis(300), Duration::from_millis(1000), &control).unwrap();
+        let (_dir, command) = fixture("stream");
+        let server = Server::start_with_limits(command, Duration::from_millis(300), Duration::from_millis(1000), &control).unwrap();
         let start = Instant::now();
         let error = complete_with_server(server, "fixture", &request, None, &control).unwrap_err();
         assert_eq!(kageha_contracts::execution::model_failure(&error).unwrap().kind, kageha_contracts::execution::ModelFailureKind::InterruptedStream);
