@@ -39,6 +39,7 @@ const ashbyPath = "/decagon/7df0a996-5a9f-496f-9f8b-c302983765b2/application";
 const ashbyIntent = "Submit the Decagon fixture application and verify it";
 const ashbyFields = { university:"Example University", office:"yes", source:"LinkedIn" };
 const lateProofResults = new Map();
+const autocompleteValidations = new Map();
 const pageTitle = "Maple opening " + root.split("-").at(-1);
 const visits = [];
 const token = "native-browser-fixture-authentication-token";
@@ -561,6 +562,9 @@ const handler = async (req, res) => {
           {commit_assertion:{selector:`#${id}-${mode === "decoy" ? "decoy" : mode === "cross-frame" ? "foreign" : "saved"}`,text:option}}),
       });
     };
+    if ((mode === "saved" || mode === "discard") && value.validation) {
+      autocompleteValidations.set(mode, value);
+    }
     if (count === 0) call = tool("browser_open", {url:fixture + "/searchable-profile?" + mode});
     else if (mode === "refreshed" && count === 2) call = tool("browser_fill", {
       target:value.controls.find(c=>c.id==="skill").ref, observation_id:value.observation_id, text:"Py",
@@ -1295,8 +1299,11 @@ async function run() {
       const shortenedSearch = mode.startsWith("shorter");
       const result = await turn("Autocomplete fixture " + mode, "autocomplete-" + mode);
       if (mode === "saved" || mode === "discard") {
-        const output = JSON.parse(result.message);
-        assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(result));
+        // Discarded edits trigger recovery guidance in the assistant's reply.
+        // The actual browser validation is the evidence for both outcomes.
+        const output = autocompleteValidations.get(mode);
+        assert(output, `Missing validation for ${mode}: ${JSON.stringify(result)}`);
+        assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(output));
         assert.equal(output.validation.checks.length,3);
         assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "saved" ? 3 : 0);
       } else if (mode === "observed" || shortenedSearch) {
