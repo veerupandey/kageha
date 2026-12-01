@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test test.mjs continuity.test.mjs connections.test.mjs",
-    "test:all": "node --test --test-concurrency=4 test.mjs *.test.mjs",
+    "test:all": "node --test --test-concurrency=1 test.mjs *.test.mjs",
     "test:hosted": "node --test hosted.test.mjs event-follows.test.mjs monitors.test.mjs reservation-followup.test.mjs tapbacks.test.mjs",
     "test:mac-hub": "node --test mac-hub-bridge.test.mjs",
     "test:replay": "node --test replay.test.mjs topic-routing.test.mjs",

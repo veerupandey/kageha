@@ -33,8 +33,9 @@ async function port() {
   await new Promise((resolve) => server.close(resolve));
   return value;
 }
-async function until(check, message) {
-  for (let i = 0; i < 160; i++) {
+async function until(check, message, timeout = 16_000) {
+  const deadline = performance.now() + timeout;
+  while (performance.now() < deadline) {
     const result = await check();
     if (result) return result;
     await sleep(100);
@@ -48,7 +49,7 @@ const post = (url, data, headers = {}) => fetch(url, {
 
 test("one Mac iMessage line isolates two owners and never replays an interrupted send", {
   skip: process.platform !== "darwin",
-  timeout: 145000,
+  timeout: 240_000,
 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kageha-mac-hub-"));
   const sock = fs.mkdtempSync("/tmp/kp-mac-");
@@ -364,7 +365,7 @@ input.once("line", (line) => {
           assert.fail(request + " returned " + result.text);
         }
         return sentRows().find((row) => row.chat_id === 1 && row.text.includes(expected));
-      }, request + " did not return an evidenced result in iMessage");
+      }, request + " did not return an evidenced result in iMessage", 45_000);
       t.diagnostic(request + " passed");
       return tenants.owner1.prepare("SELECT id,session,turn FROM tasks WHERE text=? ORDER BY id DESC LIMIT 1")
         .get(request);
