@@ -50,7 +50,7 @@
 //!   a timed-out foreground command that is when its session started, which can be earlier
 //!   than the command.
 use super::{
-    host_environment, new_nonce, shell_environment, shell_program, single_quoted, valid_chat,
+    host_environment, new_nonce, shell_environment, shell_program, single_quoted, spawn_shell, valid_chat,
     CommandOutput, RunStep, ShellPaths, ShellSession, EXCERPT_BYTES,
 };
 use serde::{Deserialize, Serialize};
@@ -935,7 +935,7 @@ impl ShellManager {
                     Ok(())
                 });
             }
-            child.spawn()
+            spawn_shell(child)
         })();
         let started_ns = now_ns();
         let child = match spawned {

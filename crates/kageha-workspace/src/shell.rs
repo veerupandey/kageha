@@ -534,6 +534,42 @@ enum Exchange {
     Cancelled,
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_shell(command: Command) -> io::Result<Child> {
+    use std::sync::{mpsc, Mutex};
+
+    // Bubblewrap's parent-death signal is tied to the thread that creates it.
+    // Keep that thread alive for the process lifetime so closing an RPC connection
+    // leaves its shell and jobs running, with cleanup on shell-service exit.
+    type Request = (Command, mpsc::SyncSender<io::Result<Child>>);
+    static LAUNCHER: Mutex<Option<mpsc::SyncSender<Request>>> = Mutex::new(None);
+    let launcher = {
+        let mut slot = LAUNCHER.lock().map_err(|_| io::Error::other("Shell launcher lock poisoned"))?;
+        if slot.is_none() {
+            let (send, receive) = mpsc::sync_channel::<Request>(0);
+            std::thread::Builder::new().name("kageha-shell-launcher".into()).spawn(move || {
+                for (mut command, reply) in receive {
+                    if let Err(mpsc::SendError(Ok(mut child))) = reply.send(command.spawn()) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            })?;
+            *slot = Some(send);
+        }
+        slot.as_ref().unwrap().clone()
+    };
+    let (reply, result) = mpsc::sync_channel(0);
+    let stopped = |_| io::Error::other("Shell launcher stopped");
+    launcher.send((command, reply)).map_err(stopped)?;
+    result.recv().map_err(|_| io::Error::other("Shell launcher stopped"))?
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_shell(mut command: Command) -> io::Result<Child> {
+    command.spawn()
+}
+
 impl ShellSession {
     /// Starts the chat's shell under the OS sandbox. Fails if the sandbox is unavailable.
     pub fn open(paths: ShellPaths) -> io::Result<Self> {
@@ -558,7 +594,7 @@ impl ShellSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = command.spawn()?;
+        let mut child = spawn_shell(command)?;
         let stdin = child.stdin.take();
         let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
             (Some(out), Some(err)) => (out, err),
@@ -2044,6 +2080,7 @@ mod tests {
     /// Text recognition with Vision in a Swift script that draws its own image.
     const VISION_SCRIPT: &str = r#"
 import CoreGraphics
+import CoreML
 import CoreText
 import Foundation
 import Vision
@@ -2058,6 +2095,16 @@ let text = NSAttributedString(string: "KAGEHA 42", attributes: [
 context.textPosition = CGPoint(x: 40, y: 50)
 CTLineDraw(CTLineCreateWithAttributedString(text), context)
 let request = VNRecognizeTextRequest()
+// Hosted macOS guests may not have acceleration for Vision's image scaler.
+if #available(macOS 14.0, *) {
+    for (stage, devices) in try request.supportedComputeStageDevices {
+        if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+            request.setComputeDevice(cpu, for: stage)
+        }
+    }
+} else {
+    request.usesCPUOnly = true
+}
 try VNImageRequestHandler(cgImage: context.makeImage()!, options: [:]).perform([request])
 print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: " "))
 "#;
