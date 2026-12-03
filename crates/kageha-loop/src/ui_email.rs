@@ -643,6 +643,8 @@ pub(crate) struct ScheduledReply {
     media_followup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_pdfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_attachments: Vec<String>,
 }
 
 pub(crate) fn scheduled_binding(
@@ -706,6 +708,7 @@ pub(crate) fn scheduled_binding(
         inline_report: false,
         media_followup: false,
         required_pdfs: Vec::new(),
+        required_attachments: Vec::new(),
     };
     Ok(Some(serde_json::to_string(&value).map_err(db_error)?))
 }

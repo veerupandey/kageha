@@ -42,10 +42,9 @@
 //! `component_unavailable` with `retry_after` ([`require`]) instead of waiting for it.
 //!
 //! Events: there is no Host-wide event channel (chat events go to one chat and turn through
-//! `webui::emit`), so `component_restarted` and `component_degraded` are kept in a bounded
-//! in-memory log ([`Supervisor::events_since`]), written to stderr (the server log), and
-//! passed to the [`Listener`] the server installs (`component_restarts::install`, task
-//! 17.2), which re-establishes the component's state and notifies the running turns.
+//! `webui::emit`), so `component_restarted` and `component_degraded` are written to stderr
+//! and passed to the [`Listener`] installed by `component_restarts::install`. The listener
+//! re-establishes the component's state and notifies running turns.
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -60,8 +59,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// Events kept for [`Supervisor::events_since`].
-const EVENT_LOG: usize = 256;
 /// How often a component's thread wakes to check for process exit and due work.
 const POLL: Duration = Duration::from_millis(250);
 
@@ -217,7 +214,6 @@ pub(crate) struct Supervisor {
     clock: Arc<dyn Clock>,
     policy: Policy,
     entries: Vec<Arc<Entry>>,
-    events: Mutex<VecDeque<SupervisorEvent>>,
     seq: AtomicU64,
     stop: AtomicBool,
     listener: Mutex<Option<Listener>>,
@@ -260,7 +256,6 @@ impl Supervisor {
             clock,
             policy,
             entries,
-            events: Mutex::new(VecDeque::new()),
             seq: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             listener: Mutex::new(None),
@@ -305,13 +300,6 @@ impl Supervisor {
             }
         }
         Value::Object(out)
-    }
-
-    /// Events with a sequence number above `after`, oldest first. Running turns get them
-    /// through the [`Listener`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn events_since(&self, after: u64) -> Vec<SupervisorEvent> {
-        lock(&self.events).iter().filter(|event| event.seq > after).cloned().collect()
     }
 
     /// One round over every component, in order. The background threads call the same step
@@ -367,13 +355,6 @@ impl Supervisor {
             retry_after: retry_after.map(retry_seconds),
         };
         eprintln!("supervisor: {}", serde_json::to_string(&event).unwrap_or_default());
-        {
-            let mut events = lock(&self.events);
-            if events.len() == EVENT_LOG {
-                events.pop_front();
-            }
-            events.push_back(event.clone());
-        }
         let listener = lock(&self.listener).clone();
         if let Some(listener) = listener {
             listener(&event);
@@ -817,6 +798,13 @@ mod tests {
         Policy { health_timeout: Duration::from_millis(300), ..Policy::default() }
     }
 
+    fn capture_events(supervisor: &Supervisor) -> Arc<Mutex<Vec<SupervisorEvent>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        supervisor.set_listener(Arc::new(move |event| lock(&captured).push(event.clone())));
+        events
+    }
+
     /// A process that exits right after it starts.
     struct Exiting {
         starts: AtomicU32,
@@ -856,6 +844,7 @@ mod tests {
         let clock = FakeClock::new();
         let component = Arc::new(Exiting { starts: AtomicU32::new(0), restarts: AtomicU32::new(0) });
         let supervisor = Supervisor::new(policy(), clock.clone(), vec![component.clone()]);
+        let captured = capture_events(&supervisor);
         supervisor.tick();
         assert_eq!(component.starts.load(Ordering::SeqCst), 1);
         for (restart, delay) in [1u64, 2, 4, 8, 16].into_iter().enumerate() {
@@ -873,13 +862,13 @@ mod tests {
         // Five restarts within ten minutes: the next exit marks it degraded.
         tick_until_unhealthy(&supervisor, "exiting");
         assert_eq!(supervisor.status("exiting"), Some(Status::Degraded { retry_after: Duration::from_secs(60) }));
-        let events = supervisor.events_since(0);
+        let events = lock(&captured).clone();
         let kinds: Vec<_> = events.iter().map(|event| event.kind).collect();
         assert_eq!(kinds, [vec!["component_restarted"; 5], vec!["component_degraded"]].concat());
         assert_eq!(events[5].restarts_in_window, 5);
         assert_eq!(events[5].retry_after, Some(60));
         assert_eq!(events[0].reason, "process exited");
-        assert!(supervisor.events_since(events[4].seq).len() == 1);
+        assert!(events.windows(2).all(|pair| pair[0].seq < pair[1].seq));
         // Tools get component_unavailable with retry_after.
         clock.advance(Duration::from_secs(20));
         let error = supervisor.require("exiting").unwrap_err();
@@ -895,7 +884,7 @@ mod tests {
         // had recovered, that is reported again.
         tick_until_unhealthy(&supervisor, "exiting");
         assert!(matches!(supervisor.status("exiting"), Some(Status::Degraded { .. })));
-        let kinds: Vec<_> = supervisor.events_since(events[5].seq).iter().map(|event| event.kind).collect();
+        let kinds: Vec<_> = lock(&captured)[events.len()..].iter().map(|event| event.kind).collect();
         assert_eq!(kinds, ["component_restarted", "component_degraded"]);
         supervisor.shutdown();
     }
@@ -944,6 +933,7 @@ mod tests {
             restarts: AtomicU32::new(0),
         });
         let supervisor = Supervisor::new(policy(), clock.clone(), vec![flaky.clone()]);
+        let captured = capture_events(&supervisor);
         supervisor.tick(); // start
         clock.advance(Duration::from_secs(10));
         supervisor.tick();
@@ -959,13 +949,13 @@ mod tests {
         clock.advance(Duration::from_secs(10));
         supervisor.tick();
         assert_eq!(supervisor.status("flaky"), Some(Status::Restarting));
-        assert!(supervisor.events_since(0).is_empty());
+        assert!(lock(&captured).is_empty());
         clock.advance(Duration::from_secs(1));
         flaky.failing.store(false, Ordering::SeqCst);
         supervisor.tick();
         assert_eq!(flaky.starts.load(Ordering::SeqCst), 2);
         assert_eq!(supervisor.status("flaky"), Some(Status::Healthy));
-        let restarted = supervisor.events_since(0);
+        let restarted = lock(&captured).clone();
         assert_eq!(restarted.len(), 1);
         assert!(restarted[0].reason.starts_with("2 failed health checks in a row: refused"), "{}", restarted[0].reason);
         // A new instance seen by a check is a restart outside the supervisor.
@@ -974,9 +964,9 @@ mod tests {
         *lock(&flaky.instance) = Some("epoch-2".into());
         clock.advance(Duration::from_secs(10));
         supervisor.tick();
-        let events = supervisor.events_since(restarted[0].seq);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0].kind, "component_restarted");
+        let events = lock(&captured).clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[1].kind, "component_restarted");
         assert_eq!(flaky.restarts.load(Ordering::SeqCst), 2);
         // Ten minutes later the earlier restart no longer counts: the backoff is 1 s again.
         clock.advance(Duration::from_secs(600));
@@ -1085,6 +1075,7 @@ mod tests {
         let service = Arc::new(ShellService::new(binary, socket.clone(), toolchains));
         let clock = FakeClock::new();
         let supervisor = Supervisor::new(policy(), clock.clone(), vec![service.clone()]);
+        let captured = capture_events(&supervisor);
         supervisor.tick();
         assert_eq!(supervisor.status("shell"), Some(Status::Healthy));
         let first = crate::ui_shell_socket::ping(&socket, Duration::from_secs(3)).unwrap()["pid"].as_u64().unwrap();
@@ -1095,7 +1086,7 @@ mod tests {
         supervisor.tick();
         let second = crate::ui_shell_socket::ping(&socket, Duration::from_secs(3)).unwrap()["pid"].as_u64().unwrap();
         assert_ne!(first, second);
-        assert_eq!(supervisor.events_since(0)[0].kind, "component_restarted");
+        assert_eq!(lock(&captured)[0].kind, "component_restarted");
         // A second supervisor (a restarted server) adopts the running service.
         let adopting = Supervisor::new(policy(), clock.clone(), vec![Arc::new(ShellService::new(
             PathBuf::from("/nonexistent"), socket.clone(), dir.path().join("tc")))]);

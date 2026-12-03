@@ -211,7 +211,9 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         return Some(ToolOutcome{kind:ToolOutcomeKind::Success,code:code.into(),resource,revision,recovery:None,evidence});
     } else {
         let code=value["error_code"].as_str().or_else(||value["error"]["code"].as_str()).or_else(||value["detail"]["code"].as_str())?;
-        if matches!(code,"action_receipt_pending"|"action_outcome_uncertain"|"close_outcome_unknown"|"script_upload_unconfirmed"|"form_refresh_required"|"combobox_selection_unconfirmed")
+        if call.name.starts_with("browser_") && code == "approval_denied" {
+            (ToolOutcomeKind::Blocked,code.into(),None)
+        } else if matches!(code,"action_receipt_pending"|"action_outcome_uncertain"|"close_outcome_unknown"|"script_upload_unconfirmed"|"form_refresh_required"|"combobox_selection_unconfirmed")
             && call.name.starts_with("browser_") {
             // The adapter fences further input. Only observation/reconciliation
             // can resolve this; it is never an automatically retryable action.

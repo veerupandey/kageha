@@ -85,10 +85,12 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
 
   const [expanded, setExpanded] = useState(false);
   const [split, setSplit] = useState(false);
+  const [chooseMacBrowser, setChooseMacBrowser] = useState(false);
   const [focusedCard, setFocusedCard] = useState<"live" | "artifacts" | null>(null);
   useEffect(() => {
     setExpanded(false);
     setSplit(false);
+    setChooseMacBrowser(false);
     setFocusedCard(null);
   }, [sessionId]);
   useEffect(() => { setFocusedCard(null); }, [surface, liveSurface, browserRequest]);
@@ -212,6 +214,7 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
                 <ComputerPanel
                   onCollapse={onCollapse}
                   onOpenBrowser={() => pinLiveSurface("browser")}
+                  chooseMacBrowser={chooseMacBrowser}
                 />
               )}
               {/* Retain the panel's state across tabs; BrowserPanel releases its
@@ -221,7 +224,10 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
                 style={{ display: browserVisible ? undefined : "none" }}
               >
                 {showSplit && <WorkspaceCardHeader label="Browser" onSpotlight={() => spotlight("live")} />}
-                <BrowserPanel onCollapse={showSplit ? undefined : onCollapse} embeddedInWorkspace visible={browserVisible} />
+                <BrowserPanel onCollapse={showSplit ? undefined : onCollapse} embeddedInWorkspace visible={browserVisible}
+                  onOpenMacBrowser={truth.data?.mac_browser_windows && !remoteExecution
+                    ? () => { setChooseMacBrowser(true); pinLiveSurface("computer"); } : undefined}
+                  nativeBrowserSelected={truth.data?.browser_target?.mode === "native"} />
               </div>
             </>
           )}

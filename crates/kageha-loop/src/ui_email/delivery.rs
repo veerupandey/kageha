@@ -71,7 +71,7 @@ pub(super) fn queue(
     let subject = thread.map_or_else(|| subject.to_owned(), Thread::reply_subject);
     let payload = json!({"from":pair.mailbox.address,"to":pair.owner.address,"subject":subject,"body":body,
         "formatted":files["formatted"],"session_id":files["session_id"],"attachments":files["attachments"],
-        "media_turn":files["media_turn"]});
+        "media_turn":files["media_turn"],"schedule_failure":files["schedule_failure"]});
     db.execute(
         "INSERT OR IGNORE INTO ui_email_output(id,pair,message,thread) VALUES (?,?,?,?)",
         params![
@@ -103,14 +103,17 @@ pub(super) fn scheduled_result(
         "mail-{}",
         hash(format!("schedule-result\0{}\0{turn}", target.pair))
     );
-    let current: Option<String> = c
-        .query_row("SELECT state FROM ui_email_output WHERE id=?", [&id], |r| {
-            r.get(0)
+    let current: Option<(String, Option<String>)> = c
+        .query_row("SELECT state,json_extract(message,'$.schedule_failure') FROM ui_email_output WHERE id=?", [&id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })
         .optional()
         .map_err(db_error)?;
-    if let Some(state) = current.as_deref() {
-        return Ok(match state {
+    if let Some((state, failure)) = current {
+        if let Some(reason) = failure.filter(|_| matches!(state.as_str(), "sent" | "failed")) {
+            return Err((409, reason));
+        }
+        return Ok(match state.as_str() {
             "sent" => "sent",
             "failed" => "failed",
             "uncertain" => "uncertain",
@@ -143,6 +146,7 @@ pub(super) fn scheduled_result(
         return Ok("pending");
     }
     let mut media_turn = None;
+    let mut schedule_failure = None;
     let (body, attachments) = match run {
         Some((status, answer)) if !missed && status == "completed" => {
             media_turn = target.media_followup.then_some(turn);
@@ -154,8 +158,19 @@ pub(super) fn scheduled_result(
             let result = report.or(answer);
             let missing_summary = result.as_deref().is_none_or(|body| body.trim().is_empty());
             let mut body = result.unwrap_or_else(|| name.to_owned());
-            let files = gmail_send::scheduled_attachments(&c, session, turn, &target.required_pdfs);
+            let files = gmail_send::scheduled_attachments(&c, session, turn, &target.required_pdfs, &target.required_attachments);
             let files = match files {
+                Ok(_) if target.inline_report && !target.required_attachments.is_empty() && missing_summary => {
+                    let error = "The scheduled report is missing its email summary";
+                    body = gmail_send::incomplete_report_notice(name, error);
+                    schedule_failure = Some(error.to_owned());
+                    Vec::new()
+                }
+                Err((409 | 413, error)) if !target.required_attachments.is_empty() => {
+                    body = gmail_send::incomplete_report_notice(name, &error);
+                    schedule_failure = Some(error);
+                    Vec::new()
+                }
                 Ok(_) if target.inline_report && !target.required_pdfs.is_empty() && missing_summary => {
                     body = format!("{name} is incomplete. The run did not produce an email summary. Open the run in Kageha for the available files.");
                     Vec::new()
@@ -173,13 +188,13 @@ pub(super) fn scheduled_result(
             };
             (gmail_send::report_email_body(name, body, &files, target.inline_report), files)
         }
-        _ => (
-            format!(
-                "{name} did not complete. {}",
-                reason.unwrap_or("See the scheduled run status in Kageha.")
-            ),
-            vec![],
-        ),
+        _ => {
+            let reason = reason.unwrap_or("See the scheduled run status in Kageha.");
+            if !target.required_attachments.is_empty() {
+                schedule_failure = Some(reason.to_owned());
+            }
+            (format!("{name} did not complete. {reason}"), Vec::new())
+        }
     };
     queue(
         &c,
@@ -188,7 +203,8 @@ pub(super) fn scheduled_result(
         name,
         &body,
         Some(&target.gmail_reply),
-        &json!({"formatted":true,"session_id":session,"attachments":attachments,"media_turn":media_turn}),
+        &json!({"formatted":true,"session_id":session,"attachments":attachments,"media_turn":media_turn,
+            "schedule_failure":schedule_failure}),
     )?;
     Ok("pending")
 }

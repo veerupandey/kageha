@@ -112,8 +112,7 @@ fn blocked_work_keeps_verified_artifact_credit_without_workflow_success() {
         OutcomeStatus { id: "digest".into(), status: "verified".into() },
         OutcomeStatus { id: "submit".into(), status: "blocked".into() },
     ]);
-    let decisions = decide(&fixture.db, &store, &request, &summary).unwrap();
-    assert_eq!(decisions[0].success, None);
+    decide(&fixture.db, &store, &request, &summary).unwrap();
     assert_eq!(store.skill_use("digest", &request).unwrap().unwrap().success, None);
     let events = journal(&store, &request).unwrap();
     let outcomes = outcome_evidence(&fixture.db, &request, &summary).unwrap();
@@ -134,9 +133,9 @@ fn legacy_and_inconclusive_scores_do_not_degrade_a_skill() {
         store.decide_skill_use("digest", &request, false).unwrap();
     }
     store.record_skill_use("digest", record.revision, "blocked", now_ms()).unwrap();
-    let decisions = decide(&fixture.db, &store, "blocked", &summary("blocked", vec![])).unwrap();
-    assert_eq!(decisions[0].success, None);
-    assert!(decisions[0].degraded.is_none());
+    decide(&fixture.db, &store, "blocked", &summary("blocked", vec![])).unwrap();
+    assert_eq!(store.skill_use("digest", "blocked").unwrap().unwrap().success, None);
+    assert!(!ui_skills::owned(&fixture.db).unwrap().get("digest").unwrap().unwrap().degraded);
     assert_eq!(store.recent_skill_results("digest", record.revision, 10).unwrap().len(), 10);
     assert!(store.recent_assessed_skill_results("digest", record.revision, 10).unwrap().is_empty());
 }

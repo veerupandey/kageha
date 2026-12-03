@@ -7,7 +7,7 @@ export KAGEHA_LOOP_BIN="$component_bin/kageha-loop"
 export KAGEHA_RUNTIME_BIN="$component_bin/kageha-runtime-service"
 export KAGEHA_MEMORY_BIN="$component_bin/kageha-memory"
 export KAGEHA_AGENT_CLIENT_BIN="$component_bin/examples/client"
-cargo test --locked -p kageha-browser-client -p kageha-browser-decisions -p kageha-contracts -p kageha-policy -p kageha-sandbox -p kageha-runtime -p kageha-runtime-store -p kageha-models -p kageha-mcp -p kageha-tools -p kageha-agents -p kageha-workspace -p kageha-execution -p kageha-integrations -p kageha-agent-sdk -p kageha-runtime-service -p kageha-workflow --features kageha-workflow/sqlite -p kageha-memory -p kageha-services -p kageha-loop
+cargo test --locked -p kageha-browser-client -p kageha-browser-decisions -p kageha-contracts -p kageha-policy -p kageha-sandbox -p kageha-runtime -p kageha-runtime-store -p kageha-models -p kageha-skills -p kageha-mcp -p kageha-tools -p kageha-agents -p kageha-workspace -p kageha-execution -p kageha-integrations -p kageha-agent-sdk -p kageha-runtime-service -p kageha-workflow --features kageha-workflow/sqlite -p kageha-memory -p kageha-services -p kageha-loop
 cargo test --locked -p xtask
 cargo run --locked -p xtask -- boundaries
 cargo build --locked -p kageha-loop -p kageha-memory -p kageha-runtime-service -p kageha-workspace
@@ -28,6 +28,9 @@ KAGEHA_LOOP_BIN="$component_bin/kageha-loop" node crates/kageha-loop/tests/nativ
 node crates/kageha-loop/tests/carousel_handoff_e2e.mjs
 node crates/kageha-loop/tests/team_work_log_e2e.mjs
 KAGEHA_LOOP_BIN="$component_bin/kageha-loop" node crates/kageha-loop/tests/webui_runtime_e2e.mjs
+node crates/kageha-loop/tests/normal_plan_guardrails_e2e.mjs
+node crates/kageha-loop/tests/goal_modes_e2e.mjs
+node crates/kageha-loop/tests/goal_modes_e2e.mjs --standalone
 KAGEHA_LOOP_BIN="$component_bin/kageha-loop" node crates/kageha-loop/tests/model_catalog_e2e.mjs
 KAGEHA_LOOP_BIN="$component_bin/kageha-loop" node crates/kageha-loop/tests/runtime_supervision_e2e.mjs
 KAGEHA_LOOP_BIN="$component_bin/kageha-loop" KAGEHA_RUNTIME_BIN="$component_bin/kageha-runtime-service" node crates/kageha-runtime-service/tests/service_e2e.mjs

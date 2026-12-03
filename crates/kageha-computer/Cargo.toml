@@ -22,7 +22,3 @@ base64 = "0.22"
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 x11rb = { version = "0.13.2", features = ["composite", "xinput"] }
-
-[profile.release]
-lto = "thin"
-strip = true

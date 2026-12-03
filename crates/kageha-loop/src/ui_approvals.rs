@@ -360,7 +360,16 @@ pub(crate) fn require_reviewed(
     if let Some(rationale) = approval.review_denial {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied,format!("Automatic approval review denied this action: {rationale}. Do not retry through another tool or workaround. Continue only with a materially safer alternative or ask the user.")));
     }
+    if action.starts_with("browser_") && !approval.allowed && approval.state == Some(ApprovalState::Denied) {
+        return Err(browser_approval_declined(approval.id.as_deref()));
+    }
     Ok(approval.allowed)
+}
+
+fn browser_approval_declined(id: Option<&str>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, json!({"error_code":"approval_denied", "retryable":false,
+        "execution_phase":"not_dispatched", "approval_id":id,
+        "summary":"The user declined this browser action. Leave the affected page as it is and continue any independent work."}).to_string())
 }
 /// The outcome of one approval request, with the journal record it created.
 pub(crate) struct Approval {
@@ -403,6 +412,11 @@ fn require_recorded_control(db:&Database,chat:&str,turn:&str,action:&str,detail:
     };
     let request = approval(chat, turn, action, detail, context);
     journal.check_request(&request)?;
+    if action.starts_with("browser_") {
+        if let Some(id) = journal.declined(&request).map_err(io::Error::other)? {
+            return Err(browser_approval_declined(Some(&id)));
+        }
+    }
     if let Some(id) = reopened_approval {
         let record = journal.get(&id).map_err(io::Error::other)?;
         if !record.as_ref().is_some_and(|record| record.request == request && reopened_file_copy_can_wait(record)) {

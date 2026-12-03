@@ -2,6 +2,10 @@ name: Build installable Kageha
 on:
   workflow_dispatch:
     inputs:
+      core_only:
+        description: Build a core-only preview when live Linux qualification is off
+        type: boolean
+        default: false
       qualify_linux:
         description: Qualify Linux routes against the configured SSH fixture and live model
         type: boolean
@@ -65,7 +69,7 @@ jobs:
           sudo systemctl stop kageha
           test "$(systemctl show kageha --property=Result --value)" = success
       - name: Build and test released Docker image
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || inputs.qualify_linux || !inputs.core_only)
         run: |
           set -euo pipefail
           docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .

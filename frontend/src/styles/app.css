@@ -2599,6 +2599,12 @@
 .stage-hud-wrap.is-hidden .stage-hud {
   pointer-events: none;
 }
+.stage-hud-wrap.computer-stage-hud-wrap {
+  position: relative;
+  inset: auto;
+  flex-shrink: 0;
+  padding-bottom: 0.85rem;
+}
 .stage-hud {
   pointer-events: auto;
   display: flex;

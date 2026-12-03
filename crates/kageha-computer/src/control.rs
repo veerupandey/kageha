@@ -810,6 +810,7 @@ impl<B: DesktopBackend> Controller<B> {
         if [
             "acquire",
             "renew",
+            "release",
             "observe",
             "execute",
             "execute_batch",
@@ -955,7 +956,13 @@ impl<B: DesktopBackend> Controller<B> {
                         &["lease_id"]
                     },
                 )?;
-                if !self.lease_valid(&who, args) {
+                // The owner can disarm an expired lease if it has not been replaced.
+                if !(if op == "release" {
+                    self.lease.as_ref().is_some_and(|lease| lease.owner == who
+                        && Some(lease.token.as_str()) == args["lease_id"].as_str())
+                } else {
+                    self.lease_valid(&who, args)
+                }) {
                     return Ok(error(
                         "lease_invalid",
                         "desktop lease expired or belongs to another owner",

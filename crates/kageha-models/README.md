@@ -63,8 +63,10 @@ Google's OpenAI-compatible endpoint. Native Gemini-only API options and Codex
 app-server execution remain unsupported by this library.
 
 The WebUI host loads the installed resource catalog (or the explicitly selected
-source workspace's `resources/models.yaml`/`models.yaml`), `$KAGEHA_HOME/models.yaml` (default
-`~/.kageha/models.yaml`), then `<workspace>/.kageha/models.yaml`. Set
+source workspace's `resources/models.yaml` or its own `models.yaml` fallback),
+`$KAGEHA_HOME/models.yaml` (default `~/.kageha/models.yaml`), then
+`<workspace>/.kageha/models.yaml`. The Kageha repository maintains the bundled
+catalog in `resources/models.yaml`. Set
 `KAGEHA_MODELS_FILE` to use one explicit catalog instead. Existing saved WebUI
 models and role choices take precedence. Unedited imported entries refresh on
 restart, while catalog updates never overwrite UI edits. Refresh is transactional

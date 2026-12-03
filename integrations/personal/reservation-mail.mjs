@@ -6,7 +6,7 @@ export const clean = (value) =>
   String(value ?? "")
     .replace(/\s+/gu, " ")
     .trim();
-export const vendorOrigin = "https://www.tbdine.com";
+const vendorOrigin = "https://www.tbdine.com";
 
 export function chatLink(value) {
   try {

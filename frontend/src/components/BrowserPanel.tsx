@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { api } from "../api/client";
+import { refreshSessionTruth } from "../lib/sessionTruth";
 import type { BrowserState } from "../api/types";
 import {
   browserStatePollMs,
@@ -95,7 +96,10 @@ async function downloadBrowserDrafts(sessionId: string) {
   }
 }
 
-export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible }: BrowserPanelProps) {
+export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible,
+  onOpenMacBrowser, nativeBrowserSelected }: BrowserPanelProps & {
+  onOpenMacBrowser?: () => void; nativeBrowserSelected?: boolean;
+}) {
   const sessionId = useAppStore((s) => s.sessionId);
   const currentSessionRef = useRef(sessionId);
   const sessionGeneration = useRef(0);
@@ -528,6 +532,8 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         }),
       });
       if (currentSessionRef.current !== requestedSession) return;
+      if (path === "use" || path === "promote" || (path === "action" &&
+        (body.action === "tab_select" || body.action === "claim_user_tab"))) refreshSessionTruth(requestedSession);
       if (!applyState(next, sequence, generation)) return;
       const result = String(next.result || "");
       if (!keepOperationError) operationError.current = "";
@@ -751,7 +757,10 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       try {
         if (state.previewOnly || state.backend === "rust") {
           const heldByAgent = stateRef.current.lockedBy === "agent";
-          const taken = heldByAgent ? await call("lease", { action: "take" }) : undefined;
+          const handoff = stateRef.current.manualHandoff;
+          const taken = heldByAgent ? await call("lease", {
+            action: "take", ...(handoff ? { handoffId: handoff.id } : {}),
+          }) : undefined;
           if (heldByAgent && (taken?.lockedBy !== "user" || generation !== sessionGeneration.current)) return;
           const switched = await call("promote", request);
           // A profile choice borrows control for this switch. An explicit user
@@ -760,7 +769,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
           if (taken?.backend === "rust" && taken.controlGeneration != null &&
               generation === sessionGeneration.current && current.lockedBy === "user" &&
               current.controlGeneration === taken.controlGeneration) {
-            await call("lease", { action: "return" }, !switched);
+            await call("lease", {
+              action: "return", ...(current.manualHandoff ? { handoffId: current.manualHandoff.id } : {}),
+            }, !switched);
           }
           return;
         }
@@ -1213,6 +1224,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     <section className="relative flex min-h-0 flex-1 flex-col bg-canvas" aria-label="Browser">
       {(targetUnavailable) && (
         <BrowserProfileBar state={state} showSelect={showSessionSelect} disabled={sessionSelectDisabled}
+          onOpenMacBrowser={onOpenMacBrowser}
           onChange={promote} onReconnect={() => void refresh()} />
       )}
       {state.pendingBrowserActions?.length ? <BrowserActionNotice key={sessionId} actions={state.pendingBrowserActions} hold={state.browserActionHold} /> : null}
@@ -1479,7 +1491,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         </div>
       )}
         <BrowserProfileBar state={state} showSelect={showSessionSelect} disabled={sessionSelectDisabled}
-          hidden={blankPage}
+          hidden={blankPage && state.connected && !onOpenMacBrowser}
+          onOpenMacBrowser={onOpenMacBrowser}
+          onUse={nativeBrowserSelected && state.connected ? () => void call("use", {}) : undefined}
           onChange={promote} onReconnect={() => {
             if (state.backend === "rust" && (state.selectedProfile === "chrome" || state.selectedProfile === "comet")) {
               promote(`profile:${state.selectedProfile}`);
@@ -2156,13 +2170,15 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   );
 }
 
-function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect, hidden }: {
+function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect, hidden, onOpenMacBrowser, onUse }: {
   state: BrowserState;
   showSelect: boolean;
   disabled: boolean;
   onChange: (target: string) => void;
   onReconnect: () => void;
   hidden?: boolean;
+  onOpenMacBrowser?: () => void;
+  onUse?: () => void;
 }) {
   return (
     <div className={cn("browser-window-header flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-1.5", hidden && "sr-only")}>
@@ -2173,6 +2189,8 @@ function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect,
           <span aria-hidden="true" /><span className="browser-connection-label">{state.connected ? "Connected" : "Disconnected"}</span>
         </span>
         {!state.connected && <button type="button" className="browser-reconnect" disabled={disabled} onClick={onReconnect}>Reconnect</button>}
+        {onUse && <button type="button" className="browser-reconnect" disabled={disabled} onClick={onUse}>Use this browser</button>}
+        {onOpenMacBrowser && <button type="button" className="browser-reconnect" onClick={onOpenMacBrowser}>Mac browser windows</button>}
       </div>
     </div>
   );

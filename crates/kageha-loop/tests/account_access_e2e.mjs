@@ -7,6 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
+import {readBrowserReceipts} from './fixtures/browser_receipts.mjs';
 
 const app=process.env.KAGEHA_LOOP_BIN,browser=process.env.KAGEHA_BROWSER_BIN;
 assert(app&&browser,'Set KAGEHA_LOOP_BIN and KAGEHA_BROWSER_BIN');
@@ -110,7 +111,7 @@ try{
  if(breakOtp) {
   const failed=await turn('code '+signupAttempt.attempt_id,true);assert(failed.includes('action_outcome_uncertain'), failed);
   await until(()=>partialInputs===1);
-  const journal=JSON.parse(fs.readFileSync(state+'/action-receipts.json','utf8'));
+  const journal=readBrowserReceipts(state);
   const pending=journal.filter(item=>item.action==='fill'&&['dispatching','returned'].includes(item.state));
   assert.equal(pending.length,1);assert(pending[0].input_evidence == null);
   const retry=await turn('code '+signupAttempt.attempt_id,true);assert(retry.includes('not_dispatched'),retry);
@@ -134,7 +135,7 @@ try{
  assert.equal((await turn('first '+old)).status,'completed');await turn('submit');await until(()=>logins.length===3);assert.equal(logins[2],true);
  const stored=await api('/api/sessions/'+chat);const leaks=[signupCode,resetCode,signupPassword,resetPassword];
  for(const [index,secret] of leaks.entries()){assert(!JSON.stringify(stored).includes(secret),`secret ${index} in session`);for(const [n,request] of models.entries()){const at=request.indexOf(secret);if(at>=0){const excerpt=request.slice(Math.max(0,at-150),at+secret.length+150).replaceAll(secret,'<redacted>');throw Error(`secret ${index} in model request ${n}: ${excerpt}`)}}}
- const journal=JSON.parse(fs.readFileSync(state+'/action-receipts.json','utf8'));
+ const journal=readBrowserReceipts(state);
  for(const id of otpReceipts){const receipt=journal.find(row=>row.request_id===id);assert(receipt,`missing OTP receipt ${id}`);assert(receipt.input_evidence==null,'OTP receipt must not persist an offline-guessable digest')}
  // The app state, browser receipts and process logs are all potential durable leak paths.
  function scan(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const name=path.join(dir,entry.name);if(entry.isDirectory()){if(!['chromium','Default','Cache','Code Cache'].includes(entry.name))scan(name)}else if(entry.isFile()&&fs.statSync(name).size<32*1024*1024){const bytes=fs.readFileSync(name);for(const secret of leaks)assert(!bytes.includes(secret),`secret in ${name}`)}}}

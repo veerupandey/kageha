@@ -21,6 +21,7 @@ struct Desktop {
     client: ComputerClient,
     held: Option<Held>,
     preview: Option<(String, String, String)>,
+    preview_stream: Option<String>,
     frames: std::collections::VecDeque<ManualFrame>,
     selected: Option<(String, Value, Value)>,
     interruption: Option<String>,
@@ -39,6 +40,7 @@ struct ManualFrame {
 }
 struct Held {
     chat: String,
+    turn: String,
     lease: String,
     until: Instant,
     observation: Option<Value>,
@@ -166,6 +168,7 @@ fn launch_desktop(resume: bool, selected: Option<(String, Value, Value)>, input_
         client,
         held: None,
         preview: None,
+        preview_stream: None,
         frames: Default::default(),
         selected,
         interruption,
@@ -187,13 +190,7 @@ fn with_desktop<T>(run: impl FnOnce(&mut Desktop) -> io::Result<T>) -> io::Resul
     }
     let outcome = run(slot.as_mut().unwrap());
     if let Some(desktop) = slot.as_mut().filter(|d| d.client.is_closed()) {
-        desktop.held = None;
-        desktop.preview = None;
-        desktop.frames.clear();
-        desktop.last_action_bounds = None;
-        desktop.pointer.clear();
-        desktop.interruption = Some("helper_disconnected".into());
-        USER_CONTROL.store(true, Ordering::SeqCst);
+        note_disconnect(desktop);
     }
     outcome
 }
@@ -211,15 +208,21 @@ pub(crate) fn helper_down() -> bool {
         return true;
     }
     if desktop.client.exited() {
-        // The same state as a helper that disconnected during a request (`with_desktop`).
-        desktop.held = None;
-        desktop.preview = None;
-        desktop.frames.clear();
-        desktop.interruption = Some("helper_disconnected".into());
-        USER_CONTROL.store(true, Ordering::SeqCst);
+        note_disconnect(desktop);
         return true;
     }
     false
+}
+
+fn note_disconnect(desktop: &mut Desktop) {
+    if desktop.held.take().is_some() {
+        desktop.interruption.get_or_insert_with(|| "helper_disconnected".into());
+        USER_CONTROL.store(true, Ordering::SeqCst);
+    }
+    desktop.preview = None;
+    desktop.frames.clear();
+    desktop.last_action_bounds = None;
+    desktop.pointer.clear();
 }
 /// Supervisor restart: launches the helper again when it is down, keeping the selected
 /// window. Does nothing when it was never launched (it starts on first use).
@@ -286,20 +289,83 @@ fn successful(value: Value) -> io::Result<Value> {
         Err(io::Error::other(value.to_string()))
     }
 }
+
+fn saved_browser_selection(db: &Database, chat: &str) -> io::Result<Option<(Value, f64)>> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
+    }
+    let db = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+    let target = crate::web_browser::panel_target(&db, chat).map_err(io::Error::other)?;
+    if target["mode"] != "native" {
+        return Ok(None);
+    }
+    let updated = db.query_row(
+        "SELECT updated FROM ui_documents WHERE kind='browser-panel-target' AND id=?",
+        [chat],
+        |row| row.get(0),
+    ).map_err(io::Error::other)?;
+    Ok(Some((target, updated)))
+}
+
+fn restore_browser_preview(desktop: &mut Desktop, db: &Database, chat: &str) -> io::Result<bool> {
+    use kageha_workspace::shell::jobs::process_identity;
+
+    let Some((target, selected_at)) = saved_browser_selection(db, chat)? else {
+        return Ok(false);
+    };
+    let Some(pid) = target["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()) else {
+        return Ok(false);
+    };
+    let Some(process) = process_identity(pid).filter(|p| !p.zombie && p.start_ns as f64 / 1e9 <= selected_at) else {
+        return Ok(false);
+    };
+    if desktop.held.as_ref().is_some_and(|held| held.until > Instant::now() &&
+        (held.chat != chat || held.observation.as_ref().is_some_and(|view| {
+            view["result"]["pid"] != target["pid"] || view["result"]["window_id"] != target["window_id"]
+        }))) {
+        return Ok(false);
+    }
+    let observed = call(desktop, "inspect",
+        json!({"pid":pid,"window_id":target["window_id"],"max_elements":1}), &browser_client::unique_id())?;
+    if observed["status"] != "ok" || observed["read_only"] != true
+        || observed["result"]["pid"] != pid || observed["result"]["window_id"] != target["window_id"]
+        || browser_name(&observed["result"]["bundle_id"]).is_none() || process_identity(pid) != Some(process)
+        || saved_browser_selection(db, chat)?.as_ref().map(|(current, _)| current) != Some(&target) {
+        return Ok(false);
+    }
+    remember_window(desktop, chat, &observed);
+    Ok(true)
+}
+
+fn preview_call(desktop: &mut Desktop, db: &Database, chat: &str, op: &str, mut args: Value) -> io::Result<Value> {
+    let token = |desktop: &Desktop| desktop.preview.as_ref()
+        .filter(|(owner, _, _)| owner == chat).map(|(_, token, _)| token.clone());
+    let mut restored = false;
+    if token(desktop).is_none() {
+        restored = restore_browser_preview(desktop, db, chat)?;
+    }
+    args["preview_id"] = json!(token(desktop).ok_or_else(|| io::Error::other("No preview grant for this chat; select an open window"))?);
+    let result = call(desktop, op, args.clone(), &browser_client::unique_id())?;
+    if !restored && result["error"]["code"] == "preview_expired" && restore_browser_preview(desktop, db, chat)? {
+        args["preview_id"] = json!(token(desktop));
+        return call(desktop, op, args, &browser_client::unique_id());
+    }
+    Ok(result)
+}
 fn request_id(chat: &str, turn: &str, id: &str) -> String {
     format!(
         "input-{:x}",
         Sha256::digest(json!([chat, turn, id]).to_string().as_bytes())
     )
 }
-fn active(desktop: &Desktop, chat: &str, observation: &str) -> io::Result<Value> {
+fn active(desktop: &Desktop, chat: &str, turn: &str, observation: &str) -> io::Result<Value> {
     if let Some(stale) = stale_observation(observation) {
         return Err(stale);
     }
     if USER_CONTROL.load(Ordering::Relaxed) {
         return Err(io::Error::other("User has computer control"));
     }
-    let held = desktop.held.as_ref().filter(|held| held.chat == chat && held.until > Instant::now()).ok_or_else(|| io::Error::other("Observe this exact computer window first; its lease has expired or belongs to another chat"))?;
+    let held = desktop.held.as_ref().filter(|held| held.chat == chat && held.turn == turn && held.until > Instant::now()).ok_or_else(|| io::Error::other("Observe this exact computer window first; its lease has expired or belongs to another turn"))?;
     let value = held
         .observation
         .as_ref()
@@ -334,7 +400,7 @@ fn desktop_available_for(desktop: Option<&Desktop>, chat: &str, turn: &str) -> i
             Some("helper_disconnected" | "helper_restarted") => "Kageha paused native Mac input after the computer helper disconnected or restarted. Ask the user to return control in the Computer panel.",
             _ => "The user has desktop control. Ask them to return control in the Computer panel.",
         };
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+        return Err(crate::ui_tools::tool_error(io::ErrorKind::PermissionDenied, "computer_control_paused", false, message));
     }
     if desktop.and_then(|d| d.input_turn.as_ref()).is_some_and(|(owner, active_turn)| owner != chat || active_turn != turn) {
         return Err(io::Error::other("Another turn has desktop control"));
@@ -352,34 +418,50 @@ fn release_chat_lease(desktop: &mut Desktop, chat: &str) -> io::Result<()> {
     if let Some(held) = desktop
         .held
         .as_ref()
-        .filter(|h| h.chat == chat && h.until > Instant::now())
+        .filter(|h| h.chat == chat)
     {
         let lease = held.lease.clone();
-        successful(call(
+        let reply = call(
             desktop,
             "release",
             json!({"lease_id":lease}),
             &browser_client::unique_id(),
-        )?)?;
+        )?;
+        if reply["error"]["code"] != "lease_invalid" {
+            successful(reply)?;
+        }
         desktop.held = None;
+    }
+    Ok(())
+}
+
+pub(crate) fn release_browser_window(chat: &str, was_native: bool) -> io::Result<()> {
+    let mut slot = state().lock().map_err(|_| io::Error::other("Computer controller unavailable"))?;
+    if let Some(desktop) = slot.as_mut() {
+        let browser_in_use = desktop.held.as_ref().filter(|held| held.chat == chat)
+            .and_then(|held| held.observation.as_ref()).is_some_and(|observation|
+                browser_name(&observation["result"]["bundle_id"]).is_some());
+        if was_native || browser_in_use {
+            release_chat_lease(desktop, chat)?;
+            desktop.frames.clear();
+        }
     }
     Ok(())
 }
 
 pub(crate) fn finish_turn(chat: &str, turn: &str) {
     let Ok(mut slot) = state().lock() else { return };
-    let Some(desktop) = slot
-        .as_mut()
-        .filter(|d| turn_input_allowed(d.input_turn.as_ref(), false, chat, turn))
-    else {
-        return;
-    };
-    desktop.input_turn = None;
-    let released = call(desktop, "activity", json!({}), &browser_client::unique_id())
-        .and_then(successful)
-        .and_then(|_| release_chat_lease(desktop, chat));
-    if let Err(error) = released {
-        eprintln!("kageha: desktop lease release failed: {error}");
+    let Some(desktop) = slot.as_mut() else { return };
+    if turn_input_allowed(desktop.input_turn.as_ref(), false, chat, turn) {
+        desktop.input_turn = None;
+    }
+    if desktop.held.as_ref().is_some_and(|held| held.chat == chat && held.turn == turn) {
+        let released = call(desktop, "activity", json!({}), &browser_client::unique_id())
+            .and_then(successful)
+            .and_then(|_| release_chat_lease(desktop, chat));
+        if let Err(error) = released {
+            eprintln!("kageha: desktop lease release failed: {error}");
+        }
     }
 }
 
@@ -663,7 +745,7 @@ pub(crate) fn tool(
             if desktop.client.info()["input_authorized"] != true || !turn_input_allowed(desktop.input_turn.as_ref(),input_enabled(),chat,turn) {
                 return Err(io::Error::other("Call computer_request_control with a reason for this task, then observe the window again."));
             }
-            let active_obs = active(desktop, chat, observation)?;
+            let active_obs = active(desktop, chat, turn, observation)?;
             if needs_foreground && desktop.held.as_ref().is_some_and(|held| held.mode != "foreground") {
                 return Err(io::Error::other("This action needs foreground control for keyboard input, paste, or focus changes. Call computer_observe with mode=\"foreground\" on the exact target window first."));
             }
@@ -706,7 +788,7 @@ pub(crate) fn tool(
         }
         let value = with_desktop(|desktop| {
             if cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted,"turn cancelled before computer dispatch")); }
-            if !turn_input_allowed(desktop.input_turn.as_ref(), input_enabled(), chat, turn) || active(desktop, chat, observation)? != original { return Err(io::Error::other("Computer authority changed during approval; no input sent")); }
+            if !turn_input_allowed(desktop.input_turn.as_ref(), input_enabled(), chat, turn) || active(desktop, chat, turn, observation)? != original { return Err(io::Error::other("Computer authority changed during approval; no input sent")); }
             let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
             connection.execute_batch("CREATE TABLE IF NOT EXISTS ui_computer_receipts(request_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL)").map_err(io::Error::other)?;
             connection.execute("INSERT OR IGNORE INTO ui_computer_receipts VALUES(?,?)", [&id, chat]).map_err(io::Error::other)?;
@@ -769,6 +851,19 @@ pub(crate) fn tool(
         "computer_apps" => call(desktop,"list_apps",json!({}),&id),
         "computer_windows" => call(desktop,"list_windows",json!({"pid":args["pid"]}),&id),
         "computer_observe" => {
+            let target = crate::web_browser::selected_panel_target(db, chat)?;
+            if target["mode"] == "managed" && target["previous_native_pid"].is_number()
+                && target["previous_native_pid"] == args["pid"]
+            {
+                return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock, "browser_target_changed", false,
+                    "The user switched from this Mac browser to the managed browser in the right panel. Read browser_tabs and observe the current selected tab."));
+            }
+            if target["mode"] == "native" && target["previous_window"]["pid"] == args["pid"]
+                && target["previous_window"]["window_id"] == args["window_id"]
+            {
+                return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock, "browser_target_changed", false,
+                    &format!("The user selected Mac browser pid {}, window_id {} in the right panel. Inspect the newly selected window.", target["pid"], target["window_id"])));
+            }
             if desktop.client.info()["background_accessibility"] != true && desktop.client.info()["background_window_pointer"] != true {
                 return Err(io::Error::other("This computer helper does not support window-scoped input. Use computer_inspect to read the target window."));
             }
@@ -786,8 +881,15 @@ pub(crate) fn tool(
                 return Err(io::Error::other("Native X11 currently supports background pointer input"));
             }
             let want_background = want_mode != "foreground";
-            if desktop.held.as_ref().is_some_and(|held| held.until <= Instant::now()) { desktop.held = None; }
-            if desktop.held.as_ref().is_some_and(|held| held.chat != chat) { return Err(io::Error::other("Another chat owns the physical desktop")); }
+            if let Some(held) = desktop.held.as_ref() {
+                if held.chat != chat && held.until > Instant::now() {
+                    return Err(io::Error::other("Another chat owns the physical desktop"));
+                }
+                if held.until <= Instant::now() || held.turn != turn {
+                    let owner = held.chat.clone();
+                    release_chat_lease(desktop, &owner)?;
+                }
+            }
             let lease_deadline = Instant::now()+Duration::from_secs(59);
             let has_confinement = args.get("allowed_bundle_ids").is_some() || args.get("blocked_urls").is_some();
             let mode_changed = desktop.held.as_ref().is_some_and(|held| held.mode != want_mode);
@@ -804,7 +906,7 @@ pub(crate) fn tool(
                 if let Some(v) = args.get("allowed_bundle_ids") { acq["allowed_bundle_ids"] = v.clone(); }
                 if let Some(v) = args.get("blocked_urls") { acq["blocked_urls"] = v.clone(); }
                 let acquired = successful(call(desktop,"acquire",acq,&id)?)?;
-                desktop.held = Some(Held { chat:chat.into(), lease:acquired["lease_id"].as_str().ok_or_else(||io::Error::other("lease missing"))?.into(), until:Instant::now()+Duration::from_secs(60), observation:None, target_in_use:false, mode: want_mode });
+                desktop.held = Some(Held { chat:chat.into(), turn:turn.into(), lease:acquired["lease_id"].as_str().ok_or_else(||io::Error::other("lease missing"))?.into(), until:Instant::now()+Duration::from_secs(60), observation:None, target_in_use:false, mode: want_mode });
             }
             let lease = desktop.held.as_ref().unwrap().lease.clone();
             let mut native = args.clone();
@@ -830,10 +932,9 @@ pub(crate) fn tool(
             call(desktop,"receipt",json!({"request_id":original}),&id)
         }
         "computer_release" => {
-            if let Some(held) = desktop.held.as_ref().filter(|held|held.chat == chat) {
-                let lease = held.lease.clone(); let result = call(desktop,"release",json!({"lease_id":lease}),&id)?;
-                desktop.held = None; Ok(result)
-            } else { Ok(json!({"status":"ok","released":false})) }
+            let owned = desktop.held.as_ref().is_some_and(|held| held.chat == chat && held.turn == turn);
+            if owned { release_chat_lease(desktop, chat)?; }
+            Ok(json!({"status":"ok","released":owned}))
         }
         _ => Err(io::Error::other("Unsupported computer tool")),
     }).and_then(tool_reply)
@@ -849,6 +950,25 @@ fn tool_reply(value: Value) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_picker_recognizes_installed_browser_bundle_ids() {
+        assert_eq!(browser_name(&json!("com.google.Chrome")), Some("Chrome"));
+        assert_eq!(browser_name(&json!("com.google.Chrome.canary")), Some("Chrome"));
+        assert_eq!(browser_name(&json!("ai.perplexity.comet")), Some("Comet"));
+        assert_eq!(browser_name(&json!("com.google.Chrome.helper")), None);
+        assert_eq!(mac_browser_processes(r#"
+          bundleID="com.google.Chrome"
+          pid = 7 token=[sess=100021 pid=7] type="Foreground"
+          bundleID=[ NULL ]
+          pid = 10 token=[sess=100021 pid=10] type="UIElement"
+          pid = 11 token=[sess=100021 pid=11] type="UIElement"
+          bundleID="ai.perplexity.comet"
+          pid = 12 token=[sess=100021 pid=12] type="Foreground"
+          bundleID="com.google.Chrome"
+          pid = 13 token=[sess=100021 pid=13] type="BackgroundOnly"
+        "#), vec![(7, "Chrome"), (12, "Comet")]);
+    }
 
     #[test]
     fn agent_pointer_actions_reserve_physical_delivery_for_the_operator() {
@@ -928,6 +1048,19 @@ mod tests {
             unknown
         );
     }
+
+    #[test]
+    fn connecting_an_app_ignores_overlays_and_other_processes() {
+        let windows = json!([
+            {"pid":42,"window_id":1,"ax_window":false},
+            {"pid":67,"window_id":2,"ax_window":true},
+            {"pid":42,"window_id":3,"ax_window":true}
+        ]);
+        assert_eq!(joinable_window(&windows, 42), Some(3));
+        assert_eq!(joinable_window(&windows, 100), None);
+        assert_eq!(joinable_window(&json!([{"pid":42,"window_id":4}]), 42), Some(4));
+    }
+
     #[test]
     fn manual_coordinates_are_window_local_bounded_and_foreground_explicit() {
         let frame = ManualFrame {
@@ -1289,7 +1422,18 @@ pub(crate) fn handle(
     operation: &str,
 ) -> io::Result<()> {
     crate::ui_uploads::root(db, chat)?; // Require an existing authenticated chat.
+    if cfg!(target_os = "macos") && request.method() == &tiny_http::Method::Get && operation == "browser-windows" {
+        let result = with_desktop(browser_windows);
+        match result {
+            Ok(windows) => respond(request, 200, json!({"windows":windows})),
+            Err(error) => respond(request, 409, json!({"error":error.to_string()})),
+        }
+        return Ok(());
+    }
     if request.method() == &tiny_http::Method::Get && operation == "state" {
+        if status(chat)["connected"] == false && saved_browser_selection(db, chat)?.is_some() {
+            let _ = with_desktop(|desktop| restore_browser_preview(desktop, db, chat));
+        }
         if let Ok(mut guard) = state().try_lock() {
             if let Some(desktop) = guard.as_mut().filter(|d| !d.client.is_closed()) {
                 let stale = desktop
@@ -1307,10 +1451,12 @@ pub(crate) fn handle(
     if request.method() == &tiny_http::Method::Post && operation == "start" {
         let payload = crate::webui::body(&mut request)?;
         let app_query = payload["app"].as_str().map(str::trim).unwrap_or("").to_owned();
-        let result = with_desktop(|desktop| {
+        let result = if cfg!(target_os = "macos") && (payload.get("pid").is_some() || payload.get("window_id").is_some()) {
+            choose_browser_window(db, chat, &payload)
+        } else { with_desktop(|desktop| {
             refresh_permissions_locked(desktop);
             start_window(desktop, chat, &app_query)
-        });
+        }) };
         match result {
             Ok(()) => respond(request, 200, status(chat)),
             Err(error) => respond(request, 409, json!({"error": error.to_string()})),
@@ -1414,22 +1560,7 @@ pub(crate) fn handle(
     }
     if request.method() == &tiny_http::Method::Get && operation == "preview" {
         let value = with_desktop(|desktop| {
-            let token = desktop
-                .preview
-                .as_ref()
-                .filter(|(owner, _, _)| owner == chat)
-                .map(|(_, token, _)| token.clone())
-                .ok_or_else(|| {
-                    io::Error::other(
-                        "No preview grant for this chat; ask the agent to observe a window",
-                    )
-                })?;
-            let mut reply = call(
-                desktop,
-                "preview",
-                json!({"preview_id":token}),
-                &browser_client::unique_id(),
-            )?;
+            let mut reply = preview_call(desktop, db, chat, "preview", json!({}))?;
             if reply["status"] == "ok" {
                 let id = browser_client::unique_id();
                 desktop.frames.push_back(ManualFrame {
@@ -1483,13 +1614,13 @@ pub(crate) fn handle(
             tiny_http::Header::from_bytes("Sec-WebSocket-Accept", accept.as_bytes()).unwrap(),
         );
         let mut stream = request.upgrade("websocket", response);
-        return match stream_computer_ws(&mut *stream, chat, codec, fps) {
+        return match stream_computer_ws(&mut *stream, db, chat, codec, fps) {
             Err(error) if crate::server::client_disconnected(&error) => Ok(()),
             result => result,
         };
     }
     if request.method() == &tiny_http::Method::Get && operation == "stream" {
-        let mut reader = PreviewStreamReader::start(chat.to_owned());
+        let mut reader = PreviewStreamReader::start(db.clone(), chat.to_owned());
         let mut writer = request.into_writer();
         return match crate::ui_session_events::write_sse_feed(&mut reader, &mut *writer) {
             Err(error) if crate::server::client_disconnected(&error) => Ok(()),
@@ -1604,6 +1735,93 @@ fn refresh_permissions_locked(desktop: &mut Desktop) {
     }
 }
 
+fn browser_name(bundle: &Value) -> Option<&'static str> {
+    browser_bundle_name(bundle.as_str()?)
+}
+
+fn browser_bundle_name(bundle: &str) -> Option<&'static str> {
+    match bundle.to_ascii_lowercase().as_str() {
+        "ai.perplexity.comet" | "com.perplexity.comet" => Some("Comet"),
+        "com.google.chrome" | "com.google.chrome.canary" => Some("Chrome"),
+        "com.apple.safari" => Some("Safari"),
+        "com.microsoft.edgemac" => Some("Edge"),
+        "com.brave.browser" => Some("Brave"),
+        "org.mozilla.firefox" => Some("Firefox"),
+        _ => None,
+    }
+}
+
+fn mac_browser_processes(inventory: &str) -> Vec<(u64, &'static str)> {
+    let mut browser = None;
+    let mut processes = Vec::new();
+    for line in inventory.lines().map(str::trim) {
+        if let Some(bundle) = line.strip_prefix("bundleID=") {
+            browser = bundle.strip_prefix('"').and_then(|value| value.split('"').next())
+                .and_then(browser_bundle_name);
+        } else if let Some(pid) = line.strip_prefix("pid = ") {
+            if let (Some(browser), Some(pid)) = (browser.take(),
+                pid.split_whitespace().next().filter(|_| pid.contains("type=\"Foreground\""))
+                    .and_then(|value| value.parse().ok()))
+            {
+                processes.push((pid, browser));
+            }
+        }
+    }
+    processes
+}
+
+fn browser_windows(desktop: &mut Desktop) -> io::Result<Vec<Value>> {
+    // The helper has no AppKit event loop, so its NSWorkspace app cache can lag.
+    // Use the live LaunchServices inventory for PIDs and the helper for window identity.
+    let processes = std::process::Command::new("/usr/bin/lsappinfo").arg("list").output()
+        .ok().filter(|output| output.status.success()).map(|output|
+            mac_browser_processes(&String::from_utf8_lossy(&output.stdout)))
+        .filter(|pids| !pids.is_empty());
+    let processes = match processes {
+        Some(processes) => processes,
+        None => {
+            let apps = successful(call(desktop, "list_apps", json!({}), &browser_client::unique_id())?)?;
+            apps["result"]["apps"].as_array().into_iter().flatten().filter(|app| app["running"] == true)
+                .filter_map(|app| Some((app["pid"].as_u64()?, browser_name(&app["bundle_id"])?))).collect()
+        }
+    };
+    let mut choices = Vec::new();
+    for (pid, name) in processes {
+        let Ok(reply) = call(desktop, "list_windows", json!({"pid":pid}), &browser_client::unique_id()).and_then(successful) else { continue };
+        for window in reply["result"]["windows"].as_array().into_iter().flatten().filter(|window|
+            window["ax_window"] == true && window["is_on_screen"] == true && window["pid"] == pid) {
+            let Some(id) = window["window_id"].as_u64() else { continue };
+            let Some(title) = window["title"].as_str().filter(|title| !title.trim().is_empty()) else { continue };
+            choices.push(json!({"pid":pid,"windowId":id,"browser":name,"title":title.chars().take(180).collect::<String>()}));
+        }
+    }
+    Ok(choices)
+}
+
+fn choose_browser_window(db: &Database, chat: &str, payload: &Value) -> io::Result<()> {
+    let (Some(pid), Some(window)) = (payload["pid"].as_u64(), payload["window_id"].as_u64()) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Select an exact open browser window"));
+    };
+    with_desktop(|desktop| {
+        if desktop.held.as_ref().is_some_and(|held| held.chat != chat && held.until > Instant::now()) {
+            return Err(io::Error::other("Another chat owns the physical desktop"));
+        }
+        let observed = successful(call(desktop, "inspect", json!({"pid":pid,"window_id":window,"max_elements":1}), &browser_client::unique_id())?)?;
+        if observed["result"]["pid"] != pid || observed["result"]["window_id"] != window
+            || browser_name(&observed["result"]["bundle_id"]).is_none() {
+            return Err(io::Error::other("The selected browser window is no longer available"));
+        }
+        release_chat_lease(desktop, chat)?;
+        desktop.frames.clear();
+        remember_window(desktop, chat, &observed);
+        crate::web_browser::set_panel_target(db, chat, &json!({"mode":"native","pid":pid,"window_id":window}))?;
+        Ok(())
+    })?;
+    crate::web_browser::notify_browser_target(db, chat, &format!(
+        "Browser panel update: the user chose their open Mac browser, pid {pid}, window_id {window}. Use the native computer tools for that exact window. Inspect it before input, honor user control, and leave the previous browser tab intact."
+    ))
+}
+
 fn start_window(desktop: &mut Desktop, chat: &str, app_query: &str) -> io::Result<()> {
     let apps_reply = successful(call(
         desktop,
@@ -1613,62 +1831,62 @@ fn start_window(desktop: &mut Desktop, chat: &str, app_query: &str) -> io::Resul
     )?)?;
     let apps = apps_reply["result"]["apps"]
         .as_array()
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     let needle = app_query.trim().to_lowercase();
-    let mut picked: Option<(u64, u64)> = None;
-    if !needle.is_empty() {
-        for pass in 0..2 {
-            for app in &apps {
-                if app["running"] != true {
-                    continue;
-                }
-                let name = app["name"].as_str().unwrap_or("").to_lowercase();
-                let bid = app["bundle_id"].as_str().unwrap_or("").to_lowercase();
-                let matched = if pass == 0 {
-                    name == needle || bid == needle
-                } else {
-                    name.contains(&needle) || bid.contains(&needle)
-                };
-                if !matched {
-                    continue;
-                }
-                if let Some(win) = app["windows"].as_array().and_then(|w| w.first()) {
-                    if let (Some(pid), Some(wid)) = (win["pid"].as_u64(), win["window_id"].as_u64()) {
-                        picked = Some((pid, wid));
-                        break;
-                    }
-                }
-            }
-            if picked.is_some() {
-                break;
-            }
+    let mut candidates = Vec::new();
+    for app in apps.iter().filter(|app| app["running"] == true) {
+        let name = app["name"].as_str().unwrap_or("").to_lowercase();
+        let bundle = app["bundle_id"].as_str().unwrap_or("").to_lowercase();
+        let exact = !needle.is_empty() && (name == needle || bundle == needle);
+        if !needle.is_empty() && !name.contains(&needle) && !bundle.contains(&needle) {
+            continue;
         }
-        if picked.is_none() {
-            return Err(io::Error::other(format!(
-                "No open window found for '{app_query}'. Open {app_query} on your Mac and try again."
-            )));
-        }
-    } else {
-        // Default to the frontmost running non-blocked app window when no name is specified.
-        for pass in 0..2 {
-            for app in &apps {
-                if app["running"] != true || (pass == 0 && app["frontmost"] != true) {
-                    continue;
-                }
-                if let Some(win) = app["windows"].as_array().and_then(|w| w.first()) {
-                    if let (Some(pid), Some(wid)) = (win["pid"].as_u64(), win["window_id"].as_u64()) {
-                        picked = Some((pid, wid));
-                        break;
-                    }
-                }
-            }
-            if picked.is_some() {
-                break;
-            }
+        if let Some(pid) = app["pid"].as_u64().filter(|_| {
+            app["windows"].as_array().is_some_and(|windows| !windows.is_empty())
+        }) {
+            candidates.push((exact, app["frontmost"] == true, pid, &app["windows"]));
         }
     }
-    let inspect_args = match picked {
+    candidates.sort_by_key(|&(exact, frontmost, _, _)| std::cmp::Reverse((exact, frontmost)));
+    let x11 = native_x11();
+    let mut window = None;
+    let mut inventory_error = None;
+    for (_, _, pid, windows) in candidates {
+        if x11 {
+            if let Some(id) = joinable_window(windows, pid) {
+                window = Some((pid, id));
+                break;
+            }
+            continue;
+        }
+        // Core Graphics also reports small browser overlays as windows. The
+        // per-app inventory distinguishes windows with an exact AX match.
+        let result = call(
+            desktop,
+            "list_windows",
+            json!({"pid":pid}),
+            &browser_client::unique_id(),
+        )
+        .and_then(successful);
+        match result {
+            Ok(reply) => {
+                if let Some(id) = joinable_window(&reply["result"]["windows"], pid) {
+                    window = Some((pid, id));
+                    break;
+                }
+            }
+            Err(error) => inventory_error = Some(error),
+        }
+    }
+    if window.is_none() && !needle.is_empty() {
+        return Err(inventory_error.unwrap_or_else(|| {
+            io::Error::other(format!(
+                "No open window found for '{app_query}'. Open {app_query} on your Mac and try again."
+            ))
+        }));
+    }
+    let inspect_args = match window {
         Some((pid, wid)) => json!({"pid": pid, "window_id": wid}),
         None => json!({}),
     };
@@ -1680,6 +1898,13 @@ fn start_window(desktop: &mut Desktop, chat: &str, app_query: &str) -> io::Resul
     )?)?;
     remember_window(desktop, chat, &observed);
     Ok(())
+}
+
+fn joinable_window(windows: &Value, pid: u64) -> Option<u64> {
+    windows.as_array()?
+        .iter()
+        .filter(|window| window["pid"].as_u64() == Some(pid) && window["ax_window"] != false)
+        .find_map(|window| window["window_id"].as_u64())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1717,51 +1942,44 @@ fn encode_ws_media_frame(
     packet
 }
 
-struct WsPreviewGuard {
-    active: bool,
-}
+struct PreviewStreamGuard(String);
 
-impl Drop for WsPreviewGuard {
+impl Drop for PreviewStreamGuard {
     fn drop(&mut self) {
-        if self.active {
-            if let Ok(mut guard) = state().try_lock() {
-                if let Some(desktop) = guard.as_mut() {
-                    let _ = call(
-                        desktop,
-                        "stop_preview_stream",
-                        json!({}),
-                        &browser_client::unique_id(),
-                    );
-                }
+        if let Ok(mut slot) = state().try_lock() {
+            if let Some(desktop) = slot.as_mut().filter(|d| d.preview_stream.as_ref() == Some(&self.0)) {
+                desktop.preview_stream = None;
+                let _ = call(desktop, "stop_preview_stream", json!({}), &browser_client::unique_id());
             }
         }
     }
 }
 
+fn start_panel_preview(db: &Database, chat: &str, args: Value) -> io::Result<(Value, Option<PreviewStreamGuard>)> {
+    with_desktop(|desktop| {
+        let reply = preview_call(desktop, db, chat, "start_preview_stream", args)?;
+        let stream = if reply["status"] == "ok" {
+            let id = browser_client::unique_id();
+            desktop.preview_stream = Some(id.clone());
+            Some(PreviewStreamGuard(id))
+        } else {
+            None
+        };
+        Ok((reply, stream))
+    })
+}
+
 fn stream_computer_ws<S: io::Read + io::Write + ?Sized>(
     ws: &mut S,
+    db: &Database,
     chat: &str,
     codec: &str,
     fps: u64,
 ) -> io::Result<()> {
     let max_dim = if codec == "h264" { 1280 } else { 960 };
-    let start_reply = with_desktop(|desktop| {
-        let token = desktop
-            .preview
-            .as_ref()
-            .filter(|(owner, _, _)| owner == chat)
-            .map(|(_, token, _)| token.clone())
-            .ok_or_else(|| io::Error::other("no preview grant"))?;
-        call(
-            desktop,
-            "start_preview_stream",
-            json!({"preview_id": token, "max_image_dimension": max_dim, "fps": fps, "codec": codec}),
-            &browser_client::unique_id(),
-        )
-    });
-    match start_reply {
-        Ok(ref reply) if reply["status"] == "ok" => {}
-        Ok(reply) => {
+    let stream = match start_panel_preview(db, chat, json!({"max_image_dimension": max_dim, "fps": fps, "codec": codec})) {
+        Ok((_, Some(stream))) => stream,
+        Ok((reply, None)) => {
             let msg = json!({"type": "fallback", "payload": reply}).to_string();
             let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
             return Ok(());
@@ -1771,9 +1989,7 @@ fn stream_computer_ws<S: io::Read + io::Write + ?Sized>(
             let _ = crate::web_browser::write_ws_frame(ws, 0x1, msg.as_bytes());
             return Ok(());
         }
-    }
-
-    let _guard = WsPreviewGuard { active: true };
+    };
     let initial_status = status(chat);
     let mut last_status_str = initial_status.to_string();
     crate::web_browser::write_ws_frame(
@@ -1803,6 +2019,9 @@ fn stream_computer_ws<S: io::Read + io::Write + ?Sized>(
             } else {
                 let desktop = slot.as_mut().unwrap();
                 let outcome = (|| -> io::Result<Value> {
+                    if desktop.preview_stream.as_ref() != Some(&stream.0) {
+                        return Err(io::Error::other("Preview stream was replaced"));
+                    }
                     let Some((_, token, _)) = desktop
                         .preview
                         .as_ref()
@@ -1938,9 +2157,10 @@ fn format_sse_event(event: &str, data: &Value) -> Vec<u8> {
 }
 
 struct PreviewStreamReader {
+    db: Database,
     chat: String,
     started: bool,
-    streaming: bool,
+    stream: Option<PreviewStreamGuard>,
     done: bool,
     seq: u64,
     last_status: Value,
@@ -1948,11 +2168,12 @@ struct PreviewStreamReader {
 }
 
 impl PreviewStreamReader {
-    fn start(chat: String) -> Self {
+    fn start(db: Database, chat: String) -> Self {
         Self {
+            db,
             chat,
             started: false,
-            streaming: false,
+            stream: None,
             done: false,
             seq: 0,
             last_status: Value::Null,
@@ -1962,50 +2183,20 @@ impl PreviewStreamReader {
 
     fn init_stream(&mut self) -> Vec<u8> {
         self.started = true;
-        let outcome = with_desktop(|desktop| {
-            let token = desktop
-                .preview
-                .as_ref()
-                .filter(|(owner, _, _)| owner == &self.chat)
-                .map(|(_, token, _)| token.clone())
-                .ok_or_else(|| io::Error::other("no preview grant"))?;
-            call(
-                desktop,
-                "start_preview_stream",
-                json!({"preview_id": token, "max_image_dimension": 960, "fps": 12}),
-                &browser_client::unique_id(),
-            )
-        });
+        let outcome = start_panel_preview(&self.db, &self.chat, json!({"max_image_dimension": 960, "fps": 12}));
         match outcome {
-            Ok(reply) if reply["status"] == "ok" => {
-                self.streaming = true;
+            Ok((_, Some(stream))) => {
+                self.stream = Some(stream);
                 self.last_status = status(&self.chat);
                 format_sse_event("status", &self.last_status)
             }
-            Ok(reply) => {
+            Ok((reply, None)) => {
                 self.done = true;
                 format_sse_event("fallback", &reply)
             }
             Err(error) => {
                 self.done = true;
                 format_sse_event("fallback", &json!({"error": error.to_string()}))
-            }
-        }
-    }
-}
-
-impl Drop for PreviewStreamReader {
-    fn drop(&mut self) {
-        if self.streaming {
-            if let Ok(mut guard) = state().try_lock() {
-                if let Some(desktop) = guard.as_mut() {
-                    let _ = call(
-                        desktop,
-                        "stop_preview_stream",
-                        json!({}),
-                        &browser_client::unique_id(),
-                    );
-                }
             }
         }
     }
@@ -2038,6 +2229,9 @@ impl io::Read for PreviewStreamReader {
                 } else {
                     let desktop = slot.as_mut().unwrap();
                     let outcome = (|| -> io::Result<Value> {
+                        if desktop.preview_stream.as_ref() != self.stream.as_ref().map(|stream| &stream.0) {
+                            return Err(io::Error::other("Preview stream was replaced"));
+                        }
                         let Some((_, token, _)) = desktop
                             .preview
                             .as_ref()

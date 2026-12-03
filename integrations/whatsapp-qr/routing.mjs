@@ -1,4 +1,4 @@
-export const bareJid = (jid) => String(jid || "").split("@")[0].split(":")[0];
+const bareJid = (jid) => String(jid || "").split("@")[0].split(":")[0];
 
 export function toWhatsAppJid(value) {
   const target = String(value || "");

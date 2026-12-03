@@ -202,7 +202,7 @@ function startBackend() {
   startupLog = "";
   child = spawn(binary, ["serve", workspace, join(root, "state"), "127.0.0.1:0"], {
     env: {
-      HOME: process.env.HOME,
+      HOME: root,
       PATH: process.env.PATH,
       KAGEHA_SERVER_TOKEN: token,
       KAGEHA_CREDENTIAL_KEY_FILE: join(root, "key"),
@@ -432,6 +432,7 @@ try{
   };
   const journal = new DatabaseSync(join(root, 'state', 'native-chats.sqlite'));
   try {
+    journal.exec('PRAGMA busy_timeout = 5000');
     const setPhase = journal.prepare('UPDATE ui_turn_checkpoints SET phase=? WHERE turn_id=?');
     setPhase.run('unverified', saved.turn_id);
     await assert.rejects(api('/api/chat/send', resumeBody), /original receipt/);

@@ -7,6 +7,8 @@ import http from 'node:http';
 import https from 'node:https';
 import {createHash} from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
+import {readBrowserReceipts} from './fixtures/browser_receipts.mjs';
 const app=process.env.KAGEHA_LOOP_BIN,browser=process.env.KAGEHA_BROWSER_BIN;
 const credentialService=process.env.KAGEHA_TEST_BROWSER_CREDENTIAL_SERVICE==='1';
 assert(app&&browser,'Set absolute KAGEHA_LOOP_BIN and KAGEHA_BROWSER_BIN');
@@ -31,6 +33,11 @@ const model=http.createServer(async(req,res)=>{
  let raw='';for await(const b of req)raw+=b;
  assert(!raw.includes('Aa1!'),'Password exposed to model');
  const payload=JSON.parse(raw);modelCalls++;
+ if(!payload.tools?.length){
+  res.setHeader('Content-Type','application/json');
+  res.end(JSON.stringify({choices:[{message:{role:'assistant',content:JSON.stringify({lessons:[]})}}]}));
+  return;
+ }
  assert(payload.tools.some(t=>t.function.name==='browser_credential'));
  assert(payload.tools.some(t=>t.function.name==='browser_fill_credential'));
  const last=payload.messages.at(-1),intent=payload.messages.filter(m=>m.role==='user').at(-1).content;
@@ -73,14 +80,24 @@ try{
  const observed=await turn('tabs '+selected.target_id);assert(observed.observation_id);
  const created=await turn('credential');assert.equal(created.status,'completed');const credential=created.result.credential;assert.match(credential,/^cred_[0-9a-f]{64}$/);
  assert.equal((await turn('credential')).result.credential,credential);
- const blocked=await turn('first '+credential,{read_only_tabs:[selected.target_id],blocked_control_names:['Submit']},true);assert(blocked.includes('browser_task_scope_read_only'));
- if(fs.existsSync(state+'/action-receipts.json'))assert(!JSON.parse(fs.readFileSync(state+'/action-receipts.json','utf8')).some(r=>r.action==='fill'));
+ const blocked=await turn('first '+credential,{read_only_tabs:[selected.target_id],blocked_control_names:['Submit']},true);
+ const blockedCards=(await api('/api/sessions/'+chat+'/events')).events
+   .filter(event=>event.tool_card?.name==='browser_fill_credential' && event.tool_card.status==='failed');
+ assert(blockedCards.some(event=>event.tool_card.result_preview?.includes('browser_task_scope_read_only')),
+   JSON.stringify({blocked,failures:blockedCards.map(event=>event.tool_card.result_preview)}));
+ assert(!readBrowserReceipts(state).some(r=>r.action==='fill'));
 
  for(const field of ['first','confirm']){const filled=await turn(field+' '+credential);assert.equal(filled.status,'completed');assert.equal(filled.result.steps[0].state,'verified');
   if(field==='first'){
-   const journal=state+'/action-receipts.json';const rows=JSON.parse(fs.readFileSync(journal));
-   const receipt=rows.find(r=>r.action==='fill'&&r.state==='verified');assert(receipt?.input_evidence);
-   receipt.state='dispatching';receipt.result_document_id=null;fs.writeFileSync(journal,JSON.stringify(rows),{mode:0o600});
+   const receipt=readBrowserReceipts(state).find(r=>r.action==='fill'&&r.state==='verified');assert(receipt?.input_evidence);
+   const pendingReceipt={...receipt,state:'returned'};
+   // Simulate a lost acknowledgement in this disposable fixture.
+   const journal=new DatabaseSync(path.join(state,'action-journal.sqlite'));
+   try {
+    const changed=journal.prepare("UPDATE receipts SET state=?,payload=? WHERE workspace_id=? AND request_id=? AND state='verified'")
+      .run(pendingReceipt.state,JSON.stringify(pendingReceipt),chat,receipt.request_id);
+    assert.equal(changed.changes,1);
+   } finally {journal.close();}
    const pending=await turn('receipts');assert.equal(pending.receipts.length,1);
    const recovered=await turn('reconcile '+receipt.request_id);
    assert.equal(recovered.postcondition_matches,true);assert.equal(recovered.input_sent,false);assert.equal(recovered.receipt.state,'verified');

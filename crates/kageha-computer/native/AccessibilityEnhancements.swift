@@ -18,6 +18,7 @@ final class ManualAXManager {
     "company.thebrowser.browser",
     "com.vivaldi.vivaldi",
     "com.operasoftware.opera",
+    "ai.perplexity.comet",
     "com.perplexity.comet",
     "com.microsoft.vscode",
     "com.microsoft.vscodeinsiders",

@@ -81,6 +81,7 @@ export interface ToolCard {
   sideEffect?: string;
   policyGrant?: string;
   browserTarget?: BrowserActivityTarget;
+  computerPanel?: boolean;
   observedSource?: { url: string; title?: string };
   researchRecovery?: { recovered: true; reason?: string; attemptedBackends: string[] };
   connectorOutcome?: { connector: "gmail" | "google-drive"; account?: string; state: string; operation: string; recovery?: "manage_access"; showRecovery?: boolean; revision?: number; agents?: string[]; turnId?: string };

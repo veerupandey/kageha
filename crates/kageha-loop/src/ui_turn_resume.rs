@@ -415,7 +415,7 @@ pub(crate) enum Resolution {
 }
 
 /// Validation tools that only read state, so they can be dispatched again.
-const READ_ONLY_VALIDATIONS: &[&str] = &["browser_validate"];
+const READ_ONLY_VALIDATIONS: &[&str] = &["browser_validate", "computer_validate"];
 
 /// Host-owned task-state tools with the `Action` effect that are safe to dispatch again
 /// after a restart or "Resume task" ([`Resolution::HostState`]). External actions are not

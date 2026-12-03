@@ -160,31 +160,6 @@ fn personal_research_tool(name: &str, depth: u32) -> bool {
         )
 }
 
-const BROWSER_SKILL: &str = include_str!("../../../resources/skills/browser-interaction/SKILL.md");
-
-fn browser_recovery_reference(tool: &str, code: &str) -> Option<&'static str> {
-    if !tool.starts_with("browser_") {
-        return None;
-    }
-    match code {
-        "observation_stale" | "stale_observation" | "browser_binding_changed" =>
-            Some("Read the original tab again. Match the same control uniquely on the new observation before one pre-dispatch retry."),
-        "element_obscured" | "element_not_actionable" =>
-            Some("Inspect the foreground panel for an overlay intercepting input. Dismiss it through its normal control if appropriate, or use an observed section link, then inspect the destination."),
-        "combobox_not_searchable" | "combobox_option_not_actionable" =>
-            Some("Inspect the expanded list for a unique visible option. If it cannot be selected by the supported browser controls, hand off the original tab."),
-        "combobox_option_missing" | "combobox_results_stale" =>
-            Some("Read the original result. The browser may have used its one shorter query. If it offered manual control, leave the field and tab for the user."),
-        "browser_user_control" | "browser_sign_in_pending" | "browser_form_handoff_pending" =>
-            Some("Keep the exact tab open for the user. Resume by reading the returned tab before input."),
-        "action_receipt_pending" | "script_upload_unconfirmed" =>
-            Some("Check the original receipt and the current tab state. Reconcile by request ID before any further mutation."),
-        "browser_capacity_exceeded" =>
-            Some("Check for an existing suitable tab. Shared capacity can be full even when this chat has zero tabs. Preserve pending work in other sessions."),
-        _ => None,
-    }
-}
-
 /// Largest full result kept for a tool card; the runtime's transport allowance.
 const CARD_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const GMAIL_PREPARATION_SPILL_EVENT: &str = "personal_gmail_preparation_spill";
@@ -248,18 +223,25 @@ fn personal_gmail_preparation_spec(name: &str, messages: &[Value]) -> Option<Val
     })
 }
 
-fn validate_browser_fields(client: &mut Client, selection: &Value, assertions: &Value, saved_only: bool) -> io::Result<(Option<Value>, Vec<Value>)> {
+fn browser_field_assertions(assertions: &Value) -> io::Result<&Vec<Value>> {
     let assertions=assertions.as_array().filter(|items|!items.is_empty() && items.len()<=32)
         .ok_or_else(||io::Error::other("Provide one to 32 explicit field assertions"))?;
-    let mut checks=Vec::new();
-    let mut checked_document: Option<Value> = None;
     for assertion in assertions {
-        let selector=assertion["selector"].as_str().filter(|s|!s.is_empty() && s.len()<=512)
+        assertion["selector"].as_str().filter(|s|!s.trim().is_empty() && s.len()<=512)
             .ok_or_else(||io::Error::other("Each assertion needs a bounded observed selector"))?;
         let property=assertion["property"].as_str().unwrap_or("");
         if !matches!(property,"value"|"checked"|"text"|"selected_text"|"selected_label"|"validity.valid") || assertion.get("expected").is_none() {
             return Err(io::Error::other("Assert value, checked, text, selected_text, selected_label or validity.valid against an explicit expected value"));
         }
+    }
+    Ok(assertions)
+}
+
+fn validate_browser_fields(client: &mut Client, selection: &Value, assertions: &Value, saved_only: bool) -> io::Result<(Option<Value>, Vec<Value>)> {
+    let mut checks=Vec::new();
+    let mut checked_document: Option<Value> = None;
+    for assertion in browser_field_assertions(assertions)? {
+        let selector=assertion["selector"].as_str().expect("validated selector");
         let result=client.call("query_tab",json!({"selection":browser_client::target(selection),"selector":selector,"limit":2}),None)?;
         let doc_opt = result["observation"]["document_id"].as_str()
             .or_else(|| result["observation"]["tab_document_id"].as_str())
@@ -298,6 +280,37 @@ fn selected_browser_url(selection: &Value) -> Option<&str> {
         .find(|tab| tab["target_id"] == selection["target_id"])?["url"].as_str()
 }
 
+fn browser_field_validation(client: &mut Client, selection: &Value, assertions: &Value,
+    call_id: &str, reload: Option<(&str, &Value)>) -> io::Result<Value> {
+    let url = selected_browser_url(selection);
+    let (document, checks) = validate_browser_fields(client, selection, assertions, reload.is_some())?;
+    let passed = checks.iter().all(|check| check["passed"] == true);
+    let persistence = if let Some((reference, evidence)) = reload {
+        let current = client.selection()?;
+        if !matches_reload(evidence, &current) || document.as_ref() != Some(&evidence["document_id"])
+            || browser_client::target(&current) != browser_client::target(selection) {
+            return Err(tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
+                "The validated page is no longer the tab and document loaded by the referenced reload."));
+        }
+        json!({"verified":passed,"after_reload":reference,"source_document_id":evidence["source_document_id"]})
+    } else { Value::Null };
+    let mut result = json!({"tool_call_id":call_id,"validation_evidence_reference":format!("tool:{call_id}"),
+        "page":{"target_id":selection["target_id"],"browser_id":selection["browser_id"],"profile":selection["profile"],"document_id":document,"url":url},
+        "validation":{"passed":passed,"checks":checks},"persistence":persistence,
+        "scope":"Only the explicit assertions were checked; this does not prove submission or unasserted facts."});
+    if result["persistence"]["verified"] == true {
+        result["saved_fields_proof"] = json!({"type":"browser_saved_fields","target_id":selection["target_id"],
+            "source_url":url,"assertions":assertions});
+        result["completion_step"] = json!("If this proof was not attached, use saved_fields_proof and validation_evidence_reference as proof and saved_validation_ref on the existing save outcome. Represent an ordinary form save and readback as one validation outcome. Amend its existing ID if needed. No more browser input is required for the checked values.");
+    }
+    Ok(result)
+}
+
+fn matches_reload(reload: &Value, selection: &Value) -> bool {
+    reload["browser_id"] == selection["browser_id"] && reload["target_id"] == selection["target_id"]
+        && reload["url"].as_str() == selected_browser_url(selection)
+}
+
 fn compact_form_observation(value: &mut Value) {
     if value["controls"].as_array().is_some_and(|controls| controls.iter().any(|control| control["selection_tool"] == "browser_select")) {
         if let Some(fields) = value.as_object_mut() {
@@ -330,7 +343,29 @@ fn verification_schema() -> Value {
         "source_url":{"type":"string","description":"Exact URL reopened by browser_reload."},
         "assertions":browser_assertions_schema(),
     },"required":["type","target_id","source_url","assertions"],"additionalProperties":false});
-    json!({"anyOf":[saved_fields,other]})
+    let mut computer = computer_state_properties();
+    computer["type"] = json!({"type":"string","enum":["computer_state"]});
+    let computer_state = json!({"type":"object","properties":computer,
+        "required":["type","pid","window_id","assertions"],"additionalProperties":false});
+    json!({"anyOf":[saved_fields,computer_state,other]})
+}
+
+fn computer_state_properties() -> Value {
+    let selector = json!({"type":"object","properties":{
+        "role":{"type":"string","minLength":1,"maxLength":64},
+        "label":{"type":"string","minLength":1,"maxLength":512,"description":"Exact observed AX label, when needed to identify the control."}
+    },"required":["role"],"additionalProperties":false});
+    json!({
+        "pid":{"type":"integer","minimum":1},
+        "window_id":{"type":"integer","minimum":1},
+        "assertions":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","properties":{
+            "element":selector,
+            "within":selector,
+            "region":{"type":"string","enum":["application","web_content"],"description":"Application excludes web content. Web content requires an AXWebArea."},
+            "value":{"type":["string","number","boolean"],"description":"Exact observed AX value, preserving its type."},
+            "enabled":{"type":"boolean"}
+        },"required":["element"],"additionalProperties":false}}
+    })
 }
 
 /// What a tool call changes. Host-only metadata: the model never sees it.
@@ -562,6 +597,7 @@ pub(crate) const CAPABILITIES: &[CapabilitySpec] = &[
     live_read("computer_windows"),
     live_read("computer_activity"),
     live_read("computer_inspect"),
+    effect("computer_validate", Effect::Validation, &[OutcomeKind::Action, OutcomeKind::Validation]),
     live_read("computer_inspect_region"),
     live_read("computer_resolve_text_range"),
     effect("computer_observe", Effect::Action, &[]),
@@ -839,19 +875,6 @@ impl native_chat::ToolHost for Tools<'_> {
         Some(excerpt)
     }
     fn known_fix(&self,call:&kageha_runtime::execution::ToolCall,content:&str,is_error:bool)->Option<Value> {
-        if is_error && call.name.starts_with("browser_")
-            && std::env::var("KAGEHA_BROWSER_RECOVERY").as_deref() == Ok("just-in-time") {
-            let error: Value = serde_json::from_str(content.strip_prefix("Tool failed: ").unwrap_or(content)).ok()?;
-            let code = error["error_code"].as_str()?;
-            if let Some(reference) = browser_recovery_reference(&call.name, code) {
-                let mut seen = self.read_blockers.lock().ok()?;
-                let key = format!("recovery-reference:{}:{code}", call.name);
-                if !seen.contains_key(&key) {
-                    seen.insert(key, (code.to_owned(), 1));
-                    return Some(json!({"source":"browser-interaction","steps":[reference]}));
-                }
-            }
-        }
         crate::ui_learning::known_fix(self.db,self.turn,call,content,is_error)
     }
     fn progress_inputs(&self)->io::Result<kageha_contracts::execution::ProgressInputs> {crate::ui_progress::for_turn(self)}
@@ -1005,6 +1028,18 @@ impl native_chat::ToolHost for Tools<'_> {
             "computer_launch_app" | "computer_request_control" => Some("computer_execute"),
             _ => None,
         };
+        let browser_read = match name {
+            "browser_reload" if call["arguments"].get("assertions").is_some() => Some("browser_validate"),
+            "browser_click" if call["arguments"]["observe_after"] == true => Some("browser_snapshot"),
+            _ => None,
+        };
+        if let Some(read) = browser_read {
+            let gate = kageha_policy::specialist::evaluate(&policies, read)?;
+            if !gate.allowed || gate.review || policy.requires_manual(read) || !self.scheduled_tool_allowed(read) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The follow-up browser read must be requested separately under this policy."));
+            }
+            policy.check_action(read)?;
+        }
         if let Some(dependency) = host_dependency {
             if self.depth != 0 || !self.remote.is_null() || !self.workflow.is_null() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Host access requires the local owning chat"));
@@ -1188,27 +1223,30 @@ impl Tools<'_> {
         }
         match crate::ui_task_completion::attach_submission(self.db,self.chat,self.turn,content) {
             Ok(None) => {
-                let Some(name) = call["name"].as_str().filter(|name| name.starts_with("browser_")) else {
+                let Some(name) = call["name"].as_str().filter(|name| name.starts_with("browser_") || *name == "computer_validate") else {
                     return Ok(content.to_owned());
                 };
                 let Ok(mut value @ Value::Object(_)) = serde_json::from_str::<Value>(content) else {
                     return Ok(content.to_owned());
                 };
                 let mut changed = false;
-                match crate::ui_task_completion::attach_browser_result(self.db,self.chat,self.turn,call,&value) {
+                let combined_readback = name == "browser_reload" && value["readback"]["validation"].is_object();
+                let validation_call;
+                let (proof_call, proof_result) = if combined_readback {
+                    // The reload was recorded above. Register its fresh readback as a separate
+                    // host observation so standalone and combined validation use the same proof checks.
+                    let readback = &value["readback"];
+                    validation_call = json!({"id":readback["tool_call_id"],"name":"browser_validate",
+                        "arguments":{"after_reload":call["id"],"assertions":call["arguments"]["assertions"]}});
+                    crate::ui_task_completion::remember_tool(self.db,self.chat,self.turn,&validation_call,&readback.to_string())
+                        .map_err(|_| kageha_contracts::execution::uncertain_stop("The tab was reloaded but its readback evidence could not be saved. Check the existing reload before sending more input."))?;
+                    (&validation_call, readback)
+                } else { (call, &value) };
+                match crate::ui_task_completion::attach_observed_result(self.db,self.chat,self.turn,proof_call,proof_result) {
                     Ok(Some(proof)) => { value["outcome_evidence"] = proof; changed = true; }
                     Ok(None) => {}
                     Err(error) => {
                         eprintln!("could not attach {name} outcome evidence: {error}");
-                    }
-                }
-                if matches!(std::env::var("KAGEHA_BROWSER_RECOVERY").as_deref(), Ok("skill" | "just-in-time")) {
-                    if let Ok(mut seen) = self.read_blockers.lock() {
-                        if !seen.contains_key("browser-interaction-skill") {
-                            seen.insert("browser-interaction-skill".into(), (String::new(), 1));
-                            value["browser_interaction_skill"] = json!(BROWSER_SKILL);
-                            changed = true;
-                        }
                     }
                 }
                 Ok(if changed { value.to_string() } else { content.to_owned() })
@@ -1806,14 +1844,15 @@ impl Tools<'_> {
         if name == "web_fetch" && browser_client::configured() {
             let scope = crate::ui_research::source_scope(self.chat, self.turn, &self.persona["id"], &self.browser_constraints);
             let mut window = args.clone();
-            if window.get("window_chars").is_none() && std::env::var("KAGEHA_CONTEXT_ASSEMBLY").as_deref() == Ok("stable") {
+            let records = args.get("records");
+            if records.is_none() && window.get("window_chars").is_none() && std::env::var("KAGEHA_CONTEXT_ASSEMBLY").as_deref() == Ok("stable") {
                 window["window_chars"] = json!(2400);
             }
             let mut page = crate::ui_research::progressive_stored(self.db, self.chat, &scope, &window, self.cancel, || {
                 let url = args["url"].as_str().filter(|url| url.starts_with("https://") && url.len() <= 2048)
                     .ok_or_else(|| io::Error::other("Provide an HTTPS URL for the public source"))?;
-                if let Some(page) = crate::ui_research::official_source(url, control) {
-                    return page;
+                if records.is_none() {
+                    if let Some(page) = crate::ui_research::official_source(url, control) { return page; }
                 }
                 let unavailable = |status| {
                     let mut detail = json!({
@@ -1821,9 +1860,9 @@ impl Tools<'_> {
                         "summary":if status == 404 { "This URL was not found. Look up the current official listing or mark the detail unverified." } else { "The source did not provide a readable page. Continue with another source." }
                     });
                     if matches!(status, 401 | 403 | 404) {
-                        if let Some(sources) = crate::ui_research::edgar_alternatives(url) {
+                        if let Some(sources) = crate::ui_research::publisher_alternatives(url) {
                             detail["alternative_sources"] = sources;
-                            detail["summary"] = json!("The EDGAR archive page was unavailable. Use SEC submissions to verify the filing identity, SEC Company Concept records for tagged facts, and the matching issuer statements for passages or untagged facts.");
+                            detail["summary"] = json!("This source was unavailable. Check the publisher's alternative links and the web_research skill.");
                         }
                     }
                     io::Error::other(detail.to_string())
@@ -1843,14 +1882,14 @@ impl Tools<'_> {
                     // An error closes the protocol connection. Give each read backend its own connection.
                     let mut client = if self.remote.is_null() { web_browser::connect(self.db, self.chat, "agent")? }
                         else { browser_client::Client::connect(self.chat, "agent")? };
-                    client.call_controlled(
-                        "read_page", json!({"url":url,"backend":backend,"max_chars":8000,
-                            "offset":args["offset"].as_u64().unwrap_or(0),
-                            "title_contains":args["title_contains"].as_str().unwrap_or(""),"retain_text":true}), None,
-                        &browser_client::unique_id(), &control,
-                    )
+                    let mut params = json!({"url":url,"backend":backend,"max_chars":8000,
+                        "offset":args["offset"].as_u64().unwrap_or(0),
+                        "title_contains":args["title_contains"].as_str().unwrap_or(""),"retain_text":records.is_none()});
+                    if let Some(records) = records { params["records"] = records.clone(); }
+                    client.call_controlled("read_page", params, None, &browser_client::unique_id(), &control)
                 };
-                let page = crate::ui_research::fetch(url, self.cancel, &self.read_blockers, read)?;
+                let page = if records.is_some() { read("http", 16)? }
+                    else { crate::ui_research::fetch(url, self.cancel, &self.read_blockers, read)? };
                 if !crate::ui_research::readable(&page) {
                     let status = page["status"].as_u64().unwrap_or(0);
                     if (400..500).contains(&status) && !matches!(status, 408 | 429) {
@@ -1861,6 +1900,10 @@ impl Tools<'_> {
                         "Source could not be verified (HTTP {}). Effective URL: {}",
                         status, page["url"].as_str().unwrap_or(url),
                     )));
+                }
+                if records.is_some() && page["format"] != "json_records" {
+                    return Err(tool_error(io::ErrorKind::InvalidData, "research_record_query_unavailable", false,
+                        "This read did not return the requested JSON records."));
                 }
                 Ok(page)
             })?;
@@ -1889,6 +1932,25 @@ impl Tools<'_> {
             let shared=crate::ui_knowledge::list_scoped(self.db,&scope)?;
             return crate::ui_agents::knowledge_context(self.db,self.persona["id"].as_str().unwrap_or("main"))
                 .map(|v|json!({"files":v,"shared":shared,"capabilities":kageha_knowledge::capabilities()}).to_string()).map_err(|(_,e)|io::Error::other(e));
+        }
+        if name == "computer_validate" {
+            if self.machine.is_some() || !self.remote.is_null() || crate::docker_desktop::selected(self.db, self.chat)? || !cfg!(target_os = "macos") {
+                return Err(io::Error::other("Accessibility validation needs a local Mac window"));
+            }
+            crate::supervisor::require("computer")?;
+            let proof = crate::ui_computer_state::requirement(args)?;
+            let read = json!({"id":call["id"],"name":"computer_inspect","arguments":{
+                "pid":args["pid"],"window_id":args["window_id"],"disable_diff":true,"condense":false,"max_elements":2000
+            }});
+            let content = self.observe_with_recovery(format!("computer:{name}:{}:{}", args["pid"], args["window_id"]),
+                || crate::computer_host::tool(self.db, self.chat, self.turn, &read, self.cancel))?;
+            let validation = crate::ui_computer_state::verify(&serde_json::from_str(&content)?, &proof);
+            let mut result = json!({"validation":validation,"input_sent":false});
+            if validation["passed"] == true {
+                result["proof"] = serde_json::to_value(proof)?;
+                result["evidence_reference"] = json!(format!("tool:{}", call["id"].as_str().unwrap_or_default()));
+            }
+            return Ok(result.to_string());
         }
         if name.starts_with("computer_") {
             if self.machine.is_some() || crate::docker_desktop::selected(self.db, self.chat)? || crate::linux_session::mode(&self.remote) == Some("desktop") {
@@ -2064,8 +2126,17 @@ impl Tools<'_> {
                 match crate::ui_task_completion::attach_late_saved_fields(self.db, self.chat, self.turn, &ids, reference,
                     |page, assertions| self.recheck_saved_fields(page, assertions)) {
                     Ok(Some(evidence)) => result["outcome_evidence"] = evidence,
-                    Ok(None) | Err(_) => result["saved_validation_status"] = json!({"status":"unverified",
-                        "summary":"This saved validation could not be matched and rechecked on the original reloaded tab. The requirement is recorded and remains unverified."}),
+                    other => {
+                        result["saved_validation_status"] = json!({"status":"unverified",
+                            "summary":"The saved check did not verify on the original reloaded tab. Inspect that tab before rechecking. The requirement remains open."});
+                        if let Err(error) = other {
+                            if let Ok(detail) = serde_json::from_str::<Value>(&error.to_string()) {
+                                if let Some(code) = detail["error_code"].as_str() {
+                                    result["saved_validation_status"]["error_code"] = json!(code);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             return Ok(result.to_string());
@@ -2821,7 +2892,22 @@ impl Tools<'_> {
         ) {
             return Err(io::Error::other("Unsupported tool"));
         }
+        if name == "browser_tabs" && args["tab_handle"].is_null()
+            && self.machine.is_none() && self.remote.is_null()
+        {
+            let target = web_browser::selected_panel_target(self.db, self.chat)?;
+            if target["mode"] == "native" {
+                return Ok(json!({"native_target":{"pid":target["pid"],"window_id":target["window_id"]},
+                    "next":"The user selected this Mac browser window. Inspect it with computer_inspect. For input, request control as needed and observe this same window."}).to_string());
+            }
+        }
         crate::supervisor::require("browser")?;
+        if self.machine.is_none() && self.remote.is_null()
+            && !matches!(name, "browser_tabs" | "browser_snapshot" | "browser_inspect" | "browser_validate"
+                | "browser_preview_status" | "browser_receipts" | "browser_reconcile")
+        {
+            web_browser::require_managed_target(self.db, self.chat)?;
+        }
         if self.machine.is_some() && web_browser::machine_user(self.db, self.chat)? == Some(true)
             && !matches!(name, "browser_tabs" | "browser_snapshot" | "browser_inspect" | "browser_validate" | "browser_receipts" | "browser_preview_status") {
             return Err(io::Error::other("The user controls the Docker workstation"));
@@ -2980,40 +3066,25 @@ impl Tools<'_> {
             return Ok(snapshot.to_string());
         }
         if name == "browser_validate" {
-            let url = selected_browser_url(&selection);
             let reload = if let Some(reference) = args["after_reload"].as_str() {
-                let evidence = crate::ui_task_completion::reload_evidence(self.db,self.chat,self.turn,reference)?
-                    .filter(|r| r["browser_id"] == selection["browser_id"]
-                        && r["target_id"] == selection["target_id"] && r["url"].as_str() == url)
-                    .ok_or_else(|| tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
-                        "Use the exact successful browser_reload tool-call ID for the current managed tab and URL."))?;
+                let reference = if reference == "current" {
+                    crate::ui_task_completion::current_reload_ref(self.db, self.chat, self.turn, &selection, selected_browser_url(&selection))?
+                } else { Some(reference.to_owned()) };
+                let missing = || tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
+                    "The current tab and document need a successful reload in this turn. Use after_reload=current to resolve it without a tool-call ID.");
+                let reference = reference.ok_or_else(missing)?;
+                let evidence = crate::ui_task_completion::reload_evidence(self.db,self.chat,self.turn,&reference)?
+                    .filter(|r| matches_reload(r, &selection))
+                    .ok_or_else(missing)?;
                 Some((reference, evidence))
             } else { None };
-            let (checked_document, checks) = validate_browser_fields(&mut client, &selection, &args["assertions"], reload.is_some())?;
-            let passed = checks.iter().all(|check| check["passed"] == true);
             let call_id = call["id"].as_str().unwrap_or("");
-            let persistence = if let Some((reference, evidence)) = reload {
-                if checked_document.as_ref() != Some(&evidence["document_id"])
-                    || selected_browser_url(&client.selection()?) != evidence["url"].as_str() {
-                    return Err(tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
-                        "The validated document is no longer the document loaded by the referenced reload." ));
-                }
-                json!({"verified":passed,"after_reload":reference,"source_document_id":evidence["source_document_id"]})
-            } else { Value::Null };
-            let mut result = json!({
-                "tool_call_id": call_id,
-                "validation_evidence_reference": format!("tool:{call_id}"),
-                "page": {"target_id": selection["target_id"], "browser_id": selection["browser_id"], "profile":selection["profile"], "document_id": checked_document, "url":url},
-                "validation": {"passed": passed, "checks": checks},
-                "persistence": persistence,
-                "scope": "Only the explicit assertions were checked; this does not prove submission or unasserted facts."
-            });
-            if result["persistence"]["verified"] == true {
-                result["saved_fields_proof"] = json!({"type":"browser_saved_fields","target_id":selection["target_id"],
-                    "source_url":url,"assertions":args["assertions"]});
-                result["completion_step"] = json!("If this proof was not attached, use saved_fields_proof and validation_evidence_reference as proof and saved_validation_ref on the existing save outcome. Represent an ordinary form save and readback as one validation outcome. Amend its existing ID if needed. No more browser input is required for the checked values.");
-            }
+            let result = browser_field_validation(&mut client, &selection, &args["assertions"], call_id,
+                reload.as_ref().map(|(reference, evidence)| (reference.as_str(), evidence)))?;
             return Ok(result.to_string());
+        }
+        if name == "browser_reload" && args.get("assertions").is_some() {
+            browser_field_assertions(&args["assertions"])?;
         }
         if name == "browser_inspect" {
             let mut query=json!({"selection":browser_client::target(&selection),"selector":args["selector"],"limit":args["limit"].as_u64().unwrap_or(4)});
@@ -3863,9 +3934,33 @@ impl Tools<'_> {
                         value["tool_call_id"] = call["id"].clone();
                     }
                     value["next_step"] = json!(if name == "browser_reload" && value["reload"].is_object() {
-                        "For saved-value verification, call browser_validate now with this tool_call_id as after_reload. Read-only validation can use known selectors. Take a fresh observation before further input."
+                        "To verify saved values, call browser_validate with after_reload=current and the known field assertions. Take a fresh observation before any further input."
                     } else if name == "browser_reload" { "The page was reloaded. Take a fresh browser_snapshot before further input." }
                     else { "Navigation committed. Take a fresh browser_snapshot before further input." });
+                    if name == "browser_reload" && args.get("assertions").is_some() && value["reload"].is_object() {
+                        let reference = call["id"].as_str().unwrap_or_default();
+                        let id = browser_client::unique_id();
+                        // A successful reload rotates the binding. Use its fresh selection
+                        // for the read only after checking the approved browser and tab.
+                        let readback = client.selection().and_then(|current| {
+                            if !matches_reload(&value["reload"], &current) {
+                                return Err(tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
+                                    "The selected tab changed after reload. Read the original tab before continuing."));
+                            }
+                            browser_field_validation(&mut client, &current, &args["assertions"], &id,
+                                Some((reference, &value["reload"])))
+                        });
+                        match readback {
+                            Ok(readback) => {
+                                value["readback"] = readback;
+                                value["next_step"] = json!("Inspect readback for the saved values. Take a fresh observation before any further input.");
+                            }
+                            Err(error) => {
+                                value["readback_error"] = serde_json::from_str::<Value>(&error.to_string())
+                                    .unwrap_or_else(|_| json!({"summary":error.to_string()}));
+                            }
+                        }
+                    }
                     value
                 });
             }
@@ -3916,7 +4011,9 @@ impl Tools<'_> {
                 value["committed_value"].is_object() && (value["receipt"]["state"] == "verified"
                     || (value["verification"] == "already_applied" && value["input_sent"] == false))
             });
-            if !verified_choice && !changes_address_form(name, args, &original) { return result; }
+            let observe_click = name == "browser_click" && args["observe_after"] == true
+                && result.as_ref().is_ok_and(|value| value["receipt"]["state"] == "verified");
+            if !verified_choice && !observe_click && !changes_address_form(name, args, &original) { return result; }
             // Retire refs even if dispatch was uncertain. A later write must observe again.
             self.observations.lock().unwrap().entries.retain(|(_, obs)|
                 obs["browser_id"] != selection["browser_id"] || obs["target_id"] != selection["target_id"]);
@@ -3928,7 +4025,7 @@ impl Tools<'_> {
                         result["next_step"] = json!("Use this fresh form_observation for the next field or Save. Keep committed_value for verification after reload.");
                     }
                 }
-                Err(_) => result["next_step"] = json!("Take a fresh browser_snapshot before filling dependent address fields."),
+                Err(_) => result["next_step"] = json!("Take a fresh browser_snapshot before further input."),
             }
             Ok(result)
         })();
@@ -4044,6 +4141,7 @@ impl Tools<'_> {
                         "delivery":{"type":"string","enum":["chat","imessage","whatsapp","sms","email"]},
                         "inline_report":{"type":"boolean","description":"For email, keep the complete report in the body alongside the requested attachments."},
                         "required_pdfs":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"For an email report that requires an exact set of PDFs, list the fixed filenames in delivery order. Files must be created directly under outputs/. An empty array restores standard attachment delivery."},
+                        "required_attachments":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Required .html or .pdf files directly under outputs/, in order. Use {date} for the scheduled local YYYY-MM-DD. Supply this instead of required_pdfs for mixed formats or dated filenames."},
                         "media_followup":{"type":"boolean","description":"Enable optional video for an owner Gmail report when the owner requests this behavior. A late clip goes to the same Gmail thread."},
                         "email":{"type":["object","null"],"additionalProperties":false,"properties":{
                             "account":{"type":["string","null"],"description":"Verified Gmail account ID when the owner explicitly selects it. Null uses the primary Gmail connection."},
@@ -4173,6 +4271,10 @@ impl Tools<'_> {
                 spec("computer_release","Release this chat's desktop lease without input.",json!({}),vec![]),
             ]);
         } else if self.remote.is_null() && crate::computer_host::configured() {
+            if cfg!(target_os = "macos") {
+                tools.push(spec("computer_validate", "Check exact Accessibility state on one Mac window using a fresh read. Run computer_inspect with condense=false to find roles, labels and values. Each assertion must match one element, optionally inside an ancestor selected by within, and match any stated value and enabled state. All assertions must pass. Use region=application for browser chrome and web_content for page elements. This sends no input and returns computer_state proof for the checked state only.",
+                    computer_state_properties(), vec!["pid","window_id","assertions"]));
+            }
             tools.extend([
                 spec("computer_request_control","Request native input for this chat and turn when desktop inspection is read-only. Full access uses chat authorization automatically. Honor user takeover and macOS permissions. Observe the target window after a grant.",json!({"reason":{"type":"string","maxLength":1024}}),vec!["reason"]),
                 spec("computer_launch_app","Launch an installed macOS app by exact bundle ID, such as com.apple.Terminal. Use for a requested desktop task. For a requested file or folder on the Mac, use com.apple.finder with reveal_path to show it in Finder. Verify the window with computer_windows and computer_inspect.",json!({"bundle_id":{"type":"string"},"reason":{"type":"string","maxLength":1024},"reveal_path":{"type":"string","maxLength":4096,"description":"Optional absolute host path to select in Finder (com.apple.finder)."}}),vec!["bundle_id","reason"]),
@@ -4219,7 +4321,12 @@ impl Tools<'_> {
                 ));
             }
             tools.push(spec("news_search", "Discover direct publisher article links in recent BBC, CBC and Global News feeds. Search with a few distinctive headline terms. This is news-only; use web_search for other topics. Results are leads. Read the URL with web_fetch and pass its headline as expected_title before citing.", json!({"query":{"type":"string","minLength":3,"maxLength":200}}), vec!["query"]));
-            tools.push(spec("web_fetch", "Read a public HTTPS URL without opening a user tab. Returns source_id, a bounded text window and next_offset. Use source_id plus offset to read more, search_phrase to find an exact phrase, and window_chars to size the excerpt. Source IDs belong to this chat and turn. source_truncated means extraction was capped; a failed search then cannot establish absence. Greenhouse job feeds retain record-based offset and title_contains semantics; follow feed.next_offset with the URL. Pass expected_title only to verify a news_search headline. Use the visible browser for interaction or sign-in.", json!({"url":{"type":"string","maxLength":2048},"source_id":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"window_chars":{"type":"integer","minimum":1,"maximum":8000},"search_phrase":{"type":"string","minLength":1,"maxLength":200},"title_contains":{"type":"string","maxLength":200},"expected_title":{"type":"string","maxLength":300}}), vec![]));
+            tools.push(spec("web_fetch", "Read a public HTTPS URL without opening a user tab. Use source_id plus offset to read a retained text window, search_phrase to find an exact phrase, and window_chars to size the excerpt. A truncated result cannot establish absence. For a JSON feed, set records to project named scalar fields from an array using JSON Pointers. Repeat the same URL and record query with records.next_offset for the next page. Record queries use record offsets and omit text window arguments. Pass expected_title only to verify a news_search headline. Use the visible browser for interaction or sign-in.", json!({"url":{"type":"string","maxLength":2048},"source_id":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"window_chars":{"type":"integer","minimum":1,"maximum":8000},"search_phrase":{"type":"string","minLength":1,"maxLength":200},"title_contains":{"type":"string","maxLength":200,"description":"Legacy feed filter."},"expected_title":{"type":"string","maxLength":300},
+                "records":{"type":"object","additionalProperties":false,"required":["array_pointer","fields"],"properties":{
+                    "array_pointer":{"type":"string","maxLength":200,"description":"JSON Pointer to the array, or an empty string for a root array."},
+                    "fields":{"type":"object","minProperties":1,"maxProperties":8,"additionalProperties":{"type":"string","maxLength":200},"description":"Output field names and their JSON Pointers relative to each record."},
+                    "contains":{"type":"object","additionalProperties":false,"required":["pointer","text"],"properties":{"pointer":{"type":"string","maxLength":200},"text":{"type":"string","minLength":1,"maxLength":200}},"description":"Optional case-insensitive substring match on a string field."}}}
+            }), vec![]));
             let eligible_mcp = self.mcp_catalog();
             let protected_mailboxes: Vec<String> = crate::ui_mcp::catalog(self.db).unwrap_or_default().iter().filter_map(|row| {
                 let name = row["name"].as_str()?;
@@ -4237,13 +4344,13 @@ impl Tools<'_> {
                 spec("browser_navigate","Visit a URL. Personal browsing reuses an exact matching tab or opens a separate tab by default, preserving the previous page. Set replace_selected_tab=true only when the user explicitly asks to replace this tab. Opening a public website or retrying a read does not require replacement. In-place navigation requires a fresh observation_id and normal browser approval. Preserve drafts and take a fresh snapshot after in-place navigation.",json!({"url":{"type":"string","minLength":1,"maxLength":2048},"observation_id":{"type":"string","minLength":1},"replace_selected_tab":{"type":"boolean"}}),vec!["url","observation_id"]),
                 spec("browser_close","Close one explicitly chosen chat-managed tab, including a shared personal tab. Pass its exact tab_handle from browser_tabs. Preserve active drafts. Works for unreadable tabs, but unresolved actions must be reconciled first. On uncertainty list tabs; never automatically replay a close.",json!({"tab_handle":{"type":"string","minLength":1,"maxLength":128}}),vec!["tab_handle"]),
                 spec("browser_snapshot","Read a fresh browser observation with controls and tab identity.",json!({}),vec![]),
-                spec("browser_validate","Verify explicit values on the selected page without input. For a saved form, use the assertions returned as committed_value by browser_select. Once the page has saved, call browser_reload once and pass that tool-call ID as after_reload here. The host attaches exact saved field proof to the matching validation outcome. If declaring that proof after this check, use saved_fields_proof and saved_validation_ref on the existing save outcome.",json!({"assertions":browser_assertions_schema(),"after_reload":{"type":"string","maxLength":256}}),vec!["assertions"]),
+                spec("browser_validate","Verify explicit values on the selected page without input. For a saved form, use committed_value assertions from browser_select. After Save and one successful browser_reload, set after_reload=current. The host resolves the exact reload of this tab and document from this turn. A specific reload tool-call ID is also accepted. Matching saved-field proof attaches automatically. If the outcome has no proof yet, amend it with the returned saved_fields_proof and pass validation_evidence_reference as saved_validation_ref in the same call.",json!({"assertions":browser_assertions_schema(),"after_reload":{"type":"string","maxLength":256}}),vec!["assertions"]),
                 spec("browser_inspect","Read bounded DOM matches on the selected tab without input. Use returned observation_id and item ref for input to inspected controls. Use next_offset to request more matches. Includes IDs, associated_labels, label_for, labelled_by and bounded ancestor_context to map generic dropdowns to their actual question. Use these relationships and exact observed IDs before selecting an option; never infer question identity from a generic Select One label or index. Also inspects visible validation errors, native validity flags and attachment filenames omitted from accessibility snapshots. Set console=true with selector=body to read bounded buffered console diagnostics. Does not expose password values or change the page.",json!({"selector":{"type":"string","minLength":1,"maxLength":512},"text":{"type":"string","maxLength":512},"frame_id":{"type":"string"},"console":{"type":"boolean"},"offset":{"type":"integer","minimum":0,"maximum":100000},"limit":{"type":"integer","minimum":1,"maximum":12}}),vec!["selector"]),
                 spec("browser_receipts","Default: read only unresolved actions for the selected tab; an empty list says nothing about receipt history. Use outcome_id for submission history across this logical task and continued turns, or request_id for an exact original receipt even after switching or closing tabs. Never repeat uncertain input; use browser_reconcile and fresh state.",json!({"request_id":{"type":"string","maxLength":128},"outcome_id":{"type":"string","maxLength":128}}),vec![]),
                 spec("browser_reconcile","Check a pending action without repeating input. For a Personal reservation on TBDine, use mode=personal_checkout with the exact issued request_id on its original tab to read fresh vendor confirmation. A click receipt only records dispatch. A searchable selection stays fenced until the associated committed value is verified. Other field readback may retire a hold as reconciled/current_value_differs; observe before a corrective fill. For other clicks, mode=original checks the original condition. For explicitly linked applications, mode=confirmation with outcome_id verifies affirmative status for the same job without input. Uploads verify a current visible attachment name; older receipts require attachment_path for the exact chat-owned original file.",json!({"request_id":{"type":"string"},"attachment_path":{"type":"string"},"mode":{"type":"string","enum":["original","confirmation","personal_checkout"]},"outcome_id":{"type":"string"}}),vec!["request_id"]),
                 spec("browser_preview_status","Check whether the user's browser panel recently displayed the exact selected tab. Require displayed=true before claiming the page is visible in the panel.",json!({}),vec![]),
-                spec("browser_click","Click a control using its ref and observation_id from browser_snapshot or browser_inspect. For an ordinary form save followed by a reload and saved-value check, click Save once without expected_selector or expected_text. Use browser_validate for saved state. For final application submission, use the original review tab, set application_submission=true, link a recorded action outcome_id, and pass review_assertions for required values and authorized consents. Leave that outcome's proof unset initially and the host will bind it at dispatch. Use the site's documented exact success selector and text, or set confirmation_mode=observe_after_submit for a supported Ashby, Workday, or LinkedIn application and omit expectations. Unsupported deferred confirmation is rejected before sending input. Never invent confirmation wording or guess a destination URL. For an uncertain attempt, read its original receipt and use browser_reconcile once with the recorded condition or supported native confirmation. Never repeat an uncertain action or treat click delivery as application acceptance. For ordinary clicks use expectations only for a known changed condition or destination.",
-                    json!({"target":{"type":"string"},"observation_id":{"type":"string"},"application_submission":{"type":"boolean"},"review_assertions":browser_assertions_schema(),"confirmation_mode":{"type":"string","enum":["observe_after_submit"]},"outcome_id":{"type":"string","description":"Recorded action outcome; required for application_submission."},"expected_selector":{"type":"string","description":"Optional selector that appears AFTER the click; never the already visible clicked button."},"expected_text":{"type":"string","description":"Optional exact text of expected_selector after the click, only when known from the site or prior observation. Do not guess. Requires expected_selector."},"expected_url":{"type":"string","description":"Optional NEW URL after navigation; never the current URL."}}),vec!["target","observation_id"]),
+                spec("browser_click","Click a control using its ref and observation_id from browser_snapshot or browser_inspect. For an ordinary form save followed by a reload and saved-value check, click Save once with observe_after=true. If you know the save confirmation, check it with expected_selector and expected_text. After observing the save, use the returned form_observation for browser_reload with saved field assertions. For final application submission, use the original review tab, set application_submission=true, link a recorded action outcome_id, and pass review_assertions for required values and authorized consents. Leave that outcome's proof unset initially and the host will bind it at dispatch. Use the site's documented exact success selector and text, or set confirmation_mode=observe_after_submit for a supported provider listed in job-apply and omit expectations. Unsupported deferred confirmation is rejected before sending input. Never invent confirmation wording or guess a destination URL. For an uncertain attempt, read its original receipt and use browser_reconcile once with the recorded condition or supported native confirmation. Never repeat an uncertain action or treat click delivery as application acceptance. For ordinary clicks use expectations only for a known changed condition or destination.",
+                    json!({"target":{"type":"string"},"observation_id":{"type":"string"},"application_submission":{"type":"boolean"},"observe_after":{"type":"boolean","description":"Return a fresh observation after an ordinary successful click, including Save."},"review_assertions":browser_assertions_schema(),"confirmation_mode":{"type":"string","enum":["observe_after_submit"]},"outcome_id":{"type":"string","description":"Recorded action outcome; required for application_submission."},"expected_selector":{"type":"string","description":"Optional selector that appears AFTER the click; never the already visible clicked button."},"expected_text":{"type":"string","description":"Optional exact text of expected_selector after the click, only when known from the site or prior observation. Do not guess. Requires expected_selector."},"expected_url":{"type":"string","description":"Optional NEW URL after navigation; never the current URL."}}),vec!["target","observation_id"]),
                 spec("browser_fill","Replace the text of an observed input, textarea, or contenteditable editor. Use the editable element's ref. The typed value is omitted from the approval display.",
                     json!({"target":{"type":"string"},"observation_id":{"type":"string"},"text":{"type":"string"}}),
                     vec!["target","observation_id","text"]),
@@ -4257,10 +4364,10 @@ impl Tools<'_> {
                 spec("browser_press","Press one key or chord in the focused observed control. Keys are case-sensitive: Enter, Tab, Escape, Space, Backspace, Delete, Home, End, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, or one letter, digit or punctuation character. Combine modifiers Alt, Control, Meta and Shift with +, for example Control+A or Shift+Tab. Function keys such as F5 and aliases such as cmd or ctrl are rejected, and browser shortcuts such as reload are not triggered by key presses. To reload the page use browser_reload. target is optional: omit it to press in the focused control, or pass the ref of the control that is already focused.",
                     json!({"target":{"type":"string"},"observation_id":{"type":"string"},"key":{"type":"string"}}),
                     vec!["observation_id","key"]),
-                spec("browser_reload","Reload the selected tab at its current URL. Supply an observation_id from the current tab. Reloading discards unsaved entries, and a page reached by form submission is requested again with GET. It needs approval like other input. After a saved form reloads, call browser_validate with after_reload and the known selectors. A fresh observation is needed for further input.",
-                    json!({"observation_id":{"type":"string"}}),
+                spec("browser_reload","Reload the selected tab at its current URL. Supply a fresh observation_id. Reloading discards unsaved entries and requests the URL with GET. After Save, pass the known committed field assertions to read them from the new document in the same call. The readback contains the saved proof and evidence reference. Take a fresh observation before further input.",
+                    json!({"observation_id":{"type":"string"},"assertions":browser_assertions_schema()}),
                     vec!["observation_id"]),
-                spec("browser_select","Choose an option on a fresh observed HTML select or searchable combobox. Put only the requested option label in option and a distinctive query in search. For a request like ‘X for Y’, use field Y as the target and X as the option. The tool handles a unique exact option in the field's linked list, including keyboard-only options. For a searchable combobox it finds the display linked to that field and verifies the committed label. Use commit_assertion only for an observed, explicitly associated display. Search text and highlighting do not prove selection. Use the original receipt if selection might have been sent. Use the returned form_observation directly for the next field or Save. After every required choice is verified, save once, reload once, and use browser_validate with after_reload to prove persistence. Native select arrays replace the selection and an empty array clears it.",
+                spec("browser_select","Choose an option on a fresh observed HTML select or searchable combobox. Put only the requested option label in option and a distinctive query in search. For a request like ‘X for Y’, use field Y as the target and X as the option. The tool handles a unique exact option in the field's linked list, including keyboard-only options. For a searchable combobox it finds the display linked to that field and verifies the committed label. Use commit_assertion only for an observed, explicitly associated display. Search text and highlighting do not prove selection. Use the original receipt if selection might have been sent. Use the returned form_observation directly for the next field or Save. After all choices are verified, use browser_click with observe_after=true to save once, then browser_reload with the saved-display assertions. Native select arrays replace the selection and an empty array clears it.",
                     json!({"target":{"type":"string"},"observation_id":{"type":"string"},"option":{"anyOf":[{"type":"string","maxLength":512},{"type":"integer","minimum":0,"maximum":9007199254740991u64},{"type":"array","items":{"anyOf":[{"type":"string","maxLength":512},{"type":"integer","minimum":0,"maximum":9007199254740991u64}]},"maxItems":64,"uniqueItems":true}]},"search":{"type":"string","maxLength":512},"commit_assertion":{"type":"object","properties":{"selector":{"type":"string","maxLength":512},"text":{"type":"string","maxLength":512}},"required":["selector","text"],"additionalProperties":false}}),
                     vec!["target","observation_id","option"]),
                 spec("browser_check","Set the checked state of an observed checkbox or select a radio. Radios accept checked=true.",
@@ -4985,17 +5092,20 @@ impl Tools<'_> {
         let integration_read_available = visible.iter().any(|spec| spec["function"]["name"] == "integration_read");
         let mcp_call_available = visible.iter().any(|spec| spec["function"]["name"] == "mcp_call");
         let agent_spawn_available = visible.iter().any(|spec| spec["function"]["name"] == "agent_spawn") && self.depth < 3;
-        let mcp = self.mcp_catalog();
+        let skills = if skill_read_available && matches!(kind, None | Some("skill" | "plugin")) {
+            let shell = visible.iter().any(|spec| spec["function"]["name"] == "shell");
+            crate::ui_skills::model_catalog_for(self.db, &self.persona, shell).unwrap_or_default()
+        } else { vec![] };
+        let mcp = if kind == Some("skill") { vec![] } else { self.mcp_catalog() };
         let mut catalog = visible;
         catalog.extend(mcp.iter().cloned());
         let mut entries: Vec<_> = if kind.is_none() || kind == Some("tool") {
             catalog.iter().filter_map(Entry::tool).collect()
         } else { vec![] };
         let mut extra = std::collections::BTreeMap::<String, Value>::new();
-        if (kind.is_none() || kind == Some("skill")) && skill_read_available {
-            entries.extend(crate::ui_skills::model_catalog_for(self.db, &self.persona, self.shell_listed())
-                .unwrap_or_default().into_iter().map(|(name, description)| Entry {
-                    id: name.clone(), name, description, kind: "skill", parameters: String::new(),
+        if kind.is_none() || kind == Some("skill") {
+            entries.extend(skills.iter().map(|(name, description)| Entry {
+                    id: name.clone(), name: name.clone(), description: description.clone(), kind: "skill", parameters: String::new(),
                 }));
         }
         if kind.is_none() || kind == Some("integration") {
@@ -5066,12 +5176,14 @@ impl Tools<'_> {
         let installed = if (skill_read_available || integration_read_available || agent_spawn_available || mcp_call_available || !mcp.is_empty()) && (kind.is_none() || kind == Some("plugin")) {
             crate::ui_plugins::list(self.db).unwrap_or_default()
         } else { Value::Null };
-        let eligible_skills: std::collections::BTreeSet<String> = if skill_read_available {
-            crate::ui_skills::model_catalog_for(self.db, &self.persona, self.shell_listed())
-                .unwrap_or_default().into_iter().map(|(name, _)| name).collect()
-        } else { Default::default() };
+        let eligible_skills: std::collections::BTreeSet<String> = skills.into_iter().map(|(name, _)| name).collect();
         let eligible_servers: std::collections::BTreeSet<String> = mcp.iter()
             .filter_map(|spec| spec["mcp_server"].as_str().map(str::to_owned)).collect();
+        let connected_servers: std::collections::BTreeSet<&str> = mcp.iter()
+            .filter(|spec| spec["mcp_connected"] == true).filter_map(|spec| spec["mcp_server"].as_str()).collect();
+        let mcp_status = |servers: &[String]| (!servers.is_empty()).then(|| {
+            if servers.iter().any(|server| connected_servers.contains(server.as_str())) { "ready" } else { "configured" }
+        });
         let eligible_apps: std::collections::BTreeSet<String> = if integration_read_available {
             crate::native_auth::readable(self.db, self.persona["id"].as_str().unwrap_or("main")).into_iter().collect()
         } else { Default::default() };
@@ -5117,18 +5229,19 @@ impl Tools<'_> {
             let mut result = json!({"id":key,"name":plugin.name,"kind":"plugin","description":plugin.description,
                 "status":"catalog_only","runnable":false,
                 "next_step":"Catalog metadata is not an installed capability. Inspect a supported official package before using it."});
-            if let Some(record) = installed["plugins"].as_array().and_then(|items| items.iter().find(|item| {
-                let (skills, servers, apps, agents) = components(item);
-                item["status"] == "installed" && item["name"] == plugin.name && (!skills.is_empty() || !servers.is_empty() || !apps.is_empty() || !agents.is_empty())
-            })) {
-                let (skills, servers, apps, agents) = components(record);
+            let existing = installed["plugins"].as_array().into_iter().flatten()
+                .find(|item| item["status"] == "installed" && item["name"] == plugin.name)
+                .map(|item| (item, components(item)))
+                .filter(|(_, (skills, servers, apps, agents))| !skills.is_empty() || !servers.is_empty() || !apps.is_empty() || !agents.is_empty());
+            if let Some((record, (skills, servers, apps, agents))) = existing {
+                let status = mcp_status(&servers);
                 result["status"] = json!("installed");
-                result["runnable"] = json!(!skills.is_empty() || apps.iter().any(|app| app["status"] == "ready") || !agents.is_empty());
+                result["runnable"] = json!(!skills.is_empty() || apps.iter().any(|app| app["status"] == "ready") || !agents.is_empty() || status == Some("ready"));
                 result["skills"] = json!(skills);
                 result["apps"] = json!(apps);
                 result["agents"] = json!(agents);
                 result["commands"] = json!(commands(record));
-                if !servers.is_empty() { result["mcp_status"] = json!("configured"); }
+                if let Some(status) = status { result["mcp_status"] = json!(status); }
                 result["mcp"] = json!(servers);
                 result["unsupported"] = record["unsupported"].clone();
                 result["next_step"] = json!("Use native app reads with integration_read; for ready MCP app connections, search their server and tool with discover_capabilities and call mcp_call. Configure app connections in Settings → Extensions → Plugins and native accounts in Settings → Integrations. Disabled MCP servers and unsupported components are not callable.");
@@ -5147,9 +5260,10 @@ impl Tools<'_> {
                 if extra.contains_key(&key) { continue; }
                 let (skills, servers, apps, agents) = components(record);
                 if skills.is_empty() && servers.is_empty() && apps.is_empty() && agents.is_empty() { continue; }
+                let status = mcp_status(&servers);
                 let description = format!("Installed plugin {name}; eligible app reads, skills and MCP operations are discoverable.");
                 extra.insert(key.clone(), json!({"id":key,"name":name,"kind":"plugin","description":description,
-                    "status":"installed","runnable":!skills.is_empty() || apps.iter().any(|app| app["status"] == "ready") || !agents.is_empty(),"skills":skills,"apps":apps,"agents":agents,"commands":commands(record),"mcp_status":if servers.is_empty(){Value::Null}else{json!("configured")},"mcp":servers,
+                    "status":"installed","runnable":!skills.is_empty() || apps.iter().any(|app| app["status"] == "ready") || !agents.is_empty() || status == Some("ready"),"skills":skills,"apps":apps,"agents":agents,"commands":commands(record),"mcp_status":status,"mcp":servers,
                     "unsupported":record["unsupported"],
                     "next_step":"Use native app reads with integration_read; for ready MCP app connections, search their server and tool with discover_capabilities and call mcp_call. Configure app connections in Settings → Extensions → Plugins and native accounts in Settings → Integrations. Disabled MCP servers and unsupported components are not callable."}));
                 entries.push(Entry { id:key, name:name.into(), description, kind:"plugin", parameters:String::new() });

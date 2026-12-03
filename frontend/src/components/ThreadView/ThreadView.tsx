@@ -6,6 +6,8 @@ import { ConversationPanel } from "./ConversationPanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { WorkerDetailsPanel } from "../WorkerDetailsPanel";
 import { useSelectedAgent } from "../../lib/useSelectedAgent";
+import { useSessionTruth } from "../../lib/sessionTruth";
+import { shouldAgentFocus } from "../../lib/agentFocus";
 import type { ArtifactFilter } from "./ThreadHeader";
 import { ThreadHeader } from "./ThreadHeader";
 
@@ -18,6 +20,7 @@ interface ThreadViewProps {
 
 export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed, onToggleRightPanel }: ThreadViewProps) {
   const sessionId = useAppStore(s => s.sessionId);
+  const truth = useSessionTruth(sessionId);
   const [selectedWorker, setSelectedWorker] = useSelectedAgent(sessionId);
   const closeWorker = useCallback(() => {
     setSelectedWorker(null);
@@ -29,6 +32,16 @@ export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed,
   const pinWorkspaceSurface = useAppStore((s) => s.pinWorkspaceSurface);
   const machineActive = useAppStore((s) => s.machineActive);
   const liveSurface = useAppStore((s) => s.liveSurface);
+  const observedSurface = truth.status === "current" && truth.data?.selected_target === "local"
+    ? truth.data.live_surface : null;
+  useEffect(() => {
+    if (!observedSurface || selectedWorker) return;
+    const state = useAppStore.getState();
+    if (state.sessionId === sessionId && shouldAgentFocus({ pinnedAt: state.surfacePinnedAt,
+      controlling: state.surfaceControlling, now: Date.now(), firstFrameOfTurn: false })) {
+      state.setLiveSurface(observedSurface);
+    }
+  }, [observedSurface, selectedWorker, sessionId]);
   const [artifactFilter, setArtifactFilter] = useState<ArtifactFilter>("all");
   const layoutRef = useRef<HTMLDivElement>(null);
   const cinematic = !selectedWorker && (machineActive || liveSurface === "computer");

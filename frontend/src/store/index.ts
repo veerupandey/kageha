@@ -82,7 +82,6 @@ import { validateAttachments } from "../lib/attachments";
 import { uploadSessionFiles } from "../lib/uploadAttachments";
 import { parseModelCatalogPayload } from "../lib/modelCatalog";
 import { parseSearchFromProviderSetup } from "../lib/searchSetup";
-import { isBrowserToolName } from "../lib/activityUi";
 import { reattachToActiveTurn } from "./reattach";
 import { serverTurnFromSession, staleLocalRun, type ServerTurn } from "../lib/turnTruth";
 import { hasLiveRequestStream, localTurn, settleRunFromServer } from "./serverTruth";
@@ -2004,15 +2003,6 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         updateRun(sessionId, (r) => ({ ...r, needsAttention: false }));
         void get().refreshArtifacts();
-        if (
-          run.messages.some(
-            (message) =>
-              (message.computerFrames || []).some((frame) => frame.app === "Kageha Browser") ||
-              (message.toolCards || []).some((card) => isBrowserToolName(card.name)),
-          )
-        ) {
-          get().setLiveSurface("browser");
-        }
         await revalidateSelectedSession(sessionId, openSeq);
         return;
       }
@@ -2323,17 +2313,6 @@ export const useAppStore = create<AppState>((set, get) => {
               }
             } catch {
               /* ignore */
-            }
-            if (
-              shouldAgentFocus({ pinnedAt: get().surfacePinnedAt, controlling: get().surfaceControlling,
-                now: Date.now(), firstFrameOfTurn: false }) && restoredMessages.some(
-                (message) =>
-                  (message.computerFrames || []).some((frame) => frame.app === "Kageha Browser") ||
-                  (message.toolCards || []).some((card) => isBrowserToolName(card.name)),
-              )
-            ) {
-              if (get().machineActive) get().setLiveSplit(true);
-              else get().setLiveSurface("browser");
             }
           } finally {
             clearTimeout(surfaceTimeout);

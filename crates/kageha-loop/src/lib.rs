@@ -109,6 +109,7 @@ pub(crate) mod ui_session_events;
 
 pub(crate) mod ui_workflow;
 mod ui_task_completion;
+mod ui_computer_state;
 mod ui_submission_confirmation;
 mod ui_progress;
 pub(crate) mod ui_workspace;

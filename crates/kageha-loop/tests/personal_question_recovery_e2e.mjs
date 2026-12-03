@@ -213,7 +213,7 @@ try {
   ]);
 
   const reply = {id:"fixture-label-answer",sender:owner,text:answer,files:[],
-    ...(plainReply ? {} : {reply:promptReceipt})};
+    ...(plainReply ? {sentAt:new Date().toISOString()} : {reply:promptReceipt})};
   // An at-least-once carrier redelivery uses the same inbound message ID.
   await phone("inbox",reply);
   await phone("inbox",reply);

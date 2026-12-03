@@ -1123,6 +1123,39 @@ test("a rejected phone admission resumes once after the model becomes ready, eve
   } finally { db.close(); }
 });
 
+test("Personal honors configured Full access on interactive tasks and keeps Ask on background work", async () => {
+  for (const [config, background, permission] of [
+    [{}, false, { profile: "ask" }],
+    [{ permissionProfile: "full" }, false, { profile: "full", confirm_full: true }],
+    [{ permissionProfile: "full" }, true, { profile: "ask" }],
+  ]) {
+    const db = journal(":memory:");
+    try {
+      receive(db, { id: "permission-task", channel: "imessage", text: "Inspect the sample report" });
+      if (background) db.exec("UPDATE tasks SET request='watch-permission-test'");
+      let permissions;
+      const api = async (route, body) => {
+        if (route === "/api/sessions") return { session_id: "personal" };
+        if (route.includes("/requests/")) throw Object.assign(Error("missing"), { status: 404 });
+        if (route === "/api/permissions") {
+          permissions = body;
+          return {};
+        }
+        if (route === "/api/chat/stream") {
+          assert.deepEqual(permissions, { session_id: "personal", ...permission });
+          return { turn_id: "turn" };
+        }
+        if (route.includes("/events?")) return { events: [], next_after: 0 };
+        throw Error("Unexpected request " + route);
+      };
+      await advance(db, db.prepare("SELECT * FROM tasks").get(), api, null, config);
+      assert.equal(db.prepare("SELECT turn FROM tasks").get().turn, "turn");
+    } finally {
+      db.close();
+    }
+  }
+});
+
 test("personal channel turns use the configured Rust executor chain", async () => {
   const db = journal(":memory:");
   try {

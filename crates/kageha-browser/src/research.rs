@@ -3,8 +3,9 @@ use crate::cdp::{field, Result};
 use ego_tree::iter::Edge;
 use encoding_rs::{Encoding, UTF_8};
 use scraper::{Html, Selector};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::LazyLock;
@@ -19,6 +20,7 @@ const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_OUTPUT: u64 = MAX_RESPONSE_BYTES + 64 * 1024;
 pub(crate) const MAX_CHARS: usize = 8000;
 pub(crate) const MAX_SOURCE_CHARS: usize = 128_000;
+const RECORDS_PER_PAGE: usize = 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +35,94 @@ pub(crate) struct ReadPage {
     pub title_contains: String,
     #[serde(default)]
     pub retain_text: bool,
+    pub records: Option<RecordQuery>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecordQuery {
+    array_pointer: String,
+    fields: BTreeMap<String, String>,
+    contains: Option<RecordFilter>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordFilter {
+    pointer: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct RecordPage {
+    total: usize,
+    matches: usize,
+    rows: Vec<Value>,
+    offset: usize,
+    next_offset: Option<usize>,
+}
+
+fn project_record_page(
+    records: &[Value],
+    offset: usize,
+    included: impl Fn(&Value) -> bool,
+    project: impl Fn(&Value) -> Value,
+) -> RecordPage {
+    let mut matches = 0;
+    let mut rows = Vec::with_capacity(RECORDS_PER_PAGE);
+    for record in records.iter().filter(|record| included(record)) {
+        if matches >= offset && rows.len() < RECORDS_PER_PAGE {
+            rows.push(project(record));
+        }
+        matches += 1;
+    }
+    let offset = offset.min(matches);
+    let end = offset + rows.len();
+    RecordPage {
+        total: records.len(),
+        matches,
+        rows,
+        offset,
+        next_offset: (end < matches).then_some(end),
+    }
+}
+
+impl RecordQuery {
+    pub(crate) fn valid(&self) -> bool {
+        let pointer = |value: &str| value.len() <= 200 && (value.is_empty() || value.starts_with('/'))
+            && !value.chars().any(char::is_control);
+        pointer(&self.array_pointer) && (1..=8).contains(&self.fields.len())
+            && self.fields.iter().all(|(name, path)| !name.is_empty() && name.len() <= 64
+                && !name.chars().any(char::is_control) && pointer(path))
+            && self.contains.as_ref().is_none_or(|filter| pointer(&filter.pointer)
+                && !filter.text.trim().is_empty() && filter.text.len() <= 200)
+    }
+
+    fn page(&self, document: &Value, offset: usize) -> Result<RecordPage> {
+        let records = document.pointer(&self.array_pointer).and_then(Value::as_array)
+            .ok_or("research_record_array_missing")?;
+        let filter = self.contains.as_ref().map(|filter| (&filter.pointer, filter.text.trim().to_lowercase()));
+        Ok(project_record_page(
+            records,
+            offset,
+            |record| {
+                filter.as_ref().is_none_or(|(pointer, query)| {
+                    record.pointer(pointer).and_then(Value::as_str)
+                        .is_some_and(|text| text.to_lowercase().contains(query))
+                })
+            },
+            |record| {
+                Value::Object(self.fields.iter().map(|(name, pointer)| {
+                    let value = record.pointer(pointer).filter(|value| match value {
+                        Value::String(text) => text.len() <= 2048,
+                        Value::Bool(_) | Value::Number(_) => true,
+                        _ => false,
+                    }).cloned().unwrap_or(Value::Null);
+                    (name.clone(), value)
+                }).collect())
+            },
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -265,6 +355,14 @@ fn http_page(input: &ReadPage, url: &str, status: u64, kind: &str, bytes: &[u8])
         })
         .unwrap_or(UTF_8);
     let (body, _, _) = encoding.decode(bytes);
+    if let Some(query) = input.records.as_ref().filter(|_| (200..300).contains(&status)) {
+        let document: Value = serde_json::from_str(&body).map_err(|_| "research_invalid_json")?;
+        let records = query.page(&document, input.offset)?;
+        let mut result = page("http", url, status, kind, "json_records", "", "Structured JSON records", input.max_chars)?;
+        result["truncated"] = json!(records.next_offset.is_some());
+        result["records"] = json!(records);
+        return Ok(result);
+    }
     if (200..300).contains(&status) && kind.to_ascii_lowercase().contains("json") {
         let mut result = page(
             "http",
@@ -276,12 +374,15 @@ fn http_page(input: &ReadPage, url: &str, status: u64, kind: &str, bytes: &[u8])
             &body,
             input.max_chars,
         )?;
+        // Preserve the original job_feed response for callers that predate the
+        // explicit record query. New workflows declare their fields in a skill.
         if greenhouse_board(url) {
             let records = greenhouse_jobs(&body, input)?;
             result["format"] = json!("job_feed");
             result["text"] = json!("Structured Greenhouse job feed. Use jobs and next_offset.");
-            result["truncated"] = json!(records["next_offset"].is_number());
-            result["feed"] = records;
+            result["truncated"] = json!(records.next_offset.is_some());
+            result["feed"] = json!({"total_jobs":records.total,"matches":records.matches,
+                "jobs":records.rows,"offset":records.offset,"next_offset":records.next_offset});
         } else {
             serde_json::from_str::<Value>(&body).map_err(|_| "research_invalid_json")?;
             retain_text(&mut result, &body, input.retain_text);
@@ -422,23 +523,15 @@ fn greenhouse_board(url: &str) -> bool {
         && matches!(parts.as_slice(), ["v1", "boards", _, "jobs"])
 }
 
-fn greenhouse_jobs(body: &str, input: &ReadPage) -> Result<Value> {
+fn greenhouse_jobs(body: &str, input: &ReadPage) -> Result<RecordPage> {
     let value: Value = serde_json::from_str(body).map_err(|_| "research_invalid_reply")?;
     let jobs = value["jobs"].as_array().ok_or("research_invalid_reply")?;
     let query = input.title_contains.trim().to_lowercase();
-    let matching: Vec<_> = jobs
-        .iter()
-        .filter(|job| {
-            job["title"]
-                .as_str()
-                .is_some_and(|title| title.to_lowercase().contains(&query))
-        })
-        .collect();
-    let offset = input.offset.min(matching.len());
-    let end = (offset + 20).min(matching.len());
-    let records: Vec<_> = matching[offset..end]
-        .iter()
-        .map(|job| {
+    Ok(project_record_page(
+        jobs,
+        input.offset,
+        |job| job["title"].as_str().is_some_and(|title| title.to_lowercase().contains(&query)),
+        |job| {
             let clipped = |value: &Value| {
                 value
                     .as_str()
@@ -452,12 +545,8 @@ fn greenhouse_jobs(body: &str, input: &ReadPage) -> Result<Value> {
                 "location": clipped(&job["location"]["name"]),
                 "url": url, "updated_at": clipped(&job["updated_at"])
             })
-        })
-        .collect();
-    Ok(
-        json!({"total_jobs":jobs.len(),"matches":matching.len(),"jobs":records,"offset":offset,
-        "next_offset":(end < matching.len()).then_some(end)}),
-    )
+        },
+    ))
 }
 
 fn extract_html(document: &Html) -> (String, String, Vec<(String, String)>) {
@@ -603,28 +692,51 @@ mod tests {
     }
 
     #[test]
-    fn job_feed_filters_full_response_and_paginates_matches() {
+    fn legacy_job_feed_keeps_its_wire_format_and_field_checks() {
         let url = "https://boards-api.greenhouse.io/v1/boards/example/jobs";
-        let mut input: ReadPage = serde_json::from_value(json!({
-            "url":url,"backend":"http","max_chars":8000,"title_contains":"machine learning"
+        let input: ReadPage = serde_json::from_value(json!({
+            "url":url,"backend":"http","max_chars":8000,"offset":1,"title_contains":"machine learning"
         }))
         .unwrap();
-        let mut jobs = vec![json!({"title":"Other role","content":"a".repeat(10_000)})];
-        jobs.extend((1..=21).map(|id| {
-            json!({
-                "id":id,"title":"Machine Learning Engineer","location":{"name":"Canada"}
-            })
-        }));
-        let body = json!({"jobs":jobs}).to_string();
+        let body = json!({"jobs":[
+            {"title":"Other role","content":"a".repeat(10_000)},
+            {"id":1,"title":"Machine Learning Lead"},
+            {"id":2,"title":"Machine Learning Engineer","absolute_url":"https://example.test/2",
+                "location":{"name":"é".repeat(201)},"updated_at":"2026-01-01"},
+            {"id":-3,"title":"Machine Learning Researcher","absolute_url":"http://example.test/3"}
+        ]}).to_string();
+        let result = http_page(&input, url, 200, "application/json", body.as_bytes()).unwrap();
+        assert_eq!(result["format"], "job_feed");
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["feed"], json!({"total_jobs":4,"matches":3,"offset":1,"next_offset":null,"jobs":[
+            {"id":2,"title":"Machine Learning Engineer","location":"é".repeat(200),"url":"https://example.test/2","updated_at":"2026-01-01"},
+            {"id":null,"title":"Machine Learning Researcher","location":null,"url":null,"updated_at":null}
+        ]}));
+        assert_eq!(http_page(&input, url, 200, "application/json", b"{}"), Err("research_invalid_reply"));
+    }
+
+    #[test]
+    fn record_projection_filters_nested_fields_and_pages_without_a_provider_route() {
+        let url = "https://example.test/public/catalog";
+        let mut input: ReadPage = serde_json::from_value(json!({"url":url,"backend":"http","records":{
+            "array_pointer":"/catalog/results","fields":{"code":"/id","city":"/location/name"},
+            "contains":{"pointer":"/label","text":"  DESIGN  "}
+        }})).unwrap();
+        assert!(input.records.as_ref().unwrap().valid());
+        let mut items = vec![json!({"id":0,"label":"Other","location":{"name":"Unknown"}})];
+        items.extend((1..=21).map(|id| json!({"id":id,"label":"Product Design","location":{"name":"Vancouver"},"private":"unused"})));
+        let body = json!({"catalog":{"results":items}}).to_string();
         let first = http_page(&input, url, 200, "application/json", body.as_bytes()).unwrap();
-        assert_eq!(first["format"], "job_feed");
-        assert_eq!(first["feed"]["matches"], 21);
-        assert_eq!(first["feed"]["jobs"][0]["id"], 1);
-        assert_eq!(first["feed"]["next_offset"], 20);
+        assert_eq!(first["format"], "json_records");
+        assert_eq!(first["records"]["total"], 22);
+        assert_eq!(first["records"]["matches"], 21);
+        assert_eq!(first["records"]["next_offset"], 20);
+        assert_eq!(first["records"]["rows"][0], json!({"code":1,"city":"Vancouver"}));
         input.offset = 20;
         let last = http_page(&input, url, 200, "application/json", body.as_bytes()).unwrap();
-        assert_eq!(last["feed"]["jobs"][0]["id"], 21);
-        assert!(last["feed"]["next_offset"].is_null());
+        assert_eq!(last["records"]["rows"], json!([{"code":21,"city":"Vancouver"}]));
+        assert!(last["records"]["next_offset"].is_null());
+        assert_eq!(http_page(&input, url, 200, "application/json", b"{}"), Err("research_record_array_missing"));
     }
 
     #[tokio::test]

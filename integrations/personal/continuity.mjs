@@ -897,7 +897,7 @@ export function hasPinnedRevisionImage(db, task, session) {
     WHERE i.task=? AND original.session=? AND original.channel=? AND f.mime LIKE 'image/%'`).get(task.id,session,task.channel);
 }
 
-export function pinnedRevisionMedia(db, task) {
+function pinnedRevisionMedia(db, task) {
   return db.prepare(`SELECT f.id,f.name,f.mime,f.hash AS sha256,length(b.bytes) AS size FROM personal_revision_images i
     JOIN personal_revision_sources s USING(task) JOIN tasks original ON original.id=s.source
     JOIN result_files f ON f.id=i.file AND f.task=original.id LEFT JOIN result_bytes b ON b.hash=f.hash

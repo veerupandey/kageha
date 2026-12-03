@@ -1814,6 +1814,14 @@ pub(crate) fn execute(
         if host.machine.is_some() {
             messages.push(json!({"role":"system","content":"This turn uses the chat's Docker Linux workstation. The shell starts in /work, with chat attachments in /work/inputs. File tools use paths relative to /work. Use browser tools for Chromium on the workstation and computer tools for the full Linux desktop. Place deliverables under outputs/. Continue only on this workstation if a tool is unavailable."}));
         }
+        if host.machine.is_none() && spec["remote"].is_null() {
+            let target = crate::web_browser::selected_panel_target(&db, &chat)?;
+            if target["mode"] == "native" {
+                messages.push(json!({"role":"system","content":format!(
+                    "The user selected an open Mac browser in the right panel (pid {}, window_id {}). For browser work, inspect this exact native window and follow later panel changes. Use the computer tools for input on that window when authorized.",
+                    target["pid"], target["window_id"])}));
+            }
+        }
         if !spec["remote"].is_null() {
             let display = match crate::linux_session::mode(&spec["remote"]) {
                 Some("desktop") => "Browser and desktop tools use the dedicated Linux session on that host.",
@@ -2020,6 +2028,14 @@ pub(crate) fn execute(
                                 }
                             }
                             classify_browser_card(&mut card);
+                            if matches!(name.map(String::as_str), Some("computer_inspect" | "computer_observe" | "computer_request_control" | "computer_launch_app")) {
+                                if let Some(data) = content.as_str().and_then(|text|
+                                    serde_json::from_str::<Value>(text.strip_prefix("Tool failed: ").unwrap_or(text)).ok()) {
+                                    if data["preview_id"].is_string() || data["error_code"] == "computer_control_paused" {
+                                        card["computerPanel"] = json!(true);
+                                    }
+                                }
+                            }
                             // Served from the read cache (design section 11): still a card, marked cached.
                             let parsed = content.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
                             if name.is_some_and(|name| name == "retrieve_storefront_image") && result["is_error"] == true {
@@ -4157,6 +4173,8 @@ fn native_state(
         |row| row.get(0),
     )?;
     let remote = crate::ui_store::get(&connection, "remote-session", chat)?.unwrap_or(json!({}));
+    let browser_target = crate::web_browser::panel_target(&connection, chat)?;
+    let live_surface = crate::web_browser::live_surface(&connection, chat, &browser_target)?;
     let machine = crate::docker_desktop::binding(&connection, chat)?;
     let selected_target = if machine.is_some() && remote["active"] != true {
         "machine"
@@ -4211,10 +4229,15 @@ fn native_state(
             .filter(|card| card["status"] == "failed")
             .count();
         let waiting = current["pending_approval"].is_object();
+        let scheduled_email = connection.query_row(
+            "SELECT delivery,reason FROM ui_schedule_runs WHERE session=? AND turn=? AND channel='email'",
+            params![chat,last["turn_id"].as_str()],
+            |row| Ok(json!({"state":row.get::<_, String>(0)?,"reason":row.get::<_, Option<String>>(1)?})),
+        ).optional()?;
         json!({"id":last["turn_id"],"status":if waiting{json!("waiting_approval")}else{last["status"].clone()},
             "phase":if waiting{json!("waiting_approval")}else{last["phase"].clone()},"updated_at":current["updated_at"],
             "steps_done":plan["done"].as_u64().unwrap_or(0),"steps_total":plan["total"].as_u64().unwrap_or(0),
-            "outcomes_pending":pending_outcomes,"failed_calls":failed,
+            "outcomes_pending":pending_outcomes,"failed_calls":failed,"scheduled_email":scheduled_email,
             "actual_target":actual_target,"actual_target_source":"native_runtime",
             "actual_destination":match actual_target {"remote"=>json!({"id":actual_spec["remote"]["id"],"host":actual_spec["remote"]["host"],"workspace":actual_spec["remote"]["workdir"]}),"machine"=>json!({"id":actual_spec["machine"],"workspace":"/work"}),_=>json!({"id":"host"})}})
     } else {
@@ -4225,7 +4248,8 @@ fn native_state(
     Ok(
         json!({"schema_version":1,"session_id":chat,"observed_at":now(),"revision":revision,
         "selected_target":selected_target,"selected_destination":selected_destination,"target_conflict":machine.is_some() && remote["active"]==true,"remote_host_id":remote["host_id"].as_str(),"turn":turn,
-        "workspace":workspace_state}),
+        "workspace":workspace_state,"browser_target":browser_target,"live_surface":live_surface,
+        "mac_browser_windows":selected_target=="local" && cfg!(target_os="macos") && crate::computer_host::configured()}),
     )
 }
 

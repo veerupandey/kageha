@@ -23,7 +23,7 @@ const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
 let controlChat, authChat, handoffTab, gmailArtifact;
 const gmailFile = Buffer.from([37, 80, 68, 70, 0, 255]);
 const gmailReads = [];
-let base, url, sourceId, sourceRequests = 0, providerRequests = 0;
+let base, url, sourceId, sourceRequests = 0, providerRequests = 0, jobFeedReads = 0;
 const sourceText = "é".repeat(45000) + "🌲needle café終";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function until(check, timeout = 20000) {
@@ -48,7 +48,15 @@ execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes
   "-keyout", path.join(root,"key.pem"), "-out", path.join(root,"cert.pem")], {stdio:"ignore"});
 // The oversized adapter deterministically exercises the exact screenshot error.
 const curl = path.join(root, "oversized-curl");
-fs.writeFileSync(curl, `#!/bin/sh\necho attempt >> ${quote(curlCalls)}\n/usr/bin/head -c 10616833 /dev/zero\n`, {mode:0o700});
+fs.writeFileSync(curl, `#!/bin/sh
+for argument do
+  case "$argument" in
+    https://127.0.0.1:*/job-board) exec /usr/bin/curl --cacert ${quote(path.join(root,"cert.pem"))} "$@" ;;
+  esac
+done
+echo attempt >> ${quote(curlCalls)}
+/usr/bin/head -c 10616833 /dev/zero
+`, {mode:0o700});
 // Only this disposable Chromium fixture accepts this disposable TLS certificate.
 const chromium = path.join(root, "fixture-chromium");
 fs.writeFileSync(chromium, `#!/bin/sh\nexec ${quote(chrome)} --ignore-certificate-errors "$@"\n`, {mode:0o700});
@@ -87,6 +95,14 @@ const source = https.createServer({key:fs.readFileSync(path.join(root,"key.pem")
       : '<!doctype html><title>Signed out</title>'); return;
   }
   if(req.url === "/form") {res.setHeader("Content-Type","text/html");res.end('<!doctype html><title>Validation fixture</title><input id="email" type="email" required value="test@example.com"><input id="secret" type="password" value="do-not-expose">');return;}
+  if (req.url === "/job-board") {
+    jobFeedReads++;
+    const jobs = Array.from({length:22}, (_, id) => ({
+      id, title:id === 0 ? "Product designer" : "Machine Learning Engineer",
+      location:{name:"Vancouver"}, ignored:"omitted field",
+    }));
+    res.setHeader("Content-Type","application/json"); res.end(JSON.stringify({jobs})); return;
+  }
   if(req.url !== "/source") {res.writeHead(404);res.end();return;}
   sourceRequests++;
   res.setHeader("Content-Type","text/html; charset=utf-8");
@@ -102,6 +118,39 @@ const model = http.createServer(async (req,res) => {
     let call, answer;
     if (!input.tools?.length) {
       answer = JSON.stringify({lessons:[]});
+    } else if (user.includes("Structured job feed fixture")) {
+      const args = {url:url.replace("/source","/job-board"),records:{array_pointer:"/jobs",
+        fields:{id:"/id",title:"/title",location:"/location/name"},contains:{pointer:"/title",text:"machine learning"}}};
+      if (!results.length) {
+        call = {name:"discover_capabilities",arguments:{kind:"skill",query:"Greenhouse"}};
+      } else if (results.length === 1) {
+        assert(JSON.parse(results[0].content).results.some(row => row.id === "job-apply"));
+        call = {name:"skill_read",arguments:{name:"job-apply"}};
+      } else if (results.length === 2) {
+        assert(results[1].content.includes("references/greenhouse-job-board.md"));
+        call = {name:"read_file",arguments:{path:"skills/job-apply/references/greenhouse-job-board.md"}};
+      } else if (results.length === 3) {
+        assert(results[2].content.includes('"array_pointer": "/jobs"'));
+        assert(input.tools.find(tool => tool.function.name === "web_fetch").function.parameters.properties.records);
+        call = {name:"web_fetch",arguments:{url:args.url}};
+      } else if (results.length === 4) {
+        assert(JSON.parse(results[3].content).source_id, "Expected a retained text read of the same URL");
+        call = {name:"web_fetch",arguments:args};
+      } else if (results.length === 5) {
+        const first = JSON.parse(results[4].content);
+        assert.equal(first.format,"json_records");
+        assert.equal(first.records.matches,21);
+        assert.equal(first.records.rows.length,20);
+        assert.equal(first.records.rows[0].location,"Vancouver");
+        assert(!Object.hasOwn(first, "source_id"));
+        assert(!results[4].content.includes("omitted field"));
+        call = {name:"web_fetch",arguments:{...args,offset:first.records.next_offset}};
+      } else {
+        const last = JSON.parse(results.at(-1).content);
+        assert.deepEqual(last.records.rows.map(row => row.id),[21]);
+        assert.equal(last.records.next_offset,null);
+        answer = "Verified 21 listings through the job skill and public JSON reader.";
+      }
     } else if (user.includes("Gmail attachment fixture")) {
       if (!results.length) {
         assert(input.tools.some(tool=>tool.function.name==="gmail_download_attachment"));
@@ -238,7 +287,7 @@ try {
   const host=start(binary,["serve",path.join(root,"workspace"),path.join(root,"state"),"127.0.0.1:0"], {
     PATH:"/usr/bin:/bin",...credentialFixture(root),...isolatedModelFixture(root),
     ...runtimeEnv,
-    KAGEHA_SERVER_TOKEN:token,KAGEHA_BROWSER_STATE_DIR:daemonRoot,KAGEHA_MODEL:"fixture",
+    KAGEHA_SERVER_TOKEN:token,KAGEHA_BROWSER_STATE_DIR:daemonRoot,KAGEHA_MODEL:"fixture",KAGEHA_RESOURCE_DIR:path.join(repo,"resources"),
     KAGEHA_CHROME_CDP_ENDPOINT:"http://127.0.0.1:1", KAGEHA_COMET_CDP_ENDPOINT:"http://127.0.0.1:1",
     KAGEHA_CA_BUNDLE:path.join(root,"cert.pem"),
     KAGEHA_OAUTH_GMAIL_PROFILE_URL:fixtureOrigin.replace("127.0.0.1","localhost")+"/gmail/profile",
@@ -268,6 +317,10 @@ try {
   const other=(await api("/api/sessions",{})).session_id;
   assert.equal((await api("/api/chat/send",{session_id:other,client_request_id:"reject-cross-scope",message:"Cross-scope retained source check."})).message,"Expected source scope rejection verified.");
   assert.equal(sourceRequests,1);assert.equal(fs.readFileSync(curlCalls,"utf8").trim().split("\n").length,1);
+  const jobChat=(await api("/api/sessions",{})).session_id;
+  const jobResult=await api("/api/chat/send",{session_id:jobChat,client_request_id:"public-job-feed",message:"Structured job feed fixture: find machine learning listings using the Greenhouse job skill."});
+  assert.equal(jobResult.message,"Verified 21 listings through the job skill and public JSON reader.");
+  assert.equal(jobFeedReads,3);
   const formChat=(await api("/api/sessions",{})).session_id;
   assert.equal((await api("/api/chat/send",{session_id:formChat,client_request_id:"validate-fields",message:"Validate fixture email equals test@example.com and its native validity is true. Read only."})).message,"Explicit browser field checks verified.");
   controlChat=(await api("/api/sessions",{})).session_id;
@@ -326,7 +379,7 @@ try {
   const signedIn=await authRun;
   assert.equal(signedIn.status, "success", JSON.stringify(signedIn));
   assert.equal(signedIn.message, "Verified the signed-in fixture on its original tab.");
-  console.log(JSON.stringify({ok:true,bridge:process.env.KAGEHA_RESEARCH_BRIDGE==="1",sourceRequests,httpAttempts:1,selectiveReads:3,scopeRejected:true,providerRequests,fixture:root}));
+  console.log(JSON.stringify({ok:true,bridge:process.env.KAGEHA_RESEARCH_BRIDGE==="1",sourceRequests,httpAttempts:1,selectiveReads:3,scopeRejected:true,jobFeedReads,providerRequests,fixture:root}));
 } finally {
   for(const child of children.reverse())if(child.exitCode===null)child.kill("SIGTERM");
   source.closeAllConnections();model.closeAllConnections();

@@ -477,6 +477,7 @@ export async function runTurn(
           if (jobIds.length) refreshWorkers(sessionId, jobIds);
           if (sessionId === get().sessionId && isComputerToolName(card.name)) {
             if (get().machineActive) revealLiveSurface(get, set, sessionId, "machine");
+            else if (card.computerPanel) revealLiveSurface(get, set, sessionId, "computer");
           } else if (sessionId === get().sessionId && isBrowserToolName(card.name)) {
             revealLiveSurface(get, set, sessionId, "browser");
           } else if (sessionId === get().sessionId && get().machineActive && isMachineShellToolName(card.name)) {

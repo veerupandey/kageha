@@ -765,6 +765,7 @@ export function normalizeToolCard(
     policyGrant: String(pickFirst(nested.policy_grant, nested.policyGrant, raw.policy_grant) || "") || undefined,
     ...(typeof target?.browserId === "string" && target.browserId && typeof target?.tabId === "string" && target.tabId
       ? { browserTarget: { browserId: target.browserId, tabId: target.tabId } } : {}),
+    ...(nested.computerPanel === true ? { computerPanel: true } : {}),
     ...(typeof source?.url === "string" && ["done", "ok", "success", "completed"].includes(status)
       ? { observedSource: { url: source.url, title: typeof source.title === "string" ? source.title : undefined } } : {}),
     ...(name === "web_fetch" && research?.recovered === true && ["done", "ok", "success", "completed"].includes(status)

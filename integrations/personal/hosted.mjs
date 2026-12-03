@@ -613,7 +613,16 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
           return receipt.receipt;
         }
       }
-      const adjacent = !v.reply && (binaryApproval || referenceYes || latestConnectorRetry) && latest.seq > Number(previous?.value || 0) &&
+      const text = typeof v.text === "string" ? v.text.trim() : "";
+      const deliveredQuestionTask = ["delivered", "read"].includes(latest.state) && /^decision:(\d+):[^:]+$/.exec(latest.id);
+      const plainQuestionAnswer = deliveredQuestionTask && !v.reply && !v.files?.length && text.length > 0 && text.length <= 500 &&
+        !/[\r\n?]/.test(text) && !/^(?:\/|#\d|(?:new|next|another)\s+(?:topic|task)\b)/i.test(text) &&
+        !/^(?:(?:can|could|would|will) you\s+|please\s+)*(?:approve|deny|stop|cancel|remember|forget|research|create|write|make|find|prepare|plan|compare|book|schedule|reserve|send|email|submit|upload|download|delete|post|publish|open|show|check)\b/i.test(text) &&
+        !!db.prepare(`SELECT 1 FROM tasks
+          WHERE id=? AND channel='imessage' AND state='waiting' AND session IS NOT NULL AND turn IS NOT NULL
+          AND json_extract(decision,'$.action')='ask_human'
+          AND 'decision:'||id||':'||json_extract(decision,'$.approval_id')=?`).get(Number(deliveredQuestionTask[1]),latest.id);
+      const adjacent = !v.reply && (binaryApproval || referenceYes || latestConnectorRetry || plainQuestionAnswer) && latest.seq > Number(previous?.value || 0) &&
           latest.receipt && latest.delivered && sent >= latest.delivered && sent <= Date.now() + 5000 &&
           !db.prepare(`SELECT 1 FROM outbox o JOIN phone_delivery_times t ON t.id=o.id
             WHERE o.channel='imessage' AND o.rowid < ? AND t.delivered >= ? LIMIT 1`).get(latest.seq, latest.delivered);
@@ -625,6 +634,10 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
         return receipt;
       }
       if (adjacent) {
+        if (plainQuestionAnswer && !binaryApproval) {
+          db.prepare("INSERT INTO meta VALUES(?,?)").run(bindingKey,latest.receipt);
+          return latest.receipt;
+        }
         const recoveryTask = latestConnectorRetry && /^result:(\d+)(?::|$)/.exec(latest.id)?.[1];
         if (recoveryTask && workRun(db,Number(recoveryTask))?.id === projectFocus(db,"imessage")) {
           retryReceipt = latest.receipt;

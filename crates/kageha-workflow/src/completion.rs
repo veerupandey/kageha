@@ -234,12 +234,13 @@ fn validate_outcome(outcome: &RequiredOutcome) -> io::Result<()> {
         let matched = matches!(
             (&outcome.kind, proof),
             (OutcomeKind::Action, crate::verification::Verification::BrowserSubmission {..} | crate::verification::Verification::BrowserPostcondition {..} | crate::verification::Verification::ComputerAction {..} | crate::verification::Verification::CredentialRotation {..})
+            | (OutcomeKind::Action | OutcomeKind::Validation, crate::verification::Verification::ComputerState {..} | crate::verification::Verification::LinkedinDraft {..})
             | (OutcomeKind::Validation, crate::verification::Verification::BrowserFields {..} | crate::verification::Verification::BrowserSavedFields {..} | crate::verification::Verification::Command {..})
             | (OutcomeKind::Artifact, crate::verification::Verification::RemoteFile {..})
         );
         if !matched {
             return Err(io::Error::other(format!(
-                "Outcome kind {:?} does not match proof type. Actions use browser_submission, browser_postcondition, credential_rotation or computer_action. Validation uses browser_fields, browser_saved_fields or command. Remote file artifacts use remote_file.",
+                "Outcome kind {:?} does not match proof type. Actions use browser_submission, browser_postcondition, credential_rotation or computer_action. Validation uses browser_fields, browser_saved_fields or command. Native window readback can use computer_state for actions or validation. Remote file artifacts use remote_file.",
                 outcome.kind
             )));
         }

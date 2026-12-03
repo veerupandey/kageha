@@ -21,9 +21,7 @@ jobs:
         with:
           node-version: "24"
       - name: Enforce the Python source boundary
-        run: |
-          cargo run --locked -p xtask -- cutover-audit > cutover.json
-          node -e 'if (!require("./cutover.json").python_free_backend_ready) process.exit(1)'
+        run: scripts/qualify_core.sh --audit-only
       - run: scripts/check_rust_components.sh
       - name: Install dependencies for Personal tests
         shell: bash
@@ -66,6 +64,8 @@ jobs:
           node crates/kageha-loop/tests/scheduled_capture_e2e.mjs
           node crates/kageha-loop/tests/scheduled_email_e2e.mjs
           node crates/kageha-loop/tests/email_commands_e2e.mjs
+          node crates/kageha-loop/tests/personal_question_recovery_e2e.mjs
+          node crates/kageha-loop/tests/personal_question_recovery_e2e.mjs --plain-reply
 
   browser:
     runs-on: macos-latest

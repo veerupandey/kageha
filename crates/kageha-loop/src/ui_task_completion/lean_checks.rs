@@ -73,7 +73,7 @@ fn saved_field_reply_after_budget_requires_current_readback_and_all_outcomes() {
         }]}});
     remember_tool(db, CHAT, turn, &call, &result.to_string()).unwrap();
     assert!(host.saved_fields_after_budget().unwrap().is_none());
-    assert!(attach_browser_result(db, CHAT, turn, &call, &result).unwrap().is_none());
+    assert!(attach_observed_result(db, CHAT, turn, &call, &result).unwrap().is_none());
     let amended = amend(db, CHAT, turn, &json!({
         "id":"saved","reason":"Use the verified reload to prove persistence.",
         "proof":{"type":"browser_saved_fields","target_id":"tab","source_url":url,"assertions":[assertion]},

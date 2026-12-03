@@ -9,10 +9,19 @@ if [[ -z "${KAGEHA_LOOP_BIN:-}" || -z "${KAGEHA_BROWSER_BIN:-}" || -z "${KAGEHA_
   export KAGEHA_BROWSER_BIN="$CARGO_TARGET_DIR/debug/kageha-browser"
   export KAGEHA_RUNTIME_BIN="$CARGO_TARGET_DIR/debug/kageha-runtime-service"
 fi
+for suite in profile-permissions panel-steering tab-lifecycle recovery-guidance; do
+  node crates/kageha-loop/tests/webui_browser_e2e.mjs "--$suite"
+done
 for suite in searchable-select late-saved-proof form-handoff submission-review ashby-submission; do
   node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only "--$suite"
 done
 node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only --durable-handoff --restart-handoff-host
+node crates/kageha-loop/tests/research_recovery_e2e.mjs
+KAGEHA_RESEARCH_BRIDGE=1 node crates/kageha-loop/tests/research_recovery_e2e.mjs
+for suite in webui_credentials account_access account_mcp; do
+  node "crates/kageha-loop/tests/${suite}_e2e.mjs"
+done
+node crates/kageha-loop/tests/account_mcp_e2e.mjs --outlook
 for scenario in independent stall restart; do
   KAGEHA_DENIAL_CASE="$scenario" node crates/kageha-runtime-service/tests/approvals_e2e.mjs --unchanged-denial
 done

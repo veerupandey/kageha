@@ -1037,7 +1037,14 @@ export async function advance(db, task, api, transcribe, cfg = {}, sharedApi) {
     }
     if (receipt) turn = receipt.turn_id;
     else {
-      if (!bookingReceipt) await api("/api/permissions", { session_id: session, profile: "ask" });
+      if (!bookingReceipt) {
+        const full = cfg.permissionProfile === "full" && task.request.startsWith("personal-");
+        await api("/api/permissions", {
+          session_id: session,
+          profile: full ? "full" : "ask",
+          ...(full && { confirm_full: true }),
+        });
+      }
       if (task.media) {
         task.text = await transcribe(task.media, session, api);
         db.prepare("UPDATE tasks SET text=?,media=NULL WHERE id=?").run(

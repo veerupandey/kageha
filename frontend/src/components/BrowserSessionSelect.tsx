@@ -27,7 +27,7 @@ export function BrowserSessionSelect({ state, disabled, onChange }: {
                 : profile === "machine" ? "Session computer browser" : browserProfileLabel(profile)}
           </option>)}
         </optgroup>
-        {signedIn.length > 0 && <optgroup label="Signed-in profiles · share sign-in with the agent">
+        {signedIn.length > 0 && <optgroup label="Managed browser profiles">
           {signedIn.map(profile => <option key={profile} value={`profile:${profile}`}>
             {profile === "cdp" ? "Custom CDP profile" : browserProfileLabel(profile)}
           </option>)}

@@ -105,6 +105,15 @@ const handler = async (req, res) => {
   if (capacityRecovery && requested.pathname.startsWith("/capacity/")) {
     if (req.method === "POST") submissions++;
     res.setHeader("Content-Type", "text/html");
+    if (requested.pathname === "/capacity/seed") {
+      res.setHeader("Set-Cookie", "fixture-account=present; Path=/; HttpOnly");
+    }
+    if (requested.pathname === "/capacity/account") {
+      const signedIn = req.headers.cookie?.includes("fixture-account=present");
+      res.end(signedIn ? "<h1>Account fixture shortlist</h1>" :
+        '<h1>Public jobs</h1><dialog open><h2>Sign in to view more jobs</h2><button>Sign in with Email</button></dialog>');
+      return;
+    }
     const dirty = requested.pathname === "/capacity/dirty";
     res.end(`<!doctype html><title>Capacity fixture</title><h1>${requested.pathname}</h1>
       ${dirty ? '<form method="post"><input id="scratch" type="password"></form><script>document.querySelector("#scratch").value="fixture only";</script>' : ""}`);
@@ -450,7 +459,19 @@ const handler = async (req, res) => {
   const application = deferredApplication || intent === "Submit the disposable application";
   let call;
   let answer = "Browser action finished.";
-  if (capacityRecovery && intent.startsWith("Capacity fixture ")) {
+  if (capacityRecovery && intent === "Read my fixture shortlist after the sign-in prompt") {
+    const url = `http://127.0.0.1:${server.address().port}/capacity/account`;
+    const result = last.role === "tool" ? JSON.parse(last.content) : {};
+    if (last.role !== "tool") call = {name:"browser_open",arguments:{url}};
+    else if (result.profile === "comet") {
+      assert(result.text.includes("Account fixture shortlist"));
+      answer = "I read the shortlist in Comet.";
+    } else {
+      assert.equal(result.browser_access?.kind,"sign_in",JSON.stringify(result));
+      assert.deepEqual(result.browser_access.eligible_personal_profiles,["comet"]);
+      call = result.browser_access.account_open;
+    }
+  } else if (capacityRecovery && intent.startsWith("Capacity fixture ")) {
     if (last.role === "tool") answer = last.content;
     else call = {name:"browser_open", arguments:{profile:"private", url:intent.slice("Capacity fixture ".length)}};
   } else if (ashbySubmission && intent === ashbyIntent) {
@@ -515,7 +536,7 @@ const handler = async (req, res) => {
     else if (interrupted && count === 4) call = tool("browser_reconcile",{request_id:value.receipts[0].request_id,mode:"original"});
     else if (!interrupted && !continued && count === 4) call = tool("list_workspace_files");
     else answer = "Checked the field and finished independent work.";
-  } else if (lateSavedProof && /^Late saved proof (record|amend|implicit|stale|changed|partial|cross-request)$/.test(intent)) {
+  } else if (lateSavedProof && /^Late saved proof (record|amend|implicit|combined|stale|changed|partial|cross-request)$/.test(intent)) {
     const mode = intent.split(" ").at(-1);
     const results = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
       .filter(m => m.role === "tool");
@@ -528,27 +549,44 @@ const handler = async (req, res) => {
     else {
       const steps = mode === "amend" ? results.slice(1) : results;
       const check = steps[3];
-      const previous = check && JSON.parse(check.content);
+      const previous = mode === "combined" ? value.readback ?? lateProofResults.get(mode) : check && JSON.parse(check.content);
       const proof = previous && {type:"browser_saved_fields",target_id:previous.page.target_id,source_url:target,assertions};
       if (previous) lateProofResults.set(mode, previous);
       if (steps.length === 0) call = tool("browser_open",{url:target});
       else if (steps.length === 1) call = tool("browser_snapshot");
-      else if (steps.length === 2) call = tool("browser_reload",{observation_id:value.observation_id});
-      else if (steps.length === 3) call = tool("browser_validate",{after_reload:last.tool_call_id,
+      else if (steps.length === 2) call = tool("browser_reload",{observation_id:value.observation_id,
+        ...(mode === "combined" && {assertions})});
+      else if (steps.length === 3 && mode === "combined") {
+        assert(previous?.persistence?.verified,last.content);
+        call = tool("record_required_outcomes",{
+          outcomes:[{...requirement,proof}],saved_validation_ref:previous.validation_evidence_reference,
+        });
+      }
+      else if (mode === "combined") answer = "Checked the saved profile.";
+      else if (steps.length === 3) call = tool("browser_validate",{after_reload:mode === "implicit" ? "current" : last.tool_call_id,
         assertions:mode === "partial" ? assertions.slice(0,1) : assertions});
       else if (steps.length === 4 && ["stale","changed"].includes(mode)) call = tool("browser_snapshot");
       else if (steps.length === 5 && mode === "stale") call = tool("browser_reload",{observation_id:value.observation_id});
       else if (steps.length === 5 && mode === "changed") call = tool("browser_click",{
         target:value.controls.find(control => control.id === "change").ref,observation_id:value.observation_id,
       });
+      else if (mode === "amend" && steps.length === 4) call = tool("record_outcome_evidence",{
+        outcome_id:requirement.id,reference:previous.validation_evidence_reference,
+      });
+      else if (mode === "amend" && steps.length === 5) {
+        const failure = JSON.parse(last.content.replace(/^Tool failed: /, ""));
+        assert.equal(failure.reason_code,"missing_proof");
+        assert.equal(failure.next_call?.name,"amend_required_outcome");
+        assert.deepEqual(failure.next_call.arguments.proof,proof);
+        assert.equal(failure.next_call.arguments.saved_validation_ref,previous.validation_evidence_reference);
+        call = failure.next_call;
+      }
       else if (steps.length === (["stale","changed"].includes(mode) ? 6 : 4)) {
         const saved_validation_ref = mode === "cross-request" ? lateProofResults.get("record").validation_evidence_reference : `tool:${check.tool_call_id}`;
-        call = mode === "amend" ? tool("amend_required_outcome",{id:requirement.id,proof,saved_validation_ref,
-          reason:"Declare the exact saved values after identifying the target"}) :
-          tool("record_required_outcomes",{outcomes:[{...requirement,proof}],...(mode === "implicit" ? {} : {saved_validation_ref})});
+        call = tool("record_required_outcomes",{outcomes:[{...requirement,proof}],...(mode === "implicit" ? {} : {saved_validation_ref})});
       } else answer = "Checked the saved profile.";
     }
-  } else if (searchableSelect && /^Autocomplete fixture (saved|discard|ambiguous|disabled|without-proof|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
+  } else if (searchableSelect && /^Autocomplete fixture (saved|combined|discard|ambiguous|disabled|without-proof|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
     const mode = intent.split(" ").at(-1);
     const shortenedSearch = mode.startsWith("shorter");
     const replies = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool");
@@ -560,6 +598,7 @@ const handler = async (req, res) => {
     evidence.replies = replies.map(reply => reply.content.slice(0, 500));
     if (value.receipt?.action === "select") evidence.selected = value;
     if (value.validation) evidence.validation = value;
+    if (value.readback) evidence.validation = value.readback;
     autocompleteEvidence.set(mode, evidence);
     const singleSelection = shortenedSearch || ["ambiguous","disabled","without-proof","observed","decoy","cross-frame"].includes(mode);
     const transport = (id, label, option, search, observation = value) => {
@@ -585,18 +624,26 @@ const handler = async (req, res) => {
     }
     else if (mode === "refreshed" && count === 5) answer = lastReply.content;
     else if (singleSelection && count === 3) answer = lastReply.content;
-    else if (mode === "saved" && [3,4].includes(count)) {
+    else if (["saved","combined"].includes(mode) && [3,4].includes(count)) {
       const [id,label,search,option] = profileRows[count-2];
       assert(value.form_observation?.observation_id, lastReply.content);
       call = transport(id,label,option,search,value.form_observation);
       assert(call, lastReply.content);
-    } else if (mode === "saved" && count === 5) {
+    } else if (["saved","combined"].includes(mode) && count === 5) {
       const form = value.form_observation;
       assert(form?.observation_id, lastReply.content);
       call = tool("browser_click", {
         target:form.controls.find(c=>c.name==="Save profile").ref, observation_id:form.observation_id,
-        expected_selector:"#status",expected_text:"Saved",
+        ...(mode === "combined" ? {observe_after:true} : {expected_selector:"#status",expected_text:"Saved"}),
       });
+    } else if (mode === "combined" && count === 6) {
+      assert(value.form_observation?.observation_id,lastReply.content);
+      call = tool("browser_reload",{observation_id:value.form_observation.observation_id,
+        assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
+      });
+    } else if (mode === "combined" && count === 7) {
+      assert(value.readback?.persistence?.verified,lastReply.content);
+      answer = "Checked all three saved values.";
     } else if (mode === "saved" && count === 6) call = tool("browser_snapshot");
     else if (mode === "saved" && count === 7) call = tool("browser_reload",{observation_id:value.observation_id});
     else if (mode === "saved" && count >= 9) answer = lastReply.content;
@@ -616,6 +663,9 @@ const handler = async (req, res) => {
       assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
     });
     else answer = lastReply.content;
+  } else if (["fill denied", "fill manual fallback"].includes(intent) && payload.messages.some(message =>
+    message.role === "tool" && message.content.includes("The user declined this browser action"))) {
+    answer = "The user denied this browser action.";
   } else if (last.role === "tool") {
     let recordedOutcomes = false;
     try { recordedOutcomes = Array.isArray(JSON.parse(last.content).accepted); } catch {}
@@ -684,7 +734,7 @@ const handler = async (req, res) => {
     notifyModelStarted();
     await panelChanged;
     answer = "This stale response should be superseded.";
-  } else if (intent.includes("Browser panel update:") && intent.includes("selected profile is comet")) {
+  } else if (intent.includes("Browser panel update:") && intent.includes("selected managed profile is comet")) {
     answer = "The executor received the Comet selection.";
   } else if (intent === "use Comet for the account fixture") {
     call = {name:"browser_open", arguments:{profile:"comet",url:`http://127.0.0.1:${server.address().port}/uas/login`}};
@@ -793,6 +843,20 @@ async function browserPost(name, payload = {}) {
     bindingId: current.bindingId,
     ...payload,
   });
+}
+async function testPanelSteering() {
+  await browserPost("promote", { target: "profile:private" });
+  const steering = turn("wait for panel switch", "panel-steering");
+  try {
+    await Promise.race([modelStarted, sleep(10000).then(() => {
+      throw Error("Fixture model did not start");
+    })]);
+    await browserPost("promote", { target: "profile:comet", consent: true });
+  } finally {
+    releaseModel();
+  }
+  assert.equal((await steering).message, "The executor received the Comet selection.");
+  assert.equal((await state()).selectedProfile, "comet");
 }
 async function turn(message, id) {
   const body = { session_id: chat, client_request_id: id, message };
@@ -966,7 +1030,7 @@ async function testLiveProfileChoice() {
 }
 
 let profileEndpoint;
-async function testPrivateCapacity(daemonRoot) {
+async function testPrivateCapacity(daemonRoot, restartHost) {
   const all = [];
   const profile = id => path.join(daemonRoot, "private-profiles", createHash("sha256").update(id).digest("hex"));
   const browserState = id => ok(`/api/sessions/${id}/browser/state`);
@@ -1039,6 +1103,12 @@ async function testPrivateCapacity(daemonRoot) {
     assert(original.tabs.some(tab=>tab.url.endsWith("/saved-b")));
     age(blank,25);
     age(dirty,27);
+    const signedIn = await newChat();
+    const switched = await ok(`/api/sessions/${signedIn}/browser/promote`, {
+      bindingId:(await browserState(signedIn)).bindingId, target:"profile:comet", consent:true,
+    });
+    assert.equal(switched.selectedProfile,"comet");
+    assert.equal(switched.connected,true,"A full private pool must not block an already-running personal browser");
     const a = await newChat();
     const b = await newChat();
     const requester = await browserState(a);
@@ -1049,7 +1119,10 @@ async function testPrivateCapacity(daemonRoot) {
     const stale = await direct(a,"recover_private_capacity",{binding_id:requester.bindingId,candidates:[candidate]});
     assert.equal(stale.error?.code,"browser_capacity_exceeded");
     assert.equal((await browserState(blank)).connected,true);
-    age(blank,25);
+    // Profiles created before activity tracking still count against capacity.
+    fs.unlinkSync(path.join(profile(blank),"activity.json"));
+    const old = new Date(Date.now()-25*3600000);
+    for (const name of ["session.json","chrome/DevToolsActivePort"]) fs.utimesSync(path.join(profile(blank),name),old,old);
     const [first, second] = await Promise.all([open(a,"request-a"),open(b,"request-b")]);
     const attempts = await Promise.all([result(a,first),result(b,second)]);
     const success = attempts.findIndex(card=>card?.status==="done");
@@ -1109,7 +1182,15 @@ async function testPrivateCapacity(daemonRoot) {
     assert.match(partial.runtimeRecovery,/yet to be verified/);
     assert(fs.existsSync(resumeMarker));
     assert.equal(submissions,0);
-    console.log("Private browser capacity recovery preserved drafts, handled concurrent opens and delayed shutdown, and reported an incomplete tab restore.");
+    age(waiting,26);
+    await restartHost();
+    await until(async () => !(await browserState(waiting)).connected);
+    assert.equal((await browserState(dirty)).connected,true);
+    const account = await ok("/api/chat/send", {session_id:waiting,client_request_id:"inline-sign-in",
+      message:"Read my fixture shortlist after the sign-in prompt"});
+    assert.match(account.message,/shortlist in Comet/);
+    assert.equal((await browserState(waiting)).selectedProfile,"comet");
+    console.log("Private capacity and startup cleanup preserved draft and restore state, handled older profiles and concurrent opens, and allowed Comet at capacity.");
   } finally {
     await Promise.all(all.map(id=>stopChrome(id).catch(()=>{})));
   }
@@ -1123,8 +1204,9 @@ async function run() {
     path.join(root, "bin/curl"),
   );
   const endpoints = {};
-  // Only profile-switching scenarios need the two externally managed browsers.
-  for (const name of privateOnly || liveRecovery || capacityRecovery ? [] : ["chrome", "comet"]) {
+  // Start only the managed profiles this scenario uses.
+  const managedProfiles = privateOnly || liveRecovery ? [] : capacityRecovery ? ["comet"] : ["chrome", "comet"];
+  for (const name of managedProfiles) {
     const profile = path.join(root, name);
     fs.mkdirSync(profile);
     start(chrome, [
@@ -1133,7 +1215,7 @@ async function run() {
       "--no-default-browser-check",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
-      liveProfiles && name === "comet" ? fixture + "/seed" : "about:blank",
+      capacityRecovery ? fixture + "/capacity/seed" : liveProfiles && name === "comet" ? fixture + "/seed" : "about:blank",
     ]);
     const port = await until(
       () =>
@@ -1169,6 +1251,7 @@ async function run() {
     KAGEHA_BROWSER_STATE_DIR: daemonRoot,
     KAGEHA_CHROME_CDP_ENDPOINT: profileEndpoint,
     KAGEHA_COMET_CDP_ENDPOINT: endpoints.comet,
+    KAGEHA_RESOURCE_DIR: process.env.KAGEHA_TEST_RESOURCE_DIR || path.resolve(crate, "../../resources"),
   };
   if (liveProfiles || liveRecovery) {
     Object.assign(env, {
@@ -1182,9 +1265,6 @@ async function run() {
     delete env.KAGEHA_PROVIDER_URL;
     delete env.KAGEHA_CHROME_CDP_ENDPOINT;
     if (liveRecovery) delete env.KAGEHA_COMET_CDP_ENDPOINT;
-  }
-  if (process.env.KAGEHA_BROWSER_RECOVERY) {
-    env.KAGEHA_BROWSER_RECOVERY = process.env.KAGEHA_BROWSER_RECOVERY;
   }
   if (personalNavigation) {
     env.KAGEHA_PERSONAL_GATEWAY = fixture;
@@ -1206,13 +1286,24 @@ async function run() {
     return child;
   }
   const host = await startHost();
-  if (capacityRecovery) return testPrivateCapacity(daemonRoot);
+  if (capacityRecovery) return testPrivateCapacity(daemonRoot, async () => {
+    const exited = once(host,"exit");
+    host.kill();
+    await exited;
+    await startHost();
+  });
   if (personalChannels) {
     const { testPersonalBrowser } = await import("../../../integrations/personal/browser-acceptance.mjs");
     return testPersonalBrowser({ root, base, token, fixture, pageTitle, visits, endpoints, ok, until });
   }
   if (liveProfiles) return testLiveProfileChoice();
   chat = (await ok("/api/sessions", {})).session_id;
+  if (process.argv.includes("--panel-steering")) {
+    await browserPost("connect");
+    await testPanelSteering();
+    console.log("The in-flight turn received the Comet selection and discarded its stale reply.");
+    return;
+  }
   if (formHandoff) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
@@ -1276,7 +1367,7 @@ async function run() {
   if (lateSavedProof) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
-    const modes = (process.env.KAGEHA_PROOF_CASE || "record,amend,implicit,stale,changed,partial,cross-request").split(",");
+    const modes = (process.env.KAGEHA_PROOF_CASE || "combined,record,amend,implicit,stale,changed,partial,cross-request").split(",");
     for (const mode of modes) {
       savedProfiles.set(`/searchable-profile?late-${mode}`,Object.fromEntries(profileRows.map(([id,,,option]) => [id,option])));
       const before = profileReadbacks;
@@ -1289,7 +1380,7 @@ async function run() {
       const validation = lateProofResults.get(mode)?.persistence;
       console.log(JSON.stringify({mode,attached,saves:profileSaves,readbacks:profileReadbacks-before,validation,bookkeeping:card?.result_preview}));
       assert.equal(validation?.verified,true,JSON.stringify(result));
-      assert.equal(attached,["record","amend","implicit"].includes(mode),JSON.stringify(result));
+      assert.equal(attached,["record","amend","implicit","combined"].includes(mode),JSON.stringify(result));
       assert.equal(result.status,attached ? "success" : "unverified");
       assert.equal(profileReadbacks-before,mode === "stale" ? 3 : 2);
     }
@@ -1299,20 +1390,20 @@ async function run() {
   if (searchableSelect) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
-    const modes = (process.env.KAGEHA_SELECT_CASE || "observed,decoy,cross-frame,without-proof,refreshed,shorter,shorter-normalized,saved,discard,ambiguous,disabled").split(",");
+    const modes = (process.env.KAGEHA_SELECT_CASE || "observed,decoy,cross-frame,without-proof,refreshed,shorter,shorter-normalized,saved,combined,discard,ambiguous,disabled").split(",");
     for (const mode of modes) {
       const shortenedSearch = mode.startsWith("shorter");
       const result = await turn("Autocomplete fixture " + mode, "autocomplete-" + mode);
       const evidence = autocompleteEvidence.get(mode);
       const trace = () => `${mode}: ${JSON.stringify({message:result.message, replies:evidence?.replies})}`;
-      if (mode === "saved" || mode === "discard") {
+      if (["saved","combined","discard"].includes(mode)) {
         // Discarded edits trigger recovery guidance in the assistant's reply.
         // The actual browser validation is the evidence for both outcomes.
         const output = evidence?.validation;
         assert(output, trace());
-        assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(output));
+        assert.equal(output.persistence?.verified,mode !== "discard", JSON.stringify(output));
         assert.equal(output.validation.checks.length,3);
-        assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "saved" ? 3 : 0);
+        assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "discard" ? 0 : 3);
       } else if (mode === "observed" || shortenedSearch) {
         const selected = evidence?.selected;
         assert(selected, trace());
@@ -1335,7 +1426,7 @@ async function run() {
         assert.match(result.message,/"selection_sent":false/);
       }
     }
-    assert.equal(profileSaves,Number(modes.includes("saved")));
+    assert.equal(profileSaves,modes.filter(mode => ["saved","combined"].includes(mode)).length);
     console.log("Fresh repeated suggestions, exact option proof, and searchable selections persisted only after Save.");
     return;
   }
@@ -1402,14 +1493,9 @@ async function run() {
     const outcome = await turn("Recover the obscured local profile fixture","recovery-guidance");
     await until(() => manualEvents.includes("/manual-event/overlay-saved"));
     const observed = [...guidanceSeen.values()];
-    const mode = process.env.KAGEHA_BROWSER_RECOVERY;
     assert(observed.some(result => result.includes('"element_obscured"')), JSON.stringify(outcome));
-    assert.equal(observed.filter(result => result.includes('"browser_interaction_skill"')).length,
-      ["skill","just-in-time"].includes(mode) ? 1 : 0);
-    assert.equal(observed.filter(result => result.includes('"source":"browser-interaction"')).length,
-      mode === "just-in-time" ? 1 : 0);
     assert.equal(manualEvents.filter(event => event === "/manual-event/overlay-saved").length,1);
-    console.log(JSON.stringify({case:"overlay",mode:mode||"harness",model:"scripted fixture",
+    console.log(JSON.stringify({case:"overlay",mode:"harness",model:"scripted fixture",
       verified:true,saves:1,modelCalls:guidanceModelCalls,elapsedMs:Math.round(performance.now()-started)}));
     return;
   }
@@ -1753,15 +1839,7 @@ async function run() {
   await testPersonalProfilePermission();
   const security = await turn("inspect security fixture", "security-handoff");
   assert.equal(JSON.parse(security.message).browser_access.kind, "security_check");
-  await browserPost("promote", { target: "profile:private" });
-  const steering = turn("wait for panel switch", "panel-steering");
-  await Promise.race([modelStarted, sleep(10000).then(() => { throw Error("Fixture model did not start"); })]);
-  try {
-    await browserPost("promote", { target: "profile:comet", consent: true });
-  } finally {
-    releaseModel();
-  }
-  assert.equal((await steering).message, "The executor received the Comet selection.");
+  await testPanelSteering();
   for (const name of ["chrome", "comet", "alternate", "private", "chrome"]) {
     await browserPost("promote", { target: `profile:${name}`, consent: true });
     assert.equal((await state()).selectedProfile, name);
@@ -1903,14 +1981,22 @@ async function run() {
     approval_id: approval.approval_id,
     approved: true,
   });
-  assert(JSON.stringify(await changed).includes("upload bytes changed"));
+  const changedUpload = await changed;
+  const { events: changedEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${changedUpload.turn_id}`);
+  assert(changedEvents.some(({tool_card}) => tool_card?.name === "browser_upload"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes("upload bytes changed")));
+  assert.equal(await pageValue('document.querySelector("#file").files.length'), 1);
+  assert.equal(await pageValue('document.querySelector("#file").files[0].size'), 20);
   const denied = turn("fill denied", "denied");
   approval = await pending();
   await ok("/api/approvals", {
     approval_id: approval.approval_id,
     approved: false,
   });
-  assert(JSON.stringify(await denied).includes("denied"));
+  const deniedResult = await denied;
+  const { events: deniedEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${deniedResult.turn_id}`);
+  assert(deniedEvents.some(({tool_card}) => tool_card?.name === "browser_fill"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes("The user declined this browser action")));
   const cancelled = turn("fill cancel", "cancel");
   approval = await pending();
   await ok("/api/chat/cancel", { session_id: chat, turn_id: approval.turn_id });
@@ -1975,7 +2061,10 @@ async function run() {
   assert.equal(reviewCalls,1);
   assert.equal((await ok(`/api/permissions?session_id=${second}`)).profile,"ask");
   reviewVerdict="deny";
-  assert(JSON.stringify(await turn("fill denied by reviewer","review-deny")).includes("Automatic approval review denied"));
+  const reviewDenied = await turn("fill denied by reviewer","review-deny");
+  const { events: reviewEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${reviewDenied.turn_id}`);
+  assert(reviewEvents.some(({tool_card}) => tool_card?.name === "browser_fill"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes("Automatic approval review denied")));
   const reviewsState=await ok(`/api/permissions?session_id=${chat}`);
   const reviewedDenial=reviewsState.denials.find(d=>d.record.request.action==="browser_fill").record;
   assert.equal((await api("/api/review-overrides",{approval_id:reviewedDenial.id,authority:reviewedDenial.request.authority,expected_revision:reviewedDenial.revision+1})).status,409);

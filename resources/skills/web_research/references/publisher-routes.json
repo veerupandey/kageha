@@ -1,0 +1,24 @@
+{
+  "json": {
+    "domain": "data.sec.gov",
+    "prefixes": ["/submissions/", "/api/xbrl/"],
+    "group_pointer": "/units",
+    "newest_first_by": "/filed"
+  },
+  "document": {
+    "url": "https://www.securities-administrators.ca/wp-content/uploads/2025/12/CSA-Finfluencer-Staff-Notice_ENG.pdf",
+    "listing": "https://www.ciro.ca/newsroom/publications/joint-canadian-securities-administrators-and-canadian-investment-regulatory-organization-staff",
+    "title": "CSA and CIRO Joint Staff Notice 31-369",
+    "heading_contains": ["31-369", "finfluencer"]
+  },
+  "alternatives": {
+    "domain": "www.sec.gov",
+    "path_prefix": "/Archives/edgar/data/",
+    "id_width": 10,
+    "urls": {
+      "submissions": "https://data.sec.gov/submissions/CIK{id}.json",
+      "company_facts": "https://data.sec.gov/api/xbrl/companyfacts/CIK{id}.json",
+      "company_concept_template": "https://data.sec.gov/api/xbrl/companyconcept/CIK{id}/{taxonomy}/{tag}.json"
+    }
+  }
+}

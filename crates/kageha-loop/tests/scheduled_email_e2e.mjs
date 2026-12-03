@@ -54,6 +54,10 @@ const teamBody = `Consolidated briefing from the specialists.
 \`\`\``;
 const oneOff = {name:"One-off team brief", instruction:"Coordinate and compile the one-off team brief",
   team_id:"coordinators", delivery:"email"};
+const requiredBrief = {name:"Dated vocabulary brief", instruction:"Write both formats of the dated vocabulary brief.",
+  delivery:"email", required_attachments:["vocab-{date}.html", "vocab-{date}.pdf"]};
+const incompleteBrief = {...requiredBrief, name:"Incomplete vocabulary brief",
+  instruction:"Write only the HTML of the dated vocabulary brief."};
 let app, base, provider, gateway, personalDb, providerError, modelError;
 let omitSendReceipt = false;
 let omitClipReceipt = false;
@@ -89,6 +93,20 @@ const model = http.createServer(async (req, res) => {
       } else {
         assert(results[1].content.includes("Independent specialist findings."));
         message = {role:"assistant", content:"One-off brief coordinated by Kageha."};
+      }
+    } else if ([requiredBrief.instruction, incompleteBrief.instruction].includes(user)) {
+      const scheduleContext = input.messages.find(({role, content}) => role === "system" &&
+        typeof content === "string" && content.includes("Its scheduled local time is"));
+      const date = scheduleContext.content.match(/scheduled local time is (\d{4}-\d{2}-\d{2})/)[1];
+      const results = input.messages.filter(message => message.role === "tool");
+      const format = results.length === 0 ? "html" :
+        results.length === 1 && user === requiredBrief.instruction ? "pdf" : null;
+      if (format) {
+        message = toolCall("write_file", {path:`outputs/vocab-${date}.${format}`,
+          format:"markdown-report", content:"# vocabulary words\n\nWord list and citations."});
+        message.tool_calls[0].id += `-${format}`;
+      } else {
+        message = {role:"assistant", content:"Words: abate, accrue, allay, curtail, elicit, glean, impede, mitigate, rebut, stem"};
       }
     } else if (user === videoReport.instruction) {
       assert(tools.includes("queue_report_video"));
@@ -439,7 +457,35 @@ try {
     assert.doesNotMatch(mail[current+2], /In-Reply-To:/);
     console.log("Verified Personal scheduling, on-time written delivery, late Gmail threading, and early MP4 bundling.");
   }
-  console.log("Verified one-off and recurring team briefs, Personal and chat entry points, attachments, per-occurrence approval, grant pinning, and ambiguous sends.");
+  const countBeforeIncomplete = mail.length;
+  const incomplete = (await schedule("run_now", {job:incompleteBrief})).job;
+  const failedReport = await until(async () => {
+    const result = await run(incomplete.id);
+    return result?.delivery_state === "failed" && result;
+  }, "missing PDF reported as blocked");
+  assert.match(failedReport.reason, /Missing required attachments: vocab-\d{4}-\d{2}-\d{2}\.pdf/);
+  assert.equal(mail.length, countBeforeIncomplete + 1);
+  const subject = mail.at(-1).match(/Subject: (.*(?:\r\n .*)*)\r\n/)[1];
+  assert.equal(Array.from(subject.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g),
+    ([, encoded]) => Buffer.from(encoded, "base64").toString()).join(""), "Incomplete vocabulary brief is incomplete");
+  assert.doesNotMatch(mail.at(-1), /filename=/);
+  const failedState = await api(`/api/sessions/${failedReport.session_id}/state`);
+  assert.deepEqual(failedState.turn.scheduled_email, {state:"failed", reason:failedReport.reason});
+
+  if (portableChrome) {
+    const complete = (await schedule("run_now", {job:requiredBrief})).job;
+    const sentReport = await until(async () => {
+      const result = await run(complete.id);
+      return result?.delivery_state === "sent" && result;
+    }, "verified HTML and PDF sent together");
+    const date = sentReport.scheduled_for.slice(0, 10);
+    assert.equal(mail.length, countBeforeIncomplete + 2);
+    assert.ok(mail.at(-1).includes(`filename="vocab-${date}.html"`));
+    assert.ok(mail.at(-1).includes(`filename="vocab-${date}.pdf"`));
+    const sentState = await api(`/api/sessions/${sentReport.session_id}/state`);
+    assert.deepEqual(sentState.turn.scheduled_email, {state:"sent", reason:null});
+  }
+  console.log("Verified one-off and recurring team briefs, Personal and chat entry points, required attachments, per-occurrence approval, grant pinning, and ambiguous sends.");
 } catch (error) {
   if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8").slice(-6000));
   throw error;

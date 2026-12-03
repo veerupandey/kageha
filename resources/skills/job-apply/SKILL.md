@@ -2,7 +2,7 @@
 name: job-apply
 description: Complete authorized job applications, triage job alerts, resume existing drafts, and track exact requisitions without duplicate submissions. Use for LinkedIn and ATS applications, including Greenhouse, Ashby, Workday, Lever, and Jobvite. Collect missing facts with scoped user questions, preserve browser receipts, and distinguish site confirmation from formal evidence limitations.
 metadata:
-  version: "2.0.1"
+  version: "2.2.0"
   author: kageha
   purpose: duplicate-safe applications with bounded recovery and factual answers
 ---
@@ -13,9 +13,13 @@ Use the user's current authorization and preferences. A request to apply authori
 
 Read `references/skill-learnings.md` when diagnosing a recurring failure. For Workday form mechanics, load `workday-apply`. Historical Python/browser helpers in this package are not the managed browser transport; their company/title duplicate matching is insufficient for submission decisions.
 
+For LinkedIn Easy Apply in an existing signed-in Mac browser, read [the native-browser draft guide](references/linkedin-native-draft.md). Follow the browser window or managed tab the user selected in Kageha’s right panel.
+
+For search or triage on a known public Greenhouse board, read [the Greenhouse job-board guide](references/greenhouse-job-board.md).
+
 ## 1. Recover state before acting
 
-Read the session tracker, user answers, original application receipts, and current managed tabs. Resume the existing draft at its observed step. A summary, stale error, credential reference, or a pending-receipts list is not the current page state. An empty pending list does not mean an old receipt was deleted: look up its original request ID or outcome history.
+Read the session tracker, user answers, original application receipts, and the selected browser surface. Resume the existing draft at its observed step. A summary, stale error, credential reference, or a pending-receipts list is not the current page state. An empty pending list does not mean an old receipt was deleted: look up its original request ID or outcome history.
 
 Keep these session-private artifacts, outside the reusable skill package:
 
@@ -45,7 +49,7 @@ A durable pending `ask_human` means waiting for the user, not a browser failure.
 
 ## 4. Complete each form step
 
-Use the currently advertised managed browser tools and schemas. Read with `browser_snapshot` or a targeted `browser_inspect`; mutate with native fill, credential-fill, check, select, press, click, and upload tools. Do not invent APIs, inject DOM setters, or switch to a separate browser/CDP/shell transport to bypass a hold.
+On a managed tab, read with `browser_snapshot` or a targeted `browser_inspect` and use the advertised fill, credential-fill, check, select, press, click, and upload tools. On a user-selected Mac browser window, use the advertised `computer_*` tools. Keep an access or action hold on its original target and recover through the supported flow.
 
 Make one compact field map per observed step: question/label, exact ID or reference, control type, required state, intended sourced answer. Use it to fill the step. After navigation, menu changes, React remounts, or a stale reference, inspect the affected region and refresh references. Batch only independent controls whose references remain valid; do not force an entire reactive form into one stale batch.
 
@@ -63,7 +67,7 @@ After Save/Continue, verify the next step or read the actual validation errors. 
 
 Read back the complete application against sourced answers and the tailored resume. Resolve required unknowns and material inconsistencies before the final action. Define the native application outcome for this exact requisition using the advertised submission proof schema.
 
-Use the managed submission path. When supported, deferred confirmation allows Submit without guessing success wording: the original action remains fenced until independent site confirmation. Do not invent a pre-known confirmation message to satisfy a tool requirement.
+Use the managed submission path. For hosted Ashby and Workday, and LinkedIn Easy Apply on a managed tab, use `browser_click` with `confirmation_mode="observe_after_submit"` when the exact success condition is unavailable before submission. The original action remains fenced until independent site confirmation. For other providers, use a documented, exact success condition when available.
 
 After a returned, timed-out, or uncertain final click:
 

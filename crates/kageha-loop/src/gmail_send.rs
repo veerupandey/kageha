@@ -20,6 +20,10 @@ pub(crate) const MAX_ATTACHMENTS: usize = 8;
 pub(crate) const MAX_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DRAFT_BYTES: usize = 65536;
 
+pub(crate) fn incomplete_report_notice(name: &str, reason: &str) -> String {
+    format!("{name} is incomplete. {reason} Open the run in Kageha for details.")
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScheduledAddress {
@@ -39,6 +43,8 @@ struct ScheduledBinding {
     media_followup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_pdfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_attachments: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin_pair: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +94,7 @@ pub(crate) fn scheduled_binding(
         inline_report: false,
         media_followup: false,
         required_pdfs: Vec::new(),
+        required_attachments: Vec::new(),
         origin_pair: None,
         origin_thread: None,
     })
@@ -383,8 +390,8 @@ pub(crate) fn scheduled_delivery(
                         .into(),
                 ));
             }
+            let mut schedule_failure = None;
             let (subject, body, attachments) = if completed {
-                let attachments = scheduled_attachments(&tx, session, turn, &binding.required_pdfs)?;
                 let report = if binding.owner && binding.inline_report {
                     crate::ui_workspace::inline_report_source(&tx, session, turn)
                         .map_err(store::db_error)?
@@ -392,18 +399,37 @@ pub(crate) fn scheduled_delivery(
                     None
                 };
                 let body = report.or_else(|| result.and_then(|(_, body)| body)).unwrap_or_default();
-                if binding.inline_report && !binding.required_pdfs.is_empty() && body.trim().is_empty() {
-                    return Err((409, "The scheduled report is missing its email summary".into()));
+                let files = scheduled_attachments(&tx, session, turn, &binding.required_pdfs, &binding.required_attachments)
+                    .and_then(|files| {
+                        if binding.inline_report && (!binding.required_pdfs.is_empty() || !binding.required_attachments.is_empty()) && body.trim().is_empty() {
+                            return Err((409, "The scheduled report is missing its email summary".into()));
+                        }
+                        if body.trim().is_empty() && files.is_empty() {
+                            return Err((409, "The scheduled run produced an empty report".into()));
+                        }
+                        Ok(files)
+                    });
+                match files {
+                    Ok(attachments) => {
+                        let body = if binding.owner { report_email_body(name, body, &attachments, binding.inline_report) } else { body };
+                        (name.to_owned(), body, attachments)
+                    }
+                    Err((409 | 413, error)) if binding.owner && !binding.required_attachments.is_empty() => {
+                        let notice = incomplete_report_notice(name, &error);
+                        schedule_failure = Some(error);
+                        (format!("{name} is incomplete"), notice, Vec::new())
+                    }
+                    Err(error) => return Err(error),
                 }
-                if body.trim().is_empty() && attachments.is_empty() {
-                    return Err((409, "The scheduled run produced an empty report".into()));
-                }
-                let body = if binding.owner { report_email_body(name, body, &attachments, binding.inline_report) } else { body };
-                (name.to_owned(), body, attachments)
             } else {
-                (format!("{name} did not run"), reason.unwrap_or(
-                    "Kageha could not complete the scheduled run. See the job status in Kageha."
-                ).into(), Vec::new())
+                let reason = reason.unwrap_or("Kageha could not complete the scheduled run. See the job status in Kageha.");
+                let subject = if binding.required_attachments.is_empty() {
+                    format!("{name} did not run")
+                } else {
+                    schedule_failure = Some(reason.to_owned());
+                    format!("{name} did not complete")
+                };
+                (subject, reason.into(), Vec::new())
             };
             let message = json!({"to":binding.to,"subject":subject,"body":body,"from":from,
                 "formatted":binding.owner,"session_id":session,"attachments":attachments})
@@ -428,7 +454,8 @@ pub(crate) fn scheduled_delivery(
             let row = json!({"id":id,"account":binding.account,"agent":"main","authority":authority,
                 "status":initial,"scheduled":true,"created":store::now(),"email_binding":email_binding,
                 "media_turn":(completed && binding.owner && binding.media_followup).then_some(turn),
-                "origin_pair":binding.origin_pair,"origin_thread":binding.origin_thread});
+                "origin_pair":binding.origin_pair,"origin_thread":binding.origin_thread,
+                "schedule_failure":schedule_failure});
             ui_settings::save_secret(&tx, &id, &message)?;
             store::put(&tx, KIND, &id, row.clone()).map_err(store::db_error)?;
             tx.commit().map_err(store::db_error)?;
@@ -453,6 +480,11 @@ pub(crate) fn scheduled_delivery(
         }
         _ => "uncertain",
     };
+    if state == "sent" {
+        if let Some(reason) = current["schedule_failure"].as_str() {
+            return Err((409, reason.to_owned()));
+        }
+    }
     Ok(state)
 }
 
@@ -523,32 +555,62 @@ pub(crate) fn validate_required_pdfs(names: &[String]) -> Result<(), &'static st
     Ok(())
 }
 
+pub(crate) fn validate_required_attachments(names: &[String]) -> Result<(), &'static str> {
+    if names.len() > MAX_ATTACHMENTS {
+        return Err("Choose at most eight required attachments");
+    }
+    for (index, name) in names.iter().enumerate() {
+        let expanded = name.replace("{date}", "2000-01-01");
+        let valid = expanded.rsplit_once('.').is_some_and(|(stem, extension)| {
+            matches!(extension, "html" | "pdf")
+                && stem.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        });
+        if !valid || expanded.len() > 100 || name.matches("{date}").count() > 1 || names[..index].contains(name) {
+            return Err("Use distinct HTML or PDF filenames, optionally with {date}");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn scheduled_attachments(
     db: &Connection,
     session: &str,
     turn: &str,
     required_pdfs: &[String],
+    required_attachments: &[String],
 ) -> store::ApiResult<Vec<Value>> {
-    let files = turn_attachments(db, session, turn)?;
-    if required_pdfs.is_empty() {
+    let legacy = required_attachments.is_empty();
+    let required = if legacy { required_pdfs } else { required_attachments };
+    let paths = if legacy {
+        None
+    } else {
+        validate_required_attachments(required).map_err(|error| (409, error.into()))?;
+        Some(json!(required.iter().map(|name| format!("workspace/outputs/{name}")).collect::<Vec<_>>()).to_string())
+    };
+    let files = collect_attachments(db, session, turn, paths.as_deref())?;
+    if required.is_empty() {
         return Ok(files);
     }
-    let mut ordered = Vec::with_capacity(required_pdfs.len());
+    let mut ordered = Vec::with_capacity(required.len());
     let mut missing = Vec::new();
-    for name in required_pdfs {
+    for name in required {
         let expected = format!("workspace/outputs/{name}");
         if let Some(file) = files.iter().find(|file| file["path"] == expected && file["filename"] == *name) {
             let mut file = file.clone();
-            file["require_pdf"] = json!(true);
+            if name.ends_with(".pdf") {
+                file["require_pdf"] = json!(true);
+            }
             ordered.push(file);
         } else {
             missing.push(name.as_str());
         }
     }
     if !missing.is_empty() {
-        return Err((409, format!("Missing PDFs: {}.", missing.join(", "))));
+        let label = if legacy { "Missing PDFs" } else { "Missing required attachments" };
+        return Err((409, format!("{label}: {}.", missing.join(", "))));
     }
-    if files.len() != ordered.len() {
+    if legacy && files.len() != ordered.len() {
         return Err((409, "The run produced extra files beyond the required PDFs.".into()));
     }
     Ok(ordered)
@@ -559,14 +621,24 @@ pub(crate) fn turn_attachments(
     session: &str,
     turn: &str,
 ) -> store::ApiResult<Vec<Value>> {
+    collect_attachments(db, session, turn, None)
+}
+
+fn collect_attachments(
+    db: &Connection,
+    session: &str,
+    turn: &str,
+    selected_paths: Option<&str>,
+) -> store::ApiResult<Vec<Value>> {
     let mut query = db.prepare(
         "SELECT a.path,u.filename,u.sha256,u.size FROM ui_turn_artifacts a
          JOIN ui_uploads u ON u.chat_id=a.chat_id AND u.path=a.path
          WHERE a.chat_id=? AND a.turn_id=? AND (a.path LIKE 'workspace/outputs/%' OR a.path LIKE 'artifacts/%')
-         ORDER BY a.path LIMIT ?",
+         AND (?3 IS NULL OR a.path IN (SELECT value FROM json_each(?3)))
+         ORDER BY a.path LIMIT ?4",
     ).map_err(store::db_error)?;
     let rows = query
-        .query_map(params![session, turn, MAX_ATTACHMENTS + 1], |r| {
+        .query_map(params![session, turn, selected_paths, MAX_ATTACHMENTS + 1], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -841,6 +913,37 @@ fn dispatchable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_attachments_require_both_formats_and_exclude_recovery_files() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE ui_turn_artifacts(chat_id TEXT, turn_id TEXT, path TEXT);
+             CREATE TABLE ui_uploads(chat_id TEXT, path TEXT, filename TEXT, sha256 TEXT, size INTEGER);
+             INSERT INTO ui_turn_artifacts VALUES ('chat', 'turn', 'workspace/outputs/brief.html'),
+              ('chat', 'turn', 'artifacts/old.pdf'), ('chat', 'old', 'workspace/outputs/brief.pdf');
+             INSERT INTO ui_uploads VALUES ('chat', 'workspace/outputs/brief.html', 'brief.html', 'a', 20),
+              ('chat', 'workspace/outputs/brief.pdf', 'brief.pdf', 'b', 30),
+              ('chat', 'artifacts/old.pdf', 'old.pdf', 'c', 10000000);",
+        ).unwrap();
+        let required = ["brief.html".to_owned(), "brief.pdf".to_owned()];
+        let error = scheduled_attachments(&db, "chat", "turn", &[], &required).unwrap_err();
+        assert_eq!(error, (409, "Missing required attachments: brief.pdf.".into()));
+        db.execute("INSERT INTO ui_turn_artifacts VALUES ('chat', 'turn', 'workspace/outputs/brief.pdf')", []).unwrap();
+        let files = scheduled_attachments(&db, "chat", "turn", &[], &required).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["filename"], "brief.html");
+        assert_eq!(files[1]["filename"], "brief.pdf");
+        assert_eq!(files[1]["require_pdf"], true);
+    }
+
+    #[test]
+    fn scheduled_attachment_templates_accept_dated_reports_and_reject_paths() {
+        assert!(validate_required_attachments(&["brief-{date}.html".into(), "brief-{date}.pdf".into()]).is_ok());
+        for name in ["../brief.pdf", "brief.zip", "brief-{day}.html", "brief-{date}-{date}.pdf"] {
+            assert!(validate_required_attachments(&[name.into()]).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn rejects_recipient_header_injection_and_multiple_addresses() {

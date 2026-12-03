@@ -5,7 +5,7 @@ const details = ".p-reservation-details__reservation__content";
 const chat = ".p-reservation-chat";
 const nameKey = (name) => clean(name).toLowerCase().split(/\s+/).sort().join(" ");
 
-export async function readTranscript(page) {
+async function readTranscript(page) {
   const header = page.locator(details);
   const panel = page.locator(chat);
   await panel.locator(".postItem .postText").first().waitFor({ timeout: 10000 });

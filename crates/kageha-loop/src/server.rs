@@ -295,8 +295,10 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
     let server = Arc::new(Server::http(bind).map_err(|error| io::Error::other(error.to_string()))?);
     let db = crate::agent_host::DatabaseState::open(db)?;
     if let Some(root) = std::env::var_os("KAGEHA_RESOURCE_DIR") {
-        if let Err(error) = crate::ui_skills::sync_creative_tool_catalog(&db, Path::new(&root)) {
-            eprintln!("Could not load the bundled creative tool catalog: {error}");
+        for name in ["creative-tool-catalog", "browser-interaction", "connected-accounts", "job-apply", "workday-apply", "web_research"] {
+            if let Err(error) = crate::ui_skills::sync_bundled_skill(&db, Path::new(&root), name) {
+                eprintln!("Could not load bundled skill {name}: {error}");
+            }
         }
     }
     // Run_Journal store (task 21.2) and the background reflection worker (task 23.1),
@@ -308,6 +310,7 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
     runtime.start().map_err(|(_,e)|io::Error::other(e))?;
     crate::supervisor::start(state)?;
     crate::component_restarts::install(&db);
+    crate::web_browser::start_idle_cleanup(Arc::clone(&db))?;
     eprintln!("Rust chat service listening on {}", server.server_addr());
     crate::native_channels::start(Arc::clone(&db), Arc::clone(&controls), &workspace);
     crate::ui_schedules::start(Arc::clone(&db), workspace.clone())?;

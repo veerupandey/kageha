@@ -1016,6 +1016,16 @@ describe("runTurn isolated desktop Live panel", () => {
     expect(ctx.store.machineActive).toBe(false);
   });
 
+  it("opens the Computer panel after a native preview or control pause", async () => {
+    vi.mocked(streamChat).mockImplementationOnce(async (_body, handlers: StreamHandlers) => {
+      handlers.onToolCard?.({ name: "computer_request_control", status: "failed", computerPanel: true });
+      return {};
+    });
+    const ctx = harness();
+    await runTurn(ctx.deps, "sess-1", "thread-1", "use my Mac window", [], "use my Mac window");
+    expect(ctx.store.setLiveSurface).toHaveBeenCalledWith("computer");
+  });
+
   it("leaves Trace pinned after the desktop is already up", async () => {
     const ctx = harness();
     vi.mocked(streamChat).mockImplementationOnce(async (_body, handlers: StreamHandlers) => {

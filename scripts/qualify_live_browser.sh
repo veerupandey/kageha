@@ -32,6 +32,7 @@ set -- "$prepare"/kageha-*/bin/kageha-loop
 [[ $# -eq 1 && -x "$1" ]]
 export KAGEHA_LOOP_BIN="$1"
 export KAGEHA_BROWSER_BIN="${1%/*}/kageha-browser"
+export KAGEHA_TEST_RESOURCE_DIR="${1%/bin/*}/share/kageha"
 export KAGEHA_EVAL_MODELS_FILE="${1%/bin/*}/share/kageha/models.yaml"
 node -e 'const fs=require("node:fs"); const [destination,commit,archiveSha256]=process.argv.slice(1); fs.writeFileSync(destination,JSON.stringify({commit,archiveSha256},null,2)+"\n",{flag:"wx"});' "$reports/candidate.json" "$(git rev-parse HEAD)" "$archive_hash"
 node crates/kageha-loop/tests/browser_recovery_matrix.mjs --heldout-combobox

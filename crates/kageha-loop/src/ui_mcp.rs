@@ -435,8 +435,8 @@ pub(crate) fn activate(db:&Database,name:&str,expected_revision:u64)->ApiResult<
 /// resolving `mcp_call` targets. They are not added to the tool list: the model reaches
 /// them through `mcp_call` (design section 4). Each carries Host-only fields that must
 /// not be sent to the model: `discovery_alias` (`server::tool`), `mcp_server` and
-/// `mcp_tool` (the `mcp_call` arguments), and `mcp_read_only` (the operator tagged the
-/// tool read-only in the server's `read_only_tools`).
+/// `mcp_tool` (the `mcp_call` arguments), `mcp_connected` (a recorded successful
+/// connection), and `mcp_read_only` (the operator's effect classification).
 pub(crate) fn tool_specs(db: &Database) -> Vec<Value> {
     let mut specs = Vec::new();
     for server in catalog(db)
@@ -454,6 +454,7 @@ pub(crate) fn tool_specs(db: &Database) -> Vec<Value> {
                 spec["discovery_alias"] = json!(format!("{name}::{tool}"));
                 spec["mcp_server"] = json!(name);
                 spec["mcp_tool"] = json!(tool);
+                spec["mcp_connected"] = json!(server["connected"] == true);
                 spec["mcp_read_only"] = json!(read_only(&server, tool));
                 specs.push(spec);
             }

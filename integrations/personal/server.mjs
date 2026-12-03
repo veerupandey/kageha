@@ -89,6 +89,9 @@ async function audio(url, cfg) {
 }
 
 export function createService(cfg, db, options = {}) {
+  if (cfg.permissionProfile !== undefined && !["ask", "full"].includes(cfg.permissionProfile)) {
+    throw Error("permissionProfile must be ask or full");
+  }
   const validModel = id => typeof id === "string" && !!id.trim() && id === id.trim() &&
     Buffer.byteLength(id) <= 256 && !/[\x00-\x1f\x7f]/.test(id);
   for (const settings of [cfg,cfg.messagingWorkspace].filter(Boolean)) {

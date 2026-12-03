@@ -84,6 +84,8 @@ struct Job {
     media_followup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_pdfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_attachments: Vec<String>,
     #[serde(default)]
     knowledge_bases: Vec<String>,
     capture: Option<Capture>,
@@ -175,7 +177,7 @@ fn describe(current: &Schedule, job: &Job) -> Value {
         "name":job.name, "instruction":job.instruction, "timing":job.timing,
         "delivery":job.delivery, "knowledge_bases":job.knowledge_bases, "capture":job.capture,
         "email":job.email, "inline_report":job.inline_report, "media_followup":job.media_followup,
-        "required_pdfs":job.required_pdfs, "team_id":job.team_id,
+        "required_pdfs":job.required_pdfs, "required_attachments":job.required_attachments, "team_id":job.team_id,
         "email_destination":current.binding.as_deref().filter(|_| job.delivery == Delivery::Email)
             .and_then(|binding| crate::ui_email::scheduled_destination(binding).or_else(|| gmail_send::scheduled_destination(binding))),
     })
@@ -462,11 +464,15 @@ pub(crate) fn execute(
         ));
     }
     if op != "cancel" {
-        if !job.required_pdfs.is_empty() {
+        if !job.required_pdfs.is_empty() || !job.required_attachments.is_empty() {
             if job.delivery != Delivery::Email || job.capture.is_some() || job.media_followup {
-                return Err(invalid("Required PDFs are for scheduled email reports without additional media"));
+                return Err(invalid("Required attachments are for scheduled email reports without additional media"));
+            }
+            if !job.required_pdfs.is_empty() && !job.required_attachments.is_empty() {
+                return Err(invalid("Use either required_attachments or required_pdfs"));
             }
             gmail_send::validate_required_pdfs(&job.required_pdfs).map_err(invalid)?;
+            gmail_send::validate_required_attachments(&job.required_attachments).map_err(invalid)?;
         }
         if job.delivery != Delivery::Email && job.email.is_some() {
             if arguments["job"].get("email").is_some() {
@@ -735,11 +741,16 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
         "chat"
     };
     let binding = match current.binding.as_deref() {
-        Some(binding) if job.delivery == Delivery::Email && (job.inline_report || job.media_followup || !job.required_pdfs.is_empty()) => {
+        Some(binding) if job.delivery == Delivery::Email && (job.inline_report || job.media_followup || !job.required_pdfs.is_empty() || !job.required_attachments.is_empty()) => {
             let mut value: Value = serde_json::from_str(binding).map_err(db_error)?;
             if job.inline_report { value["inline_report"] = json!(true); }
             if job.media_followup { value["media_followup"] = json!(true); }
             if !job.required_pdfs.is_empty() { value["required_pdfs"] = json!(job.required_pdfs); }
+            if !job.required_attachments.is_empty() {
+                let date = due_local.split('T').next().unwrap_or(&due_local);
+                value["required_attachments"] = json!(job.required_attachments.iter()
+                    .map(|name| name.replace("{date}", date)).collect::<Vec<_>>());
+            }
             Some(value.to_string())
         }
         _ => current.binding.clone(),

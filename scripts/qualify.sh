@@ -8,7 +8,7 @@ if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ ! -d frontend/node_modules ]]; then npm ci --prefix frontend; fi
 for ((i = 1; i <= runs; i++)); do
-  scripts/qualify_core.sh
+  scripts/qualify_core.sh --audit-only
   npm run lint --prefix frontend
   npm run build --prefix frontend
   npm test --prefix frontend

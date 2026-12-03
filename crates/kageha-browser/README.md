@@ -8,6 +8,7 @@ packages independently of Kageha. Standalone mode provides browser control and
 receipt storage without a Kageha installation. A host can instead supply its own
 approval and journal systems through the application bridge. Kageha uses that
 bridge and keeps its chat, workspace files and UI outside the daemon.
+[Browser architecture](../../docs/BROWSER.md)
 
 For independent HTTP deployment and agent integration, see the
 [standalone API guide](STANDALONE.md). The API uses the same Rust authority,
@@ -24,36 +25,66 @@ connected without exhausting replay protection. Cancellation and shutdown remain
 available even when that history is full. Reusing an input request ID still
 fails before dispatch.
 
-## Build and test
+## Build and test without touching the running application
 
-From the workspace root, build the service and run its Rust tests. Use a disposable Chromium profile for the integration tests.
+Build and test in a separate target directory so the installed helper can
+continue running.
 
 ```sh
-cargo build --locked -p kageha-browser
-cargo test --locked -p kageha-browser
-KAGEHA_BROWSER_BIN="$PWD/target/debug/kageha-browser" \
-  node --test crates/kageha-browser/tests/http_api.mjs
+CARGO_TARGET_DIR=/tmp/kageha-browser-dev-target cargo build --locked -p kageha-browser
+CARGO_TARGET_DIR=/tmp/kageha-browser-dev-target cargo test --locked -p kageha-browser
 ```
 
-For an independent instance, use the [standalone deployment guide](STANDALONE.md). For the Web UI, start with [browser setup](../../docs/BROWSER.md). The archive launcher starts the packaged browser service. A source deployment can configure a separately running service with `KAGEHA_BROWSER_STATE_DIR`.
+Run `scripts/check_browser_regressions.sh` from the repository root for the
+browser and WebUI integration fixtures.
+
+To run a development instance manually, supply every identity flag:
+
+```sh
+DEV_BROWSER_ROOT="$(mktemp -d /tmp/kageha-browser-dev.XXXXXX)"
+/tmp/kageha-browser-dev-target/debug/kageha-browser \
+  --state-dir "$DEV_BROWSER_ROOT/state" \
+  --instance-id browser-rust-dev \
+  --application-id kageha-browser-dev \
+  --chromium "/absolute/path/to/test/Chromium" \
+  --standalone on
+```
+
+Use an absolute, private state directory owned by the current user.
+An existing nonempty directory must carry this instance's matching marker. The
+service refuses unsafe permissions rather than changing them. Use a short path:
+Unix sockets have a platform-specific path length limit. The daemon uses Unix sockets.
+
+## Private and signed-in browsing in Kageha
+
+The standard release starts the browser daemon and gives it a private state
+directory. To build the application and bundled daemon together, use
+`scripts/package_release.sh` from the repository root.
+
+The Browser panel selects private Chromium or an explicitly granted managed
+Chrome or Comet profile. The Mac window picker uses the native Computer helper
+for an existing signed-in window. The host keeps the selected target, action
+journal, and right-panel preview tied to the chat. See
+[the application browser guide](../../docs/BROWSER.md) for the controls and
+configuration.
+
+Use the [Node client example](sdk/example.mjs) or the
+[standalone API](STANDALONE.md) to integrate the browser service into another
+application.
+
+The state token is read only from the user-private state directory, never from
+command-line arguments. Handshake validates instance, application, canonical
+state root, and service epoch; the socket also checks the peer UID. Workspace
+and client identity are pinned to the authenticated connection. This is local
+application-instance separation, not isolation from another process with full
+access to the same user's private files.
 
 ## Protocol and bounds
 
-The canonical [JSON schema](protocol/schema.json)
-owns the protocol version, bounds, envelope definitions, and examples. Generate
-the Python package's schema copy and the JSON and TypeScript fixtures with:
-
-```sh
-python scripts/generate_browser_protocol_fixtures.py
-```
-
-Rust compiles the same schema and round-trips the generated request/reply
-fixtures. Python validates every outgoing request and incoming reply. The
-handshake advertises supported methods. Callers can use that list to detect
-capabilities as the service and host ship independently. The
-schema defines reserved authority, state, receipt-event, cancellation, and
-binary-frame metadata shapes. Those reserved shapes do not mean authority,
-events, browser state, or frame transport are implemented.
+The [JSON schema](protocol/schema.json) defines the protocol envelopes, bounds,
+and examples. The Rust service round-trips the checked-in protocol fixtures.
+The handshake advertises supported methods so clients can detect capabilities
+when the service and host ship independently.
 
 Control uses UTF-8 NDJSON. Limits are 64 KiB per message including newline,
 16 simultaneous connections, 64 requests per connection, 4,096 remembered IDs
@@ -292,21 +323,10 @@ and `{"action":"layout","size":null}` to restore native geometry. The viewport
 override belongs to the managed tab's CDP connection and is released when the
 tab or profile changes.
 
-For a Kageha development chat, start the daemon with `--application-bridge on` and set
-`KAGEHA_RUST_BROWSER_STATE_DIR` to its private state directory and
-`KAGEHA_RUST_BROWSER_SESSION_ID` to the intended chat ID before starting
-Kageha. The agent and authenticated right panel use the same Rust selection.
-The panel shows a live preview with profile and tab selection. Choose
-**Private browser**, **Chrome profile**, or **Comet profile**, then ask the
-agent to open a page or select **Take control** to use the address bar and
-page. **Return control** releases user control. Kageha publishes Rust JPEGs over
-its existing authenticated MJPEG endpoint, with one latest-frame producer
-per active binding and up to four viewers. Kageha reads the Chrome and Comet endpoints from
-`KAGEHA_CHROME_CDP` and `KAGEHA_COMET_CDP`, with defaults on local ports 9223
-and 9222 respectively. Start the desired browser profile with CDP access
-before selecting it. Switching back restores managed tabs while the browser
-stays available. Use **Browser access → Revoke access** to disconnect the
-selected signed-in profile.
+For a development host, start the daemon with `--application-bridge on` and
+set `KAGEHA_BROWSER_STATE_DIR` to its private state directory. The agent and
+authenticated right panel share the active target. The panel can show a live
+preview and transfer control between the user and agent.
 
 ## Background reading and hosted browsers
 
@@ -322,12 +342,8 @@ reads and bounds each reply and request deadline. Chromium starts with a
 temporary profile for each read, and Lightpanda runs without a cookie jar.
 Background reads leave the selected browser and its right-panel preview alone.
 
-In a Rust-backed Kageha chat, `web_fetch` and parallel HTTP reads use the
-Rust HTTP adapter. `headless_fetch` and research enrichment use
-`KAGEHA_HEADLESS_BACKEND`. Lightpanda execution failures can fall back to
-isolated Chromium. HTTP failures retain their status. An arbitrary custom
-CDP endpoint is available as a consented interactive profile only. Set
-`KAGEHA_RUST_CUSTOM_CDP` in the Kageha process to show it in the profile picker.
+Kageha uses the HTTP adapter for `web_fetch` and parallel public reads.
+Configured browser research adapters render public pages in isolated profiles.
 
 Use `--adapter-config /absolute/path/to/adapters.json` to attach to
 provider-managed Chromium for Docker, a session computer, or an SSH tunnel,
@@ -553,3 +569,29 @@ the application journal when the Rust daemon is unavailable. Use
 `browser_receipts(attempt_id=...)` to recover the batch and get the receipt ID
 for each step. Fill and verification values are masked in stored batch
 arguments.
+
+## Native chat tab lifecycle
+
+Native chats expose `browser_navigate({url, observation_id})` for changing the
+selected managed tab's URL and `browser_close({tab_handle})` for closing an exact
+tab returned by `browser_tabs`. `browser_open` always creates a new tab; select a
+matching existing tab or navigate a reusable tab for successive searches. Preserve
+active drafts and close completed disposable tabs explicitly. There is no automatic
+eviction or URL deduplication. Selection and list replies include `tab_count` and
+`tab_limit` (32).
+
+The authority-protected daemon method `close_tab` takes `binding_id`, `browser_id`
+and `target_id` (see `CloseTabParams`). It works without a readable renderer and
+can close a personal tab explicitly shared with this chat. It cannot close an
+unshared tab, another chat's tab, or the fixed embedded target. Native chat policy
+also protects pinned read-only tabs and respects user takeover. Unresolved action
+receipts fence navigation and closing; reconcile the original action first.
+Closing never terminates the external browser or creates a replacement tab.
+
+After navigation, take a fresh observation. After an uncertain close, list managed
+tabs and check the exact target; never replay the close or open a replacement
+without inspecting state. Native browser errors use explicit recovery guidance;
+nearby successful calls are no longer promoted to learned browser fix suggestions.
+
+Run `tests/tab_lifecycle.mjs`, `tests/dead_selected_tab.mjs` and
+`tests/shared_profiles.mjs` with `KAGEHA_BROWSER_BIN` pointing to the tested binary.

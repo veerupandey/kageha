@@ -51,6 +51,7 @@ const TAB_READ_OWNED: Duration = Duration::from_secs(2);
 const TAB_READ_ATTACHED: Duration = Duration::from_millis(600);
 /// A newly selected tab may still be launching its renderer process.
 const TAB_READ_STARTUP: Duration = Duration::from_secs(8);
+const TAB_READ_RETRY: Duration = Duration::from_millis(300);
 /// How long a tab that failed to read is skipped before it is tried again.
 const UNREADABLE_TAB_MEMORY: Duration = Duration::from_secs(10);
 
@@ -619,7 +620,9 @@ impl Browsers {
         }
         let input: research::ReadPage =
             serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
-        if !(1..=research::MAX_CHARS).contains(&input.max_chars) || input.title_contains.len() > 200 {
+        if !(1..=research::MAX_CHARS).contains(&input.max_chars) || input.title_contains.len() > 200
+            || input.records.as_ref().is_some_and(|query| !query.valid()
+                || !input.title_contains.is_empty() || !matches!(input.backend, research::Backend::Http)) {
             return Err("invalid_params");
         }
         research::validate_url(&input.url)?;
@@ -1031,22 +1034,28 @@ impl Browsers {
         }
     }
 
-    fn idle_private_candidates(&self, workspace: &str) -> Result<Vec<private_idle::Candidate>> {
+    fn idle_private_candidates(&self, workspace: &str) -> Result<Vec<Value>> {
         let mut candidates = Vec::new();
+        let own_key = private_idle::fingerprint(workspace);
+        let now = protocol::now_ms();
         for profile in PrivateProfile::profiles(&self.root).map_err(|_| "browser_profile_state_unavailable")? {
-            let Ok(activity) = profile.activity() else { continue };
-            if activity.workspace == workspace || activity.workspace.is_empty()
-                || activity.workspace.len() > protocol::limit("id_bytes")
-                || activity.workspace.chars().any(char::is_control) || !activity.idle(protocol::now_ms())
+            let Ok((owner, last_use)) = profile.last_use() else { continue };
+            if profile.key() == own_key || !crate::private_profile::idle(last_use, now)
                 || !profile.running().unwrap_or(false)
             {
                 continue;
             }
             let Ok(Some(saved)) = profile.load() else { continue };
-            candidates.push((activity.last_use_ms, private_idle::Candidate {
-                workspace_id: activity.workspace,
-                browser_id: saved.browser_id,
-            }));
+            let candidate = if let Some(workspace_id) = owner {
+                let candidate = private_idle::Candidate { workspace_id, browser_id: saved.browser_id };
+                if !candidate.valid_for(workspace) || private_idle::fingerprint(&candidate.workspace_id) != profile.key() {
+                    continue;
+                }
+                json!(candidate)
+            } else {
+                json!({"profile_key":profile.key(),"browser_id":saved.browser_id})
+            };
+            candidates.push((last_use, candidate));
         }
         candidates.sort_by_key(|(last_use, _)| *last_use);
         Ok(candidates.into_iter().take(MAX_UNCONFIGURED_BROWSERS).map(|(_, candidate)| candidate).collect())
@@ -1056,7 +1065,7 @@ impl Browsers {
         &self,
         request: &protocol::Request,
         candidate: &private_idle::Candidate,
-        blank_only: bool,
+        blank_only: Option<bool>,
         dispatched: &AtomicBool,
     ) -> Result<bool> {
         let workspace = &candidate.workspace_id;
@@ -1064,8 +1073,9 @@ impl Browsers {
         let verified = tokio::time::timeout(PROFILE_PROBE_TIMEOUT, async {
             let profile = PrivateProfile::for_workspace(&self.root, workspace, false).ok()?;
             let saved = profile.load().ok()??;
-            let activity = profile.activity().ok()?;
-            if &activity.workspace != workspace || !activity.idle(protocol::now_ms())
+            let (owner, last_use) = profile.last_use().ok()?;
+            if owner.as_ref().is_some_and(|owner| owner != workspace)
+                || !crate::private_profile::idle(last_use, protocol::now_ms())
                 || saved.browser_id != candidate.browser_id || !profile.running().ok()?
                 || ws.profiles.get("private").is_some_and(|browser|
                     browser.id != saved.browser_id || browser.path != saved.debugger_path)
@@ -1080,7 +1090,7 @@ impl Browsers {
             }
             let mut cdp = Cdp::connect(port, &path, true).await.ok()?;
             let pages = private_idle::pages(&mut cdp).await.ok()?;
-            if blank_only != pages.iter().all(private_idle::Page::blank)
+            if blank_only.is_some_and(|blank_only| blank_only != pages.iter().all(private_idle::Page::blank))
                 || !private_idle::safe_to_suspend(&mut cdp, &pages).await.ok()?
             {
                 return None;
@@ -1094,8 +1104,9 @@ impl Browsers {
         let Ok(journal) = action_journal::Journal::lock_read(&self.root) else { return Ok(false) };
         if journal.protects_workspace(workspace, request).unwrap_or(true)
             || crate::draft_checkpoint::protects(&profile)
-            || !request.params["binding_id"].as_str().is_some_and(|binding|
-                self.binding_matches(&request.workspace_id, binding))
+            || request.method == private_idle::RECOVER
+                && !request.params["binding_id"].as_str().is_some_and(|binding|
+                    self.binding_matches(&request.workspace_id, binding))
             || request.deadline_ms.saturating_sub(protocol::now_ms()) < 3_000
         {
             return Ok(false);
@@ -1136,6 +1147,16 @@ impl Browsers {
                     return Err("invalid_params");
                 }
                 return Ok(json!({"candidates": self.idle_private_candidates(&request.workspace_id)?}));
+            }
+            if request.method == private_idle::SUSPEND {
+                let candidate: private_idle::Candidate =
+                    serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
+                if request.workspace_id != "browser-maintenance" || !candidate.valid_for(&request.workspace_id) {
+                    return Err("invalid_params");
+                }
+                let _launch = self.launch_lock.lock().await;
+                let closed = self.suspend_idle_private(request, &candidate, None, dispatched).await?;
+                return Ok(json!({"closed":closed}));
             }
             if request.method == private_idle::VIEW {
                 let selection: BindingRef = serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
@@ -1271,11 +1292,7 @@ impl Browsers {
                     let retry: private_idle::Recovery =
                         serde_json::from_value(request.params.clone()).map_err(|_| "invalid_params")?;
                     if retry.candidates.len() > MAX_UNCONFIGURED_BROWSERS
-                        || retry.candidates.iter().any(|item|
-                            item.workspace_id == *workspace || item.workspace_id.is_empty()
-                            || item.workspace_id.len() > protocol::limit("id_bytes")
-                            || item.workspace_id.chars().any(char::is_control)
-                            || item.browser_id.is_empty() || item.browser_id.len() > protocol::limit("id_bytes"))
+                        || retry.candidates.iter().any(|item| !item.valid_for(workspace))
                     {
                         return Err("invalid_params");
                     }
@@ -1364,14 +1381,19 @@ impl Browsers {
             let (retained_private, private_ports) = if self.private_epoch.is_some() {
                 PrivateProfile::inventory(&self.root).map_err(|_| "browser_profile_state_unavailable")?
             } else { (0, BTreeSet::new()) };
-            let mut unconfigured_ports = BTreeSet::new();
+            let mut owned_ports = BTreeSet::new();
+            let mut attached_ports = BTreeSet::new();
             let mut same_profile_external_ports = BTreeSet::new();
             let mut other_profiles: Vec<(String, String, u16, bool)> = Vec::new();
             for (id, arc) in self.all_workspace_arcs() {
                 let ws = arc.lock().await;
                 for (name, browser) in &ws.profiles {
                     if !hosted_profile(name) && browser.private.is_none() {
-                        unconfigured_ports.insert(browser.port);
+                        if browser.owned() {
+                            owned_ports.insert(browser.port);
+                        } else {
+                            attached_ports.insert(browser.port);
+                        }
                     }
                     if name == &profile && !browser.owned() {
                         same_profile_external_ports.insert(browser.port);
@@ -1379,15 +1401,20 @@ impl Browsers {
                     other_profiles.push((id.clone(), name.clone(), browser.port, browser.owned()));
                 }
             }
+            let at_capacity = if endpoint.is_some() {
+                attached_ports.len() >= self.browser_capacity
+            } else {
+                owned_ports.len() + retained_private >= self.browser_capacity
+            };
             if !existing && !existing_private
                 && !hosted_profile(&profile)
-                && unconfigured_ports.len() + retained_private >= self.browser_capacity
+                && at_capacity
                 && !endpoint.as_deref().and_then(cdp::endpoint_port).is_some_and(|port| same_profile_external_ports.contains(&port))
             {
                 if let Some(candidates) = recovery.as_ref().filter(|_| private) {
                     'search: for blank_only in [true, false] {
                         for candidate in candidates {
-                            if self.suspend_idle_private(request, candidate, blank_only, dispatched).await? {
+                            if self.suspend_idle_private(request, candidate, Some(blank_only), dispatched).await? {
                                 freed_slot.store(true, Ordering::Relaxed);
                                 break 'search;
                             }
@@ -4082,12 +4109,20 @@ impl Browser {
         };
         let selected = self.selected.clone();
         let deadline = tokio::time::Instant::now() + limit;
-        let read = tokio::time::timeout_at(deadline, async {
-            let session = cdp.attach(&selected).await?;
-            let frame = main_frame(&mut cdp, &session).await?;
-            Ok::<_, &'static str>((session, frame))
-        })
-        .await;
+        let read = tokio::time::timeout_at(deadline, attach_main_frame(&mut cdp, &selected)).await;
+        let (read, deadline) = match read {
+            Ok(Err("cdp_command_failed")) | Err(_) => {
+                // A renderer can reject the first attach during a transient handoff.
+                // Retry the same target over a fresh connection before clearing selection.
+                let retry_deadline = tokio::time::Instant::now() + TAB_READ_RETRY;
+                let retry = tokio::time::timeout_at(retry_deadline, async {
+                    cdp = self.connect().await?;
+                    attach_main_frame(&mut cdp, &selected).await
+                }).await;
+                (retry, retry_deadline)
+            }
+            _ => (read, deadline),
+        };
         let (session, (frame_id, document)) = match read {
             Ok(Ok(read)) => read,
             Ok(Err("cdp_command_failed")) | Err(_) => return Ok(self.drop_selected_tab(result)),
@@ -4357,6 +4392,12 @@ async fn main_frame(cdp: &mut Cdp, session: &str) -> Result<(String, String)> {
         field(frame, "id")?.to_owned(),
         field(frame, "loaderId")?.to_owned(),
     ))
+}
+
+async fn attach_main_frame(cdp: &mut Cdp, target: &str) -> Result<(String, (String, String))> {
+    let session = cdp.attach(target).await?;
+    let frame = main_frame(cdp, &session).await?;
+    Ok((session, frame))
 }
 
 pub(crate) fn endpoint(value: &str) -> Option<(u16, String)> {
