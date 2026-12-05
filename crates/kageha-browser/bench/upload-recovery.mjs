@@ -88,12 +88,12 @@ async function exercise(engine, browser_id, transport, scenario) {
     return selection.target_id === target_id && selection.document_id
       && selection.tabs.some(tab => tab.target_id === target_id && tab.url === origin + route);
   });
-  let bindingId;
+  let selection;
   const inspect = async selector => {
     // Opening a tab can still be publishing its binding. Retry only this read.
     const answer = await until(async () => {
-      bindingId = checked(await engine.call('browser_selection')).binding_id;
-      const reply = await engine.call('query_tab', {selection: {...scope, binding_id: bindingId}, selector, limit: 2});
+      selection = checked(await engine.call('browser_selection'));
+      const reply = await engine.call('query_tab', {selection: {...scope, binding_id: selection.binding_id}, selector, limit: 2});
       const starting = reply.execution_phase === 'not_dispatched'
         && ['browser_binding_changed', 'cdp_invalid_reply', 'document_changed'].includes(reply.error?.code);
       if (starting) throw Error(`Initial read has no stable document: ${reply.error.code}`);
@@ -109,24 +109,50 @@ async function exercise(engine, browser_id, transport, scenario) {
     assert(unique_selector);
     assert.equal((await inspect(unique_selector)).matches.count, 1);
   }
+  const destination = {url: origin + route, document_id: selection.document_id};
+  const files = [{path: source, sha256: createHash('sha256').update(bytes).digest('hex')}];
+  const upload = (requestId, approved = destination) => engine.call('run_script', {
+    version: 3, ...scope, binding_id: selection.binding_id,
+    code: `return browser.upload(${JSON.stringify(items[0].unique_selector)}, [${JSON.stringify(source)}]);`,
+    upload: {origin, files, ...(!baseline && {destination: approved})},
+  }, {authority, requestId}).then(checked);
+  const lookupReceipt = requestId => engine.call('action_receipt', {request_id: `${requestId}:upload:0`});
+
+  if (!baseline && scenario === 'immediate-clear') {
+    assert.equal(typeof destination.document_id, 'string');
+    assert(destination.document_id.length > 0);
+    const before = arrivals.length;
+    // Isolate each approval field while keeping the actual tab and binding fixed.
+    for (const [reason, approved] of [
+      ['wrong-document', {...destination, document_id: `${destination.document_id}-other`}],
+      ['wrong-url', {...destination, url: `${destination.url}/other`}],
+    ]) {
+      const requestId = `upload-${scenario}-${reason}`;
+      const rejected = await upload(requestId, approved);
+      assert.equal(rejected.status, 'stopped', JSON.stringify(rejected));
+      assert.equal(rejected.error_code, 'script_upload_destination_mismatch');
+      assert.equal(rejected.input_dispatched, false);
+      const missing = await lookupReceipt(requestId);
+      assert.equal(missing.status, 'error');
+      assert.equal(missing.error?.code, 'action_receipt_missing');
+      assert.equal(arrivals.length, before, 'Rejected upload must not reach the fixture server');
+    }
+  }
+
   const requestId = `upload-${scenario}`;
   const receiptId = `${requestId}:upload:0`;
-  const report = checked(await engine.call('run_script', {
-    version: 3, ...scope, binding_id: bindingId,
-    code: `return browser.upload(${JSON.stringify(items[0].unique_selector)}, [${JSON.stringify(source)}]);`,
-    upload: {origin, files: [{path: source, sha256: createHash('sha256').update(bytes).digest('hex')}]},
-  }, {authority, requestId}));
+  const report = await upload(requestId);
   const delivered = await until(() => arrivals.find(attachment => attachment.route === route));
   assert.deepEqual(delivered.body, bytes);
   assert.equal(delivered.events, `input:true,change:true:${scenario === 'capture-miss' ? 1 : 2}`);
   assert.equal(report.input_dispatched, true);
   assert.deepEqual(report.upload_receipt_ids, [receiptId]);
-  const {receipt} = checked(await engine.call('action_receipt', {request_id: receiptId}));
+  const {receipt: recordedReceipt} = checked(await lookupReceipt(requestId));
   const unconfirmed = baseline || scenario === 'capture-miss';
   if (unconfirmed) {
     assert.equal(report.status, 'stopped');
     assert.equal(report.error_code, 'script_upload_unconfirmed');
-    assert.equal(receipt.state, 'returned');
+    assert.equal(recordedReceipt.state, 'returned');
     const reconcile = async attachment_names => {
       const {observation_id} = checked(await engine.call('observe_tab', scope));
       return engine.call('reconcile_upload', {...scope, observation_id, request_id: receiptId, attachment_names}, {authority});
@@ -142,13 +168,13 @@ async function exercise(engine, browser_id, transport, scenario) {
   } else {
     assert.equal(report.status, 'completed', JSON.stringify(report));
     assert.equal(report.error_code, null);
-    assert.equal(receipt.state, 'verified');
+    assert.equal(recordedReceipt.state, 'verified');
     assert.equal(report.result.tab_handle, target_id);
     assert.deepEqual(report.result.files, [{name: filename, size: bytes.length}]);
   }
   assert.equal(checked(await engine.call('pending_actions', scope)).receipts.length, 0);
   assert.equal(arrivals.filter(attachment => attachment.route === route).length, 1);
-  console.log(JSON.stringify({transport, scenario, baseline, receipt: receipt.state, exact_fixture_bytes: true, reconciled_read_only: unconfirmed}));
+  console.log(JSON.stringify({transport, scenario, baseline, receipt: recordedReceipt.state, exact_fixture_bytes: true, reconciled_read_only: unconfirmed}));
 }
 
 try {

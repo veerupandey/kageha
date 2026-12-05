@@ -6,13 +6,13 @@ umask 022
 usage() {
   cat <<'HELP'
 Usage: scripts/package_macos_app.sh --archive PATH --output NEW_DIR --version X.Y.Z \
-    [--ad-hoc | --notarize --qualified-sha256 SHA256]
+    [--ad-hoc | --notarize --qualification-receipt PATH]
 
 Keep kageha-macos-arm64.tar.gz and its matching .sha256 file together.
 --ad-hoc   Build a local test image that uses an ad-hoc app signature.
 --notarize Sign and submit the distribution image to Apple's notary service.
            Use an archive built from the same clean, version-tagged checkout.
-           Pass archiveSha256 from the successful browser qualification receipt.
+           Pass mac-browser-qualification.json from that release build's Actions artifact.
            Set KAGEHA_MACOS_SIGN_IDENTITY to a Developer ID Application
            certificate fingerprint and KAGEHA_MACOS_NOTARY_PROFILE to a
            notarytool Keychain profile.
@@ -20,16 +20,16 @@ HELP
 }
 fail() { printf 'Kageha macOS packaging: %s\n' "$*" >&2; exit 1; }
 
-archive='' output='' version='' mode='' qualified_sha256=''
+archive='' output='' version='' mode='' qualification_receipt=''
 while (($#)); do
   case "$1" in
-    --archive|--output|--version|--qualified-sha256)
+    --archive|--output|--version|--qualification-receipt)
       (($# > 1)) && [[ -n "$2" && "$2" != --* ]] || fail "$1 needs a value."
       case "$1" in
         --archive) archive=$2 ;;
         --output) output=$2 ;;
         --version) version=$2 ;;
-        --qualified-sha256) qualified_sha256=$2 ;;
+        --qualification-receipt) qualification_receipt=$2 ;;
       esac
       shift 2 ;;
     --ad-hoc|--notarize)
@@ -43,10 +43,10 @@ done
 [[ -n "$archive" && -n "$output" && -n "$mode" ]] || { usage >&2; exit 2; }
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Use a version with three numeric components.'
 if [[ "$mode" == --notarize ]]; then
-  [[ "$qualified_sha256" =~ ^[0-9a-f]{64}$ ]] ||
-    fail 'Pass --qualified-sha256 from the successful browser qualification receipt.'
-elif [[ -n "$qualified_sha256" ]]; then
-  fail '--qualified-sha256 applies to --notarize.'
+  [[ -f "$qualification_receipt" && ! -L "$qualification_receipt" ]] ||
+    fail 'Pass --qualification-receipt from the release build that qualified the Mac archive.'
+elif [[ -n "$qualification_receipt" ]]; then
+  fail '--qualification-receipt applies to --notarize.'
 fi
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail 'Build on an Apple silicon Mac.'
 command -v node >/dev/null 2>&1 || fail 'Install Node.js to run the packaged app check.'
@@ -83,8 +83,22 @@ cp -c "$archive" "$stage/$native.tar.gz"
 archive_checksum=$(cd "$stage" && /usr/bin/shasum -a 256 "$native.tar.gz")
 printf '%s\n' "$archive_checksum" | cmp -s - "$archive.sha256" ||
   fail 'Release checksum did not match the archive and its filename.'
-if [[ "$mode" == --notarize && "${archive_checksum%% *}" != "$qualified_sha256" ]]; then
-  fail 'The archive does not match the browser-qualified release candidate.'
+if [[ "$mode" == --notarize ]]; then
+  cp -c "$qualification_receipt" "$stage/qualification.json"
+  if ! node - "$stage/qualification.json" "${archive_checksum%% *}" "$signing_head" <<'NODE'
+const [file, archiveSha256, revision] = process.argv.slice(2);
+try {
+  const receipt = JSON.parse(require('node:fs').readFileSync(file, 'utf8'));
+  if (receipt?.passed !== true || receipt.archiveSha256 !== archiveSha256 || receipt.revision !== revision) {
+    process.exitCode = 1;
+  }
+} catch {
+  process.exitCode = 1;
+}
+NODE
+  then
+    fail 'The Mac browser qualification receipt must record a passing run for this archive and checkout.'
+  fi
 fi
 /usr/bin/tar -tzf "$stage/$native.tar.gz" > "$stage/archive-files"
 while IFS= read -r entry; do

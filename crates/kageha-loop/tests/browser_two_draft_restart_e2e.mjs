@@ -40,7 +40,7 @@ const drafts = {
 const draftLoads = [];
 const pageEvents = [];
 const browserRequests = [];
-const report = { browserExecutable: managedBrowser, metricWindows: {} };
+const report = { browserExecutable: managedBrowser, metricWindows: {}, manualTypeRefreshes: 0 };
 let hostUrl, siteUrl, cdpUrl;
 
 async function until(label, check, timeout = 15_000) {
@@ -381,7 +381,7 @@ async function main() {
   const readTargets = async () => (await fetch(cdpUrl + "/json/list")).json();
   const fixtureTargetIds = async () => (await readTargets())
     .filter(tab => tab.url.startsWith(`${siteUrl}/draft/`)).map(tab => tab.id).sort();
-  const inspect = async id => {
+  const inspect = async (id, includeFocus = false) => {
     const target = (await readTargets()).find(tab => tab.id === id);
     assert(target, `Original Chromium target was closed: ${id}`);
     const ws = new WebSocket(target.webSocketDebuggerUrl);
@@ -394,6 +394,7 @@ async function main() {
           url: location.href, nonce: document.querySelector('#draft-id').textContent,
           name: document.querySelector('#draft-name').value,
           role: document.querySelector('#role-selected').textContent,
+          ...(${includeFocus} ? { focus: document.activeElement.id, query: document.querySelector('#role').value } : {}),
         })`, returnByValue: true },
       }));
       const [response] = await message;
@@ -535,7 +536,29 @@ async function main() {
       report.wrongTabHandbackRejected = true;
     }
     await panel("action", { action: "click", x: 30, y: 75, button: "left", controlGeneration });
-    await panel("action", { action: "type", text: drafts[id].role, controlGeneration });
+    const type = { action: "type", text: drafts[id].role, controlGeneration };
+    const preview = await readState();
+    const typed = await api(scoped + "/browser/action", { bindingId: preview.bindingId, ...type });
+    const failure = toolFailure(typed.value?.error);
+    if (typed.status === 409 && failure.code === "browser_binding_changed"
+        && failure.phase === "not_dispatched" && failure.dispatched !== true) {
+      // Model a fresh human attempt after a rejected input and a repainted preview.
+      const refreshed = await readState();
+      assert.equal(currentTab(refreshed), expected.tab);
+      assert.equal(refreshed.targetIdentity, preview.targetIdentity);
+      assert.equal(refreshed.url, expected.document.url);
+      assert.equal(refreshed.lockedBy, "user");
+      assert.equal(refreshed.controlGeneration, controlGeneration);
+      assert.equal(refreshed.manualHandoff?.id, expected.handoff);
+      assert.equal(refreshed.manualHandoff?.state, "taken");
+      assert(refreshed.connected && refreshed.viewport && refreshed.inputStatus?.ready !== false);
+      assert.deepEqual(await inspect(expected.tab, true), { ...expected.document, focus: "role", query: "" });
+      await ok(scoped + "/browser/paint", { bindingId: refreshed.bindingId, displayed: true });
+      report.manualTypeRefreshes++;
+      await ok(scoped + "/browser/action", { bindingId: refreshed.bindingId, ...type });
+    } else {
+      assert.equal(typed.status, 200, JSON.stringify(typed));
+    }
     await panel("action", { action: "press", key: "ArrowDown", controlGeneration });
     await panel("action", { action: "press", key: "Enter", controlGeneration });
     await until(`${id} manual option`, () => pageEvents.some(item => item.id === id && item.kind === "role"));

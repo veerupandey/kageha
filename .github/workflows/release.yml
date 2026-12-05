@@ -42,13 +42,14 @@ jobs:
         run: |
           set -euo pipefail
           name=kageha-macos-arm64
+          revision=$(git rev-parse HEAD)
           archive="$PWD/dist/$name.tar.gz"
           (cd dist && shasum -a 256 -c "$name.tar.gz.sha256")
           staged=$(mktemp -d "$RUNNER_TEMP/kageha-browser-package.XXXXXXXX")
           trap 'rm -rf -- "$staged"' EXIT
           tar -xzf "$archive" -C "$staged"
           bundle="$staged/$name"
-          test "$(head -1 "$bundle/RELEASE-INFO")" = "revision=$(git rev-parse HEAD)"
+          test "$(head -1 "$bundle/RELEASE-INFO")" = "revision=$revision"
           grep -Fxq 'checkout=clean' "$bundle/RELEASE-INFO"
           chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
           test -x "$chrome"
@@ -57,8 +58,8 @@ jobs:
             KAGEHA_TEST_MANAGED_BROWSER="$chrome" \
               node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs | tee "$staged/report.json"
           digest=$(awk '{print $1}' "$archive.sha256")
-          jq -e --arg sha "$digest" 'select(.passed == true) |
-            {archiveSha256: $sha, browserVersion, metricWindows, passed}' \
+          jq -e --arg sha "$digest" --arg revision "$revision" 'select(.passed == true) |
+            {archiveSha256: $sha, revision: $revision, browserVersion, metricWindows, manualTypeRefreshes, passed}' \
             "$staged/report.json" > dist/mac-browser-qualification.json
       - if: runner.os == 'Linux'
         name: Start and restart the packaged systemd installation
