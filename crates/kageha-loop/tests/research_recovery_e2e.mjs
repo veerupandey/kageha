@@ -12,7 +12,7 @@ import { credentialFixture } from "./credential_fixture.mjs";
 import { isolatedModelFixture } from "./isolated_model_fixture.mjs";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-const root = fs.mkdtempSync("/tmp/kageha-research-e2e-");
+const root = fs.mkdtempSync(path.join(process.env.KAGEHA_TEST_TMP_ROOT || "/tmp", "kageha-research-e2e-"));
 const binary = process.env.KAGEHA_LOOP_BIN || path.join(repo, "target/debug/kageha-loop");
 const browser = process.env.KAGEHA_BROWSER_BIN || path.join(repo, "target/debug/kageha-browser");
 const chrome = process.env.KAGEHA_CHROMIUM || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -328,9 +328,14 @@ try {
   assert(blocked.message.includes("Return control to the agent"),JSON.stringify(blocked));
   assert(!blocked.message.includes("Continue actionable work"));
   const controlEvents=(await api(`/api/sessions/${controlChat}/events`)).events;
-  const blockedCards=controlEvents.filter(event=>event.tool_card?.name==="browser_click" && event.tool_card?.status==="failed");
-  assert.equal(blockedCards.length,1,"Browser input retried after handoff");
-  assert(blockedCards[0].tool_card.result_preview.includes("not_dispatched"));
+  const clickCards = controlEvents.map(event => event.tool_card).filter(card => card?.name === "browser_click");
+  assert.equal(new Set(clickCards.map(card => card.id)).size, 1, "Browser retried input under user control");
+  const blockedCards = clickCards.filter(card => card.status === "blocked");
+  assert.equal(blockedCards.length, 1, "Browser input should wait for the user to return control");
+  const block = JSON.parse(blockedCards[0].result_preview.replace(/^Tool failed: /, ""));
+  assert.equal(block.error_code, "browser_user_control");
+  assert.equal(block.execution_phase, "not_dispatched");
+  assert.equal(block.retryable, false);
   await api("/api/integrations/gmail/connect",{token:"fixture-gmail-access"});
   await api("/api/integrations/gmail/access",{agents:["main"]},"PUT");
   const gmailChat=(await api("/api/sessions",{})).session_id;
