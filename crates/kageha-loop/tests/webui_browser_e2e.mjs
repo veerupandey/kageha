@@ -23,7 +23,7 @@ const chrome =
   process.env.KAGEHA_CHROMIUM ||
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 assert(browser, "Set KAGEHA_BROWSER_BIN to the standalone Rust daemon");
-const root = fs.mkdtempSync("/tmp/kageha-native-browser-");
+const root = fs.mkdtempSync(path.join(process.env.KAGEHA_TEST_TMP_ROOT || "/tmp", "kageha-native-browser-"));
 const children = [];
 const liveProfiles = process.argv.includes("--live-profiles");
 const liveRecovery = process.argv.includes("--live-recovery-eval");

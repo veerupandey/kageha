@@ -557,22 +557,40 @@ fn sessions_page(
 }
 
 fn classify_browser_card(card: &mut Value) {
-    if card["status"] != "failed" || !card["name"].as_str().is_some_and(|name| name.starts_with("browser_")) { return; }
-    let Some(text) = card["result_preview"].as_str() else { return; };
-    let Ok(result) = serde_json::from_str::<Value>(text.strip_prefix("Tool failed: ").unwrap_or(text)) else { return; };
-    let code = result["error_code"].as_str().or(result["detail"]["code"].as_str());
-    let status = match code {
-        Some("action_outcome_uncertain" | "script_upload_unconfirmed" | "script_download_input_unconfirmed") => "unconfirmed",
-        _ if result["execution_phase"] == "uncertain" => "unconfirmed",
-        Some("action_receipt_pending" | "input_postcondition_changed" | "stale_observation" | "observation_stale" |
-            "browser_binding_changed" | "browser_tab_changed" | "element_identity_changed" | "locator_changed" |
-            "focused_element_changed" | "focus_blocked_by_modal" |
-            "form_refresh_required" | "decision_batch_stopped" | "browser_receipt_pending" |
-            "browser_action_blocked" | "browser_selection_conflict" | "browser_control_changed" | "browser_access_paused" |
-            "browser_sign_in_pending") => "blocked",
-        _ => return,
-    };
-    card["status"] = json!(status);
+    if !matches!(card["status"].as_str(), Some("failed" | "error" | "denied"))
+        || !card["name"].as_str().is_some_and(|name| name.starts_with("browser_"))
+    {
+        return;
+    }
+    // Older cards can have clipped previews. Recognize only an error-envelope
+    // prefix so that examples or browser content do not change a card's status.
+    static LEGACY_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^\s*\{\s*"status"\s*:\s*"error"\s*,\s*"error_code"\s*:\s*"([a-z_]+)"\s*[,}]"#)
+            .expect("valid browser error envelope pattern")
+    });
+    for field in ["result_preview", "error_preview", "output_preview"] {
+        let Some(text) = card[field].as_str() else { continue };
+        let text = text.trim_start();
+        let text = text.strip_prefix("Tool failed:").unwrap_or(text).trim_start();
+        let result = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+        let code = result["error_code"].as_str().or(result["detail"]["code"].as_str())
+            .or_else(|| LEGACY_PREFIX.captures(text).and_then(|m| m.get(1)).map(|m| m.as_str()));
+        let status = match code {
+            Some("action_outcome_uncertain" | "script_upload_unconfirmed" | "script_download_input_unconfirmed") => "unconfirmed",
+            _ if result["execution_phase"] == "uncertain" => "unconfirmed",
+            _ if matches!(result["manual_handoff"]["state"].as_str(), Some("waiting" | "taken"))
+                || (result["status"] == "blocked" && result["selection_sent"] == false) => "blocked",
+            Some("action_receipt_pending" | "input_postcondition_changed" | "stale_observation" | "observation_stale" |
+                "browser_binding_changed" | "browser_tab_changed" | "element_identity_changed" | "locator_changed" |
+                "focused_element_changed" | "focus_blocked_by_modal" |
+                "form_refresh_required" | "decision_batch_stopped" | "browser_receipt_pending" |
+                "browser_action_blocked" | "browser_selection_conflict" | "browser_control_changed" | "browser_access_paused" |
+                "browser_sign_in_pending" | "browser_handoff_pending" | "browser_user_control") => "blocked",
+            _ => continue,
+        };
+        card["status"] = json!(status);
+        break;
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4727,6 +4745,8 @@ mod tests {
             ("select_option_unavailable", "not_dispatched", "failed"),
             ("action_receipt_pending", "not_dispatched", "blocked"),
             ("form_refresh_required", "not_dispatched", "blocked"),
+            ("browser_handoff_pending", "not_dispatched", "blocked"),
+            ("browser_user_control", "not_dispatched", "blocked"),
             ("action_outcome_uncertain", "uncertain", "unconfirmed"),
         ] {
             let output = format!("Tool failed: {}", serde_json::json!({"error_code":code,"execution_phase":phase}));
@@ -4735,6 +4755,26 @@ mod tests {
             assert_eq!(replay["status"], expected);
             assert_eq!(replay["result_preview"], output);
             assert_eq!(replay["attempt_id"], "native-42");
+        }
+        let clipped = r#"{"status": "error", "error_code": "browser_receipt_pending", "summary": "truncat"#;
+        for (name, status, output, expected) in [
+            ("browser_fill", "error", clipped.to_owned(), "blocked"),
+            ("browser_fill", "error", format!("Example: {clipped}"), "error"),
+            ("browser_fill", "completed", clipped.to_owned(), "completed"),
+            ("bash", "error", clipped.to_owned(), "error"),
+            ("browser_fill", "error", r#"{"status":"error","error_code":"execution_failed"}"#.to_owned(), "error"),
+        ] {
+            let old = json!({"name":name,"status":status,"error_preview":output});
+            assert_eq!(super::native_tool_card(42, &old)["status"], expected);
+        }
+        for (result, status) in [
+            (json!({"error_code":"combobox_commit_evidence_unassociated","manual_handoff":{"state":"waiting"}}), "blocked"),
+            (json!({"error_code":"combobox_commit_evidence_unassociated","manual_handoff":{"state":"deferred"}}), "failed"),
+            (json!({"status":"blocked","error_code":"combobox_results_stale","selection_sent":false}), "blocked"),
+            (json!({"error_code":"action_outcome_uncertain","manual_handoff":{"state":"waiting"}}), "unconfirmed"),
+        ] {
+            let card = json!({"name":"browser_select","status":"failed","result_preview":result.to_string()});
+            assert_eq!(super::native_tool_card(42, &card)["status"], status);
         }
     }
 

@@ -68,6 +68,7 @@ pub(crate) struct ObservationCache {
     entries: std::collections::VecDeque<(String,Value)>,
     published: std::collections::VecDeque<String>,
     held_inputs: std::collections::HashSet<String>,
+    inspection_client: Option<(String, Client)>,
 }
 impl ObservationCache {
     pub(crate) fn get(&self,id:&str)->Option<&Value>{self.entries.iter().find(|(key,_)|key==id).map(|(_,value)|value)}
@@ -237,6 +238,18 @@ fn browser_field_assertions(assertions: &Value) -> io::Result<&Vec<Value>> {
     Ok(assertions)
 }
 
+fn browser_validation_signature(args: &Value) -> Value {
+    // A different field is a different read. Reordering or repeating the same
+    // checks, or spelling the current reload by its call ID, is the same read.
+    let checks = browser_field_assertions(&args["assertions"]).ok().map(|assertions| {
+        assertions.iter().map(|check| {
+            json!([check["selector"].as_str().unwrap_or_default().trim(),
+                check["property"],check["expected"]]).to_string()
+        }).collect::<std::collections::BTreeSet<_>>()
+    });
+    json!([args["after_reload"].is_string(),checks])
+}
+
 fn validate_browser_fields(client: &mut Client, selection: &Value, assertions: &Value, saved_only: bool) -> io::Result<(Option<Value>, Vec<Value>)> {
     let mut checks=Vec::new();
     let mut checked_document: Option<Value> = None;
@@ -278,6 +291,29 @@ fn browser_assertions_schema() -> Value {
 fn selected_browser_url(selection: &Value) -> Option<&str> {
     selection["tabs"].as_array()?.iter()
         .find(|tab| tab["target_id"] == selection["target_id"])?["url"].as_str()
+}
+
+fn browser_write_handoff(db: &Database, chat: &str, name: &str, args: &Value, selection: &Value) -> io::Result<Option<Value>> {
+    match name {
+        "browser_close" => {
+            let mut target = selection.clone();
+            target["target_id"] = args["tab_handle"].clone();
+            web_browser::tab_handoff(db, chat, &target)
+        }
+        "browser_click" | "browser_fill" | "browser_fill_credential" | "browser_fill_email_code"
+        | "browser_check" | "browser_select" | "browser_press" | "browser_upload" | "browser_script"
+        | "browser_navigate" | "browser_reload" | "browser_credential" | "browser_email_code_start"
+        => web_browser::tab_handoff(db, chat, selection),
+        _ => Ok(None),
+    }
+}
+
+fn browser_handoff_error(held: &Value) -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, json!({
+        "error_code":"browser_handoff_pending","retryable":false,"execution_phase":"not_dispatched",
+        "manual_handoff":held,
+        "summary":"The original tab is waiting for the user in the Browser panel. Continue independent work. Inspect this tab after the user returns control."
+    }).to_string())
 }
 
 fn browser_field_validation(client: &mut Client, selection: &Value, assertions: &Value,
@@ -694,6 +730,7 @@ impl native_chat::ToolHost for Tools<'_> {
         // dependencies while the whole proposal is visible, before either scheduler runs.
         let mut observations = self.observations.lock().unwrap();
         observations.held_inputs.clear();
+        observations.inspection_client = None;
         let country = calls.iter().position(|call| {
             let obs = observations.get(call.arguments["observation_id"].as_str().unwrap_or(""));
             changes_address_form(&call.name, &call.arguments, obs.unwrap_or(&Value::Null))
@@ -1317,7 +1354,16 @@ impl Tools<'_> {
         // Recovery context is advisory. The actual tool still checks the
         // selected tab, input journal and approval before dispatch.
         let Ok((client, selection)) = selection else { return Ok(None) };
-        let cache=self.observations.lock().map_err(|_|io::Error::other("Browser observation state unavailable"))?;
+        let browser_handoff = browser_write_handoff(self.db, self.chat, &call.name, &call.arguments, &selection)?
+            .and_then(|held| held["id"].as_str().map(str::to_owned));
+        let validation = (call.name == "browser_validate").then(|| browser_validation_signature(&call.arguments));
+        let matching_reload = if call.name == "browser_validate" {
+            self.validation_reload(&call.arguments, &selection)?
+                .map(|(_, reload)| reload["document_id"].clone())
+        } else {
+            None
+        };
+        let mut cache=self.observations.lock().map_err(|_|io::Error::other("Browser observation state unavailable"))?;
         let observed=call.arguments["observation_id"].as_str().and_then(|id|cache.get(id));
         let valid=observed.filter(|obs|obs["browser_id"]==selection["browser_id"] && obs["target_id"]==selection["target_id"] && obs["service_epoch"]==client.epoch
             && obs.get("tab_document_id").unwrap_or(&obs["document_id"])==&selection["document_id"]);
@@ -1349,18 +1395,46 @@ impl Tools<'_> {
                 .map(|item| json!([item["document_id"], item["backend_node_id"]]))
                 .unwrap_or_else(|| json!(target))
         };
-        Ok(Some(kageha_contracts::execution::RecoveryContext {
-            resource_key:digest(json!([selection["browser_id"],tab,call.arguments["url"],element])),
+        let mut resource = json!([selection["browser_id"],tab,call.arguments["url"],element]);
+        let mut revision = json!([selection["document_id"],dom.map(|d| json!([d["input_type"], d["contenteditable"]])),
+            ax.map(|a| json!([a["role"], a["states"]["readonly"] == true, a["states"]["disabled"] == true, a["states"]["expanded"] == true, a["identity_digest"]]))]);
+        if let Some(validation) = validation {
+            resource.as_array_mut().expect("browser resource is an array").push(validation);
+            revision.as_array_mut().expect("browser revision is an array").push(json!(matching_reload));
+        }
+        let context = kageha_contracts::execution::RecoveryContext {
+            resource_key:digest(resource),
             observation_scope:digest(json!([selection["browser_id"],tab,selection["document_id"]])),
             observation_revision:digest(json!([selection["binding_id"],selection["document_id"],valid.map(|obs|&obs["observation_id"])])),
-            element_revision:digest(json!([selection["document_id"], dom.map(|d| json!([d["input_type"], d["contenteditable"]])),
-                ax.map(|a| json!([a["role"], a["states"]["readonly"] == true, a["states"]["disabled"] == true, a["states"]["expanded"] == true, a["identity_digest"]]))])),
+            element_revision:digest(revision),
             journal_key:digest(json!(client.root.to_string_lossy())),
             journal_revision:selection["input_status"]["revision"].as_str().unwrap_or("legacy").into(),
             journal_unavailable:selection["input_status"]["ready"]==false,
             evidence_scope:false,
             uses_journal:matches!(call.name.as_str(),"browser_fill"|"browser_fill_credential"|"browser_fill_email_code"|"browser_click"|"browser_check"|"browser_select"|"browser_press"|"browser_upload"|"browser_script"|"browser_reconcile"|"browser_navigate"|"browser_close"|"browser_reload"|"browser_credential"),
-        }))
+            browser_handoff,
+        };
+        // Carry the authenticated socket to this inspection. Dispatch still reads
+        // the live selection after routing, approvals and hooks have run.
+        if call.name == "browser_inspect"
+            && matches!(selection["profile"].as_str(), Some("private" | "chrome" | "comet"))
+        {
+            cache.inspection_client = Some((call.id.clone(), client));
+        }
+        Ok(Some(context))
+    }
+
+    fn validation_reload(&self, args: &Value, selection: &Value) -> io::Result<Option<(String, Value)>> {
+        let Some(reference) = args["after_reload"].as_str() else { return Ok(None) };
+        let reference = if reference == "current" {
+            crate::ui_task_completion::current_reload_ref(self.db, self.chat, self.turn, selection, selected_browser_url(selection))?
+        } else {
+            Some(reference.to_owned())
+        };
+        let Some(reference) = reference else { return Ok(None) };
+        Ok(crate::ui_task_completion::reload_evidence(self.db, self.chat, self.turn, &reference)?
+            .filter(|evidence| matches_reload(evidence, selection) && evidence["document_id"] == selection["document_id"])
+            .map(|evidence| (reference, evidence)))
     }
 
     fn observe_with_recovery(
@@ -2912,7 +2986,22 @@ impl Tools<'_> {
             && !matches!(name, "browser_tabs" | "browser_snapshot" | "browser_inspect" | "browser_validate" | "browser_receipts" | "browser_preview_status") {
             return Err(io::Error::other("The user controls the Docker workstation"));
         }
-        let mut client = web_browser::connect(self.db, self.chat, "agent")?;
+        let prepared = if name == "browser_inspect" {
+            self.observations.lock().ok().and_then(|mut cache| {
+                cache.inspection_client
+                    .take_if(|(id, _)| call["id"].as_str() == Some(id.as_str()))
+                    .map(|(_, client)| client)
+            })
+        } else {
+            None
+        };
+        let (mut client, prepared_selection) = match prepared {
+            Some(client) => {
+                let (client, selection) = web_browser::inspection_selection(self.db, self.chat, client)?;
+                (client, Some(selection))
+            }
+            None => (web_browser::connect(self.db, self.chat, "agent")?, None),
+        };
         if name == "browser_receipts" && args["outcome_id"].is_string() {
             if args["request_id"].is_string(){return Err(io::Error::other("Choose request_id or outcome_id receipt lookup"));}
             let outcome=args["outcome_id"].as_str().unwrap();
@@ -2942,18 +3031,12 @@ impl Tools<'_> {
                 return Ok(value.to_string());
             }
         }
-        if !matches!(name, "browser_sign_in_handoff" | "browser_tabs" | "browser_snapshot"
-            | "browser_inspect" | "browser_validate" | "browser_preview_status" | "browser_receipts")
-            && web_browser::handoff_pending(self.db, self.chat)? {
-            return Err(tool_error(io::ErrorKind::WouldBlock,"browser_sign_in_pending",false,
-                "The browser is waiting for the user on the original tab."));
-        }
-        let mut selection = client.selection()?;
-        if !matches!(name, "browser_open" | "browser_tabs" | "browser_snapshot" | "browser_inspect"
-            | "browser_validate" | "browser_preview_status" | "browser_receipts" | "browser_reconcile"
-            | "browser_sign_in_handoff" | "browser_close") && web_browser::form_handoff_pending(self.db, self.chat, &selection)? {
-            return Err(tool_error(io::ErrorKind::WouldBlock,"browser_form_handoff_pending",false,
-                "A specific field in this tab is waiting for the user's selection. Leave this tab open and continue independent work."));
+        let mut selection = match prepared_selection {
+            Some(selection) => selection,
+            None => client.selection()?,
+        };
+        if let Some(held) = browser_write_handoff(self.db, self.chat, name, args, &selection)? {
+            return Err(browser_handoff_error(&held));
         }
         if name == "browser_sign_in_handoff" {
             if self.depth != 0 || !self.allowed("ask_human") || !self.workflow.is_null() {
@@ -2971,7 +3054,8 @@ impl Tools<'_> {
                         return Err(io::Error::other("Select the matching browser tab before starting the handoff."));
                     }
                     let observation = self.snapshot(&mut client, &selection)?;
-                    if !matches!(observation["browser_access"]["kind"].as_str(), Some("sign_in" | "security_check")) {
+                    if observation["manual_handoff"].is_object()
+                        || !matches!(observation["browser_access"]["kind"].as_str(), Some("sign_in" | "security_check")) {
                         return Ok(observation.to_string());
                     }
                     url::Url::parse(observation["url"].as_str().unwrap_or_default()).ok()
@@ -2996,7 +3080,7 @@ impl Tools<'_> {
                     "The original tab or browser control has not been returned. Preserve the tab and report sign-in as unverified."));
             }
             let mut resumed_page = self.snapshot(&mut current_client, &resumed)?;
-            if matches!(resumed_page["browser_access"]["kind"].as_str(), Some("sign_in" | "security_check")) {
+            if matches!(resumed_page["browser_access"]["kind"].as_str(), Some("sign_in" | "security_check" | "session_expired")) {
                 return Err(tool_error(io::ErrorKind::WouldBlock,"browser_sign_in_pending",false,
                     "The original tab still shows a sign-in or verification step. Leave it open and report sign-in as unverified."));
             }
@@ -3051,7 +3135,6 @@ impl Tools<'_> {
         }
         if name == "browser_snapshot" {
             let mut snapshot=self.snapshot(&mut client,&selection)?;
-            self.read_blockers.lock().unwrap().retain(|key, _| !key.starts_with("browser:"));
             self.browser_decisions.annotate(&mut snapshot,&selection,self.cancel);
             if !self.workflow.is_null() {
                 // The workflow supplies a fresh semantic observation on every
@@ -3066,18 +3149,11 @@ impl Tools<'_> {
             return Ok(snapshot.to_string());
         }
         if name == "browser_validate" {
-            let reload = if let Some(reference) = args["after_reload"].as_str() {
-                let reference = if reference == "current" {
-                    crate::ui_task_completion::current_reload_ref(self.db, self.chat, self.turn, &selection, selected_browser_url(&selection))?
-                } else { Some(reference.to_owned()) };
-                let missing = || tool_error(io::ErrorKind::Other,"saved_view_unverified",false,
-                    "The current tab and document need a successful reload in this turn. Use after_reload=current to resolve it without a tool-call ID.");
-                let reference = reference.ok_or_else(missing)?;
-                let evidence = crate::ui_task_completion::reload_evidence(self.db,self.chat,self.turn,&reference)?
-                    .filter(|r| matches_reload(r, &selection))
-                    .ok_or_else(missing)?;
-                Some((reference, evidence))
-            } else { None };
+            let reload = self.validation_reload(args, &selection)?;
+            if args["after_reload"].is_string() && reload.is_none() {
+                return Err(tool_error(io::ErrorKind::Other, "saved_view_unverified", false,
+                    "No recorded reload matches this tab and document. If the changes were saved, observe the original tab and call browser_reload once with the saved field assertions."));
+            }
             let call_id = call["id"].as_str().unwrap_or("");
             let result = browser_field_validation(&mut client, &selection, &args["assertions"], call_id,
                 reload.as_ref().map(|(reference, evidence)| (reference.as_str(), evidence)))?;
@@ -3089,18 +3165,22 @@ impl Tools<'_> {
         if name == "browser_inspect" {
             let mut query=json!({"selection":browser_client::target(&selection),"selector":args["selector"],"limit":args["limit"].as_u64().unwrap_or(4)});
             for key in ["text","frame_id","console","offset"] {if !args[key].is_null(){query[key]=args[key].clone();}}
-            return self.observe_with_recovery(format!("browser:{query}"), || {
-                let result = client.call("query_tab",query.clone(),None)?;
-                let mut observation = result["observation"].clone();
+            let mut result = client.call("query_tab", query.clone(), None)?;
+            if let Some(fields) = result.get_mut("observation").and_then(Value::as_object_mut) {
+                let mut observation = Value::Object(fields.clone());
                 observation["inspection_query"] = query;
                 observation["binding_id"] = selection["binding_id"].clone();
                 observation["service_epoch"] = json!(client.epoch);
                 if let Some(id) = observation["observation_id"].as_str() {
-                    let mut observations = self.observations.lock().map_err(|_| io::Error::other("Browser observation state unavailable"))?;
-                    observations.insert(id.to_owned(), observation.clone());
+                    self.observations.lock().map_err(|_| io::Error::other("Browser observation state unavailable"))?
+                        .insert(id.to_owned(), observation);
                 }
-                Ok(result.to_string())
-            });
+                // Keep actionable refs and frame identity in the reply. The raw
+                // trees are for binding those refs, which uses the stored copy.
+                fields.remove("ax");
+                fields.remove("dom");
+            }
+            return Ok(result.to_string());
         }
         if name == "browser_receipts" {
             if selection["target_id"].as_str().is_none_or(str::is_empty) {
@@ -3132,12 +3212,6 @@ impl Tools<'_> {
         if name == "browser_close" {
             let id = args["tab_handle"].as_str().filter(|id| !id.is_empty() && id.len() <= 128)
                 .ok_or_else(|| io::Error::other("Use an exact tab_handle from browser_tabs"))?;
-            let mut closing = selection.clone();
-            closing["target_id"] = json!(id);
-            if web_browser::form_handoff_pending(self.db, self.chat, &closing)? {
-                return Err(tool_error(io::ErrorKind::WouldBlock,"browser_form_handoff_pending",false,
-                    "The original tab is waiting for the user's manual selection. Leave it open."));
-            }
             let tab = selection["tabs"].as_array().and_then(|tabs| tabs.iter().find(|tab| tab["target_id"] == id))
                 .cloned().ok_or_else(|| tool_error(io::ErrorKind::Other,"target_not_owned",false,"List this chat's managed tabs and use an exact returned tab_handle."))?;
             crate::browser_scope::Scope::parse(&self.browser_constraints)?.enforce(name, id, None)?;
@@ -3195,7 +3269,10 @@ impl Tools<'_> {
             }
             let id=args["tab_handle"].as_str().filter(|id|selection["tabs"].as_array().is_some_and(|tabs|tabs.iter().any(|t|t["target_id"]==*id))).ok_or_else(||io::Error::other("Select an existing managed tab from browser_tabs"))?;
             client.call("select_tab",json!({"binding_id":selection["binding_id"],"browser_id":selection["browser_id"],"target_id":id}),None)?;
-            let selected=client.selection()?;return Ok(self.snapshot(&mut client,&selected)?.to_string());
+            let selected = client.selection()?;
+            let mut snapshot = self.snapshot(&mut client, &selected)?;
+            compact_form_observation(&mut snapshot);
+            return Ok(snapshot.to_string());
         }
         if name == "browser_reconcile" {
             let id = args["request_id"]
@@ -3601,6 +3678,9 @@ impl Tools<'_> {
                 return Err(io::Error::other("Approval destination changed"));
             }
             let selection = current;
+            if let Some(held) = browser_write_handoff(self.db, self.chat, name, args, &selection)? {
+                return Err(browser_handoff_error(&held));
+            }
             if self.cancel.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "turn cancelled"));
             }
@@ -3717,6 +3797,9 @@ impl Tools<'_> {
             };
             if fresh["url"] != destination {
                 return Err(io::Error::other("Approval destination changed"));
+            }
+            if let Some(held) = fresh.get("manual_handoff") {
+                return Err(browser_handoff_error(held));
             }
             if let Some(reviewed_document) = reviewed_document {
                 let document = fresh["tab_document_id"].as_str().or_else(|| fresh["document_id"].as_str());
@@ -3976,7 +4059,7 @@ impl Tools<'_> {
                 };
                 if let (Some(field), Some(detail)) = (field, failure.as_ref().or_else(|| result.as_ref().ok()).filter(|detail| safe(detail))) {
                     let mut detail = detail.clone();
-                    detail["manual_handoff"] = web_browser::offer_form_handoff(self.db, self.chat, self.turn, &selection, field)?;
+                    detail["manual_handoff"] = web_browser::offer_tab_handoff(self.db, self.chat, self.turn, &selection, "form", field)?;
                     if detail["execution_phase"] == "not_dispatched" { detail["selection_sent"] = json!(false); }
                     let next = match detail["manual_handoff"]["state"].as_str() {
                         Some("returned") => "Manual control for this tab has already been returned. Report the unresolved selection if it cannot be verified from the current page.",
@@ -5440,6 +5523,24 @@ impl Tools<'_> {
         if let Some(hint) = web_browser::access_hint(&result, selection) {
             result["browser_access"] = hint;
         }
+        if self.depth == 0 && self.workflow.is_null() {
+            if let Some(held) = web_browser::tab_handoff(self.db, self.chat, selection)? {
+                result["manual_handoff"] = held;
+            } else if result["browser_access"]["kind"] == "session_expired" {
+                let handoff = web_browser::offer_tab_handoff(self.db, self.chat, self.turn, selection, "session", "")?;
+                if matches!(handoff["state"].as_str(), Some("waiting" | "taken")) {
+                    result["manual_handoff"] = handoff;
+                }
+            } else if result["browser_access"].is_null() {
+                let returned = web_browser::returned_tab_handoffs(self.db, self.chat, selection)?;
+                if !returned.is_empty() {
+                    result["returned_handoffs"] = json!(returned);
+                }
+            }
+        }
+        if matches!(result["manual_handoff"]["state"].as_str(), Some("waiting" | "taken")) {
+            result["summary"] = json!("The original tab is waiting for the user in the Browser panel. Continue independent work and inspect this tab after control is returned.");
+        }
         result["binding_id"]=selection["binding_id"].clone();
         result["service_epoch"]=json!(client.epoch);
         let mut observations = self
@@ -6587,6 +6688,27 @@ mod tests {
         assert!(cache.get("published").is_some());assert_eq!(cache.entries.len(),32);assert!(cache.get("internal-0").is_none());
         for i in 0..20{cache.insert(format!("model-{i}"),json!({}));cache.publish(&format!("model-{i}"));}
         assert_eq!(cache.published.len(),8);
+    }
+    #[test]
+    fn browser_validation_retry_identity_tracks_the_assertions_not_their_order() {
+        let field = |selector, expected| json!({"selector":selector,"property":"text","expected":expected});
+        let a = field("#city","Burnaby");
+        let b = field("#company","FirstRatio");
+        let initial = browser_validation_signature(&json!({"assertions":[a,b],"after_reload":"current"}));
+        assert_eq!(initial, browser_validation_signature(&json!({"assertions":[b,a,a],"after_reload":"specific-call"})));
+        assert_ne!(initial, browser_validation_signature(&json!({"assertions":[a,b]})));
+        assert_ne!(initial, browser_validation_signature(&json!({"assertions":[a,field("#company","Another company")],"after_reload":"current"})));
+    }
+    #[test]
+    fn retry_requires_explicit_pre_dispatch_error_from_the_browser() {
+        let error = |code, phase, sent| io::Error::other(json!({
+            "error_code":code,"execution_phase":phase,"input_dispatched":sent
+        }).to_string());
+        assert_eq!(undispatched_stale_target(&error("observation_stale", "not_dispatched", false)), Some(true));
+        assert_eq!(undispatched_stale_target(&error("focused_element_changed", "not_dispatched", false)), Some(false));
+        assert_eq!(undispatched_stale_target(&error("element_identity_changed", "uncertain", false)), None);
+        assert_eq!(undispatched_stale_target(&error("observation_stale", "not_dispatched", true)), None);
+        assert_eq!(undispatched_stale_target(&error("action_outcome_uncertain", "uncertain", true)), None);
     }
     #[test]
     fn approval_refresh_rebinds_only_the_same_unique_control() {

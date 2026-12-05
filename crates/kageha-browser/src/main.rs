@@ -506,6 +506,7 @@ async fn serve(
                 adapters,
                 managed,
                 persist_private.then(|| state.epoch.clone()),
+                (action_backend == ActionBackend::Standalone).then(|| state.epoch.clone()),
             )
         }),
         state,

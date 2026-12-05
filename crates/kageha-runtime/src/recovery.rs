@@ -465,6 +465,19 @@ impl RecoveryState {
         })
     }
     pub fn suppression(&self, call: &ToolCall) -> Option<ToolReply> {
+        if let Some(id) = context(call).and_then(|context| context.browser_handoff) {
+            return Some(ToolReply {
+                content:json!({
+                    "error_code":"browser_handoff_pending","execution_phase":"not_dispatched",
+                    "manual_handoff":{"id":id,"state":"waiting"},
+                    "summary":"This tab is paused for the user. Continue independent work or inspect this tab after control returns."
+                }).to_string(),
+                is_error:true,
+                outcome:Some(ToolOutcome{kind:ToolOutcomeKind::Blocked,code:"browser_handoff_pending".into(),
+                    resource:format!("browser-handoff:{id}"),revision:id,
+                    recovery:Some(RecoveryAction::RequestInput),evidence:vec![]}),
+            });
+        }
         let blocked = self.blocked(call)?;
         let summary = if ineligible_fill(call, &blocked.code) {
             "This field is still ineligible for text input. No input was dispatched. Choose a different observed editable field or continue when the field's state changes."
@@ -505,7 +518,7 @@ impl RecoveryState {
             // Synthetic suppressions and step-unavailable rejections must not
             // grow the failure map or create evidence that can purchase a continuation.
             if reply.outcome.as_ref().is_some_and(|o| {
-                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted"
+                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted" | "browser_handoff_pending"
                     | "automatic_approval_denied" | "unchanged_approval_denial")
             }) {
                 return Observation::default();

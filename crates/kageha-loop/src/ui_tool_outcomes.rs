@@ -178,7 +178,7 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         else if call.name == "browser_read_script" { format!("tab_handle:{}",call.arguments["tab_handle"].as_str().unwrap_or("")) }
         else { ["url","path","integration","target_id","observation_id","request_id"].into_iter()
             .find_map(|key|call.arguments[key].as_str().map(|value|format!("{key}:{value}"))).unwrap_or_else(||call.name.clone()) };
-    let revision=revision(tools,call).ok().flatten().unwrap_or_else(||
+    let fallback_revision=|| revision(tools,call).ok().flatten().unwrap_or_else(||
         json!([connector["revision"],connector["agents"],value["document_id"],value["revision"]]).to_string());
     let (kind,code,recovery)=if matches!(connector["state"].as_str(),Some("disconnected"|"needs_verification"|"agent_not_assigned")) {
         (ToolOutcomeKind::Blocked,connector["state"].as_str().unwrap().to_owned(),Some(RecoveryAction::RequestInput))
@@ -190,6 +190,9 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         (ToolOutcomeKind::Blocked, "provider_disabled".into(), Some(RecoveryAction::ChangeStrategy))
     } else if result.is_ok() && call.name == "integration_read" && value["status"] == "error" && value["accounts"].is_array() {
         (ToolOutcomeKind::Recoverable, "account_search_failed".into(), Some(RecoveryAction::ChangeStrategy))
+    } else if result.is_ok() && matches!(call.name.as_str(), "browser_snapshot" | "browser_open")
+        && matches!(value["manual_handoff"]["state"].as_str(), Some("waiting" | "taken")) {
+        (ToolOutcomeKind::Blocked, "browser_handoff_pending".into(), Some(RecoveryAction::RequestInput))
     } else if result.is_ok() && call.name == "browser_validate" && value["validation"]["passed"] == false {
         // Transport success is not validation success. Repeated failed checks
         // must exhaust instead of clearing the failure ledger on every call.
@@ -204,7 +207,7 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
             .map(|id|vec![format!("receipt:{id}")]).unwrap_or_default();
         let revision=if matches!(call.name.as_str(),"browser_snapshot"|"browser_inspect") {
             kageha_runtime::recovery::semantic_revision(&value)
-        } else {revision};
+        } else {fallback_revision()};
         let code = if call.name == "goal_update" && call.arguments["status"] == "progress" && value["status"] == "progress" {
             kageha_contracts::execution::GOAL_CHECKPOINT_SAVED
         } else { "ok" };
@@ -252,7 +255,8 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
             (ToolOutcomeKind::Blocked,code.into(),Some(RecoveryAction::RequestInput))
         } else if matches!(code,"browser_not_connected"|"browser_capacity_exceeded") {
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
-        } else if value["manual_handoff"].is_object() || matches!(code, "browser_user_control" | "browser_sign_in_pending" | "browser_form_handoff_pending") {
+        } else if matches!(value["manual_handoff"]["state"].as_str(), Some("waiting" | "taken"))
+            || matches!(code, "browser_user_control" | "browser_sign_in_pending" | "browser_handoff_pending" | "browser_form_handoff_pending") {
             (ToolOutcomeKind::Blocked,code.into(),Some(RecoveryAction::RequestInput))
         } else if code=="invalid_outcome_evidence" && value["recovery"]["terminal"]==true
             && value["recovery"]["original_request_ids"].as_array().is_some_and(|ids|!ids.is_empty()) {
@@ -276,7 +280,7 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         {
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
         } else if call.name.starts_with("browser_")
-            && matches!(code,"observation_stale"|"observation_expired"|"stale_observation"|"stale_document"|"stale_binding"|"document_changed"|"browser_binding_changed"|"observation_changed"|"observed_control_ambiguous"|"observed_password_required"|"element_not_observed_in_main_frame"|"frame_scope_unavailable"|"invalid_locator"|"locator_ambiguous") {
+            && matches!(code,"observation_stale"|"observation_expired"|"stale_observation"|"stale_document"|"stale_binding"|"document_changed"|"browser_binding_changed"|"observation_changed"|"observed_control_ambiguous"|"observed_password_required"|"element_not_observed_in_main_frame"|"frame_scope_unavailable"|"invalid_locator"|"locator_ambiguous"|"cdp_disconnected") {
             // The action did not run. The next step is a fresh observation, not a replay.
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::RefreshObservation))
         } else if known_read(&call.name) && value["retryable"]==true && matches!(code,"network_error"|"transport_error"|"temporarily_unavailable") {
@@ -288,7 +292,7 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
         } else { return None; }
     };
-    Some(ToolOutcome{kind,code,resource,revision,recovery,evidence:vec![]})
+    Some(ToolOutcome{kind,code,resource,revision:fallback_revision(),recovery,evidence:vec![]})
 }
 
 /// Only changes to actual receipt or observed confirmation state permit another attempt.

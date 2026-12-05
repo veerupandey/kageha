@@ -728,11 +728,12 @@ pub fn execute_turn(
                     .iter()
                     .map(|call| {
                         let mut tracked = call.clone();
-                        if let Some(args)=tracked.arguments.as_object_mut() {args.remove("_runtime_revision");args.remove("_runtime_context");}
-                        if let Some(revision) = tools.recovery_revision(call)? {
+                        // Structured context supplies its own recovery identity.
+                        if let Some(context) = tools.recovery_context(call)? {
+                            tracked.arguments["_runtime_context"] = serde_json::to_value(context)?;
+                        } else if let Some(revision) = tools.recovery_revision(call)? {
                             tracked.arguments["_runtime_revision"] = json!(revision);
                         }
-                        if let Some(context)=tools.recovery_context(call)? {tracked.arguments["_runtime_context"]=serde_json::to_value(context)?;}
                         Ok(tracked)
                     })
                     .collect::<io::Result<_>>()?;

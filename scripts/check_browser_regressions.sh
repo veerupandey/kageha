@@ -16,6 +16,9 @@ for suite in searchable-select late-saved-proof form-handoff submission-review a
   node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only "--$suite"
 done
 node crates/kageha-loop/tests/webui_browser_e2e.mjs --private-only --durable-handoff --restart-handoff-host
+managed_browser="${KAGEHA_TEST_MANAGED_BROWSER:-${KAGEHA_CHROMIUM:-${CHROMIUM_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}}}"
+CHROMIUM_BIN="$managed_browser" node crates/kageha-browser/tests/dead_selected_tab.mjs
+KAGEHA_TEST_MANAGED_BROWSER="$managed_browser" node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs
 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 KAGEHA_RESEARCH_BRIDGE=1 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 for suite in webui_credentials account_access account_mcp; do

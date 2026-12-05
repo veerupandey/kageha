@@ -66,20 +66,15 @@ fn return_pooled_client(chat: &str, actor: &str, client: Client) {
     }
 }
 
-fn is_binding_changed(error: &io::Error) -> bool {
-    let raw = error.to_string();
-    serde_json::from_str::<Value>(&raw)
+fn browser_error_code(error: &io::Error) -> Option<String> {
+    serde_json::from_str::<Value>(&error.to_string())
         .ok()
         .and_then(|detail| detail["error_code"].as_str().map(str::to_owned))
-        .is_some_and(|code| {
-            matches!(
-                code.as_str(),
-                "browser_binding_changed"
-                    | "browser_not_launched"
-                    | "target_not_owned"
-                    | "cdp_unavailable"
-            )
-        })
+}
+
+fn is_binding_changed(error: &io::Error) -> bool {
+    matches!(browser_error_code(error).as_deref(),
+        Some("browser_binding_changed" | "browser_not_launched" | "target_not_owned" | "cdp_unavailable"))
 }
 
 
@@ -102,63 +97,95 @@ pub(crate) fn handoff_target(selection: &Value) -> Value {
 }
 
 pub(crate) fn pending_handoff(db: &Database, chat: &str) -> io::Result<Option<Value>> {
+    pending_handoff_for(db, chat, HandoffLookup::Any)
+}
+
+pub(crate) fn tab_handoff(db: &Database, chat: &str, selection: &Value) -> io::Result<Option<Value>> {
+    pending_handoff_for(db, chat, HandoffLookup::Tab(handoff_target(selection).to_string()))
+}
+
+enum HandoffLookup<'a> {
+    Any,
+    Tab(String),
+    Id(&'a str),
+    Taken(&'a Value),
+}
+
+fn pending_handoff_for(db: &Database, chat: &str, lookup: HandoffLookup<'_>) -> io::Result<Option<Value>> {
     let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let (identity, id, generation) = match lookup {
+        HandoffLookup::Any => (None, None, None),
+        HandoffLookup::Tab(identity) => (Some(identity), None, None),
+        HandoffLookup::Id(id) => (None, Some(id), None),
+        HandoffLookup::Taken(generation) => (None, None, Some(generation.to_string())),
+    };
     let rows = connection.prepare(
         "SELECT turn,id,target,state FROM ui_browser_handoffs
          WHERE chat=? AND state IN ('waiting','taken')
-         ORDER BY COALESCE(json_extract(target,'$.kind'),'')='form',rowid DESC"
-    ).map_err(io::Error::other)?.query_map([chat], |row| {
+         AND (?2 IS NULL OR json_extract(target,'$.identity')=?2)
+         AND (?3 IS NULL OR id=?3)
+         AND (?4 IS NULL OR (state='taken' AND generation=?4))
+         ORDER BY COALESCE(json_extract(target,'$.kind'),'') IN ('form','session'),rowid DESC"
+    ).map_err(io::Error::other)?.query_map(params![chat,identity,id,generation], |row| {
         Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
             row.get::<_,String>(2)?, row.get::<_,String>(3)?))
     }).map_err(io::Error::other)?.collect::<Result<Vec<_>,_>>().map_err(io::Error::other)?;
     for (turn,id,target,state) in rows {
         let target: Value = serde_json::from_str(&target)?;
-        if target["kind"] == "form" || crate::ui_questions::active(&connection, chat, &turn).map_err(io::Error::other)? {
-            return Ok(Some(json!({"id":id,"target":target["identity"],"state":state,
-                "kind":target["kind"],"field":target["field"]})));
+        if matches!(target["kind"].as_str(), Some("form" | "session"))
+            || crate::ui_questions::active(&connection, chat, &turn).map_err(io::Error::other)? {
+            return Ok(Some(json!({"id":id,"turn_id":turn,"target":target["identity"],"state":state,
+                "kind":target["kind"],"field":target["field"],"tab_handle":target["identity"]["tab"]})));
         }
     }
     Ok(None)
 }
 
-pub(crate) fn handoff_pending(db: &Database, chat: &str) -> io::Result<bool> {
-    Ok(pending_handoff(db, chat)?.is_some_and(|handoff| handoff["kind"] != "form"))
-}
-
-pub(crate) fn form_handoff_pending(db: &Database, chat: &str, selection: &Value) -> io::Result<bool> {
-    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
-    let identity = handoff_target(selection).to_string();
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=? AND state IN ('waiting','taken')
-         AND json_extract(target,'$.kind')='form' AND json_extract(target,'$.identity')=?)",
-        params![chat, identity], |row| row.get(0),
-    ).map_err(io::Error::other)
-}
-
-pub(crate) fn offer_form_handoff(db: &Database, chat: &str, turn: &str, selection: &Value, field: &str) -> io::Result<Value> {
+pub(crate) fn offer_tab_handoff(db: &Database, chat: &str, turn: &str, selection: &Value, kind: &str, field: &str) -> io::Result<Value> {
     let root = crate::ui_task_completion::scope(db, turn)?;
     let identity = handoff_target(selection);
-    let key = format!("form:{}", identity);
-    let record = json!({"kind":"form","identity":identity,"field":field});
+    let key = if kind == "form" { format!("form:{identity}:{field}") } else { format!("session:{identity}") };
+    let record = json!({"kind":kind,"identity":identity,"field":field});
     let mut connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
     let transaction = connection.transaction().map_err(io::Error::other)?;
-    let inserted = transaction.execute(
+    let mut offered = transaction.execute(
         "INSERT OR IGNORE INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES (?,?,?,?,?,'waiting')",
         params![chat, root, key, uuid::Uuid::new_v4().simple().to_string(), record.to_string()],
-    ).map_err(io::Error::other)?;
+    ).map_err(io::Error::other)? != 0;
+    if kind == "session" && !offered {
+        // Return checks that the expired view is gone. A later expiration can
+        // therefore open a new handoff even on the same single-page document.
+        offered = transaction.execute(
+            "UPDATE ui_browser_handoffs SET state='waiting',generation=NULL WHERE chat=? AND turn=? AND call_id=? AND state='returned'",
+            params![chat, root, key],
+        ).map_err(io::Error::other)? != 0;
+    }
     let (id, state): (String, String) = transaction.query_row(
         "SELECT id,state FROM ui_browser_handoffs WHERE chat=? AND turn=? AND call_id=?",
         params![chat, root, key], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(io::Error::other)?;
-    if inserted != 0 {
+    if offered {
+        let label = if kind == "form" { format!("Manual selection needed for {field}") }
+            else { "Website session expired. Sign in on the original tab".to_owned() };
         crate::webui::insert_event(&transaction, chat, turn, "event", json!({
-            "kind":"browser_manual_handoff","label":format!("Manual selection needed for {field}"),
-            "payload":{"handoff_id":id,"field":field,"tab_handle":identity["tab"]},
+            "kind":"browser_manual_handoff","label":label,
+            "payload":{"handoff_id":id,"field":field,"kind":kind,"tab_handle":identity["tab"]},
         })).map_err(io::Error::other)?;
     }
     transaction.commit().map_err(io::Error::other)?;
-    if inserted != 0 { crate::ui_session_events::notify(); }
-    Ok(json!({"id":id,"state":state,"offered":inserted != 0,"tab_handle":identity["tab"]}))
+    if offered { crate::ui_session_events::notify(); }
+    Ok(json!({"id":id,"state":state,"kind":kind,"offered":offered,"tab_handle":identity["tab"]}))
+}
+
+pub(crate) fn returned_tab_handoffs(db: &Database, chat: &str, selection: &Value) -> io::Result<Vec<String>> {
+    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let identity = handoff_target(selection).to_string();
+    let mut query = connection.prepare(
+        "SELECT id FROM ui_browser_handoffs WHERE chat=? AND state='returned'
+         AND json_extract(target,'$.identity')=? ORDER BY rowid DESC LIMIT 16",
+    ).map_err(io::Error::other)?;
+    let rows = query.query_map(params![chat,identity], |row| row.get(0)).map_err(io::Error::other)?;
+    rows.collect::<Result<_, _>>().map_err(io::Error::other)
 }
 
 fn mark_handoff_taken(db: &Database, chat: &str, handoff: &Value, authority: &Value) -> io::Result<()> {
@@ -169,18 +196,6 @@ fn mark_handoff_taken(db: &Database, chat: &str, handoff: &Value, authority: &Va
     ).map_err(io::Error::other)?;
     if updated != 1 {
         return Err(io::Error::other("Browser handoff changed"));
-    }
-    Ok(())
-}
-
-fn check_handoff_generation(db: &Database, chat: &str, handoff: &Value, generation: &Value) -> io::Result<()> {
-    let taken = db.lock().map_err(|_| io::Error::other("database unavailable"))?.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ui_browser_handoffs
-         WHERE chat=? AND id=? AND state='taken' AND generation=?)",
-        params![chat,handoff["id"].as_str(),generation.to_string()], |row| row.get::<_,bool>(0),
-    ).map_err(io::Error::other)?;
-    if !taken {
-        return Err(io::Error::other("Take over the original tab before returning it"));
     }
     Ok(())
 }
@@ -337,6 +352,32 @@ pub(crate) fn connect(db: &Database, chat: &str, actor: &str) -> io::Result<Clie
 }
 
 fn connect_with_start(db: &Database, chat: &str, actor: &str, start: bool) -> io::Result<Client> {
+    connect_routed(db, chat, actor, start, None).map(|(client, _)| client)
+}
+
+pub(crate) fn inspection_selection(
+    db: &Database,
+    chat: &str,
+    prepared: Client,
+) -> io::Result<(Client, Value)> {
+    let (mut client, reused) = connect_routed(db, chat, "agent", true, Some(prepared))?;
+    let selection = match client.selection() {
+        Err(error) if reused && browser_error_code(&error).is_none() => {
+            client = connect(db, chat, "agent")?;
+            client.selection()?
+        }
+        result => result?,
+    };
+    Ok((client, selection))
+}
+
+fn connect_routed(
+    db: &Database,
+    chat: &str,
+    actor: &str,
+    start: bool,
+    prepared: Option<Client>,
+) -> io::Result<(Client, bool)> {
     let _guard = crate::docker_desktop::lock(chat);
     let machine = {
         let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
@@ -359,6 +400,14 @@ fn connect_with_start(db: &Database, chat: &str, actor: &str, start: bool) -> io
     } else if !remote.is_null() {
         return Err(io::Error::other("Browser control is unavailable on the selected SSH destination"));
     } else { false };
+    if let Some(client) = prepared.filter(|client| {
+        !hosted && client.workspace_id() == chat
+            && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some_and(|root| {
+                std::fs::canonicalize(root).is_ok_and(|root| root == client.root)
+            })
+    }) {
+        return Ok((client, true));
+    }
     let mut client = Client::connect(chat, actor)?;
     if hosted {
         let selection = client.selection()?;
@@ -367,7 +416,7 @@ fn connect_with_start(db: &Database, chat: &str, actor: &str, start: bool) -> io
                 .map_err(|error| io::Error::other(format!("Linux Chromium is unavailable. Reconnect the selected environment and retry. {error}")))?;
         }
     }
-    Ok(client)
+    Ok((client, false))
 }
 
 pub(crate) fn claim(
@@ -418,6 +467,11 @@ fn claim_client(
     if let Some((epoch, owner, authority, expires)) = prior {
         if epoch == client.epoch && expires > browser_client::milliseconds() && owner != actor {
             if !force {
+                if actor == "agent" && owner == "user" {
+                    return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock,
+                        "browser_user_control", false,
+                        "The user took control of the browser. Continue independent work and inspect the original tab after control returns."));
+                }
                 return Err(io::Error::other("Browser is controlled by another actor"));
             }
             let mut previous = Client::connect(chat, &owner)?;
@@ -574,7 +628,16 @@ pub(crate) fn view(
     };
     let decision_route = crate::ui_browser_decisions::current_route(
         &*db.lock().map_err(|_| io::Error::other("database unavailable"))?, chat).unwrap_or(Value::Null);
-    let handoff = pending_handoff(db, chat)?.map(|handoff| {
+    let connected = selection["browser_id"].as_str().is_some_and(|id| !id.is_empty());
+    let taken_handoff = match generation.as_ref() {
+        Some(generation) => pending_handoff_for(db, chat, HandoffLookup::Taken(generation))?,
+        None => None,
+    };
+    let handoff = match taken_handoff {
+        Some(handoff) => Some(handoff),
+        None if connected => tab_handoff(db, chat, &selection)?,
+        None => pending_handoff(db, chat)?,
+    }.map(|handoff| {
         let matches = handoff["target"] == handoff_target(&selection);
         let ready = matches && preview_status(db, chat, &selection)
             .is_ok_and(|status| status["displayed"] == true);
@@ -582,9 +645,6 @@ pub(crate) fn view(
             "kind":handoff["kind"],"field":handoff["field"],
             "state":if matches {handoff["state"].as_str().unwrap_or("waiting")} else {"reconnect"}})
     });
-    let connected = selection["browser_id"]
-        .as_str()
-        .is_some_and(|id| !id.is_empty());
     Ok(
         json!({"sessionId":chat,"bindingId":binding,"revision":selection["revision"],
         "decisionRoute":decision_route,"backend":"rust","selectedBackend":"rust","selectedProfile":profile,"availableProfiles":profiles,
@@ -641,7 +701,15 @@ fn personal_profile_unavailable(profile: &str) -> String {
     } else {
         ("Comet", "KAGEHA_COMET_CDP_ENDPOINT")
     };
-    format!("Kageha could not connect to the managed {name} profile. To use your already-open {name} window, choose Mac browser windows in the Browser panel. For a managed profile, set {setting} to its loopback debugging endpoint.")
+    if cfg!(target_os = "macos") && crate::computer_host::configured() {
+        return format!("Kageha could not connect to the managed {name} profile. To use your already-open {name} window, choose Mac browser windows in the Browser panel. For a managed profile, set {setting} to its loopback debugging endpoint.");
+    }
+    let host_guidance = if cfg!(target_os = "linux") {
+        " If the Kageha host has a Linux browser configured in headless or desktop mode, choose This host to use it."
+    } else {
+        ""
+    };
+    format!("Kageha could not connect to the managed {name} profile. Set {setting} to its loopback debugging endpoint.{host_guidance}")
 }
 
 fn personal_profile_blocked(summary: &str) -> io::Error {
@@ -690,9 +758,7 @@ fn requested_profile<'a>(intent: &'a str, selected: &'a str, available: &[&'a st
 }
 
 fn personal_connection_lost(error: &io::Error) -> bool {
-    let raw = error.to_string();
-    let detail = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-    matches!(detail["error_code"].as_str(),
+    matches!(browser_error_code(error).as_deref(),
         Some("browser_profile_disconnected" | "cdp_unavailable" | "cdp_disconnected"
             | "cdp_invalid_endpoint" | "cdp_invalid_reply" | "browser_profile_endpoint_conflict"))
 }
@@ -1005,6 +1071,22 @@ pub(crate) fn access_hint(page: &Value, selection: &Value) -> Option<Value> {
     let login_path = url.path_segments().into_iter().flatten()
         .any(|part| matches!(part.to_ascii_lowercase().as_str(), "login" | "log-in" | "signin" | "sign-in" | "authwall"));
     let controls = page["controls"].as_array().into_iter().flatten();
+    let expiry_text = |text: &str| matches!(text.trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "your session has expired" | "session expired" | "your session expired" | "your session timed out");
+    let expired = page["text"].as_array().into_iter().flatten().filter_map(Value::as_str).any(expiry_text)
+        || page["ax"].as_array().into_iter().flatten().any(|node| {
+            node["frame_id"] == page["main_frame_id"]
+                && matches!(node["role"].as_str(), Some("dialog" | "alertdialog" | "heading"))
+                && node["name"].as_str().is_some_and(expiry_text)
+        });
+    let recovery_control = controls.clone().any(|control| matches!(control["role"].as_str(), Some("button" | "link"))
+        && control["name"].as_str().is_some_and(|name| {
+            matches!(name.trim().to_ascii_lowercase().as_str(),
+                "go back to home page" | "back to home page" | "sign in" | "sign in again" | "log in" | "log in again")
+        }));
+    if expired && recovery_control {
+        return Some(json!({"kind":"session_expired","next":"Use the existing Browser panel handoff to restore access on this tab. Continue independent work, then inspect the same tab after control is returned."}));
+    }
     let password_field = controls.clone().any(|control| control["input_type"] == "password");
     let sign_in_control = controls.clone().any(|control| control["role"] == "button" &&
         control["name"].as_str().is_some_and(|name|
@@ -1254,6 +1336,24 @@ fn build_panel_command(action: &str, payload: &Value, selected: &Value) -> io::R
     Ok(command)
 }
 
+fn lease_handoff(db: &Database, chat: &str, action: &str, payload: &Value, selected: &Value, epoch: &str) -> io::Result<Option<Value>> {
+    if action == "return" {
+        return pending_handoff_for(db, chat, HandoffLookup::Taken(&payload["controlGeneration"]));
+    }
+    if action != "take" { return Ok(None); }
+    if let Some((owner, authority)) = control(db, chat, epoch)? {
+        if owner == "user" {
+            if let Some(active) = pending_handoff_for(db, chat, HandoffLookup::Taken(&authority["generation"]))? {
+                return Ok(Some(active));
+            }
+        }
+    }
+    match payload["handoffId"].as_str() {
+        Some(id) => pending_handoff_for(db, chat, HandoffLookup::Id(id)),
+        None => tab_handoff(db, chat, selected),
+    }
+}
+
 fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Result<Value> {
     if name == "use" {
         let mut client = connect(db, chat, "user")?;
@@ -1265,8 +1365,8 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         return view(db, chat, &mut client, selection);
     }
     if name == "lease" && payload["action"] == "defer-handoff" {
-        let pending = pending_handoff(db, chat)?
-            .filter(|handoff| handoff["id"] == payload["handoffId"])
+        let id = payload["handoffId"].as_str().unwrap_or_default();
+        let pending = pending_handoff_for(db, chat, HandoffLookup::Id(id))?
             .ok_or_else(|| io::Error::other("Browser handoff changed"))?;
         db.lock().map_err(|_| io::Error::other("database unavailable"))?.execute(
             "UPDATE ui_browser_handoffs SET state='deferred'
@@ -1379,11 +1479,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         }
         "lease" => {
             let action = payload["action"].as_str().unwrap_or("take");
-            let handoff = if matches!(action, "take" | "return") {
-                pending_handoff(db, chat)?
-            } else {
-                None
-            };
+            let handoff = lease_handoff(db, chat, action, payload, &selected, &client.epoch)?;
             if let Some(handoff) = &handoff {
                 if handoff["id"] != payload["handoffId"]
                     || handoff["target"] != handoff_target(&selected) {
@@ -1392,10 +1488,17 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if action == "take" && preview_status(db, chat, &selected)?["displayed"] != true {
                     return Err(io::Error::other("Wait for the live preview of this tab"));
                 }
-                if action == "return" && handoff["kind"] == "form" {
-                    // Check the original tab with a fresh observation before handback.
-                    client.call("observe_tab", json!({"browser_id":selected["browser_id"],
-                        "target_id":selected["target_id"],"compact":true}), None)?;
+                if action == "return" && handoff["kind"] == "form"
+                    && selected["document_id"].as_str().is_none_or(str::is_empty)
+                {
+                    return Err(io::Error::other("Wait for the original browser tab to become readable"));
+                }
+                if action == "return" && handoff["kind"] == "session" {
+                    let page = client.call("observe_tab", json!({"browser_id":selected["browser_id"],
+                        "target_id":selected["target_id"],"compact":false}), None)?;
+                    if access_hint(&page, &selected).is_some() {
+                        return Err(io::Error::other("Restore access on the original tab before returning control"));
+                    }
                 }
             } else if payload["handoffId"].is_string() {
                 return Err(io::Error::other("Browser handoff changed"));
@@ -1407,9 +1510,6 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         .ok_or_else(|| io::Error::other("Browser control expired"))?;
                     if active.0 != "user" || payload["controlGeneration"] != active.1["generation"] {
                         return Err(io::Error::other("Browser control changed"));
-                    }
-                    if let Some(handoff) = &handoff {
-                        check_handoff_generation(db, chat, handoff, &payload["controlGeneration"])?;
                     }
                 }
                 {
@@ -1452,9 +1552,6 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     .ok_or_else(|| io::Error::other("Browser control expired"))?;
                 if prior.0 != "user" || payload["controlGeneration"] != prior.1["generation"] {
                     return Err(io::Error::other("Browser control changed"));
-                }
-                if let Some(handoff) = &handoff {
-                    check_handoff_generation(db, chat, handoff, &prior.1["generation"])?;
                 }
                 release(db, chat, "user", &prior.1)?;
                 if let Some(handoff) = &handoff {
@@ -1582,11 +1679,32 @@ struct Frames {
     first: bool,
     sequence: u64,
 }
+
+type PreviewFrame = (Option<Vec<u8>>, u64, u64, u64);
+
+fn read_preview_frame(
+    sequence: u64,
+    wait_ms: u64,
+    mut read: impl FnMut(u64, u64) -> io::Result<PreviewFrame>,
+) -> io::Result<PreviewFrame> {
+    match read(sequence, wait_ms) {
+        Err(error) if browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
+            // The browser service checks the same tab and binding on every
+            // request. A recreated screencast starts numbering frames at one.
+            read(0, 4000)
+        }
+        result => result,
+    }
+}
+
 impl Frames {
     fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             let wait_ms = if self.first { 4000 } else { 1500 };
-            match self.client.stream_frame(&self.selected, self.sequence, wait_ms) {
+            let frame = read_preview_frame(self.sequence, wait_ms, |sequence, wait| {
+                self.client.stream_frame(&self.selected, sequence, wait)
+            });
+            match frame {
                 Ok((Some(bytes), seq, width, height)) => {
                     self.first = false;
                     self.sequence = seq;
@@ -1610,7 +1728,10 @@ impl Frames {
                     self.sequence = seq;
                     continue;
                 }
-                Err(error) if is_binding_changed(&error) => return Ok(None),
+                Err(error) if is_binding_changed(&error)
+                    || browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1996,6 +2117,31 @@ mod preview_tests {
     use super::*;
 
     #[test]
+    fn preview_resets_its_cursor_once_after_a_dropped_connection() {
+        let mut reads = Vec::new();
+        let frame = read_preview_frame(81, 1500, |sequence, wait| {
+            reads.push((sequence, wait));
+            if sequence == 0 {
+                Ok((Some(vec![1]), 1, 800, 600))
+            } else {
+                Err(io::Error::other(r#"{"error_code":"cdp_disconnected"}"#))
+            }
+        }).unwrap();
+        assert_eq!(reads, [(81, 1500), (0, 4000)]);
+        assert_eq!(frame, (Some(vec![1]), 1, 800, 600));
+
+        for (code, expected_reads) in [("cdp_disconnected", 2), ("browser_binding_changed", 1)] {
+            let mut reads = 0;
+            let error = read_preview_frame(81, 1500, |_, _| {
+                reads += 1;
+                Err(io::Error::other(json!({"error_code":code}).to_string()))
+            }).unwrap_err();
+            assert_eq!(reads, expected_reads);
+            assert!(error.to_string().contains(code));
+        }
+    }
+
+    #[test]
     fn panel_switch_steers_only_the_current_run_in_the_same_chat() {
         use kageha_runtime::lifecycle::RunStore;
         let temp = tempfile::tempdir().unwrap();
@@ -2014,6 +2160,36 @@ mod preview_tests {
         assert!(received[0].body.contains("selected managed profile is comet"));
         assert!(store.steering("old").unwrap().is_empty());
         assert!(store.steering("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn simultaneous_handoffs_keep_the_selected_tab_and_taken_lease_distinct() {
+        let connection = Connection::open_in_memory().unwrap();
+        initialize(&connection).unwrap();
+        let selection = |tab| json!({"browser_id":"browser","profile":"comet","target_id":tab});
+        let original = selection("a");
+        let other = selection("b");
+        for tab in ["a", "b"] {
+            let target = json!({"identity":handoff_target(&selection(tab)),"kind":"form","field":"Country"});
+            connection.execute(
+                "INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state)
+                 VALUES ('chat','turn',?1,?1,?2,'waiting')",
+                params![tab, target.to_string()],
+            ).unwrap();
+        }
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        assert_eq!(pending_handoff(&db, "chat").unwrap().unwrap()["id"], "b");
+        assert_eq!(tab_handoff(&db, "chat", &original).unwrap().unwrap()["id"], "a");
+        assert!(tab_handoff(&db, "chat", &selection("c")).unwrap().is_none());
+        let taken = lease_handoff(&db, "chat", "take", &json!({"handoffId":"a"}), &original, "epoch")
+            .unwrap().unwrap();
+        assert_eq!(taken["id"], "a");
+        mark_handoff_taken(&db, "chat", &taken, &json!({"generation":7})).unwrap();
+        let handback = lease_handoff(&db, "chat", "return", &json!({"controlGeneration":7}), &other, "epoch")
+            .unwrap().unwrap();
+        assert_eq!(handback["target"], handoff_target(&original));
+        assert!(lease_handoff(&db, "chat", "return", &json!({"controlGeneration":8}), &other, "epoch")
+            .unwrap().is_none());
     }
 
     #[test]
@@ -2144,6 +2320,14 @@ mod preview_tests {
         assert!(detail(json!({"profile":"private"}))["summary"].as_str().unwrap().contains("browser_tabs"));
         // A connected browser passes.
         assert!(require_connected(&json!({"profile":"comet","browser_id":"d0d6"})).is_ok());
+    }
+
+    #[test]
+    fn managed_profile_hint_only_names_available_native_windows() {
+        let hint = personal_profile_unavailable("comet");
+        assert!(hint.contains("KAGEHA_COMET_CDP_ENDPOINT"));
+        assert_eq!(hint.contains("Mac browser windows"),
+            cfg!(target_os = "macos") && crate::computer_host::configured());
     }
 
     #[test]

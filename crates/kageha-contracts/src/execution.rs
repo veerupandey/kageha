@@ -407,6 +407,9 @@ pub struct RecoveryContext {
     pub journal_unavailable: bool,
     pub uses_journal: bool,
     pub evidence_scope: bool,
+    /// The host has paused writes to this browser tab for a manual handoff.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_handoff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

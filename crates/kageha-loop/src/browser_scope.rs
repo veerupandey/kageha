@@ -79,7 +79,10 @@ impl Scope {
             && !self.blocked_control_names.is_empty()
             && control_name.is_none()
         {
-            return Err(io::Error::other("browser_task_control_identity_required: use the exact observed control reference so the caller's excluded controls can be checked"));
+            return Err(read_script_error(
+                "browser_task_control_identity_required",
+                "Use the exact observed control reference so the caller's excluded controls can be checked. For a checkbox label, inspect the associated input and use browser_check with its ref and observation_id.",
+            ));
         }
         if matches!(tool, "browser_click" | "browser_press")
             && control_name.is_some_and(|name| {

@@ -1,5 +1,6 @@
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -123,6 +124,65 @@ pub fn save_personal_tabs(root: &Path, profile: &str, tabs: &PersonalTabs) -> io
     replace_private(root, tabs_file(profile)?, &serde_json::to_vec(tabs)?)
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RetainedPersonalTabs {
+    pub browser_id: String,
+    pub tabs: PersonalTabs,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct PersonalWorkspace {
+    pub active: Option<String>,
+    pub profiles: BTreeMap<String, RetainedPersonalTabs>,
+}
+
+fn personal_workspace_file(workspace: &str) -> String {
+    format!("personal-tabs-{}.json", crate::private_idle::fingerprint(workspace))
+}
+
+fn read_personal_workspace(path: &Path) -> io::Result<PersonalWorkspace> {
+    Ok(serde_json::from_slice(&read_private(path, 16_384)?)?)
+}
+
+pub(crate) fn load_personal_workspace(root: &Path, workspace: &str) -> io::Result<PersonalWorkspace> {
+    match read_personal_workspace(&root.join(personal_workspace_file(workspace))) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PersonalWorkspace::default()),
+        result => result,
+    }
+}
+
+pub(crate) fn save_personal_workspace(root: &Path, workspace: &str, state: &PersonalWorkspace) -> io::Result<()> {
+    let name = personal_workspace_file(workspace);
+    if state.active.is_none() && state.profiles.is_empty() {
+        return forget_private_file(root, &name);
+    }
+    replace_private(root, &name, &serde_json::to_vec(state)?)
+}
+
+/// Reserve the exact targets even before the owning chat has reconnected.
+pub(crate) fn personal_tab_reservations(root: &Path, workspace: &str) -> io::Result<BTreeSet<(u16, String)>> {
+    let own = personal_workspace_file(workspace);
+    let mut reservations = BTreeSet::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == own.as_str() || !name.to_str().is_some_and(|name| {
+            name.strip_prefix("personal-tabs-").and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            continue;
+        }
+        let state = match read_personal_workspace(&entry.path()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        for saved in state.profiles.into_values() {
+            reservations.extend(saved.tabs.targets.into_iter().map(|id| (saved.tabs.port, id)));
+        }
+    }
+    Ok(reservations)
+}
+
 /// Profile directories older than this are eligible for removal when unused.
 const STALE_PROFILE_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -177,7 +237,11 @@ pub fn running_commands() -> Option<String> {
 }
 
 pub fn forget_personal_tabs(root: &Path, profile: &str) -> io::Result<()> {
-    match fs::remove_file(root.join(tabs_file(profile)?)) {
+    forget_private_file(root, tabs_file(profile)?)
+}
+
+fn forget_private_file(root: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(root.join(name)) {
         Ok(()) => File::open(root)?.sync_all(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),

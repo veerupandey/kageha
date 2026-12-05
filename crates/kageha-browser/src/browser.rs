@@ -53,7 +53,7 @@ const TAB_READ_ATTACHED: Duration = Duration::from_millis(600);
 const TAB_READ_STARTUP: Duration = Duration::from_secs(8);
 const TAB_READ_RETRY: Duration = Duration::from_millis(300);
 /// How long a tab that failed to read is skipped before it is tried again.
-const UNREADABLE_TAB_MEMORY: Duration = Duration::from_secs(10);
+const TAB_READ_COOLDOWN: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,7 +274,7 @@ struct Workspace {
     before_machine: Option<String>,
     profiles: HashMap<String, Browser>,
     revision: u64,
-    canary_epoch: Option<String>,
+    binding_epoch: Option<String>,
 }
 
 impl Workspace {
@@ -288,7 +288,7 @@ impl Workspace {
             self.selected().map_or("empty", |b| b.id.as_str()),
             self.revision
         );
-        self.canary_epoch
+        self.binding_epoch
             .as_ref()
             .map_or_else(|| binding.clone(), |epoch| format!("{epoch}:{binding}"))
     }
@@ -381,6 +381,7 @@ pub struct Browsers {
     canary_epoch: Option<String>,
     initial_profile: String,
     private_epoch: Option<String>,
+    standalone_epoch: Option<String>,
     pub action_backend: ActionBackend,
     pub scripts: script::Registry,
 }
@@ -496,6 +497,15 @@ impl Browsers {
         targets
     }
 
+    async fn other_claimed_targets(&self, workspace: &str) -> Result<BTreeSet<(u16, String)>> {
+        let mut targets = self.other_targets(workspace).await;
+        if self.standalone_epoch.is_some() {
+            targets.extend(crate::state::personal_tab_reservations(&self.root, workspace)
+                .map_err(|_| "browser_profile_state_unavailable")?);
+        }
+        Ok(targets)
+    }
+
     pub(crate) fn private_session_retention(&self) -> bool {
         self.private_epoch.is_some()
     }
@@ -534,6 +544,7 @@ impl Browsers {
         adapters: Adapters,
         managed: Option<(String, String)>,
         private_epoch: Option<String>,
+        standalone_epoch: Option<String>,
     ) -> Self {
         let (canary_epoch, initial_profile) = managed.map_or_else(
             || (None, String::new()),
@@ -561,6 +572,7 @@ impl Browsers {
             canary_epoch,
             initial_profile,
             private_epoch,
+            standalone_epoch,
             action_backend,
             scripts: script::Registry::default(),
         }
@@ -573,15 +585,47 @@ impl Browsers {
     fn empty_workspace(&self) -> Workspace {
         Workspace {
             active: self.initial_profile.clone(),
-            canary_epoch: self.canary_epoch.clone().or_else(|| self.private_epoch.clone()),
+            binding_epoch: self.standalone_epoch.clone().or_else(|| self.canary_epoch.clone()),
             ..Workspace::default()
         }
     }
 
-    fn save_managed_profile(&self, profile: &str) -> Result<()> {
+    fn save_managed_profile(&self, workspace: &str, profile: &str) -> Result<()> {
         if self.canary_epoch.is_some() {
             crate::state::save_managed_profile(&self.root, profile)
                 .map_err(|_| "browser_profile_state_unavailable")?;
+        } else if self.standalone_epoch.is_some() {
+            let mut state = crate::state::load_personal_workspace(&self.root, workspace)
+                .map_err(|_| "browser_profile_state_unavailable")?;
+            let active = matches!(profile, "chrome" | "comet").then(|| profile.to_owned());
+            if state.active != active {
+                state.active = active;
+                crate::state::save_personal_workspace(&self.root, workspace, &state)
+                    .map_err(|_| "browser_profile_state_unavailable")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_managed_personal_tabs(&self, workspace: &str, profile: &str) -> Result<()> {
+        if !matches!(profile, "chrome" | "comet") { return Ok(()); }
+        if self.canary_epoch.is_some() {
+            crate::state::forget_personal_tabs(&self.root, profile)
+                .map_err(|_| "browser_profile_state_unavailable")?;
+        } else if self.standalone_epoch.is_some() {
+            let mut state = crate::state::load_personal_workspace(&self.root, workspace)
+                .map_err(|_| "browser_profile_state_unavailable")?;
+            state.profiles.remove(profile);
+            state.active = None;
+            crate::state::save_personal_workspace(&self.root, workspace, &state)
+                .map_err(|_| "browser_profile_state_unavailable")?;
+        }
+        Ok(())
+    }
+
+    fn save_personal_selection(&self, workspace: &str, profile: &str, browser: &mut Browser, selected: &str, include_claim: bool) -> Result<()> {
+        if matches!(profile, "chrome" | "comet") && (self.canary_epoch.is_some() || self.standalone_epoch.is_some()) {
+            browser.save_personal_selection(&self.root, self.standalone_epoch.as_ref().map(|_| workspace), profile, selected, include_claim)?;
         }
         Ok(())
     }
@@ -1236,7 +1280,21 @@ impl Browsers {
             if !matches!(self.action_backend,ActionBackend::Standalone|ActionBackend::Fixture) {
                 return Err("unsupported_method");
             }
-            return action_journal::control(&self.root, request);
+            // A user can edit the live tab outside the panel during takeover.
+            let mut workspace = if request.method == "release_control"
+                && request.client_id == format!("native-user-{}", request.workspace_id)
+            {
+                self.lock_workspace(&request.workspace_id).await
+            } else {
+                None
+            };
+            let result = action_journal::control(&self.root, request)?;
+            if let Some(workspace) = workspace.as_mut() {
+                for browser in workspace.profiles.values_mut() {
+                    browser.observations.clear();
+                }
+            }
+            return Ok(result);
         }
         if actions::METHODS.contains(&request.method.as_str()) {
             if self.action_backend == ActionBackend::Disabled {
@@ -1348,14 +1406,13 @@ impl Browsers {
             } else if request.params != json!({}) {
                 return Err("invalid_params");
             } else {
-                if self.canary_epoch.is_some()
-                    && matches!(
-                        current_ws
-                            .as_deref()
-                            .map_or(self.initial_profile.as_str(), |ws| ws.active.as_str()),
-                        "chrome" | "comet"
-                    )
-                {
+                let active = current_ws.as_deref().map_or(self.initial_profile.as_str(), |ws| ws.active.as_str());
+                let retained = if active.is_empty() && self.standalone_epoch.is_some() {
+                    crate::state::load_personal_workspace(&self.root, workspace)
+                        .map_err(|_| "browser_profile_state_unavailable")?.active
+                } else { None };
+                if (self.canary_epoch.is_some() || self.standalone_epoch.is_some())
+                    && matches!(retained.as_deref().unwrap_or(active), "chrome" | "comet") {
                     return Err("browser_profile_reconnect_required");
                 }
                 ("private".into(), None)
@@ -1517,6 +1574,15 @@ impl Browsers {
                                 }
                                 browser.saved_personal_tabs = Some(tabs);
                             }
+                        } else if self.standalone_epoch.is_some() && matches!(profile.as_str(), "chrome" | "comet") {
+                            let mut retained = crate::state::load_personal_workspace(&self.root, workspace)
+                                .map_err(|_| "browser_profile_state_unavailable")?;
+                            if let Some(saved) = retained.profiles.remove(&profile) {
+                                tokio::time::timeout(PROFILE_PROBE_TIMEOUT, browser.restore_personal_tabs(saved, false))
+                                    .await.map_err(|_| "cdp_unavailable")??;
+                            }
+                            let selected = browser.selected.clone();
+                            self.save_personal_selection(workspace, &profile, &mut browser, &selected, false)?;
                         }
                         if let Some(target) = fixed_target {
                             browser.targets.insert(target.clone());
@@ -1551,7 +1617,7 @@ impl Browsers {
                         ws.before_machine = Some(ws.active.clone());
                     }
                 } else {
-                    self.save_managed_profile(&profile)?;
+                    self.save_managed_profile(workspace, &profile)?;
                 }
                 if let Some(previous) = ws.profiles.get_mut(&ws.active) {
                     if ws.active != profile && machine.is_none() {
@@ -1583,11 +1649,8 @@ impl Browsers {
             if !matches!(ws.active.as_str(), "chrome" | "comet" | "cdp") {
                 return Err("browser_profile_not_personal");
             }
-            if self.canary_epoch.is_some() {
-                crate::state::forget_personal_tabs(&self.root, &ws.active)
-                    .map_err(|_| "browser_profile_state_unavailable")?;
-            }
-            self.save_managed_profile("private")?;
+            self.forget_managed_personal_tabs(workspace, &ws.active)?;
+            self.save_managed_profile(workspace, "private")?;
             ws.profiles.remove(&ws.active);
             ws.active = "private".into();
             ws.revision = self.next_revision();
@@ -1615,9 +1678,7 @@ impl Browsers {
                 return Err("target_not_owned");
             }
             if browser.selected != p.target_id {
-                if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-                    browser.save_personal_selection(&self.root, &ws.active, &p.target_id, false)?;
-                }
+                self.save_personal_selection(workspace, &ws.active, browser, &p.target_id, false)?;
                 browser.selected = p.target_id;
                 browser.save_private()?;
                 browser.selected_document.clear();
@@ -1658,11 +1719,8 @@ impl Browsers {
             if let Some((profile, _)) = &current.private {
                 profile.clear_restore().map_err(|_| "browser_profile_state_unavailable")?;
             }
-            if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-                crate::state::forget_personal_tabs(&self.root, &ws.active)
-                    .map_err(|_| "browser_profile_state_unavailable")?;
-            }
-            self.save_managed_profile("private")?;
+            self.forget_managed_personal_tabs(workspace, &ws.active)?;
+            self.save_managed_profile(workspace, "private")?;
             let mut browser = ws
                 .profiles
                 .remove(&ws.active)
@@ -1726,6 +1784,13 @@ impl Browsers {
                 browser.viewport = None;
                 browser.layout = None;
                 browser.panel_transport = None;
+                if self.standalone_epoch.is_some() {
+                    let selected = browser.selected.clone();
+                    if let Err(code) = self.save_personal_selection(workspace, &ws.active, browser, &selected, false) {
+                        dispatched.store(true, Ordering::Relaxed);
+                        return Err(code);
+                    }
+                }
                 ws.revision = self.next_revision();
             }
         }
@@ -1746,7 +1811,7 @@ impl Browsers {
         } else {
             None
         };
-        let elsewhere = self.other_targets(&request.workspace_id).await;
+        let elsewhere = self.other_claimed_targets(&request.workspace_id).await?;
         let mut _ws_guard = self
             .lock_workspace(&request.workspace_id)
             .await
@@ -1793,9 +1858,7 @@ impl Browsers {
             if browser.targets.len() >= MAX_TABS {
                 return Err("tab_capacity_exceeded");
             }
-            if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-                browser.save_personal_selection(&self.root, &ws.active, &claim.target_id, true)?;
-            }
+            self.save_personal_selection(&request.workspace_id, &ws.active, browser, &claim.target_id, true)?;
             browser.targets.insert(claim.target_id.clone());
             browser.selected = claim.target_id;
             browser.selected_document.clear();
@@ -1856,10 +1919,8 @@ impl Browsers {
             browser.panel_transport = None;
             browser.download_view = None;
         }
-        if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-            let selected = browser.selected.clone();
-            browser.save_personal_selection(&self.root, &ws.active, &selected, false)?;
-        }
+        let selected = browser.selected.clone();
+        self.save_personal_selection(&request.workspace_id, &ws.active, browser, &selected, false)?;
         browser.save_private()?;
         ws.revision = self.next_revision();
         Ok(json!({"closed":true,"browser_id":p.browser_id,"target_id":p.target_id,
@@ -1945,7 +2006,8 @@ impl Browsers {
             (
                 b.port,
                 b.path.clone(),
-                (b.selected == target.target_id).then(|| b.selected_document.clone()),
+                (b.selected == target.target_id && !b.selected_document.is_empty())
+                    .then(|| b.selected_document.clone()),
                 b.observations
                     .get(&target.target_id)
                     .map(|(_, value)| value.clone()),
@@ -2272,6 +2334,29 @@ impl Browsers {
     async fn selection(&self, workspace: &str) -> Result<Value> {
         let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
         let ws: &mut Workspace = &mut *_ws_guard;
+        if self.standalone_epoch.is_some() && ws.selected().is_none()
+            && (ws.active.is_empty() || matches!(ws.active.as_str(), "chrome" | "comet"))
+            && MachineAdapter::load(&self.root, workspace).is_none()
+        {
+            let mut retained = crate::state::load_personal_workspace(&self.root, workspace)
+                .map_err(|_| "browser_profile_state_unavailable")?;
+            if let Some(profile) = retained.active.filter(|name| matches!(name.as_str(), "chrome" | "comet")) {
+                ws.active = profile;
+                if let Some(saved) = retained.profiles.remove(&ws.active)
+                    .filter(|saved| saved.tabs.port != 0 && cdp::debugger_path(&saved.tabs.debugger_path))
+                {
+                    let recovered = tokio::time::timeout(PROFILE_PROBE_TIMEOUT, async {
+                        let transport = Cdp::connect(saved.tabs.port, &saved.tabs.debugger_path, true).await?;
+                        let mut browser = Browser::new(None, saved.tabs.port, saved.tabs.debugger_path.clone(), transport, true);
+                        Ok::<_, &'static str>(browser.restore_personal_tabs(saved, true).await?.then_some(browser))
+                    }).await;
+                    if let Ok(Ok(Some(browser))) = recovered {
+                        ws.profiles.insert(ws.active.clone(), browser);
+                        ws.revision = self.next_revision();
+                    }
+                }
+            }
+        }
         if self.private_epoch.is_some() && MachineAdapter::load(&self.root, workspace).is_none()
             && ws.selected().is_none() && matches!(ws.active.as_str(), "" | "private")
         {
@@ -2361,9 +2446,7 @@ impl Browsers {
         let layout = browser.layout.as_ref().map(|layout| layout.size);
         let document_id = browser.selected_document.clone();
         let private_restore_pending = browser.private_restore.is_some();
-        if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-            browser.save_personal_selection(&self.root, &ws.active, &target, false)?;
-        }
+        self.save_personal_selection(workspace, &ws.active, browser, &target, false)?;
         Ok(
             json!({"binding_id": ws.binding(), "revision": ws.revision, "profile": ws.active,
             "browser_id": result["browser_id"], "target_id": if target.is_empty() { None } else { Some(target) },
@@ -2650,7 +2733,9 @@ impl Browsers {
             },
             other => other,
         };
-        let elsewhere = self.other_targets(&request.workspace_id).await;
+        let attaching = matches!(&operation, Operation::AttachTab { .. });
+        let _claim = if attaching { Some(self.claim_lock.lock().await) } else { None };
+        let elsewhere = if attaching { self.other_claimed_targets(&request.workspace_id).await? } else { BTreeSet::new() };
         let mut _ws_guard = self
             .lock_workspace(&request.workspace_id)
             .await
@@ -2790,14 +2875,7 @@ impl Browsers {
                     return Err("tab_capacity_exceeded");
                 }
                 journal.authorize(request).await?;
-                if self.canary_epoch.is_some() && matches!(ws.active.as_str(), "chrome" | "comet") {
-                    browser.save_personal_selection(
-                        &self.root,
-                        &ws.active,
-                        &tab_handle,
-                        new_tab,
-                    )?;
-                }
+                self.save_personal_selection(&request.workspace_id, &ws.active, browser, &tab_handle, new_tab)?;
                 browser.targets.insert(tab_handle.clone());
                 tab_handle
             }
@@ -3156,6 +3234,9 @@ impl Browsers {
             browser.viewport = None;
             browser.layout = None;
             browser.panel_transport = None;
+            if self.standalone_epoch.is_some() {
+                self.save_personal_selection(&request.workspace_id, &ws.active, browser, &next, false)?;
+            }
             ws.revision = self.next_revision();
             *target = next;
         }
@@ -3784,6 +3865,7 @@ struct Browser {
     download_view: Option<(Weak<()>, Value)>,
     uploads: crate::upload::Uploads,
     saved_personal_tabs: Option<crate::state::PersonalTabs>,
+    needs_personal_tab_selection: bool,
     /// Tabs whose last read failed or timed out, so later reads skip them for a while.
     unreadable: HashMap<String, Instant>,
 }
@@ -3930,6 +4012,7 @@ impl Browser {
             download_view: None,
             uploads: Default::default(),
             saved_personal_tabs: None,
+            needs_personal_tab_selection: false,
             unreadable: HashMap::new(),
         }
     }
@@ -4048,6 +4131,7 @@ impl Browser {
     fn save_personal_selection(
         &mut self,
         root: &Path,
+        workspace: Option<&str>,
         profile: &str,
         selected: &str,
         include_claim: bool,
@@ -4056,6 +4140,10 @@ impl Browser {
         if include_claim {
             targets.insert(selected.to_owned());
         }
+        let selected = if workspace.is_some() && selected.is_empty() {
+            self.saved_personal_tabs.as_ref().map(|tabs| tabs.selected.as_str())
+                .filter(|previous| targets.contains(*previous)).unwrap_or(selected)
+        } else { selected };
         let saved = crate::state::PersonalTabs {
             port: self.port,
             debugger_path: self.path.clone(),
@@ -4063,30 +4151,74 @@ impl Browser {
             targets: targets.into_iter().collect(),
         };
         if self.saved_personal_tabs.as_ref() != Some(&saved) {
-            crate::state::save_personal_tabs(root, profile, &saved)
-                .map_err(|_| "browser_profile_state_unavailable")?;
+            if let Some(workspace) = workspace {
+                let mut state = crate::state::load_personal_workspace(root, workspace)
+                    .map_err(|_| "browser_profile_state_unavailable")?;
+                state.profiles.insert(profile.to_owned(), crate::state::RetainedPersonalTabs {
+                    browser_id: self.id.clone(),
+                    tabs: saved.clone(),
+                });
+                crate::state::save_personal_workspace(root, workspace, &state)
+                    .map_err(|_| "browser_profile_state_unavailable")?;
+            } else {
+                crate::state::save_personal_tabs(root, profile, &saved)
+                    .map_err(|_| "browser_profile_state_unavailable")?;
+            }
             self.saved_personal_tabs = Some(saved);
         }
         Ok(())
     }
 
-    fn drop_selected_tab(&mut self, tabs: Value) -> (Value, String, String, Option<panel::Size>) {
-        // The tab stays in the owned set: it may recover, and the agent can still see it.
-        self.unreadable.insert(std::mem::take(&mut self.selected), Instant::now());
-        self.selected_document.clear();
+    async fn restore_personal_tabs(&mut self, saved: crate::state::RetainedPersonalTabs, require_selected_tab: bool) -> Result<bool> {
+        if self.port != saved.tabs.port || self.path != saved.tabs.debugger_path
+            || saved.browser_id.len() != 32 || Uuid::parse_str(&saved.browser_id).is_err()
+            || saved.tabs.targets.len() > MAX_TABS
+        {
+            return Ok(false);
+        }
+        let cdp = self.transport.as_mut().ok_or("cdp_unavailable")?;
+        let reply = cdp.call(None, "Target.getTargets", json!({})).await?;
+        let pages = reply["targetInfos"].as_array().ok_or("cdp_invalid_reply")?;
+        let targets: BTreeSet<String> = pages.iter().filter_map(personal_tab_identity)
+            .filter(|(id, url, _)| cdp.check_url(url).is_ok() && saved.tabs.targets.iter().any(|saved| saved == id))
+            .map(|(id, _, _)| id.to_owned()).collect();
+        let selected_alive = targets.contains(&saved.tabs.selected);
+        if targets.is_empty() || require_selected_tab && !selected_alive { return Ok(false); }
+        // Only the logical browser identity survives. Observations and grants
+        // still belong to the daemon epoch in which they were issued.
+        self.id = saved.browser_id;
+        if selected_alive {
+            self.selected.clone_from(&saved.tabs.selected);
+        }
+        // Keep the verified selection exact through the first renderer read.
+        // A tab can close between discovery and attachment.
+        self.needs_personal_tab_selection = true;
+        self.targets = targets;
+        self.saved_personal_tabs = Some(saved.tabs);
+        Ok(true)
+    }
+
+    fn retire_selected_document(&mut self, tabs: Value) -> (Value, String, String, Option<panel::Size>) {
+        // Retain the exact tab even when its renderer is temporarily unreachable.
+        let selected = self.selected.clone();
+        self.unreadable.insert(selected.clone(), Instant::now());
+        self.observations.remove(&selected);
+        self.transport = None;
+        self.panel_transport = None;
         self.layout = None;
-        (tabs, String::new(), String::new(), None)
+        (tabs, selected, String::new(), None)
     }
 
     fn tab_starting(&self) -> bool {
         !self.selected.is_empty() && self.selected_document.is_empty()
+            && !self.unreadable.contains_key(&self.selected)
     }
 
     async fn read_selection(&mut self) -> Result<(Value, String, String, Option<panel::Size>)> {
         let mut cdp = self.connect().await?;
         let result = self.operation(&mut cdp, "list_tabs", "", false).await?;
         if !self.targets.contains(&self.selected) {
-            if self.targets.len() != 1 {
+            if self.targets.len() != 1 || self.needs_personal_tab_selection {
                 return Ok((result, String::new(), String::new(), None));
             }
             self.selected = self.targets.first().cloned().unwrap_or_default();
@@ -4096,9 +4228,9 @@ impl Browser {
         // A selected tab that is closed, crashed, discarded or hung is a bad tab, not a bad
         // browser. A hung renderer never answers, so bound the read; the outer probe for an
         // attached browser would otherwise time out and mark the whole profile offline.
-        self.unreadable.retain(|_, at| at.elapsed() < UNREADABLE_TAB_MEMORY);
-        if self.unreadable.contains_key(&self.selected) {
-            return Ok(self.drop_selected_tab(result));
+        self.unreadable.retain(|target, _| self.targets.contains(target));
+        if self.unreadable.get(&self.selected).is_some_and(|at| at.elapsed() < TAB_READ_COOLDOWN) {
+            return Ok((result, self.selected.clone(), String::new(), None));
         }
         let limit = if self.tab_starting() {
             TAB_READ_STARTUP
@@ -4125,7 +4257,7 @@ impl Browser {
         };
         let (session, (frame_id, document)) = match read {
             Ok(Ok(read)) => read,
-            Ok(Err("cdp_command_failed")) | Err(_) => return Ok(self.drop_selected_tab(result)),
+            Ok(Err("cdp_command_failed")) | Err(_) => return Ok(self.retire_selected_document(result)),
             Ok(Err(error)) => return Err(error),
         };
         let viewport = tokio::time::timeout_at(
@@ -4136,6 +4268,8 @@ impl Browser {
         .ok()
         .and_then(std::result::Result::ok)
         .map(|viewport| viewport.size);
+        self.unreadable.remove(&self.selected);
+        self.needs_personal_tab_selection = false;
         Ok((result, self.selected.clone(), document, viewport))
     }
 
@@ -4232,6 +4366,7 @@ impl Browser {
                     Err(error) => return Err(error),
                 };
                 snapshot["observation_id"] = json!(Uuid::new_v4().simple().to_string());
+                self.unreadable.remove(argument);
                 self.observations
                     .insert(argument.to_owned(), (Instant::now(), snapshot.clone()));
                 Ok(if compact {

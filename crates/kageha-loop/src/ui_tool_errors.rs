@@ -137,7 +137,10 @@ fn browser_read_recovery(tool: &str, code: Option<&str>) -> Option<&'static str>
         (_, "frame_scope_unavailable") => Some(
             "Take a fresh browser_snapshot of the original tab. Find the intended target in the fresh observation before acting on it, using a current frame_id where needed. If input may have been sent, reconcile the original receipt first.",
         ),
-        (_, "observation_stale" | "observation_expired" | "stale_observation" | "stale_document" | "stale_binding" | "document_changed" | "browser_binding_changed" | "observation_changed" | "invalid_locator" | "locator_ambiguous") => Some(
+        (_, "browser_binding_changed" | "cdp_disconnected") => Some(
+            "Use browser_tabs with the original tab_handle to refresh the observation. Reconcile pending receipts before sending input. Ask the owner to reconnect in the Browser panel if the original profile is offline, or obtain approval for a changed target.",
+        ),
+        (_, "observation_stale" | "observation_expired" | "stale_observation" | "stale_document" | "stale_binding" | "document_changed" | "observation_changed" | "invalid_locator" | "locator_ambiguous") => Some(
             "Read the original tab with browser_snapshot or bounded browser_inspect. Find the same intended control in the fresh observation before choosing another action. If input may have been sent, reconcile the original receipt first.",
         ),
         _ => None,
