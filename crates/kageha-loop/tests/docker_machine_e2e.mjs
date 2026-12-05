@@ -16,6 +16,7 @@ const chromium = process.env.KAGEHA_CHROMIUM ?? "/Applications/Google Chrome.app
 const root = fs.mkdtempSync("/tmp/kg-docker-");
 const token = randomBytes(32).toString("hex");
 const browserRoot = path.join(root, "browser");
+const dockerDiagnostics = path.join(root, "workstation-startup.log");
 const page = "http://127.0.0.1:18083/";
 const children = [];
 let session, base, container, backup, fixtureFailure, uploadPath;
@@ -138,6 +139,19 @@ const model = http.createServer(async (request, reply) => {
 try {
   fs.mkdirSync(browserRoot, { mode: 0o700 });
   for (const name of ["home", "workspace", "legacy"]) fs.mkdirSync(path.join(root, name));
+  const dockerBin = execFileSync("/usr/bin/which", ["docker"], { encoding: "utf8" }).trim();
+  const fixtureBin = path.join(root, "bin");
+  fs.mkdirSync(fixtureBin);
+  // Startup rollback removes an unready container before the fixture can inspect it.
+  fs.writeFileSync(path.join(fixtureBin, "docker"), `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$1" = rm ] && [ "$2" = -f ] && printf '%s\\n' "$3" | grep -Eq '^kageha-linux-[a-f0-9]{32}$'; then
+  {
+    "$KAGEHA_TEST_DOCKER_BIN" inspect --format 'state={{json .State}} user={{json .Config.User}} apparmor={{json .AppArmorProfile}} security={{json .HostConfig.SecurityOpt}}' "$3"
+    "$KAGEHA_TEST_DOCKER_BIN" logs --tail 25 "$3"
+  } >>"$KAGEHA_TEST_DOCKER_DIAGNOSTICS" 2>&1
+fi
+exec "$KAGEHA_TEST_DOCKER_BIN" "$@"
+`, { mode: 0o700 });
   fs.writeFileSync(path.join(root, "models.yaml"), "models: []\nroles: {}\n");
   fs.writeFileSync(path.join(root, "models.env"), "");
   await new Promise(resolve => model.listen(0, "127.0.0.1", resolve));
@@ -145,7 +159,8 @@ try {
     "--chromium", chromium, "--standalone", "on"], process.env, "browser");
   await until("browser daemon", () => fs.existsSync(path.join(browserRoot, "daemon.json")));
   const log = start(host, ["serve", path.join(root, "workspace"), path.join(root, "state"), "127.0.0.1:0"], {
-    PATH: process.env.PATH, HOME: path.join(root, "home"),
+    PATH: fixtureBin + path.delimiter + process.env.PATH, HOME: path.join(root, "home"),
+    KAGEHA_TEST_DOCKER_BIN: dockerBin, KAGEHA_TEST_DOCKER_DIAGNOSTICS: dockerDiagnostics,
     DOCKER_HOST: docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]),
     ...(process.env.KAGEHA_DESKTOP_IMAGE ? { KAGEHA_DESKTOP_IMAGE: process.env.KAGEHA_DESKTOP_IMAGE } : {}),
     KAGEHA_HOME: path.join(root, "home"), KAGEHA_SERVER_TOKEN: token, KAGEHA_MODEL: "fixture",
@@ -319,6 +334,7 @@ try {
 
 } catch (error) {
   for (const { log } of children) process.stderr.write(fs.readFileSync(log, "utf8").slice(-4000));
+  if (fs.existsSync(dockerDiagnostics)) process.stderr.write(fs.readFileSync(dockerDiagnostics, "utf8").slice(-8000));
   throw error;
 } finally {
   const db = path.join(root, "state", "native-chats.sqlite");
