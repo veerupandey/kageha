@@ -116,6 +116,9 @@ jobs:
     runs-on: ubuntu-24.04
     environment: linux-qualification
     timeout-minutes: 25
+    outputs:
+      linux_sha256: ${{ steps.prepare.outputs.linux_sha256 }}
+      workstation_sha256: ${{ steps.prepare.outputs.workstation_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -126,13 +129,35 @@ jobs:
           name: release-ubuntu-24.04
           path: dist
       - name: Prepare Linux host capabilities
+        id: prepare
         run: |
+          set -euo pipefail
+          (
+            cd dist
+            record_digest() {
+              local digest
+              digest=$(sha256sum -- "$2")
+              if ! printf '%s\n' "$digest" | cmp -s -- - "$2.sha256"; then
+                echo "::error::Missing or invalid release archive or checksum for $2."
+                exit 1
+              fi
+              printf '%s_sha256=%s\n' "$1" "${digest%% *}" >> "$GITHUB_OUTPUT"
+            }
+            record_digest linux kageha-linux-x64.tar.gz
+            record_digest workstation kageha-desktop-linux-x64.tar.gz
+          )
+          tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
+          info="$RUNNER_TEMP/kageha-linux-x64/RELEASE-INFO"
+          test "$(head -1 "$info")" = "revision=$(git rev-parse HEAD)"
+          grep -Fxq 'target=linux-x64' "$info"
+          grep -Fxq 'checkout=clean' "$info"
           sudo apt-get update
           sudo apt-get install -y bubblewrap curl socat xvfb xauth openbox xdotool scrot xterm
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl start "user@$(id -u).service"
-          tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
-          docker load -i dist/kageha-desktop-linux-x64.tar.gz
+          loaded=$(docker load -i dist/kageha-desktop-linux-x64.tar.gz)
+          printf '%s\n' "$loaded"
+          grep -Fxq 'Loaded image: kageha-desktop:machine-v3' <<<"$loaded"
           echo "KAGEHA_TEST_BUNDLE=$RUNNER_TEMP/kageha-linux-x64" >> "$GITHUB_ENV"
           echo "KAGEHA_TEST_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
@@ -183,19 +208,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          QUALIFIED_LINUX_SHA256: ${{ needs.linux-qualification.outputs.linux_sha256 }}
+          QUALIFIED_WORKSTATION_SHA256: ${{ needs.linux-qualification.outputs.workstation_sha256 }}
         run: |
           set -euo pipefail
           archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
           qualified_mac=$(jq -er 'select(.passed == true) | .archiveSha256' mac-browser-qualification.json)
+          qualified_digests=("$qualified_mac" "$QUALIFIED_LINUX_SHA256" "$QUALIFIED_WORKSTATION_SHA256")
           assets=()
-          for archive in "${archives[@]}"; do
+          for index in "${!archives[@]}"; do
+            archive=${archives[index]}
             digest=$(sha256sum -- "$archive")
             if ! printf '%s\n' "$digest" | cmp -s -- - "$archive.sha256"; then
               echo "::error::Missing or invalid release archive or checksum for $archive."
               exit 1
             fi
-            if [[ "$archive" == kageha-macos-arm64.tar.gz && "${digest%% *}" != "$qualified_mac" ]]; then
-              echo "::error::The Mac archive does not match the packaged browser qualification."
+            if [[ "${digest%% *}" != "${qualified_digests[index]}" ]]; then
+              echo "::error::Release archive $archive does not match the qualified candidate."
               exit 1
             fi
             assets+=("$archive" "$archive.sha256")
