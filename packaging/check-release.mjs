@@ -153,6 +153,10 @@ try {
     execFileSync('tar', ['-xzf', source, '-C', home]);
   }
   assert(fs.existsSync(path.join(bundle, 'docs/LINUX_DEPLOYMENT.md')), 'Packaged README must link to the Linux deployment guide');
+  const notices = fs.readFileSync(path.join(bundle, 'THIRD_PARTY_NOTICES.md'), 'utf8');
+  assert.match(notices, /^### react (\S+)\n\nMIT · \[Source\]\(https:\/\/registry\.npmjs\.org\/react\/-\/react-\1\.tgz\)/m,
+    'Package the bundled React license and exact source link');
+  assert.match(notices, /^## Rust package inventory \(/m, 'Package the Rust dependency notices');
   // Isolate from the tester's macOS Keychain. Linux exercises first-run key generation.
   if (process.platform === 'darwin') Object.assign(env, credentialFixture(home));
   if (macApp) {

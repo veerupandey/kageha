@@ -67,14 +67,16 @@ Optional providers, integrations, messaging channels, and execution targets each
 
 ## Quick start
 
-Download and extract the archive for your platform from [GitHub Releases](https://github.com/veerupandey/kageha/releases). If an archive is unavailable, [build one from source](#build-from-source).
+Download the archive and its `.sha256` file from the same [GitHub release](https://github.com/veerupandey/kageha/releases). From the download directory, verify the archive, then extract it. If an archive is unavailable, [build one from source](#build-from-source).
 
-| Platform | Start and sign in |
-| --- | --- |
-| **macOS · Apple silicon** | Open **Start Kageha.command**. Once the server is listening, open **Sign in.command** and paste the copied token into the sign-in form. |
-| **Linux · x64** | Run `./start` and open [127.0.0.1:8788](http://127.0.0.1:8788). Run `./start token` in a second terminal and paste the token into the sign-in form. |
+| Platform | Verify the archive | Start and sign in |
+| --- | --- | --- |
+| **macOS · Apple silicon** | `shasum -a 256 -c kageha-macos-arm64.tar.gz.sha256` | Open **Start Kageha.command**. Once the server is listening, open **Sign in.command** and paste the copied token into the sign-in form. |
+| **Linux · x64** | `sha256sum -c kageha-linux-x64.tar.gz.sha256` | Run `./start` and open [127.0.0.1:8788](http://127.0.0.1:8788). Run `./start token` in a second terminal and paste the token into the sign-in form. |
 
 In **Settings → Models**, connect a provider or a compatible local endpoint. Select a model, ask Kageha to create a short checklist, and open the result in **Files**.
+
+Install Chrome or Chromium on the host to run browser tasks. See [browser setup](docs/BROWSER.md) for profile choices.
 
 The launcher stores chats and settings in `~/.kageha-local`. Use an absolute `KAGEHA_DATA_DIR` for a separate instance and `KAGEHA_WEBUI_PORT` to change the port. Use the same settings when retrieving the sign-in token. Press **Ctrl-C** to stop the launcher.
 

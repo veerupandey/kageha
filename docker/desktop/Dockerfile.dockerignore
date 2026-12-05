@@ -1,6 +1,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!LICENSE
 !crates/
 !crates/**
 !xtask/
@@ -8,3 +9,6 @@
 !docker/
 !docker/desktop/
 !docker/desktop/entrypoint.sh
+!scripts/
+scripts/*
+!scripts/release_notices.mjs

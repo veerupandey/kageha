@@ -31,7 +31,7 @@ printf 'revision=%s\ntag=%s\ntarget=%s\ncheckout=%s\n' \
 cargo build --locked --release -p kageha-harness -p kageha-loop -p kageha-workspace -p kageha-browser -p kageha-runtime-service \
   --bin kageha --bin kageha-loop --bin kageha-shell-service --bin kageha-browser --bin kageha-runtime-service
 npm --prefix frontend ci
-npm --prefix frontend run build -- --outDir "$root/share/kageha/webui" --sourcemap false
+KAGEHA_RELEASE_NOTICES=1 npm --prefix frontend run build -- --outDir "$root/share/kageha/webui" --sourcemap false
 for bin in kageha kageha-loop kageha-shell-service kageha-browser kageha-runtime-service; do
   install -m 755 "$release_dir/$bin" "$root/bin/$bin"
 done
@@ -61,6 +61,7 @@ else
   install -m 644 packaging/linux/kageha.service packaging/linux/kageha.nginx.conf "$root/share/kageha/linux/"
   install -m 755 packaging/linux/kageha-linux-session "$root/bin/"
 fi
+node scripts/release_notices.mjs "$root"
 "$root/bin/kageha" doctor --resources "$root/share/kageha"
 COPYFILE_DISABLE=1 tar -czf "$stage/$name.tar.gz" -C "$stage" "$name"
 (cd "$stage" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")

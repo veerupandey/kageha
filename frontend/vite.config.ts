@@ -66,6 +66,9 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: true,
+    license: process.env.KAGEHA_RELEASE_NOTICES === "1"
+      ? { fileName: ".vite/release-licenses.json" }
+      : false,
     // Group genuinely-shared vendor libs into stable, cache-friendly chunks.
     // Mermaid/cytoscape are intentionally left alone so Vite keeps their
     // lazy per-diagram dynamic-import splitting (loaded only when a diagram

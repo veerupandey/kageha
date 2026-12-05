@@ -53,10 +53,11 @@ jobs:
           grep -Fxq 'checkout=clean' "$bundle/RELEASE-INFO"
           chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
           test -x "$chrome"
-          KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
-            KAGEHA_RUNTIME_BIN="$bundle/bin/kageha-runtime-service" KAGEHA_TEST_RESOURCE_DIR="$bundle/share/kageha" \
-            KAGEHA_TEST_MANAGED_BROWSER="$chrome" \
-              node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs | tee "$staged/report.json"
+          export KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser"
+          export KAGEHA_RUNTIME_BIN="$bundle/bin/kageha-runtime-service" KAGEHA_TEST_RESOURCE_DIR="$bundle/share/kageha"
+          export KAGEHA_TEST_MANAGED_BROWSER="$chrome"
+          node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs | tee "$staged/report.json"
+          node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs --reject-form-reload
           digest=$(awk '{print $1}' "$archive.sha256")
           jq -e --arg sha "$digest" --arg revision "$revision" 'select(.passed == true) |
             {archiveSha256: $sha, revision: $revision, browserVersion, metricWindows, manualTypeRefreshes, passed}' \
@@ -214,7 +215,8 @@ jobs:
         run: |
           set -euo pipefail
           archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
-          qualified_mac=$(jq -er 'select(.passed == true) | .archiveSha256' mac-browser-qualification.json)
+          qualified_mac=$(jq -er --arg revision "$GITHUB_SHA" \
+            'select(.passed == true and .revision == $revision) | .archiveSha256' mac-browser-qualification.json)
           qualified_digests=("$qualified_mac" "$QUALIFIED_LINUX_SHA256" "$QUALIFIED_WORKSTATION_SHA256")
           assets=()
           for index in "${!archives[@]}"; do
