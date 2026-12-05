@@ -489,12 +489,23 @@ impl Uploads {
         })
         .await
         .map_err(|_| "script_upload_copy_failed")??;
-        journal.authorize(request).await?;
-        check_live(request, stop)?;
-        journal.begin(receipt).await?;
         let capture = arm_file_capture(cdp, &page, &object, count, request.deadline_ms).await;
+        let started = async {
+            let capture = capture.as_deref().map_err(|error| *error)?;
+            journal.authorize(request).await?;
+            check_live(request, stop)?;
+            journal.begin(receipt).await?;
+            Ok(capture)
+        }
+        .await;
+        let capture = match started {
+            Ok(capture) => capture,
+            Err(error) => {
+                release_file_capture(cdp, &page, capture.as_deref().ok()).await;
+                return Err(error);
+            }
+        };
         let ready = async {
-            let capture = capture.as_ref().map_err(|error| *error)?;
             page.check_document(cdp).await?;
             if resolve_target(cdp, &page, snapshot, locator).await? != node
                 || !page
@@ -505,24 +516,21 @@ impl Uploads {
             }
             journal.authorize(request).await?;
             approval.check_destination(&page, cdp).await?;
-            check_live(request, stop)?;
-            Ok(capture.as_str())
+            check_live(request, stop)
         }
         .await;
-        let capture = match ready {
-            Ok(capture) => capture,
-            Err(error) => {
-                release_file_capture(cdp, &page, capture.as_deref().ok()).await;
-                journal
-                    .finish(
-                        &request.workspace_id,
-                        &request.request_id,
-                        ReceiptState::NotDispatched,
-                    )
-                    .await?;
-                return Err(error);
-            }
-        };
+        if let Err(error) = ready {
+            let finished = journal
+                .finish(
+                    &request.workspace_id,
+                    &request.request_id,
+                    ReceiptState::NotDispatched,
+                )
+                .await;
+            release_file_capture(cdp, &page, Some(capture)).await;
+            finished?;
+            return Err(error);
+        }
 
         let files: Vec<_> = staged.files.iter().map(|file| json!(file.path)).collect();
         // Retain the copies before sending CDP. Chromium reads them lazily, including
