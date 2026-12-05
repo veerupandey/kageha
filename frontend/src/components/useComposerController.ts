@@ -61,7 +61,10 @@ export function useComposerController({
         return false;
       }
       if (textOverride !== undefined) setDraft(text);
-      const send = sending && options?.delivery === "now" ? sendNowMessage : sending && options?.delivery === "steer" ? steerMessage : sendMessage;
+      const state = useAppStore.getState();
+      const isRevision = state.sessionId && state.revisionDrafts[state.sessionId];
+      const send = sending && options?.delivery === "now" ? sendNowMessage
+        : sending && options?.delivery === "steer" && !isRevision ? steerMessage : sendMessage;
       void send(textOverride !== undefined ? text : undefined);
       onSubmitted?.();
       return true;

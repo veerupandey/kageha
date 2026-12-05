@@ -1,5 +1,5 @@
 //! Shared execution engine over framework-independent model and tool ports.
-use crate::recovery::{RecoveryState, BROWSER_STALL_LIMIT};
+use crate::recovery::{RecoveryState, BROWSER_RECOVERY_BATCHES};
 use crate::turn::{drive_turn_with, ContextBudget, Start};
 pub use kageha_contracts::execution::*;
 use serde_json::{json, Value};
@@ -7,6 +7,14 @@ use std::{
     io,
     time::{Duration, Instant},
 };
+
+const BROWSER_RECOVERY_GUIDANCE: &str = concat!(
+    "Recover on the same authorized tab. Recheck its rendered state and change the method if a control is missing, hidden, or stale. ",
+    "If that control still blocks progress and the tab has no unsaved entries or unconfirmed action, use browser_reload once with a current observation when available. ",
+    "Then take a fresh browser_snapshot and use the current visible control if available. Preserve drafts and check original receipts before any further input. ",
+    "For read-only recovery, try a narrower query on the correct frame or an authorized integration. ",
+    "Run an available recovery step before concluding. Report the exact remaining blocker if recovery fails."
+);
 
 /// Contains no prompt, response, provider identifier, or credential data.
 fn model_timing_frame(step: u64, elapsed: Duration, success: bool) -> Value {
@@ -244,18 +252,16 @@ pub fn execute_turn(
                         budget_notice_sent = true;
                     }
                 }
-                // A blocked branch does not prevent independent work.
-                let browser_stalled = recovery.browser_stall_batches >= BROWSER_STALL_LIMIT;
-                let recovery_wrapup = recovery.blocked_browser_steps >= 2;
-                let answer_now = last_call || recovery.blocked_browser_steps >= 4 || browser_stalled;
-                if recovery.browser_stall_batches >= 6 && !recovery.browser_redirected && !answer_now && !recovery_wrapup {
-                    recovery.browser_redirected = true;
+                let browser_stalled = recovery.browser_recovery_batches
+                    .is_some_and(|batches| batches >= BROWSER_RECOVERY_BATCHES);
+                let answer_now = last_call || browser_stalled;
+                if recovery.browser_recovery_due() && budget_reason.is_none() && !proposal_only {
+                    recovery.browser_recovery_batches = Some(0);
                     tools.save_recovery(&serde_json::to_value(&recovery)?)?;
                     observe(&json!({"kind":"recovery","phase":"browser","status":"redirected","step":step}))?;
-                    messages.push(json!({"role":"system","content":"Six batches have produced no new browser evidence. Change the read method on one unfinished requirement. Refresh the page snapshot before relying on a locator, then inspect a bounded group of rows or use a narrow read-only script when inspection cannot reach the data. Use the existing tab and permissions. Reconcile any uncertain action from its receipt before considering more input."}));
-                    observe(&json!({"kind":"assistant_progress","step":step,"text":"The browser checks haven’t confirmed any new changes. I’ll use what I’ve already observed to address the next unfinished item."}))?;
+                    observe(&json!({"kind":"assistant_progress","step":step,"text":"Browser progress has stalled. I’ll check the current tab for another way to continue."}))?;
                 }
-                if (recovery_wrapup || browser_stalled) && budget_reason.is_none() {task_status="blocked";}
+                if browser_stalled && budget_reason.is_none() { task_status = "blocked"; }
                 let wrapping_up = answer_now || budget_reason.is_some();
                 allowed_now = if proposal_only {
                     Some(&PROPOSAL_TOOLS)
@@ -291,14 +297,14 @@ pub fn execute_turn(
                     messages.push(json!({"role":"system","content":"The run is nearing its budget. Conclude with the verified result or use propose_run_change if fresh evidence and a concrete next action justify continuation. Only propose_run_change can run now."}));
                 }
                 if answer_now {
-                    let reason = budget_reason.unwrap_or("Browser work has stalled without verified progress.");
+                    let reason = budget_reason.unwrap_or("Browser recovery ended without verified progress.");
                     let tools_now = " This is the final model call, so no tool will run.";
                     let conclusion = "Conclude now with the verified result. Identify any unfinished requirement and its blocker or next action. If a tool confirmed a blocker reason will be listed automatically, do not repeat that reason. Report completion when the evidence covers every requirement.";
                     messages.push(json!({"role":"system","content":format!("{reason}{tools_now} {conclusion}")}));
                 } else if let Some(reason) = budget_reason {
                     messages.push(json!({"role":"system","content":format!("{reason} {}", crate::recovery::CONCLUDE_ACTION)}));
-                } else if recovery_wrapup {
-                    messages.push(json!({"role":"system","content":"Repeated browser actions were suppressed. Use an authorized alternative now. Refresh the exact tab's observation, inspect a smaller set of controls or rows, or use a connected integration. Verify the alternate result or record the exact remaining blocker. Preserve the draft and earlier receipts."}));
+                } else if recovery.browser_recovery_batches.is_some() {
+                    messages.push(json!({"role":"system","content":BROWSER_RECOVERY_GUIDANCE}));
                 }
                 let mut request = ModelRequest {
                     messages,
@@ -500,18 +506,8 @@ pub fn execute_turn(
                 // instead of failing the turn, so only the envelope (content,
                 // call count, unique call ids) must be valid here.
                 reply.validate_envelope()?;
-                if answer_now && (recovery_wrapup || browser_stalled) && !reply.tool_calls.is_empty() {
-                    let best = if browser_stalled {
-                        None
-                    } else {
-                        reply.content.as_str()
-                            .filter(|text| !text.trim().is_empty() && !is_progress_only_reply(text))
-                            .or(recovery.best_candidate.as_deref())
-                    };
-                    let (mut check,fresh)=final_check(tools,best.unwrap_or(""),last_check.as_ref(),check_is_current,control)?;
-                    apply_input_blockers(&mut check,&recovery.input_blockers);
-                    if fresh {report_final_check(tools,&check,&recovery,task_status,&mut observe)?;}
-                    reply.content=json!(final_message(best,&check,"Browser actions remain blocked. Verified work has been preserved; unfinished actions need their original blocker resolved."));
+                if browser_stalled && !reply.tool_calls.is_empty() {
+                    reply.content = json!("Browser recovery ended without verified progress.");
                     reply.tool_calls.clear();
                 }
                 // Calls from the final step are never dispatched (see below),
@@ -576,6 +572,11 @@ pub fn execute_turn(
                     recovery.remember_candidate(final_candidate);
                     let mut check = tools.completion_check(&candidate, control)?;
                     apply_input_blockers(&mut check, &recovery.input_blockers);
+                    let read_only_answer = recovery.browser_input_attempted == Some(false)
+                        && recovery.browser_read_evidence && check.unmet.is_empty() && check.blocked.is_empty();
+                    if browser_stalled && !read_only_answer && check.status == CompletionStatus::Ready && check.evidence.is_empty() {
+                        check.status = CompletionStatus::Continue;
+                    }
                     let repair = repair.filter(|_| check.status == CompletionStatus::Ready && check.evidence.is_empty());
                     if progress_only && check.status == CompletionStatus::Ready {
                         check.status = CompletionStatus::Continue;
@@ -668,10 +669,11 @@ pub fn execute_turn(
                     }
                     observe(&gate)?;
                     // Verified completion supersedes earlier stall or budget signals.
-                    // A Ready gate without evidence cannot clear a stalled browser task.
+                    // A checked read-only reply can finish even when additional
+                    // observation would not advance it.
                     if !check.evidence.is_empty() {
                         task_status = "verified";
-                    } else if task_status == "budget_limited" {
+                    } else if task_status == "budget_limited" || (browser_stalled && read_only_answer) {
                         task_status = "not_required";
                     }
                     // A Ready answer still shows weakened user requirements
@@ -721,6 +723,7 @@ pub fn execute_turn(
                 let mut browser_suppressed=false;
                 let mut objective_progress=false;
                 let mut browser_milestone = false;
+                let mut independent_progress = false;
                 let mut replies = vec![None; calls.len()];
                 let mut admitted = Vec::new();
                 let mut indices = Vec::new();
@@ -736,8 +739,14 @@ pub fn execute_turn(
                         Ok(tracked)
                     })
                     .collect::<io::Result<_>>()?;
-                let track_objective=recovery.blocked_browser_steps>0 || tracked_calls.iter().any(|c|c.arguments["_runtime_context"]["evidence_scope"]==true);
-                let objective_before=if track_objective{tools.objective_revision().ok().flatten()}else{None};
+                let evidence_scope = tracked_calls.iter().any(|call|
+                    call.arguments["_runtime_context"]["evidence_scope"] == true);
+                let browser_batch = evidence_scope || calls.iter().any(|call| call.name.starts_with("browser_"));
+                let objective_before = if recovery.blocked_browser_steps > 0 || evidence_scope {
+                    tools.objective_revision().ok().flatten()
+                } else {
+                    None
+                };
                 for (index, call) in calls.iter().enumerate() {
                     if let Some(allowed) =
                         allowed_now.filter(|allowed| !allowed.contains(&call.name.as_str()))
@@ -807,13 +816,26 @@ pub fn execute_turn(
                     let mut stable_args = tracked.arguments.clone();
                     if let Some(args) = stable_args.as_object_mut() { args.remove("_runtime_revision"); args.remove("_runtime_context"); }
                     let operation = format!("{}:{}", call.name, crate::recovery::fingerprint(stable_args.to_string().as_bytes()));
+                    let result_body = || serde_json::from_str::<Value>(
+                        reply.content.strip_prefix("Tool failed: ").unwrap_or(&reply.content)
+                    ).unwrap_or(Value::Null);
                     if !reply.is_error && reply.outcome.as_ref().is_none_or(|outcome| outcome.kind == ToolOutcomeKind::Success) {
                         recovery.input_blockers.remove(&operation);
+                        if matches!(call.name.as_str(), "browser_snapshot" | "browser_sign_in_handoff") {
+                            let value = result_body();
+                            for id in value["returned_handoffs"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                                recovery.input_blockers.remove(&format!("browser-handoff:{id}"));
+                            }
+                        }
                     }
                     if let Some(outcome) = &reply.outcome {
                         if outcome.kind == ToolOutcomeKind::Blocked && outcome.recovery == Some(RecoveryAction::RequestInput) {
-                            let value:Value=serde_json::from_str(reply.content.strip_prefix("Tool failed: ").unwrap_or(&reply.content)).unwrap_or(Value::Null);
-                            recovery.input_blockers.insert(operation, value["summary"].as_str().unwrap_or("A required prerequisite needs your input. Review the blocked tool and resolve its access or control request.").to_owned());
+                            let value = result_body();
+                            let handoff = call.name.starts_with("browser_")
+                                .then(|| value["manual_handoff"]["id"].as_str()).flatten();
+                            let key = handoff.map_or(operation, |id| format!("browser-handoff:{id}"));
+                            recovery.input_blockers.entry(key).or_insert_with(|| value["summary"].as_str()
+                                .unwrap_or("A required prerequisite needs your input. Review the blocked tool and resolve its access or control request.").to_owned());
                         }
                         match outcome.kind {
                             ToolOutcomeKind::Uncertain => return Err(uncertain_stop("Tool outcome is uncertain; inspect its original receipt before continuing")),
@@ -875,25 +897,30 @@ pub fn execute_turn(
                     let observed=recovery.observe_result(tracked,&reply);
                     browser_milestone |= recovery.browser_milestone(tracked, &reply);
                     objective_progress |= observed.progress && crate::recovery::objective_result(call,&reply);
+                    independent_progress |= observed.progress && !matches!(call.name.as_str(),
+                        "record_required_outcomes" | "amend_required_outcome" | "record_outcome_evidence" | "report_blocker");
                     recent_progress |= observed.progress;
                     results.push(json!({"role":"tool","tool_call_id":call.id,"content":reply.content,"is_error":reply.is_error,"outcome":reply.outcome}));
                 }
                 if let Some(before)=objective_before {
                     let changed=tools.objective_revision().ok().flatten().is_some_and(|after|after!=before);
                     browser_milestone |= changed;
-                    if tracked_calls.iter().any(|c|c.arguments["_runtime_context"]["evidence_scope"]==true) {objective_progress=changed;}
+                    if evidence_scope {objective_progress=changed;}
                     else {objective_progress|=changed;}
                 }
                 let browser_progress = objective_progress || browser_milestone;
-                recovery.browser_batch(browser_suppressed, browser_progress);
+                if browser_batch || browser_progress {
+                    recovery.browser_batch(browser_suppressed, browser_progress);
+                }
                 if browser_progress && task_status == "blocked" {
                     task_status = "not_required";
                 }
-                let browser_batch = calls.iter().any(|call| call.name.starts_with("browser_"));
                 if browser_batch && !recovery.browser_active {
                     observe(&json!({"kind":"buffer_browser_progress"}))?;
                 }
-                recovery.observe_browser_batch(browser_batch, browser_milestone);
+                if browser_batch || browser_milestone || !independent_progress {
+                    recovery.observe_browser_batch(browser_batch, browser_milestone);
+                }
                 if tool_called {
                     recovery.consecutive_rejections = 0;
                 }
@@ -1705,7 +1732,7 @@ mod tests {
 
     #[test]
     fn varied_browser_reads_redirect_then_checkpoint_without_repeated_narration() {
-        let replies = (1..=10).map(|step| {
+        let replies = (1..=11).map(|step| {
             let mut reply = tool_calls_reply([tool_call(
                 &format!("inspect-{step}"), "browser_inspect", json!({"selector":format!("#field-{step}")}),
             )]);
@@ -1715,11 +1742,12 @@ mod tests {
         let model = ScriptedModel::new(replies);
         let tools = FakeTools::new().with_tool("browser_inspect", ToolReply::success("same page".into()));
         let (answer, events) = run_with(&model, &tools, 32);
-        assert!(answer.unwrap().contains("Verified work has been preserved"));
-        assert_eq!(tools.dispatch_count("browser_inspect"), 9);
+        assert!(answer.unwrap().contains("Browser recovery ended without verified progress"));
+        assert_eq!(tools.dispatch_count("browser_inspect"), 10);
         assert_eq!(events.iter().filter(|event| event["kind"] == "assistant_progress").count(), 2);
         assert!(events.iter().any(|event| event["status"] == "redirected"));
-        assert_eq!(tools.checkpoint_state()["browser_stall_batches"], 9);
+        assert_eq!(gate_events(&events).last().unwrap()["stop_reason"], "stalled");
+        assert_eq!(tools.checkpoint_state()["browser_recovery_batches"], BROWSER_RECOVERY_BATCHES);
     }
 
     #[test]
@@ -1776,6 +1804,39 @@ mod tests {
         assert!(gates.iter().all(|gate| gate["status"] == "continue"));
     }
 
+    #[test]
+    fn stalled_browser_can_finish_an_observed_answer_but_not_an_unverified_action() {
+        use std::sync::atomic::AtomicBool;
+        struct BrowserCheckpoint(Value);
+        impl ToolPort for BrowserCheckpoint {
+            fn recovery_checkpoint(&self) -> io::Result<Value> { Ok(self.0.clone()) }
+            fn discover(&self) -> io::Result<Vec<Value>> { Ok(Vec::new()) }
+            fn execute(&self, _: &ToolCall, _: &Control<'_>) -> io::Result<ToolReply> {
+                panic!("the checkpoint is already at the final answer")
+            }
+        }
+        for (input, status) in [(false,"not_required"),(true,"blocked")] {
+            let mut recovery = RecoveryState::load(Value::Null).unwrap();
+            recovery.browser_active = true;
+            recovery.browser_input_attempted = Some(input);
+            recovery.browser_recovery_batches = Some(BROWSER_RECOVERY_BATCHES);
+            let call = ToolCall{id:"inspect".into(),name:"browser_inspect".into(),arguments:json!({})};
+            recovery.observe_result(&call,&ToolReply::success(json!({
+                "matches":{"items":[{"visible":true,"text":"Attached résumé: Example.pdf"}]}
+            }).to_string()));
+            let host = BrowserCheckpoint(serde_json::to_value(recovery).unwrap());
+            let model = ScriptedModel::new([text_reply("The visible attachment is Example.pdf.")]);
+            let cancel = AtomicBool::new(false);
+            let mut completion = Value::Null;
+            let start = Start{version:1,max_model_calls:20,
+                messages:vec![json!({"role":"user","content":"Which résumé was attached?"})]};
+            execute_turn(start,&model,&host,&Control{cancelled:&cancel,deadline:None},|frame| {
+                if frame["kind"] == "task_completion" { completion = frame["status"].clone(); }
+                Ok(())
+            }).unwrap();
+            assert_eq!(completion,status);
+        }
+    }
     #[test]
     fn browser_repair_prevents_a_partial_reply_from_closing_the_turn() {
         let failure = |code: &str, recovery| ToolReply {
@@ -2167,17 +2228,34 @@ mod tests {
 
     #[test]
     fn browser_stall_keeps_the_alternative_route_available() {
-        let model = ScriptedModel::new([
-            tool_calls_reply([tool_call("alt", "integration_read", json!({}))]),
-            text_reply("The connected source confirmed the result."),
-        ]);
+        let reads = (0..=BROWSER_RECOVERY_BATCHES).map(|part| {
+            tool_calls_reply([tool_call(&format!("alt-{part}"), "integration_read", json!({}))])
+        });
+        let model = ScriptedModel::new(reads.chain([text_reply("The connected source confirmed the result.")]));
         let tools = FakeTools::new().with_tool("integration_read", ToolReply::success("confirmed".into()));
-        tools.set_checkpoint(json!({"version":2,"blocked_browser_steps":2}));
+        tools.set_checkpoint(json!({"version":2,"browser_active":true,"blocked_browser_steps":2}));
+        for part in 0..=BROWSER_RECOVERY_BATCHES {
+            tools.queue_reply("integration_read", ToolReply::success(format!("Confirmed part {part}")));
+        }
         tools.queue_gate(CompletionCheck { evidence: vec!["tool:alt".into()], ..Default::default() });
         let (answer, events) = run(&model, &tools);
-        assert_eq!(tools.call_ids(), ["alt"]);
+        assert_eq!(tools.dispatch_count("integration_read"), BROWSER_RECOVERY_BATCHES as usize + 1);
+        assert_eq!(tools.checkpoint_state()["browser_recovery_batches"], 0);
         assert_eq!(answer.unwrap(), "The connected source confirmed the result.");
         assert_eq!(final_status(&events), "verified");
+    }
+
+    #[test]
+    fn changing_outcome_bookkeeping_cannot_extend_browser_recovery() {
+        let model = ScriptedModel::new((0..=BROWSER_RECOVERY_BATCHES).map(|step| {
+            tool_calls_reply([tool_call(&format!("contract-{step}"), "record_required_outcomes", json!({"step":step}))])
+        }));
+        let tools = FakeTools::new().with_tool("record_required_outcomes", ToolReply::success("recorded".into()));
+        tools.set_checkpoint(json!({"version":3,"browser_active":true,"browser_recovery_batches":0}));
+        let (answer, events) = run(&model, &tools);
+        assert!(answer.unwrap().contains("Browser recovery ended without verified progress"));
+        assert_eq!(tools.dispatch_count("record_required_outcomes"), BROWSER_RECOVERY_BATCHES as usize);
+        assert_eq!(gate_events(&events).last().unwrap()["stop_reason"], "stalled");
     }
 
     #[test]

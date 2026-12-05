@@ -81,6 +81,7 @@ export interface ToolCard {
   sideEffect?: string;
   policyGrant?: string;
   browserTarget?: BrowserActivityTarget;
+  computerPanel?: boolean;
   observedSource?: { url: string; title?: string };
   researchRecovery?: { recovered: true; reason?: string; attemptedBackends: string[] };
   connectorOutcome?: { connector: "gmail" | "google-drive"; account?: string; state: string; operation: string; recovery?: "manage_access"; showRecovery?: boolean; revision?: number; agents?: string[]; turnId?: string };
@@ -255,7 +256,10 @@ export interface ChatMessage {
   attachments?: string[];
 }
 
+export type RevisionSource = { turnId: string; title: string };
+
 export interface QueuedMessage {
+  revisionSource?: RevisionSource;
   text: string;
   files: File[];
   needsFiles?: boolean;
@@ -407,7 +411,7 @@ export interface BrowserState {
     mode?: "off" | "shadow" | "active"; reason?: string | null; elapsed_ms?: number; verified_actions?: number;
     last_action?: string; execution?: string; score_metric?: string; cutoff?: number; batch_cutoff?: number; minimum_score?: number | null } | null;
   previewAcknowledgment?: boolean;
-  manualHandoff?: { id: string; tabHandle: string; ready: boolean; state: "waiting" | "taken" | "reconnect"; kind?: "form" | null; field?: string | null } | null;
+  manualHandoff?: { id: string; tabHandle: string; ready: boolean; state: "waiting" | "taken" | "reconnect"; kind?: "form" | "session" | null; field?: string | null } | null;
   previewOnly?: boolean;
   stateUnavailable?: boolean;
   selectedProfile?: string;
@@ -723,6 +727,8 @@ export interface ChatStreamBody {
   resume?: boolean;
   /** Explicit reference to the task being resumed, never a replacement objective. */
   resume_turn_id?: string;
+  /** A saved result in this same chat, used as context for a new revision. */
+  revision_source_turn_id?: string;
   recovery_mode?: RecoveryMode;
   recovery_outcome_ids?: string[];
   thread_id: string;

@@ -67,6 +67,49 @@ describe("ComputerPanel live preview", () => {
     });
   });
 
+  it("retries an empty Mac browser list and selects the exact window without its find overlay", async () => {
+    let windowRequests = 0;
+    vi.mocked(api).mockImplementation(async path => {
+      if (!String(path).endsWith("/browser-windows")) return computerState;
+      if (++windowRequests === 1) return { windows: [] };
+      return { windows: [
+        { pid: 7, windowId: 8, browser: "Comet", title: "LinkedIn" },
+        { pid: 7, windowId: 9, browser: "Comet", title: "Find in page\n    LinkedIn" },
+      ] };
+    });
+    render(<ComputerPanel chooseMacBrowser />);
+    const picker = await screen.findByRole("combobox", { name: "Open Mac browser windows" });
+    expect(screen.getByRole("option", { name: "Comet · LinkedIn" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Find in page/ })).toBeNull();
+    fireEvent.change(picker, { target: { value: "7:8" } });
+    await waitFor(() => expect(vi.mocked(api)).toHaveBeenCalledWith(
+      "/api/sessions/session-1/computer/start",
+      expect.objectContaining({ body: JSON.stringify({ pid: 7, window_id: 8 }) }),
+    ));
+  });
+
+  it("lets the user switch Mac windows while a preview read is pending", async () => {
+    let finishPreview!: (value: unknown) => void;
+    const preview = new Promise(resolve => { finishPreview = resolve; });
+    const state: ComputerState = { ...computerState, previewAvailable: true };
+    vi.mocked(api).mockImplementation(async path => {
+      if (String(path).endsWith("/preview")) return preview;
+      if (String(path).endsWith("/browser-windows")) {
+        return { windows: [{ pid: 7, windowId: 8, browser: "Chrome", title: "LinkedIn" }] };
+      }
+      return state;
+    });
+    render(<ComputerPanel chooseMacBrowser />);
+    const picker = await screen.findByRole("combobox", { name: "Open Mac browser windows" });
+    expect(api).toHaveBeenCalledWith("/api/sessions/session-1/computer/preview");
+    fireEvent.change(picker, { target: { value: "7:8" } });
+    await waitFor(() => expect(api).toHaveBeenCalledWith(
+      "/api/sessions/session-1/computer/start",
+      expect.objectContaining({ body: JSON.stringify({ pid: 7, window_id: 8 }) }),
+    ));
+    await act(async () => finishPreview({ status: "error" }));
+  });
+
   it("shows the Linux cursor only on the matching desktop generation and hides it on takeover", async () => {
     let state: ComputerState = {
       ...computerState, provider: "docker_desktop", serviceEpoch: "epoch", previewAvailable: true, frame: undefined,

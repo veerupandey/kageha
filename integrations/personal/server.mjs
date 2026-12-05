@@ -18,6 +18,7 @@ import {
   watch,
 } from "./assistant.mjs";
 import { action, activeTaskForTurn, initActions } from "./actions.mjs";
+import { taskHandoff } from "./task-handoff.mjs";
 import { alternateScheduledWorkspaces, initScheduledJobs, scheduledCommandWorker, scheduledJob, scheduledJobReply } from "./scheduled-jobs.mjs";
 import { canSendGmailWhatsApp, gmailDeliveryQueue } from "./gmail-delivery.mjs";
 import { gmailInvitationWatch } from "./gmail-invitation-watch.mjs";
@@ -89,6 +90,9 @@ async function audio(url, cfg) {
 }
 
 export function createService(cfg, db, options = {}) {
+  if (cfg.permissionProfile !== undefined && !["ask", "full"].includes(cfg.permissionProfile)) {
+    throw Error("permissionProfile must be ask or full");
+  }
   const validModel = id => typeof id === "string" && !!id.trim() && id === id.trim() &&
     Buffer.byteLength(id) <= 256 && !/[\x00-\x1f\x7f]/.test(id);
   for (const settings of [cfg,cfg.messagingWorkspace].filter(Boolean)) {
@@ -113,6 +117,7 @@ export function createService(cfg, db, options = {}) {
     emailWorkspace.origin, fs.readFileSync(emailWorkspace.tokenFile, "utf8").trim(),
   ) : undefined;
   const emailApi = emailWorkspaceApi || workspaceApi || api;
+  const handoff = taskHandoff(db,cfg,workspaceApi || api);
   const sharedApi = cfg.agentBackend && backend(cfg.agentBackend,fs.readFileSync(cfg.agentTokenFile,"utf8").trim());
   const scheduleWorkspaces = alternateScheduledWorkspaces(cfg,sharedApi,workspaceApi,emailWorkspaceApi);
   const pollScheduleCommands = scheduledCommandWorker(db,cfg,api,scheduleWorkspaces);
@@ -178,7 +183,7 @@ export function createService(cfg, db, options = {}) {
     if (delivered || savedSighting || stagedReview || instagramHistoricalScreenshot) return receive(db,routed);
     return receiveTopic(routed);
   }
-  const hosted = cfg.hosted ? hostedDesk(db,cfg,api,instagram,receivePhone,emailApi) : null;
+  const hosted = cfg.hosted ? hostedDesk(db,cfg,api,instagram,receivePhone,emailApi,handoff) : null;
   const reservations = (options.createReservations || reservationFollowup)(db,cfg,api,hosted?.desk);
   migrateMonitors(db);
   const pollMonitors = monitorWorker(db, api);
@@ -544,7 +549,10 @@ export function createService(cfg, db, options = {}) {
         if (!cfg.toolToken || !same(auth, "Bearer " + cfg.toolToken))
           throw Object.assign(Error("Unauthorized"), { status: 403 });
         const data = JSON.parse((await body(req, 65536)) || "{}");
-        if (route === "/internal/scheduled-job") {
+        if (route === "/internal/task-handoff") {
+          if (hosted?.suspended()) throw Object.assign(Error("Instance suspended"), {status: 403});
+          out = handoff.track(data);
+        } else if (route === "/internal/scheduled-job") {
           if (hosted?.suspended()) throw Object.assign(Error("Instance suspended"), {status: 403});
           out = scheduledJob(db, cfg, data);
         } else if (route === "/internal/gmail-delivery") {
@@ -673,6 +681,7 @@ export function createService(cfg, db, options = {}) {
     void reservations.poll();
     void pollInvitation();
     void hosted?.pollEvents();
+    void handoff.flush(hosted?.suspended()).catch(() => console.error("Task handoff reply queue unavailable"));
     refreshNotifications();
     tick();
     if (!hosted || !hosted.digestMuted()) flushDigest(db, zone, cfg.digestHour ?? 18);
@@ -682,8 +691,9 @@ export function createService(cfg, db, options = {}) {
     clearInterval(timer);
     pollMonitors.close();
   });
+  server.canSendWhatsAppHandoff = (id,owner) => !hosted?.suspended() && handoff.canDispatch(id,"whatsapp",owner);
   server.receiveLinkedWhatsApp = async input => {
-    const handled = await hosted?.whatsappInbox(input);
+    const handled = await handoff.reply(input,hosted?.suspended()) ?? await hosted?.whatsappInbox(input);
     const reply = handled || await receivePhone(input);
     server.emit("phone-inbound");
     return reply;
@@ -735,7 +745,7 @@ if (
     const {linkedWhatsApp}=await import('../whatsapp-qr/personal.mjs');
     server.once("close", linkedWhatsApp(db, path.join(path.dirname(cfg.database), "whatsapp-device"),
       (_store, input) => server.receiveLinkedWhatsApp(input), undefined,
-      (id, owner) => canSendGmailWhatsApp(db, cfg, id, owner)));
+      (id, owner) => canSendGmailWhatsApp(db, cfg, id, owner), server.canSendWhatsAppHandoff));
   }
   server.listen(cfg.port || 8791, "127.0.0.1", () =>
     console.log("Kageha Personal listening on loopback."),

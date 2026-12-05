@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ZohoSettings } from "./ZohoSettings";
+import { WorkInbox } from "./WorkInbox";
 import { InstagramSettings, instagramOAuthDraft, instagramOAuthState } from "./InstagramSettings";
 import { EmailCommandSettings, type EmailCommandStatus } from "../src/components/EmailCommandSettings";
 import "./personal.css";
@@ -297,7 +298,7 @@ export function App() {
   const [selected, select] = useState(Number(initial.get("errand")) || 0),
     [events, setEvents] = useState<Event[]>([]),
     [tab, setTab] = useState(
-      initial.has("workspace") ? "workspace" : initial.has("settings") || !!requestedConnection || initial.has("google") || instagramReturn || instagramDraftId ? "settings" : "errands",
+      initial.has("workspace") ? "workspace" : initial.has("inbox") ? "inbox" : initial.has("settings") || !!requestedConnection || initial.has("google") || instagramReturn || instagramDraftId ? "settings" : "errands",
     );
   const [connections, setConnections] = useState<Connection[]>([]),
     [connectionNotice, setConnectionNotice] = useState(""),
@@ -341,13 +342,31 @@ export function App() {
     if (requestedConnection && connections.some(connection=>connection.name === requestedConnection))
       document.getElementById("connection-" + requestedConnection)?.scrollIntoView?.({block:"center"});
   }, [connections, requestedConnection]);
-  const workspaceUrl = "/workspace/" + (workspaceSession && /^[a-zA-Z0-9_-]{1,128}$/.test(workspaceSession)
-    ? "?session=" + encodeURIComponent(workspaceSession) : "");
+  const workspaceQuery = new URLSearchParams();
+  const workspaceKey = /^[a-zA-Z0-9_-]{1,128}$/;
+  if (workspaceSession && workspaceKey.test(workspaceSession)) {
+    workspaceQuery.set("session", workspaceSession);
+    const turn = initial.get("turn");
+    const item = initial.get("workItem");
+    const focus = initial.get("focus");
+    if (turn && item && workspaceKey.test(turn) && workspaceKey.test(item) &&
+        (focus === "question" || focus === "result")) {
+      workspaceQuery.set("turn", turn);
+      workspaceQuery.set("workItem", item);
+      workspaceQuery.set("focus", focus);
+    }
+  }
+  const workspaceUrl = "/workspace/" + (workspaceQuery.size ? "?" + workspaceQuery : "");
+  const taskLink = initial.has("workspace") && workspaceQuery.has("session");
   async function load() {
     try {
       const data = await ask<Desk>({ op: "list" });
       setDesk(data);
       setAuth(true);
+      if (data.workspace && taskLink) {
+        location.replace(workspaceUrl);
+        return;
+      }
       if (invite) {
         const fragment = readDeskFragment();
         if (fragment.has("invite")) {
@@ -585,16 +604,20 @@ export function App() {
           <h1>
             {challenge
               ? pairing
-                ? "Connect Messages"
+                ? "Verify with iMessage"
                 : "Check your messages"
               : inviter
                 ? inviter + " invited you."
-                : "Your personal assistant"}
+                : taskLink
+                  ? "Sign in to open your Kageha task"
+                  : "Your personal assistant"}
           </h1>
           <p>
             {challenge
               ? pairing
-                ? "Send the prefilled iMessage from your enrolled number. Then return here to open your desk."
+                ? taskLink
+                  ? "Send the prefilled sign-in message from your enrolled number, then return to this tab to open the task."
+                  : "Send the prefilled iMessage from your enrolled number. Then return here to open your desk."
                 : "Enter the code sent to your phone."
               : invite
                 ? "Verify your number to start your private conversation with Kageha."
@@ -602,7 +625,9 @@ export function App() {
                   ? "Verify your enrolled phone number to upload the requested reference."
                   : instagramDraftId
                     ? "Verify your enrolled phone number to review this Instagram draft."
-                    : "Use your enrolled phone number to open your errands and preferences."}
+                    : taskLink
+                      ? "Verify your enrolled phone number to view the task in Kageha Web."
+                      : "Use your enrolled phone number to open your errands and preferences."}
           </p>
           <form
             onSubmit={(e) => {
@@ -689,8 +714,12 @@ export function App() {
             <button disabled={busy}>
               {challenge
                 ? pairing
-                  ? "I sent it — open my desk"
-                  : "Verify and open desk"
+                  ? taskLink
+                    ? "I sent it. Open my task"
+                    : "I sent it — open my desk"
+                  : taskLink
+                    ? "Verify and open task"
+                    : "Verify and open desk"
                 : "Continue"}
             </button>
           </form>
@@ -713,7 +742,7 @@ export function App() {
         desk && (
           <>
             <nav aria-label="Personal desk">
-              {(desk.workspace === undefined ? ["errands", "settings"] : ["errands", "workspace", "settings"]).map((t) => (
+              {(desk.workspace === undefined ? ["errands", "settings"] : ["errands", "inbox", "workspace", "settings"]).map((t) => (
                 <button
                   key={t}
                   aria-current={tab === t ? "page" : undefined}
@@ -725,11 +754,13 @@ export function App() {
                     choose(0);
                   }}
                 >
-                  {t === "errands" ? "My errands" : t === "workspace" ? "Workspace" : "Preferences & connections"}
+                  {t === "errands" ? "My errands" : t === "inbox" ? "Work inbox" : t === "workspace" ? "Workspace" : "Preferences & connections"}
                 </button>
               ))}
             </nav>
-            {tab === "workspace" && desk.workspace !== undefined ? (
+            {tab === "inbox" && desk.workspace !== undefined ? (
+              <WorkInbox paired={desk.workspace} openWorkspace={() => setTab("workspace")} />
+            ) : tab === "workspace" && desk.workspace !== undefined ? (
               <section>
                 <h1>Your workspace</h1>
                 {desk.workspace ? (

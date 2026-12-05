@@ -285,7 +285,7 @@ impl ModelPort for BrowserModel<'_>{
                 return Ok(reply);
             }
         }
-        if self.profile == Profile::Research && request.role == kageha_runtime::execution::Role::Executor {
+        if self.profile.limits_research_tools() && request.role == kageha_runtime::execution::Role::Executor {
             // The runtime retains the authorized catalog for dispatch. The model first
             // sees the research subset, and can request more through discovery.
             let discovered = ui_prompt_budget::discovered_tools(&request.messages);
@@ -296,7 +296,7 @@ impl ModelPort for BrowserModel<'_>{
                 expanded |= additional;
                 ui_prompt_budget::research_tool(tool) || additional
             });
-            if expanded {
+            if expanded && self.profile == Profile::Research {
                 if let Some(content) = crate::ui_prompt::guidance(&request.tools) {
                     request.messages.insert(0, json!({"role":"system","content":content}));
                 }

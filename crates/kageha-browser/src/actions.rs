@@ -322,7 +322,7 @@ impl Page {
                     // One-time codes are frequently ordinary text inputs. Never publish
                     // their contents simply because the field is not type=password.
                     const oneTimeCode = input && (node.hasAttribute('data-kageha-protected-code') || ({verification_field})(node));
-                    const reportsValue = (shown || isOption) && !oneTimeCode && ((input && ['text','email','search','tel','url','number'].includes(node.type))
+                    const reportsValue = (shown || isOption) && !oneTimeCode && ((input && ['text','email','search','tel','url','number','month'].includes(node.type))
                         || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement || isOption);
                     const active = document.activeElement === node;
                     items.push({{
@@ -738,51 +738,58 @@ impl Page {
                     || this.closest(':disabled,[aria-disabled=true],[inert]')) return null;
                 const visible = node => node.checkVisibility({opacityProperty:true,visibilityProperty:true})
                     && node.getClientRects().length > 0;
-                let surface = this;
-                if (!visible(this) || getComputedStyle(this).pointerEvents === 'none') {
+                const nativeSurface = visible(this) && getComputedStyle(this).pointerEvents !== 'none';
+                const associatedLabel = () => {
                     if (!allowLabel || !this.matches('input[type=radio],input[type=checkbox]')) return null;
                     const labels = Array.from(this.labels).filter(label =>
                         label.control === this && visible(label)
                         && !label.closest('[aria-disabled=true],[inert]'));
-                    if (labels.length !== 1) return null;
-                    surface = labels[0];
-                }
+                    return labels.length === 1 ? labels[0] : null;
+                };
                 if (scrollLabel) {
-                    if (surface === this) return false;
-                    surface.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
+                    const label = nativeSurface ? null : associatedLabel();
+                    if (!label) return false;
+                    label.scrollIntoView({block:'center', inline:'nearest', behavior:'instant'});
                     return true;
                 }
-                const rect = surface.getBoundingClientRect();
-                const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
-                const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
-                if (right <= left || bottom <= top) return null;
-                // A center-only test rejects partially covered controls.
-                // Find a point through read-only hit tests before dispatching
-                // the single click; never probe by clicking an obstruction.
-                const candidates = [[.5,.5],[.25,.5],[.75,.5],[.5,.25],[.5,.75],
-                    [.1,.1],[.9,.1],[.1,.9],[.9,.9]];
-                let obscured = false;
-                for (const [u,v] of candidates) {
-                    const x = left + (right-left)*u, y = top + (bottom-top)*v;
-                    let hit = document.elementFromPoint(x, y);
-                    // A document hit is the host for an open shadow control.
-                    while (hit?.shadowRoot) {
-                        const inner = hit.shadowRoot.elementFromPoint(x, y);
-                        if (!inner || inner === hit) break;
-                        hit = inner;
+                const pointOn = surface => {
+                    const rect = surface.getBoundingClientRect();
+                    const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+                    const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+                    if (right <= left || bottom <= top) return null;
+                    // Hit-test several points before dispatching a single click.
+                    const candidates = [[.5,.5],[.25,.5],[.75,.5],[.5,.25],[.5,.75],
+                        [.1,.1],[.9,.1],[.1,.9],[.9,.9]];
+                    let obscured = false;
+                    for (const [u,v] of candidates) {
+                        const x = left + (right-left)*u, y = top + (bottom-top)*v;
+                        let hit = document.elementFromPoint(x, y);
+                        // A document hit is the host for an open shadow control.
+                        while (hit?.shadowRoot) {
+                            const inner = hit.shadowRoot.elementFromPoint(x, y);
+                            if (!inner || inner === hit) break;
+                            hit = inner;
+                        }
+                        if (!hit) continue;
+                        if (!surface.contains(hit)) {
+                            obscured = true;
+                            continue;
+                        }
+                        // A nested link/control can intercept label activation.
+                        if (surface !== this && hit !== this && hit.closest(
+                            'a[href],button,input,select,textarea,summary,[role=button],[role=link],[contenteditable]'
+                        )) continue;
+                        return {x,y};
                     }
-                    if (!hit) continue;
-                    if (!surface.contains(hit)) {
-                        obscured = true;
-                        continue;
-                    }
-                    // A nested link/control can intercept label activation.
-                    if (surface !== this && hit !== this && hit.closest(
-                        'a[href],button,input,select,textarea,summary,[role=button],[role=link],[contenteditable]'
-                    )) continue;
-                    return {x,y};
-                }
-                return obscured ? {obscured:true} : null;
+                    return obscured ? {obscured:true} : null;
+                };
+                const direct = nativeSurface ? pointOn(this) : null;
+                if (direct && !direct.obscured) return direct;
+                // A styled control can consist of a visible input covered by
+                // its own native label. The label must pass the same hit test.
+                const label = associatedLabel();
+                const throughLabel = label ? pointOn(label) : null;
+                return throughLabel ?? direct;
             }"#
         })).await
     }
@@ -1123,7 +1130,29 @@ const EDITABLE: &str = r#"function(multiline, length) {
         && this.checkVisibility({opacityProperty:true,visibilityProperty:true})
         && (this.maxLength < 0 || length <= this.maxLength)
         && (this instanceof HTMLTextAreaElement || (!multiline && this instanceof HTMLInputElement
-            && ['text','search','email','tel','url','number'].includes(this.type)));
+            && ['text','search','email','tel','url','number','month'].includes(this.type)));
+}"#;
+const MONTH_INPUT: &str = "function() { return this instanceof HTMLInputElement && this.type === 'month'; }";
+const VALID_MONTH_VALUE: &str = r#"function(value) {
+    const probe = document.createElement('input');
+    probe.type = 'month';
+    probe.value = value;
+    return probe.value === value;
+}"#;
+const SET_MONTH_VALUE: &str = r#"function(value) {
+    if (!(this instanceof HTMLInputElement) || this.type !== 'month' || !this.isConnected
+        || this.ownerDocument !== document || this.readOnly || this.getRootNode().activeElement !== this
+        || !this.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+    for (let node = this; node; node = node.parentElement || node.getRootNode().host) {
+        if (node.matches(':disabled,[aria-disabled=true],[inert]')) return false;
+    }
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (!setter) return false;
+    setter.call(this, value);
+    if (this.value !== value) return false;
+    this.dispatchEvent(new Event('input', {bubbles:true,composed:true}));
+    this.dispatchEvent(new Event('change', {bubbles:true}));
+    return true;
 }"#;
 // Target the editing host itself. Selecting an editable descendant could
 // replace only part of a field or deliver input to its ancestor.
@@ -1391,7 +1420,7 @@ impl InputKind {
         if matches!(self,Self::Fill{otp_origin:None,credential_origin:None,..}) {
             if page.test_object(cdp,object,"function(){return !!this.closest(':disabled,[aria-disabled=true],[inert]');}",json!([])).await? {return Err("input_disabled");}
             if page.test_object(cdp,object,"function(){return !!this.readOnly;}",json!([])).await? {return Err("input_readonly");}
-            if page.test_object(cdp,object,"function(){return this instanceof HTMLInputElement && !['text','email','search','tel','url','password','number'].includes(this.type);}",json!([])).await? {return Err("unsupported_input_type");}
+            if page.test_object(cdp,object,"function(){return this instanceof HTMLInputElement && !['text','email','search','tel','url','password','number','month'].includes(this.type);}",json!([])).await? {return Err("unsupported_input_type");}
         }
         if !page
             .test_object(cdp, object, ENABLED_PATH, json!([]))
@@ -1491,6 +1520,11 @@ impl InputKind {
         }
         if let Self::Fill {text,otp_origin:None,credential_origin:None,..}=self {
             if !cfg!(feature="numeric-inputs") && page.test_object(cdp,object,"function(){return this.type==='number';}",json!([])).await? {return Err("unsupported_input_type");}
+            if page.test_object(cdp, object, MONTH_INPUT, json!([])).await?
+                && !page.test_object(cdp, object, VALID_MONTH_VALUE, json!([{"value":text.as_str()}])).await?
+            {
+                return Err("month_input_invalid");
+            }
             let numeric_check=format!("function(value) {{ if(this.type!=='number')return true; const canonical=({});return canonical(value)!==null; }}",crate::numeric::CANONICAL_JS);
             if !page.test_object(cdp,object,&numeric_check,json!([{"value":text.as_str()}])).await? {return Err("numeric_input_invalid");}
         }
@@ -1541,7 +1575,9 @@ impl InputKind {
             // A malformed split group is rejected by check before preparation.
         }
         if let Self::Fill { .. } = self {
-            if page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? {
+            if page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await?
+                || page.test_object(cdp, object, MONTH_INPUT, json!([])).await?
+            {
                 if !page.test_object(cdp,object,FOCUS_EMAIL,json!([])).await? {return Err(Self::focus_error(cdp, page, object).await);}
                 page.check_document(cdp).await?;self.check(cdp,page,object).await?;return Ok(());
             }
@@ -1613,7 +1649,16 @@ impl InputKind {
                 if rich_text && !page.test_object(cdp, object, RICH_TEXT_SELECTION, json!([{"value":false}])).await? {
                     return Err(Self::focus_error(cdp, page, object).await);
                 }
-                if !rich_text && page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? {
+                if otp_origin.is_none() && !rich_text && page.test_object(cdp, object, MONTH_INPUT, json!([])).await? {
+                    page.check_document(cdp).await?;
+                    sent.store(true, Ordering::Relaxed);
+                    if !page.test_object(cdp, object, SET_MONTH_VALUE, json!([{"value":text.as_str()}])).await? {
+                        return Err("month_input_changed");
+                    }
+                    return Ok(());
+                }
+                let non_selectable = !rich_text && page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await?;
+                if non_selectable {
                     if !page.test_object(cdp,object,FOCUSED,json!([])).await? {return Err("focused_element_changed");}
                     // Email and number inputs have no selectionStart/selectionEnd API. Use
                     // Chromium's trusted editor selection command after the
@@ -1623,9 +1668,13 @@ impl InputKind {
                     cdp.call(Some(&page.tab_session),"Input.dispatchKeyEvent",json!({"type":"keyUp","key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":if cfg!(target_os="macos"){4}else{2}})).await?;
                     page.check_document(cdp).await?;
                     if !page.test_object(cdp,object,FOCUSED,json!([])).await? {return Err("focused_element_changed");}
+                } else if !rich_text && otp_origin.is_none()
+                    && !page.test_object(cdp, object, VALUE_SELECTED, json!([])).await?
+                {
+                    return Err(Self::focus_error(cdp, page, object).await);
                 }
                 if text.is_empty() {
-                    if rich_text || page.test_object(cdp,object,NON_SELECTABLE_INPUT,json!([])).await? || !page
+                    if rich_text || non_selectable || !page
                         .test_object(cdp, object, MATCHES_VALUE, json!([{"value": ""}]))
                         .await?
                     {
@@ -1819,7 +1868,9 @@ async fn input_step(
             return combobox::select(cdp, journal, request, &page, &object, backend, observed,
                 browser_id, target_id, label, search.as_deref(), commit_assertion.as_ref(), dispatched).await;
         }
-        if search.is_some() || commit_assertion.is_some() { return Err("invalid_params"); }
+        // Search only controls the query typed into an editable combobox.
+        // A native select resolves the exact option against its own list.
+        if commit_assertion.is_some() { return Err("invalid_params"); }
     }
     let rich_text = kind.check(cdp, &page, &object).await?;
     // A digest of a short code can be brute-forced even with a random salt.
@@ -2941,7 +2992,8 @@ pub async fn reconcile(
         }
         let combobox = receipt.expected.as_ref().filter(|_| receipt.action == Action::Select);
         let matched = if let Some(expected) = combobox {
-            combobox::committed(cdp, &page, expected).await?
+            (receipt.state == ReceiptState::Returned || !expected.selector.is_empty())
+                && combobox::committed(cdp, &page, expected).await?
         } else {
             receipt.input_evidence.as_ref().ok_or("input_evidence_missing")?
                 .matches(cdp, &page, snapshot, receipt.action).await?

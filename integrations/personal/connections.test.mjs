@@ -1038,7 +1038,8 @@ test("a task with two blocked accounts resumes each unfinished read independentl
         if (index === 0) {
           assert.ok(result(followUp.id).startsWith(findings[name]));
           assert.match(result(followUp.id),new RegExp("still need to check " + (name === gmail ? "Google Drive" : "Gmail")));
-        } else assert.equal(result(followUp.id),findings[name]);
+        } else assert.equal(result(followUp.id), findings[name] + "\n\nOpen your private Kageha task:\n" +
+          `${origin}/workspace/?session=${admissions[0].session_id}&turn=${name}&workItem=${name}&focus=result`);
       }
       assert.deepEqual(providerCallbacks,[unknownState,...order.map(state)]);
       assert.equal(admissions.length,3);

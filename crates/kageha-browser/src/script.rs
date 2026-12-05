@@ -2,7 +2,7 @@ use crate::browser::Browsers;
 use crate::cdp::Result;
 use crate::protocol::Request;
 use crate::script_artifact::{self, Content};
-use rquickjs::{Context, Function, Runtime};
+use rquickjs::{Constructor, Context, Ctx, Function, Runtime};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -124,7 +124,7 @@ pub enum Operation {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
-    Call { call: Operation },
+    Call { call: Value },
     Complete { result: Value },
     Failed { code: String },
 }
@@ -286,6 +286,9 @@ pub async fn run(browsers: &Browsers, request: &Request, dispatched: &AtomicBool
                 )
             }
             Message::Call { call } => {
+                let Ok(call) = serde_json::from_value::<Operation>(call) else {
+                    break ("stopped", Some("script_invalid_operation_arguments"));
+                };
                 if steps >= MAX_CALLS {
                     break ("stopped", Some("script_call_limit"));
                 }
@@ -468,6 +471,26 @@ pub fn worker() -> i32 {
     }
 }
 
+fn callback_body(code: &str) -> Option<&str> {
+    let code = code.trim();
+    let code = code.strip_suffix(';').unwrap_or(code).trim_end();
+    let parameters = code.strip_prefix("function")?.trim_start().strip_prefix('(')?;
+    let (parameter, body) = parameters.split_once(')')?;
+    if parameter.trim() != "browser" {
+        return None;
+    }
+    body.trim_start().strip_prefix('{')?.strip_suffix('}')
+}
+
+fn compile_script<'js>(ctx: &Ctx<'js>, code: &str) -> Result<Function<'js>> {
+    let body = callback_body(code).unwrap_or(code);
+    let constructor: Constructor = ctx.globals().get("Function").map_err(|_| "script_execution_failed")?;
+    // Pass code as the constructor's body string so it is parsed without
+    // evaluating anything before the browser function is called.
+    constructor.construct(("browser", format!("'use strict';\n{body}\n")))
+        .map_err(|_| "script_syntax_error")
+}
+
 fn evaluate() -> Result<Value> {
     if !crate::script_sandbox::restrict() {
         return Err("script_sandbox_unavailable");
@@ -536,7 +559,9 @@ fn evaluate() -> Result<Value> {
                         ? call("scroll", {x: a, y: b, delta_x: c, delta_y: d ?? 0})
                         : call("scroll", {x: -1, y: -1, delta_x: 0, delta_y: Number(a) || 0}),
                     mouse: Object.freeze({
-                        click: (x, y, button = "left") => call("mouse", {kind: "click", x, y, button}),
+                        click: (x, y, button = "left") => x !== null && typeof x === "object"
+                            ? call("mouse", {kind: "click", x:x.x, y:x.y, button:x.button ?? "left"})
+                            : call("mouse", {kind: "click", x, y, button}),
                         down: (x, y, button = "left") => call("mouse", {kind: "down", x, y, button}),
                         up: (x, y, button = "left") => call("mouse", {kind: "up", x, y, button}),
                         move: (x, y) => call("mouse", {kind: "move", x, y}),
@@ -566,9 +591,7 @@ fn evaluate() -> Result<Value> {
             .call((host, version))
             .map_err(|_| "script_execution_failed")?;
         // Compile before invoking so syntax errors have no browser effects.
-        let script: Function = ctx
-            .eval(format!("(function(browser) {{ 'use strict';\n{code}\n}})"))
-            .map_err(|_| "script_syntax_error")?;
+        let script = compile_script(&ctx, code)?;
         let result: rquickjs::Value = script.call((api,)).map_err(|_| {
             if Instant::now() >= deadline {
                 "script_deadline_exceeded"
@@ -598,7 +621,8 @@ fn evaluate() -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::Operation;
+    use super::{compile_script, Operation};
+    use rquickjs::{Context, Object, Runtime};
     use serde_json::json;
 
     #[test]
@@ -628,5 +652,37 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(cdp, Operation::Cdp { method, .. } if method == "DOM.getDocument"));
+    }
+
+    #[test]
+    fn compiles_script_bodies_and_whole_browser_callbacks() {
+        let runtime = Runtime::new().unwrap();
+        Context::full(&runtime).unwrap().with(|ctx| {
+            for code in [
+                "return browser.marker;",
+                "function(browser) { return browser.marker; }",
+                " function ( browser ) { return browser.marker; } ; ",
+            ] {
+                let browser = Object::new(ctx.clone()).unwrap();
+                browser.set("marker", 42).unwrap();
+                let script = compile_script(&ctx, code).unwrap();
+                assert_eq!(script.call::<_, i32>((browser,)).unwrap(), 42);
+            }
+        });
+    }
+
+    #[test]
+    fn rejects_malformed_callbacks_before_running_the_script() {
+        let runtime = Runtime::new().unwrap();
+        Context::full(&runtime).unwrap().with(|ctx| {
+            for code in [
+                "function(browser) { browser.tabs(); return ( }",
+                "function(browser) {} ; { browser.tabs(); }",
+                "browser.tabs(); return (",
+            ] {
+                assert_eq!(compile_script(&ctx, code).err(), Some("script_syntax_error"));
+                ctx.catch();
+            }
+        });
     }
 }

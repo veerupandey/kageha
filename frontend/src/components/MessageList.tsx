@@ -33,6 +33,7 @@ import { Transcript } from "./Transcript/Transcript";
 import { StreamingMarkdown } from "./Transcript/StreamingMarkdown";
 import { SourceCards } from "./SourceCards";
 import { ProjectSelectorPopover, getProjectColor } from "./shared/ProjectSelectorPopover";
+import { focusSavedTaskFiles, focusTaskElement, savedTaskResponseHtml } from "../lib/taskFocus";
 
 function ChatBrowserHandoff({ sessionId, onOpen }: { sessionId: string | null; onOpen: () => void }) {
   const browser = useBrowserControls(sessionId);
@@ -129,6 +130,8 @@ const MessageRow = memo(function MessageRow({
   showComputerLive,
   steeringActive,
   resuming,
+  inboxDelivery,
+  savedResult,
 }: {
   message: ChatMessage;
   index: number;
@@ -142,6 +145,8 @@ const MessageRow = memo(function MessageRow({
   steeringActive?: boolean;
   /** A "Resume task" request for this chat is being submitted. */
   resuming?: boolean;
+  inboxDelivery?: string;
+  savedResult?: boolean;
 }) {
   const m = useMemo(() => {
     if (rawMessage.role !== "assistant" || rawMessage.streaming) return rawMessage;
@@ -208,8 +213,9 @@ const MessageRow = memo(function MessageRow({
 
   const bodyHtml = useMemo(() => {
     if (!throttledText || streaming) return "";
-    return renderMarkdownCached(m.id, throttledText, sessionId);
-  }, [m.id, throttledText, sessionId, streaming]);
+    const html = renderMarkdownCached(m.id, throttledText, sessionId);
+    return savedResult ? savedTaskResponseHtml(html) : html;
+  }, [m.id, throttledText, sessionId, streaming, savedResult]);
 
   const markdownRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -241,6 +247,8 @@ const MessageRow = memo(function MessageRow({
 
   return (
     <article
+      data-thread-message={m.sourceMessageId || m.id}
+      tabIndex={-1}
       className={cn(
         "ka-message group relative mx-auto w-full max-w-3xl px-3 py-2 sm:px-4 sm:py-2.5 md:px-6",
         isUser ? "ka-message--user" : "ka-message--assistant",
@@ -394,7 +402,7 @@ const MessageRow = memo(function MessageRow({
       </div>
 
       {(() => {
-        const blocks = m.blocks || [];
+        const blocks = savedResult ? (m.blocks || []).filter(block => block.type !== "narrative") : m.blocks || [];
         const hasTranscript = !isUser && blocks.length > 0;
         const hasNarrative = blocks.some((b) => b.type === "narrative");
         const showTranscript = !isUser && (hasTranscript || streaming);
@@ -463,6 +471,11 @@ const MessageRow = memo(function MessageRow({
                   onClick={(e) => {
                     const target = e.target as HTMLElement | null;
                     if (!target) return;
+                    if (savedResult && target.closest("[data-saved-task-file]")) {
+                      e.preventDefault();
+                      focusSavedTaskFiles();
+                      return;
+                    }
 
                     const pre = target.closest("pre") as HTMLPreElement | null;
                     if (pre && target.tagName !== "A") {
@@ -486,7 +499,7 @@ const MessageRow = memo(function MessageRow({
                       return;
                     }
 
-                    if (target.tagName !== "IMG" && target.tagName !== "A") {
+                    if (!savedResult && target.tagName !== "IMG" && target.tagName !== "A") {
                       const clickedText = (target.textContent || "").trim();
                       const filenameMatch = clickedText.match(
                         /^([A-Za-z0-9][A-Za-z0-9._-]*\.(?:html?|pdf|pptx?|docx?|xlsx?|png|jpe?g|gif|webp|svg|mp4|webm|mov|wav|mp3|csv|zip|md|txt))$/i,
@@ -514,7 +527,9 @@ const MessageRow = memo(function MessageRow({
                 />
               ) : null
             ) : null}
-            {delivery.length > 0 && <div className="my-3 flex flex-wrap gap-2" aria-label="Deliverables">
+            {savedResult && delivery.length > 0 && <button type="button" className="ka-icon-btn px-2"
+              onClick={focusSavedTaskFiles}>Review saved files</button>}
+            {!savedResult && delivery.length > 0 && <div className="my-3 flex flex-wrap gap-2" aria-label="Deliverables">
               {delivery.map(path => {
                 const item = canvasItemPaths?.find(item => item.path === path);
                 const ready = Boolean(item && item.available !== false);
@@ -538,7 +553,8 @@ const MessageRow = memo(function MessageRow({
               })}
             </div>}
             {sources.length > 0 && <SourceCards sources={sources} />}
-            {!isUser && m.personalDelivery && (
+            {!isUser && inboxDelivery ? <p className="mt-2 text-xs text-muted" role="status">{inboxDelivery}</p>
+            : !isUser && m.personalDelivery && (
               <PersonalDeliveryStatus delivery={m.personalDelivery} />
             )}
             {!isUser && !streaming && showContinue && m.resume ? (
@@ -783,7 +799,11 @@ function EmptyState() {
   );
 }
 
-export function MessageList({ messages: sourceMessages }: { messages: ChatMessage[] }) {
+export function MessageList({ messages: sourceMessages, inboxResultTurn, inboxDelivery }: {
+  messages: ChatMessage[];
+  inboxResultTurn?: string;
+  inboxDelivery?: string;
+}) {
   const messages = useMemo(() => orderSteeringMessages(sourceMessages), [sourceMessages]);
   const sessionLoading = useAppStore((s) => s.sessionLoading);
   const runStatus = useAppStore((s) => s.runStatus);
@@ -810,6 +830,10 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
   let visibleStart = anchorIndex >= 0 ? anchorIndex : Math.max(0, messages.length - 20);
   const approvalIndex = askHumanMessageId ? messages.findIndex(message => message.id === askHumanMessageId) : -1;
   if (approvalIndex >= 0) visibleStart = Math.min(visibleStart, approvalIndex);
+  const inboxIndex = inboxResultTurn ? messages.findLastIndex(message => message.role === "assistant" &&
+    !message.streaming && message.turnId === inboxResultTurn && !message.id.startsWith("job:")) : -1;
+  const inboxMessage = inboxIndex >= 0 ? messages[inboxIndex] : null;
+  const inboxMessageId = inboxMessage && (inboxMessage.sourceMessageId || inboxMessage.id);
   const historyScroll = useRef<{ top: number; height: number } | null>(null);
   useLayoutEffect(() => {
     const previous = historyScroll.current;
@@ -900,6 +924,24 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
   // mistaken for a user scroll-up. Cancellable so a real user scroll-up mid-
   // settle wins.
   const settleFrame = useRef(0);
+  const focusedInboxResult = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!inboxResultTurn) {
+      focusedInboxResult.current = null;
+      return;
+    }
+    if (sessionLoading || !sessionId || !inboxMessageId) return;
+    const key = JSON.stringify([sessionId, inboxResultTurn]);
+    if (focusedInboxResult.current === key) return;
+    const article = [...document.querySelectorAll<HTMLElement>("[data-thread-message]")]
+      .findLast(element => element.dataset.threadMessage === inboxMessageId);
+    if (!article) return;
+    focusedInboxResult.current = key;
+    initialScrollDone.current = sessionId;
+    stickToBottom.current = false;
+    if (settleFrame.current) cancelAnimationFrame(settleFrame.current);
+    focusTaskElement(article, "start");
+  }, [sessionId, sessionLoading, inboxResultTurn, inboxMessageId]);
   const settleToBottom = (el: HTMLElement | null) => {
     if (!el) return;
     if (settleFrame.current) cancelAnimationFrame(settleFrame.current);
@@ -1113,6 +1155,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
   // grows, until it stops changing (or a hard cap elapses) so the initial
   // position always lands at the real latest message, not a stale one.
   useEffect(() => {
+    if (inboxResultTurn) return;
     if (!sessionLoading && messages.length > 0 && initialScrollDone.current !== sessionId) {
       initialScrollDone.current = sessionId;
       stickToBottom.current = true;
@@ -1120,7 +1163,7 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
       if (!el) return;
       settleToBottom(el);
     }
-  }, [messages.length, sessionId, sessionLoading]);
+  }, [messages.length, sessionId, sessionLoading, inboxResultTurn]);
 
   useEffect(() => {
     if (!askHumanMessageId || !stickToBottom.current) return;
@@ -1239,6 +1282,13 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
   return (
     <>
       <div className="pb-4 pt-2" id="messages">
+        {inboxMessage && inboxIndex < visibleStart && (
+          <section className="ka-inbox-earlier-result" aria-label="Earlier result">
+            <h2>Earlier result</h2>
+            <MessageRow message={inboxMessage} index={sourceIndexById.get(inboxMessageId || "") ?? -1}
+              inboxDelivery={inboxDelivery} savedResult />
+          </section>
+        )}
         {visibleStart > 0 && <button type="button" className="mx-auto mb-3 block rounded-md px-3 py-1.5 text-xs text-muted hover:bg-line/40 hover:text-ink"
           onClick={() => {
             const el = getScroller();
@@ -1259,6 +1309,8 @@ export function MessageList({ messages: sourceMessages }: { messages: ChatMessag
             onRecover={!sending && offset + visibleStart === lastIndex ? handleRecover : undefined}
             showComputerLive={offset + visibleStart === latestComputerMessageIndex}
             onRetry={canRetry && offset + visibleStart === lastIndex ? handleRetry : undefined}
+            inboxDelivery={offset + visibleStart === inboxIndex ? inboxDelivery : undefined}
+            savedResult={offset + visibleStart === inboxIndex}
           />
         ))}
       </div>

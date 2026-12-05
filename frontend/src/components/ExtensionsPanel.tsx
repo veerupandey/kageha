@@ -1,17 +1,14 @@
-import { useEffect, useId, useState } from "react";
-import { api } from "../api/client";
-import { usePluginRuntime } from "../lib/usePluginRuntime";
+import { useId, useState } from "react";
 import { ExtensionSettings, InstalledExtensionConnections } from "./ExtensionSettings";
 import { McpSettings } from "./McpSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { HooksPanel } from "./Sidebar/HooksPanel";
 import { PluginsPanel } from "./Sidebar/PluginsPanel";
-import { PluginPanes } from "./Sidebar/PluginPanes";
 
 type View = "plugins" | "skills" | "connections" | "hooks";
 const VIEWS: { id: View; label: string }[] = [
   { id: "plugins", label: "Installed" }, { id: "skills", label: "Skills" },
-  { id: "connections", label: "Connections" }, { id: "hooks", label: "Hooks & Mods" },
+  { id: "connections", label: "Connections" }, { id: "hooks", label: "Hooks" },
 ];
 
 export function ExtensionsPanel({ onClose }: { onClose?: () => void }) {
@@ -47,35 +44,8 @@ export function ExtensionsPanel({ onClose }: { onClose?: () => void }) {
           <PluginsPanel initialPlugin={plugin} onConfigure={setSettings} /></>}
         {view === "skills" && <div className="p-4"><SkillsSettings onOpenPlugin={openPlugin} /></div>}
         {view === "connections" && <div className="p-4"><McpSettings onOpenPlugin={openPlugin} onConfigure={setSettings} /></div>}
-        {view === "hooks" && <><ModsView onOpenPlugin={openPlugin} /><HooksPanel onOpenPlugin={openPlugin} /></>}
+        {view === "hooks" && <HooksPanel onOpenPlugin={openPlugin} />}
       </>}
     </div>
   </div>;
-}
-
-function ModsView({ onOpenPlugin }: { onOpenPlugin: (name: string) => void }) {
-  const [mods, setMods] = useState<{ mod: string; plugin: string; enabled: boolean; callbacks: string[] }[]>([]);
-  const [error, setError] = useState("");
-  const { sessionId, runtime, runtimeError } = usePluginRuntime();
-  useEffect(() => {
-    let cancelled = false;
-    void api<{ mods: typeof mods }>("/api/extensions/mods").then((data) => {
-      if (!cancelled) setMods(data.mods);
-    }).catch((e) => { if (!cancelled) setError(String(e)); });
-    return () => { cancelled = true; };
-  }, []);
-  return <section aria-label="Mods" className="space-y-3 border-b border-line p-4 text-sm">
-    <h3 className="font-semibold">Mods</h3>
-    {error && <p role="alert">{error}</p>}
-    {mods.map((mod) => <div key={mod.mod} className="rounded border border-line p-3">
-      <p>{mod.mod} · {mod.enabled ? "Enabled" : "Disabled"}</p>
-      <p className="text-xs text-muted">{mod.callbacks.join(", ")}</p>
-      <button className="text-accent underline" onClick={() => onOpenPlugin(mod.plugin)}>Plugin: {mod.plugin}</button>
-    </div>)}
-    {!sessionId && <p className="text-muted">Open a session to see recorded mod health and panes.</p>}
-    {runtimeError && <p role="alert">{runtimeError}</p>}
-    {(runtime?.workers ?? []).map((worker) => <p key={worker.mod}>Last recorded: {worker.mod} · {worker.status}{worker.last_error ? ` · ${worker.last_error}` : ""}</p>)}
-    {(runtime?.mod_diagnostics ?? []).map((item, index) => <p key={`${item.at}-${index}`} className="text-[var(--color-danger)]">{item.mod} · {item.callback}: {item.message}</p>)}
-    <PluginPanes panes={runtime?.panes ?? []} />
-  </section>;
 }

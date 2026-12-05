@@ -33,8 +33,11 @@ const personalNavigation = process.argv.includes("--personal-navigation");
 const searchableSelect = process.argv.includes("--searchable-select");
 const lateSavedProof = process.argv.includes("--late-saved-proof");
 const formHandoff = process.argv.includes("--form-handoff");
+const browserPrimitives = process.argv.includes("--browser-primitives");
 const ashbySubmission = process.argv.includes("--ashby-submission");
 const capacityRecovery = process.argv.includes("--private-capacity-recovery");
+const stallRecovery = process.argv.includes("--stall-recovery");
+const stallIntent = "Open the stalled fixture application form and attach the résumé";
 const ashbyHost = "jobs.ashbyhq.com";
 const ashbyPath = "/decagon/7df0a996-5a9f-496f-9f8b-c302983765b2/application";
 const ashbyIntent = "Submit the Decagon fixture application and verify it";
@@ -94,8 +97,26 @@ const submissionResponse = new Promise(resolve => { releaseSubmission = resolve;
 let ashbyGets = 0;
 const ashbyPosts = [];
 let ashbyClickReceipt, ashbyVerification;
+let stallLoads = 0, stallReloadKeptSession = false;
 const handler = async (req, res) => {
   const requested = new URL(req.url, "http://fixture");
+  if (stallRecovery && requested.pathname === "/stalled-offer") {
+    stallLoads++;
+    stallReloadKeptSession = stallLoads > 1 && req.headers.cookie === "fixture-session=active";
+    res.writeHead(200, {"Cache-Control":"no-store", "Content-Type":"text/html", "Set-Cookie":"fixture-session=active; Path=/"});
+    res.end(`<button>Your profile</button>
+      <button id="redeem" ${stallReloadKeptSession ? "" : "hidden"}>Get now</button>
+      <section id="application" hidden>
+        <h2>Application form ready</h2><input id="resume" type="file"><p id="file-status"></p>
+      </section>
+      <script>
+        document.querySelector('#redeem').onclick = () => document.querySelector('#application').hidden = false;
+        document.querySelector('#resume').onchange = async event => {
+          document.querySelector('#file-status').textContent = await event.target.files[0].text();
+        };
+      </script>`);
+    return;
+  }
   const seed = Number(requested.searchParams.get("seed") ?? 1);
   if (!Number.isInteger(seed) || seed < 1 || seed > browserRecoverySeeds) {
     res.writeHead(404).end();
@@ -105,6 +126,15 @@ const handler = async (req, res) => {
   if (capacityRecovery && requested.pathname.startsWith("/capacity/")) {
     if (req.method === "POST") submissions++;
     res.setHeader("Content-Type", "text/html");
+    if (requested.pathname === "/capacity/seed") {
+      res.setHeader("Set-Cookie", "fixture-account=present; Path=/; HttpOnly");
+    }
+    if (requested.pathname === "/capacity/account") {
+      const signedIn = req.headers.cookie?.includes("fixture-account=present");
+      res.end(signedIn ? "<h1>Account fixture shortlist</h1>" :
+        '<h1>Public jobs</h1><dialog open><h2>Sign in to view more jobs</h2><button>Sign in with Email</button></dialog>');
+      return;
+    }
     const dirty = requested.pathname === "/capacity/dirty";
     res.end(`<!doctype html><title>Capacity fixture</title><h1>${requested.pathname}</h1>
       ${dirty ? '<form method="post"><input id="scratch" type="password"></form><script>document.querySelector("#scratch").value="fixture only";</script>' : ""}`);
@@ -174,6 +204,46 @@ const handler = async (req, res) => {
     res.end(heldoutCombobox(style,input.profileRows,savedProfiles.get(req.url) ?? {}));
     return;
   }
+  if (requested.pathname === "/browser-primitives") {
+    const expires = requested.searchParams.has("expired");
+    const ambiguous = requested.searchParams.has("ambiguous");
+    const duringAction = requested.searchParams.has("during");
+    res.writeHead(200, {"Cache-Control":"no-store", "Content-Type":"text/html; charset=utf-8"});
+    res.end(`<!doctype html><title>Browser recovery fixture</title>
+      <button id="replace">Rerender offer</button>
+      <section aria-label="Offer"><button id="offer">Get now</button></section>
+      <p id="replaced"></p><p id="offer-status"></p>
+      <label>Start month <input id="month" type="month"></label><p id="month-events"></p>
+      <label>Application source <select id="native-source"><option value="">Choose</option><option value="linkedin">LinkedIn</option></select></label>
+      <dialog><h1>Your session has expired</h1><button id="restore">Go back to home page</button></dialog>
+      ${duringAction ? '<label>Company <input id="retry-field"></label><div aria-hidden="true">' + '<i></i>'.repeat(128) + '</div>' : ''}
+      <script>
+        const byId = id => document.getElementById(id);
+        const replace = () => {
+          byId("offer").outerHTML = '<button id="replacement">Get now</button>' + (${ambiguous} ? '<button id="other">Get now</button>' : '');
+          document.querySelectorAll("section button").forEach(button => button.onclick = () => {
+            byId("offer-status").textContent = "Offer opened";
+            fetch("/manual-event/offer-opened");
+          });
+          byId("replaced").textContent = "Target replaced";
+        };
+        byId("replace").onclick = replace;
+        if (${duringAction}) byId("retry-field").addEventListener("focus", event => {
+          event.target.outerHTML = '<input id="retry-field">';
+          byId("retry-field").addEventListener("input", () => fetch("/manual-event/input-after-rerender"));
+        }, {once:true});
+        for (const type of ["input", "change"]) byId("month").addEventListener(type, event => {
+          byId("month-events").textContent += event.type + ":" + event.target.value + " ";
+        });
+        const dialog = document.querySelector("dialog");
+        if (${expires}) dialog.showModal();
+        byId("restore").onclick = () => {
+          dialog.close();
+          fetch("/manual-event/restored-session");
+        };
+      </script>`);
+    return;
+  }
   if (req.url.startsWith("/searchable-profile")) {
     if (req.method === "POST") {
       let body = "";
@@ -184,12 +254,14 @@ const handler = async (req, res) => {
       return;
     }
     const saved = savedProfiles.get(req.url) || {};
+    const company = req.url.endsWith("?without-proof");
+    const rows = company ? [["skill","Company location","Burnaby","Burnaby, BC"], ...input.profileRows.slice(1)] : input.profileRows;
     if (savedProfiles.has(req.url)) profileReadbacks++;
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.end(`<!doctype html><title>Searchable profile fixture</title>
-      ${input.profileRows.map(([id,name,,option]) => `<p><label>${name} <input id="${id}" role="combobox" aria-autocomplete="list"
-       aria-controls="${id}-options" aria-expanded="false"></label> ${["?without-proof","?manual"].some(suffix => req.url.endsWith(suffix))
+      ${rows.map(([id,name,,option]) => `<p><label>${name} <input ${company && id === "skill" ? "" : `id="${id}"`} data-field="${id}" role="combobox" aria-autocomplete="list"
+       ${req.url.endsWith("?manual") ? "" : `aria-controls="${id}-options"`} aria-expanded="false"></label> ${["?without-proof","?manual","?widget-value"].some(suffix => req.url.endsWith(suffix))
          ? `<span id="${id}-saved">${saved[id] || "Empty"}</span>`
          : `<output for="${id}" id="${id}-saved">${saved[id] || "Empty"}</output>`}</p>
        ${req.url.endsWith("?decoy") ? `<p id="${id}-decoy">${option}</p>` : ""}`).join("")}
@@ -202,18 +274,18 @@ const handler = async (req, res) => {
       document.getElementById('change')?.addEventListener('click', () => {
         document.getElementById('skill-saved').textContent = 'Different value';
       });
-      for (const [id, , query, label] of ${JSON.stringify(input.profileRows)}) {
-        const input = document.getElementById(id);
+      for (const [id, , query, label] of ${JSON.stringify(rows)}) {
+        const input = document.querySelector('[data-field="' + id + '"]');
         const list = document.getElementById(id + "-options");
         let timer;
         const choose = (selectedLabel) => {
           if (location.search === "?interrupted") fetch('/manual-event/uncertain-option');
           else {
             values[id] = selectedLabel;
-            document.getElementById(id + "-saved").textContent = selectedLabel;
+            if (location.search !== "?widget-value") document.getElementById(id + "-saved").textContent = selectedLabel;
             if (location.search === "?manual") fetch('/manual-event/selected-' + id);
           }
-          input.value = "";
+          input.value = location.search === "?widget-value" ? selectedLabel : "";
           input.setAttribute("aria-expanded", "false");
           input.removeAttribute("aria-activedescendant");
           list.hidden = true;
@@ -227,7 +299,8 @@ const handler = async (req, res) => {
           timer = setTimeout(() => {
             list.replaceChildren();
             list.removeAttribute("aria-busy");
-            if (input.value !== query && !(location.search === "?refreshed" && id === "skill" && input.value === "Py")) return;
+            const defaultWidgetQuery = ["?without-proof","?widget-value"].includes(location.search) && input.value === label.slice(0, -1);
+            if (input.value !== query && !defaultWidgetQuery && !(location.search === "?refreshed" && id === "skill" && input.value === "Py")) return;
             const labels = id === "employer" ? [label, query + " · Toronto"] : [label];
             if (location.search === "?ambiguous") labels.push(label);
             labels.forEach((text, i) => {
@@ -450,7 +523,54 @@ const handler = async (req, res) => {
   const application = deferredApplication || intent === "Submit the disposable application";
   let call;
   let answer = "Browser action finished.";
-  if (capacityRecovery && intent.startsWith("Capacity fixture ")) {
+  if (stallRecovery && intent === stallIntent) {
+    const results = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool");
+    const count = results.length;
+    const value = count ? JSON.parse(results.at(-1).content.replace(/^Tool failed: /, "")) : {};
+    const tool = (name, args = {}) => ({name, arguments:args});
+    if (count === 0) call = tool("browser_open", {url:fixture + "/stalled-offer"});
+    else if (count === 1) call = tool("browser_snapshot");
+    else if (count < 8) call = tool("browser_inspect", {selector:`#redeem, #missing-${count}`, limit:1});
+    else if (count === 8) {
+      assert(messages.some(m => m.role === "system" && m.content.includes("Recover on the same authorized tab")));
+      call = tool("browser_snapshot");
+    } else if (count === 9) {
+      assert(value.controls.some(control => control.name === "Your profile"));
+      assert(!value.controls.some(control => control.name === "Get now"));
+      call = tool("browser_reload", {observation_id:value.observation_id});
+    } else if (count === 10) call = tool("browser_snapshot");
+    else if (count === 11) {
+      assert.equal(value.target_id, JSON.parse(results[8].content).target_id);
+      const control = value.controls.find(control => control.name === "Get now");
+      call = tool("browser_click", {target:control.ref, observation_id:value.observation_id,
+        expected_selector:"#application h2", expected_text:"Application form ready"});
+    } else if (count === 12) {
+      assert.equal(value.receipt?.state, "verified", last.content);
+      call = tool("browser_upload", {target:"#resume", path:"inputs/missing-resume.txt"});
+    } else if (count === 13 || count === 14) {
+      assert.equal(value.error_code, "browser_upload_reference_required", last.content);
+      assert.equal(value.input_dispatched, false);
+      call = tool("browser_upload", {target:"#resume", path:count === 13 ? "inputs/missing-resume.txt" : "inputs/resume.txt"});
+    } else if (count === 15) {
+      assert.equal(value.upload_receipt_ids?.length, 1, last.content);
+      call = tool("browser_inspect", {selector:"#file-status"});
+    } else {
+      assert(value.matches.items.some(item => item.text === "resume-fixture-bytes"), last.content);
+      answer = "Opened the application form and attached the résumé.";
+    }
+  } else if (capacityRecovery && intent === "Read my fixture shortlist after the sign-in prompt") {
+    const url = `http://127.0.0.1:${server.address().port}/capacity/account`;
+    const result = last.role === "tool" ? JSON.parse(last.content) : {};
+    if (last.role !== "tool") call = {name:"browser_open",arguments:{url}};
+    else if (result.profile === "comet") {
+      assert(result.text.includes("Account fixture shortlist"));
+      answer = "I read the shortlist in Comet.";
+    } else {
+      assert.equal(result.browser_access?.kind,"sign_in",JSON.stringify(result));
+      assert.deepEqual(result.browser_access.eligible_personal_profiles,["comet"]);
+      call = result.browser_access.account_open;
+    }
+  } else if (capacityRecovery && intent.startsWith("Capacity fixture ")) {
     if (last.role === "tool") answer = last.content;
     else call = {name:"browser_open", arguments:{profile:"private", url:intent.slice("Capacity fixture ".length)}};
   } else if (ashbySubmission && intent === ashbyIntent) {
@@ -498,6 +618,106 @@ const handler = async (req, res) => {
     else if (toolCount === 3) call = click("close");
     else if (toolCount === 5) call = click("save");
     else answer = "Checked the profile save.";
+  } else if (browserPrimitives && (/^(Rerender fixture|Retry rerender fixture|Ambiguous rerender fixture|Expired session fixture)$/.test(intent)
+      || (intent.startsWith("Continue from the saved checkpoint.") && messages.some(message => message.content === "Expired session fixture")))) {
+    const ambiguous = intent.startsWith("Ambiguous");
+    const expired = intent.startsWith("Expired");
+    const retry = intent.startsWith("Retry");
+    const continued = intent.startsWith("Continue from the saved checkpoint.");
+    const replies = messages.filter(message => message.role === "tool");
+    const recent = messages.slice(messages.findLastIndex(message => message.role === "user") + 1).filter(message => message.role === "tool");
+    const count = recent.length;
+    const parsed = reply => JSON.parse(reply.content.replace(/^Tool failed: /, ""));
+    const tool = (name, args = {}) => ({name, arguments:args});
+    const target = (obs, id) => ({target:obs.controls.find(control => control.id === id).ref, observation_id:obs.observation_id});
+    if (count === 0 && !continued) call = tool("browser_open", {url:fixture + "/browser-primitives" + (expired ? "?expired" : ambiguous ? "?ambiguous" : retry ? "?during" : "")});
+    else if (expired) {
+      if (count === 1) {
+        const open = parsed(recent[0]);
+        assert.equal(open.browser_access?.kind,"session_expired");
+        assert.equal(open.manual_handoff?.kind,"session");
+        call = tool("browser_reload", {observation_id:open.observation_id});
+      } else if (count === 2) {
+        assert.equal(parsed(recent[1]).error_code,"browser_handoff_pending");
+        call = tool("list_workspace_files");
+      } else answer = "The tab is waiting for the session to be restored. I checked the workspace.";
+    } else if (continued) {
+      if (count === 0) call = tool("browser_snapshot");
+      else if (count === 1) {
+        const observed = parsed(recent[0]);
+        assert(observed.returned_handoffs?.length);
+        assert.equal(observed.browser_access,undefined);
+        call = tool("browser_fill", {...target(observed,"month"),text:"2023-01"});
+      } else {
+        assert.equal(parsed(recent[1]).receipt?.state,"verified");
+        answer = "Restored access on the original tab and filled the month.";
+      }
+    } else if (retry) {
+      if (count === 1) call = tool("browser_fill",{
+        ...target(parsed(recent[0]),"retry-field"),text:"FirstRatio",
+      });
+      else if (count === 2) {
+        const fill = parsed(recent[1]);
+        if (fill.execution_phase === "uncertain") {
+          assert.equal(fill.error_code,"action_outcome_uncertain");
+          call = tool("browser_receipts");
+        } else {
+          assert.equal(fill.receipt?.state,"verified",recent[1].content);
+          assert.equal(fill.target_refreshed,true);
+          call = tool("browser_validate",{assertions:[{selector:"#retry-field",property:"value",expected:"FirstRatio"}]});
+        }
+      } else {
+        const proof = parsed(recent[2]);
+        if (parsed(recent[1]).execution_phase === "uncertain") {
+          assert.equal(proof.receipts?.length,1);
+          assert.equal(proof.receipts[0].request_id,parsed(recent[1]).request_id);
+          answer = "The original fill is unconfirmed and remains fenced.";
+        } else {
+          assert.equal(proof.validation?.passed,true);
+          answer = "Filled the replacement after the browser rejected the old target.";
+        }
+      }
+    } else if (count === 1) call = tool("browser_click", {
+      ...target(parsed(recent[0]),"replace"),expected_selector:"#replaced",expected_text:"Target replaced",
+    });
+    else if (count === 2) call = tool("browser_click", {
+      ...target(parsed(recent[0]),"offer"),expected_selector:"#offer-status",expected_text:"Offer opened",
+    });
+    else if (count === 3 && ambiguous) {
+      assert.equal(parsed(recent[2]).error_code,"stale_observation");
+      answer = "The replacement was ambiguous.";
+    } else if (count === 3) {
+      const click = parsed(replies.at(-1));
+      assert.equal(click.receipt?.state,"verified");
+      assert.equal(click.target_refreshed,true);
+      call = tool("browser_snapshot");
+    } else if (count === 4) call = tool("browser_fill", {...target(parsed(recent[3]),"month"),text:"2023-13"});
+    else if (count === 5) {
+      const invalid = parsed(recent[4]);
+      assert.equal(invalid.error_code,"month_input_invalid");
+      assert.equal(invalid.execution_phase,"not_dispatched");
+      call = tool("browser_fill", {...target(parsed(recent[3]),"month"),text:"2023-01"});
+    } else if (count === 6) {
+      assert.equal(parsed(recent[5]).receipt?.state,"verified");
+      call = tool("browser_validate",{assertions:[
+        {selector:"#month",property:"value",expected:"2023-01"},
+        {selector:"#month-events",property:"text",expected:"input:2023-01 change:2023-01"},
+      ]});
+    } else if (count === 7) {
+      assert.equal(parsed(recent[6]).validation?.passed,true);
+      call = tool("browser_script",{code:"return browser.mouse.click({x:12});"});
+    } else if (count === 8) {
+      const malformed = parsed(recent[7]);
+      assert.equal(malformed.error_code,"script_invalid_operation_arguments");
+      assert.equal(malformed.input_dispatched,false);
+      call = tool("browser_fill", {...target(parsed(recent[3]),"month"),text:"2023-02"});
+    } else if (count === 9) {
+      assert.equal(parsed(recent[8]).receipt?.state,"verified",recent[8].content);
+      call = tool("browser_select", {...target(parsed(recent[3]),"native-source"),option:"LinkedIn",search:"LinkedIn"});
+    } else {
+      assert.equal(parsed(recent[9]).receipt?.state,"verified",recent[9].content);
+      answer = "Opened the replacement and verified the month.";
+    }
   } else if (formHandoff && /^(Manual dropdown fixture|Continue the manual dropdown fixture|Interrupted dropdown fixture)$/.test(intent)) {
     const continued = intent.startsWith("Continue");
     const interrupted = intent.startsWith("Interrupted");
@@ -515,7 +735,34 @@ const handler = async (req, res) => {
     else if (interrupted && count === 4) call = tool("browser_reconcile",{request_id:value.receipts[0].request_id,mode:"original"});
     else if (!interrupted && !continued && count === 4) call = tool("list_workspace_files");
     else answer = "Checked the field and finished independent work.";
-  } else if (lateSavedProof && /^Late saved proof (record|amend|implicit|stale|changed|partial|cross-request)$/.test(intent)) {
+  } else if (lateSavedProof && intent === "Browser validation recovery fixture") {
+    const replies = messages.slice(messages.findLastIndex(message => message.role === "user") + 1)
+      .filter(message => message.role === "tool");
+    const step = replies.length;
+    const parsed = reply => JSON.parse(reply.content.replace(/^Tool failed: /,""));
+    const value = step ? parsed(replies.at(-1)) : {};
+    const tool = (name, arguments_) => ({name,arguments:arguments_});
+    const field = selector => ({selector,property:"text",expected:profileRows[0][3]});
+    const current = {assertions:[field("#skill-saved")],after_reload:"current"};
+    if (step === 0) call = tool("browser_open", {url:fixture + "/searchable-profile?late-validation-recovery"});
+    else if (step <= 3) call = tool("browser_validate", {assertions:[field("#missing-saved-field")]});
+    else if (step === 4) {
+      assert.equal(parsed(replies[1]).validation.checks[0].reason_code,"selector_missing");
+      assert.equal(value.error_code,"recovery_exhausted");
+      call = tool("browser_validate",{assertions:[field("#skill-saved")]});
+    } else if (step === 5) {
+      assert.equal(value.validation.passed,true);
+      call = tool("browser_validate",current);
+    } else if (step === 6) {
+      assert.equal(value.error_code,"saved_view_unverified");
+      call = tool("browser_snapshot",{});
+    } else if (step === 7) call = tool("browser_reload",{observation_id:value.observation_id});
+    else if (step === 8) call = tool("browser_validate",current);
+    else {
+      assert.equal(value.persistence?.verified,true);
+      answer = "Verified the saved field after reloading.";
+    }
+  } else if (lateSavedProof && /^Late saved proof (record|amend|implicit|combined|stale|changed|partial|cross-request)$/.test(intent)) {
     const mode = intent.split(" ").at(-1);
     const results = messages.slice(messages.findLastIndex(m => m.role === "user") + 1)
       .filter(m => m.role === "tool");
@@ -528,27 +775,44 @@ const handler = async (req, res) => {
     else {
       const steps = mode === "amend" ? results.slice(1) : results;
       const check = steps[3];
-      const previous = check && JSON.parse(check.content);
+      const previous = mode === "combined" ? value.readback ?? lateProofResults.get(mode) : check && JSON.parse(check.content);
       const proof = previous && {type:"browser_saved_fields",target_id:previous.page.target_id,source_url:target,assertions};
       if (previous) lateProofResults.set(mode, previous);
       if (steps.length === 0) call = tool("browser_open",{url:target});
       else if (steps.length === 1) call = tool("browser_snapshot");
-      else if (steps.length === 2) call = tool("browser_reload",{observation_id:value.observation_id});
-      else if (steps.length === 3) call = tool("browser_validate",{after_reload:last.tool_call_id,
+      else if (steps.length === 2) call = tool("browser_reload",{observation_id:value.observation_id,
+        ...(mode === "combined" && {assertions})});
+      else if (steps.length === 3 && mode === "combined") {
+        assert(previous?.persistence?.verified,last.content);
+        call = tool("record_required_outcomes",{
+          outcomes:[{...requirement,proof}],saved_validation_ref:previous.validation_evidence_reference,
+        });
+      }
+      else if (mode === "combined") answer = "Checked the saved profile.";
+      else if (steps.length === 3) call = tool("browser_validate",{after_reload:mode === "implicit" ? "current" : last.tool_call_id,
         assertions:mode === "partial" ? assertions.slice(0,1) : assertions});
       else if (steps.length === 4 && ["stale","changed"].includes(mode)) call = tool("browser_snapshot");
       else if (steps.length === 5 && mode === "stale") call = tool("browser_reload",{observation_id:value.observation_id});
       else if (steps.length === 5 && mode === "changed") call = tool("browser_click",{
         target:value.controls.find(control => control.id === "change").ref,observation_id:value.observation_id,
       });
+      else if (mode === "amend" && steps.length === 4) call = tool("record_outcome_evidence",{
+        outcome_id:requirement.id,reference:previous.validation_evidence_reference,
+      });
+      else if (mode === "amend" && steps.length === 5) {
+        const failure = JSON.parse(last.content.replace(/^Tool failed: /, ""));
+        assert.equal(failure.reason_code,"missing_proof");
+        assert.equal(failure.next_call?.name,"amend_required_outcome");
+        assert.deepEqual(failure.next_call.arguments.proof,proof);
+        assert.equal(failure.next_call.arguments.saved_validation_ref,previous.validation_evidence_reference);
+        call = failure.next_call;
+      }
       else if (steps.length === (["stale","changed"].includes(mode) ? 6 : 4)) {
         const saved_validation_ref = mode === "cross-request" ? lateProofResults.get("record").validation_evidence_reference : `tool:${check.tool_call_id}`;
-        call = mode === "amend" ? tool("amend_required_outcome",{id:requirement.id,proof,saved_validation_ref,
-          reason:"Declare the exact saved values after identifying the target"}) :
-          tool("record_required_outcomes",{outcomes:[{...requirement,proof}],...(mode === "implicit" ? {} : {saved_validation_ref})});
+        call = tool("record_required_outcomes",{outcomes:[{...requirement,proof}],...(mode === "implicit" ? {} : {saved_validation_ref})});
       } else answer = "Checked the saved profile.";
     }
-  } else if (searchableSelect && /^Autocomplete fixture (saved|discard|ambiguous|disabled|without-proof|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
+  } else if (searchableSelect && /^Autocomplete fixture (saved|combined|discard|ambiguous|disabled|without-proof|widget-value|refreshed|observed|decoy|cross-frame|shorter|shorter-normalized)$/.test(intent)) {
     const mode = intent.split(" ").at(-1);
     const shortenedSearch = mode.startsWith("shorter");
     const replies = messages.slice(messages.findLastIndex(m => m.role === "user") + 1).filter(m => m.role === "tool");
@@ -560,13 +824,14 @@ const handler = async (req, res) => {
     evidence.replies = replies.map(reply => reply.content.slice(0, 500));
     if (value.receipt?.action === "select") evidence.selected = value;
     if (value.validation) evidence.validation = value;
+    if (value.readback) evidence.validation = value.readback;
     autocompleteEvidence.set(mode, evidence);
-    const singleSelection = shortenedSearch || ["ambiguous","disabled","without-proof","observed","decoy","cross-frame"].includes(mode);
+    const singleSelection = shortenedSearch || ["ambiguous","disabled","without-proof","widget-value","observed","decoy","cross-frame"].includes(mode);
     const transport = (id, label, option, search, observation = value) => {
       const control = observation.controls?.find(c => c.id === id || c.name === label);
       return control?.selection_tool === "browser_select" && tool("browser_select", {
         target:control.ref, observation_id:observation.observation_id,
-        option, ...(search && {search}), ...(shortenedSearch || ["without-proof","observed"].includes(mode) ? {} :
+        option, ...(search && {search}), ...(shortenedSearch || ["without-proof","widget-value","observed"].includes(mode) ? {} :
           {commit_assertion:{selector:`#${id}-${mode === "decoy" ? "decoy" : mode === "cross-frame" ? "foreign" : "saved"}`,text:option}}),
       });
     };
@@ -584,19 +849,37 @@ const handler = async (req, res) => {
       call = transport("skill","Skill","Python","Python");
     }
     else if (mode === "refreshed" && count === 5) answer = lastReply.content;
-    else if (singleSelection && count === 3) answer = lastReply.content;
-    else if (mode === "saved" && [3,4].includes(count)) {
+    else if (mode === "without-proof" && count === 3) {
+      const form = value.form_observation;
+      call = tool("browser_click",{target:form.controls.find(control => control.id === "save").ref,
+        observation_id:form.observation_id,observe_after:true,expected_selector:"#status",expected_text:"Saved"});
+    } else if (mode === "without-proof" && count === 4) {
+      call = tool("browser_reload",{observation_id:value.form_observation.observation_id,
+        assertions:[evidence.selected.committed_value]});
+    } else if (mode === "without-proof" && count === 5) {
+      assert.equal(value.readback?.persistence?.verified,true);
+      answer = "Verified saved company location after reload.";
+    } else if (singleSelection && count === 3) answer = lastReply.content;
+    else if (["saved","combined"].includes(mode) && [3,4].includes(count)) {
       const [id,label,search,option] = profileRows[count-2];
       assert(value.form_observation?.observation_id, lastReply.content);
       call = transport(id,label,option,search,value.form_observation);
       assert(call, lastReply.content);
-    } else if (mode === "saved" && count === 5) {
+    } else if (["saved","combined"].includes(mode) && count === 5) {
       const form = value.form_observation;
       assert(form?.observation_id, lastReply.content);
       call = tool("browser_click", {
         target:form.controls.find(c=>c.name==="Save profile").ref, observation_id:form.observation_id,
-        expected_selector:"#status",expected_text:"Saved",
+        ...(mode === "combined" ? {observe_after:true} : {expected_selector:"#status",expected_text:"Saved"}),
       });
+    } else if (mode === "combined" && count === 6) {
+      assert(value.form_observation?.observation_id,lastReply.content);
+      call = tool("browser_reload",{observation_id:value.form_observation.observation_id,
+        assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
+      });
+    } else if (mode === "combined" && count === 7) {
+      assert(value.readback?.persistence?.verified,lastReply.content);
+      answer = "Checked all three saved values.";
     } else if (mode === "saved" && count === 6) call = tool("browser_snapshot");
     else if (mode === "saved" && count === 7) call = tool("browser_reload",{observation_id:value.observation_id});
     else if (mode === "saved" && count >= 9) answer = lastReply.content;
@@ -606,7 +889,9 @@ const handler = async (req, res) => {
     });
     else if ([1,3,5,7].includes(count)) call = tool("browser_snapshot");
     else if ([2,4,6].includes(count)) {
-      const [id,label,search,option] = profileRows[shortenedSearch ? 1 : count/2-1];
+      const [id,label,search,option] = mode === "without-proof"
+        ? ["skill","Company location",null,"Burnaby, BC"]
+        : profileRows[shortenedSearch ? 1 : count/2-1];
       const searchText = mode === "shorter-normalized" ? option.replace(" · ", " ") : mode === "shorter" ? null : search;
       call = transport(id,label,option,searchText);
       if (!call) answer = JSON.stringify({error:"Fixture did not expose the expected control",id,value});
@@ -616,6 +901,9 @@ const handler = async (req, res) => {
       assertions:profileRows.map(([id,,,option])=>({selector:`#${id}-saved`,property:"text",expected:option})),
     });
     else answer = lastReply.content;
+  } else if (["fill denied", "fill manual fallback"].includes(intent) && payload.messages.some(message =>
+    message.role === "tool" && message.content.includes("The user declined this browser action"))) {
+    answer = "The user denied this browser action.";
   } else if (last.role === "tool") {
     let recordedOutcomes = false;
     try { recordedOutcomes = Array.isArray(JSON.parse(last.content).accepted); } catch {}
@@ -684,7 +972,7 @@ const handler = async (req, res) => {
     notifyModelStarted();
     await panelChanged;
     answer = "This stale response should be superseded.";
-  } else if (intent.includes("Browser panel update:") && intent.includes("selected profile is comet")) {
+  } else if (intent.includes("Browser panel update:") && intent.includes("selected managed profile is comet")) {
     answer = "The executor received the Comet selection.";
   } else if (intent === "use Comet for the account fixture") {
     call = {name:"browser_open", arguments:{profile:"comet",url:`http://127.0.0.1:${server.address().port}/uas/login`}};
@@ -793,6 +1081,20 @@ async function browserPost(name, payload = {}) {
     bindingId: current.bindingId,
     ...payload,
   });
+}
+async function testPanelSteering() {
+  await browserPost("promote", { target: "profile:private" });
+  const steering = turn("wait for panel switch", "panel-steering");
+  try {
+    await Promise.race([modelStarted, sleep(10000).then(() => {
+      throw Error("Fixture model did not start");
+    })]);
+    await browserPost("promote", { target: "profile:comet", consent: true });
+  } finally {
+    releaseModel();
+  }
+  assert.equal((await steering).message, "The executor received the Comet selection.");
+  assert.equal((await state()).selectedProfile, "comet");
 }
 async function turn(message, id) {
   const body = { session_id: chat, client_request_id: id, message };
@@ -966,7 +1268,7 @@ async function testLiveProfileChoice() {
 }
 
 let profileEndpoint;
-async function testPrivateCapacity(daemonRoot) {
+async function testPrivateCapacity(daemonRoot, restartHost) {
   const all = [];
   const profile = id => path.join(daemonRoot, "private-profiles", createHash("sha256").update(id).digest("hex"));
   const browserState = id => ok(`/api/sessions/${id}/browser/state`);
@@ -1039,6 +1341,12 @@ async function testPrivateCapacity(daemonRoot) {
     assert(original.tabs.some(tab=>tab.url.endsWith("/saved-b")));
     age(blank,25);
     age(dirty,27);
+    const signedIn = await newChat();
+    const switched = await ok(`/api/sessions/${signedIn}/browser/promote`, {
+      bindingId:(await browserState(signedIn)).bindingId, target:"profile:comet", consent:true,
+    });
+    assert.equal(switched.selectedProfile,"comet");
+    assert.equal(switched.connected,true,"A full private pool must not block an already-running personal browser");
     const a = await newChat();
     const b = await newChat();
     const requester = await browserState(a);
@@ -1049,7 +1357,10 @@ async function testPrivateCapacity(daemonRoot) {
     const stale = await direct(a,"recover_private_capacity",{binding_id:requester.bindingId,candidates:[candidate]});
     assert.equal(stale.error?.code,"browser_capacity_exceeded");
     assert.equal((await browserState(blank)).connected,true);
-    age(blank,25);
+    // Profiles created before activity tracking still count against capacity.
+    fs.unlinkSync(path.join(profile(blank),"activity.json"));
+    const old = new Date(Date.now()-25*3600000);
+    for (const name of ["session.json","chrome/DevToolsActivePort"]) fs.utimesSync(path.join(profile(blank),name),old,old);
     const [first, second] = await Promise.all([open(a,"request-a"),open(b,"request-b")]);
     const attempts = await Promise.all([result(a,first),result(b,second)]);
     const success = attempts.findIndex(card=>card?.status==="done");
@@ -1109,7 +1420,15 @@ async function testPrivateCapacity(daemonRoot) {
     assert.match(partial.runtimeRecovery,/yet to be verified/);
     assert(fs.existsSync(resumeMarker));
     assert.equal(submissions,0);
-    console.log("Private browser capacity recovery preserved drafts, handled concurrent opens and delayed shutdown, and reported an incomplete tab restore.");
+    age(waiting,26);
+    await restartHost();
+    await until(async () => !(await browserState(waiting)).connected);
+    assert.equal((await browserState(dirty)).connected,true);
+    const account = await ok("/api/chat/send", {session_id:waiting,client_request_id:"inline-sign-in",
+      message:"Read my fixture shortlist after the sign-in prompt"});
+    assert.match(account.message,/shortlist in Comet/);
+    assert.equal((await browserState(waiting)).selectedProfile,"comet");
+    console.log("Private capacity and startup cleanup preserved draft and restore state, handled older profiles and concurrent opens, and allowed Comet at capacity.");
   } finally {
     await Promise.all(all.map(id=>stopChrome(id).catch(()=>{})));
   }
@@ -1123,8 +1442,8 @@ async function run() {
     path.join(root, "bin/curl"),
   );
   const endpoints = {};
-  // Only profile-switching scenarios need the two externally managed browsers.
-  for (const name of privateOnly || liveRecovery || capacityRecovery ? [] : ["chrome", "comet"]) {
+  // Use externally managed profiles only for scenarios that need them.
+  for (const name of privateOnly || liveRecovery ? [] : capacityRecovery ? ["comet"] : ["chrome", "comet"]) {
     const profile = path.join(root, name);
     fs.mkdirSync(profile);
     start(chrome, [
@@ -1133,7 +1452,7 @@ async function run() {
       "--no-default-browser-check",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
-      liveProfiles && name === "comet" ? fixture + "/seed" : "about:blank",
+      capacityRecovery ? fixture + "/capacity/seed" : liveProfiles && name === "comet" ? fixture + "/seed" : "about:blank",
     ]);
     const port = await until(
       () =>
@@ -1169,6 +1488,7 @@ async function run() {
     KAGEHA_BROWSER_STATE_DIR: daemonRoot,
     KAGEHA_CHROME_CDP_ENDPOINT: profileEndpoint,
     KAGEHA_COMET_CDP_ENDPOINT: endpoints.comet,
+    KAGEHA_RESOURCE_DIR: process.env.KAGEHA_TEST_RESOURCE_DIR || path.resolve(crate, "../../resources"),
   };
   if (liveProfiles || liveRecovery) {
     Object.assign(env, {
@@ -1182,9 +1502,6 @@ async function run() {
     delete env.KAGEHA_PROVIDER_URL;
     delete env.KAGEHA_CHROME_CDP_ENDPOINT;
     if (liveRecovery) delete env.KAGEHA_COMET_CDP_ENDPOINT;
-  }
-  if (process.env.KAGEHA_BROWSER_RECOVERY) {
-    env.KAGEHA_BROWSER_RECOVERY = process.env.KAGEHA_BROWSER_RECOVERY;
   }
   if (personalNavigation) {
     env.KAGEHA_PERSONAL_GATEWAY = fixture;
@@ -1206,13 +1523,89 @@ async function run() {
     return child;
   }
   const host = await startHost();
-  if (capacityRecovery) return testPrivateCapacity(daemonRoot);
+  if (capacityRecovery) return testPrivateCapacity(daemonRoot, async () => {
+    const exited = once(host,"exit");
+    host.kill();
+    await exited;
+    await startHost();
+  });
   if (personalChannels) {
     const { testPersonalBrowser } = await import("../../../integrations/personal/browser-acceptance.mjs");
     return testPersonalBrowser({ root, base, token, fixture, pageTitle, visits, endpoints, ok, until });
   }
   if (liveProfiles) return testLiveProfileChoice();
   chat = (await ok("/api/sessions", {})).session_id;
+  if (stallRecovery) {
+    await ok("/api/permissions", {session_id:chat, profile:"full", confirm_full:true});
+    const form = new FormData();
+    form.append("file", new Blob(["resume-fixture-bytes"]), "resume.txt");
+    const uploaded = await fetch(`${base}/api/sessions/${chat}/upload`, {
+      method:"POST", headers:{Authorization:`Bearer ${token}`}, body:form,
+    });
+    assert.equal(uploaded.status, 200);
+    const result = await turn(stallIntent, "stall-recovery");
+    assert.equal(result.status, "success", JSON.stringify(result));
+    assert.equal(result.message, "Opened the application form and attached the résumé.");
+    assert.equal(stallLoads, 2);
+    assert(stallReloadKeptSession);
+    console.log("Browser recovery reloaded the signed-in fixture once and verified the corrected résumé upload on the original tab.");
+    return;
+  }
+  if (process.argv.includes("--panel-steering")) {
+    await browserPost("connect");
+    await testPanelSteering();
+    console.log("The in-flight turn received the Comet selection and discarded its stale reply.");
+    return;
+  }
+  if (browserPrimitives) {
+    await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
+    await browserPost("connect");
+    const recovered = await turn("Rerender fixture","browser-primitives-rerender");
+    assert.match(recovered.message,/Opened the replacement/);
+    const retried = await turn("Retry rerender fixture","browser-primitives-retry");
+    assert.match(retried.message,/Filled the replacement|remains fenced/);
+    const retryEvents = (await ok(`/api/sessions/${chat}/events?turn_id=${retried.turn_id}`)).events;
+    assert.equal(retryEvents.filter(event => event.tool_card?.name === "browser_fill" && event.tool_card.status === "pending").length,1);
+    if (retried.message.includes("Filled the replacement")) await until(() => manualEvents.includes("/manual-event/input-after-rerender"));
+    assert(manualEvents.filter(path => path === "/manual-event/input-after-rerender").length <= 1);
+    const ambiguous = await turn("Ambiguous rerender fixture","browser-primitives-ambiguous");
+    assert.match(ambiguous.message,/replacement was ambiguous/);
+    await until(() => manualEvents.some(path => path === "/manual-event/offer-opened"));
+    assert.equal(manualEvents.filter(path => path === "/manual-event/offer-opened").length,1);
+
+    const expired = await turn("Expired session fixture","browser-primitives-expired");
+    const events = (await ok(`/api/sessions/${chat}/events?turn_id=${expired.turn_id}`)).events;
+    assert.equal(events.filter(event => event.kind === "browser_manual_handoff").length,1);
+    assert(events.some(event => event.tool_card?.name === "list_workspace_files" && event.tool_card.status === "done"));
+    assert(!events.some(event => event.tool_card?.name === "browser_reload" && event.tool_card.status === "pending"));
+    const page = await state();
+    assert.equal(page.manualHandoff?.kind,"session");
+    const waiting = (await ok("/api/work-inbox")).attention.filter(item => item.session === chat);
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0].id, page.manualHandoff.id);
+    assert.equal(waiting[0].turn, expired.turn_id);
+    assert.equal(waiting[0].detail, "Sign in again");
+    const tab = page.manualHandoff.tabHandle;
+    await browserPost("paint",{displayed:true});
+    const taken = await browserPost("lease",{action:"take",handoffId:page.manualHandoff.id});
+    const lease = {handoffId:page.manualHandoff.id,controlGeneration:taken.controlGeneration};
+    const prematureReturn = await api(`/api/sessions/${chat}/browser/lease`, {
+      ...lease,action:"return",bindingId:taken.bindingId,
+    });
+    assert.equal(prematureReturn.status,409);
+    await browserPost("action",{action:"press",key:"Enter",controlGeneration:taken.controlGeneration});
+    await until(() => manualEvents.includes("/manual-event/restored-session"));
+    await browserPost("lease",{...lease,action:"return"});
+    assert.equal((await state()).manualHandoff,null);
+    assert(!(await ok("/api/work-inbox")).attention.some(item => item.id === page.manualHandoff.id));
+    const continued = await ok("/api/chat/send",{session_id:chat,client_request_id:"browser-primitives-continued",
+      message:"Resume task",resume:true,resume_turn_id:expired.turn_id});
+    assert.equal(continued.status,"success",JSON.stringify(continued));
+    assert.match(continued.message,/filled the month/);
+    assert.equal((await state()).tabs.find(item => item.active)?.tabHandle,tab);
+    console.log("Replaced control clicked once, ambiguous control held, native month verified, and one same-tab expired-session handoff resumed.");
+    return;
+  }
   if (formHandoff) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
@@ -1276,7 +1669,11 @@ async function run() {
   if (lateSavedProof) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
-    const modes = (process.env.KAGEHA_PROOF_CASE || "record,amend,implicit,stale,changed,partial,cross-request").split(",");
+    savedProfiles.set("/searchable-profile?late-validation-recovery",
+      Object.fromEntries(profileRows.map(([id,,,option]) => [id,option])));
+    const recovered = await turn("Browser validation recovery fixture","different-fields-validation");
+    assert.equal(recovered.message,"Verified the saved field after reloading.");
+    const modes = (process.env.KAGEHA_PROOF_CASE || "combined,record,amend,implicit,stale,changed,partial,cross-request").split(",");
     for (const mode of modes) {
       savedProfiles.set(`/searchable-profile?late-${mode}`,Object.fromEntries(profileRows.map(([id,,,option]) => [id,option])));
       const before = profileReadbacks;
@@ -1289,7 +1686,7 @@ async function run() {
       const validation = lateProofResults.get(mode)?.persistence;
       console.log(JSON.stringify({mode,attached,saves:profileSaves,readbacks:profileReadbacks-before,validation,bookkeeping:card?.result_preview}));
       assert.equal(validation?.verified,true,JSON.stringify(result));
-      assert.equal(attached,["record","amend","implicit"].includes(mode),JSON.stringify(result));
+      assert.equal(attached,["record","amend","implicit","combined"].includes(mode),JSON.stringify(result));
       assert.equal(result.status,attached ? "success" : "unverified");
       assert.equal(profileReadbacks-before,mode === "stale" ? 3 : 2);
     }
@@ -1299,31 +1696,37 @@ async function run() {
   if (searchableSelect) {
     await ok("/api/permissions",{session_id:chat,profile:"full",confirm_full:true});
     await browserPost("connect");
-    const modes = (process.env.KAGEHA_SELECT_CASE || "observed,decoy,cross-frame,without-proof,refreshed,shorter,shorter-normalized,saved,discard,ambiguous,disabled").split(",");
+    const modes = (process.env.KAGEHA_SELECT_CASE || "observed,decoy,cross-frame,without-proof,widget-value,refreshed,shorter,shorter-normalized,saved,combined,discard,ambiguous,disabled").split(",");
     for (const mode of modes) {
       const shortenedSearch = mode.startsWith("shorter");
       const result = await turn("Autocomplete fixture " + mode, "autocomplete-" + mode);
       const evidence = autocompleteEvidence.get(mode);
       const trace = () => `${mode}: ${JSON.stringify({message:result.message, replies:evidence?.replies})}`;
-      if (mode === "saved" || mode === "discard") {
+      if (["saved","combined","discard"].includes(mode)) {
         // Discarded edits trigger recovery guidance in the assistant's reply.
         // The actual browser validation is the evidence for both outcomes.
         const output = evidence?.validation;
         assert(output, trace());
-        assert.equal(output.persistence?.verified,mode === "saved", JSON.stringify(output));
+        assert.equal(output.persistence?.verified,mode !== "discard", JSON.stringify(output));
         assert.equal(output.validation.checks.length,3);
-        assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "saved" ? 3 : 0);
-      } else if (mode === "observed" || shortenedSearch) {
+        assert.equal(output.validation.checks.filter(check=>check.passed).length,mode === "discard" ? 0 : 3);
+      } else if (["observed","without-proof","widget-value"].includes(mode) || shortenedSearch) {
         const selected = evidence?.selected;
         assert(selected, trace());
         console.log(JSON.stringify({mode,status:selected.receipt?.state,result:selected}));
         assert.equal(selected.receipt?.state,"verified",JSON.stringify(result));
         assert.equal(selected.search_retried,shortenedSearch);
         assert.equal(selected.selection_sent,true);
-      } else if (["without-proof","decoy","cross-frame"].includes(mode)) {
+        if (mode === "without-proof") assert.deepEqual(selected.committed_value,
+          {selector:"#skill-saved",property:"text",expected:"Burnaby, BC"});
+        if (mode === "widget-value") {
+          assert.equal(selected.widget_selection?.label,"Python");
+          assert.equal(selected.committed_value,undefined);
+        }
+      } else if (["decoy","cross-frame"].includes(mode)) {
         const {events} = await ok(`/api/sessions/${chat}/events?turn_id=${result.turn_id}`);
         assert(events.some(event => event.tool_card?.name === "browser_select" &&
-          event.tool_card.result_preview?.includes(mode === "without-proof" ? '"combobox_commit_evidence_required"' : '"combobox_commit_evidence_unassociated"') &&
+          event.tool_card.result_preview?.includes('"combobox_commit_evidence_unassociated"') &&
           event.tool_card.result_preview.includes('"not_dispatched"')), JSON.stringify(result));
       } else if (mode === "refreshed") {
         const selected = evidence?.selected;
@@ -1335,7 +1738,7 @@ async function run() {
         assert.match(result.message,/"selection_sent":false/);
       }
     }
-    assert.equal(profileSaves,Number(modes.includes("saved")));
+    assert.equal(profileSaves,modes.filter(mode => ["saved","combined","without-proof"].includes(mode)).length);
     console.log("Fresh repeated suggestions, exact option proof, and searchable selections persisted only after Save.");
     return;
   }
@@ -1402,14 +1805,9 @@ async function run() {
     const outcome = await turn("Recover the obscured local profile fixture","recovery-guidance");
     await until(() => manualEvents.includes("/manual-event/overlay-saved"));
     const observed = [...guidanceSeen.values()];
-    const mode = process.env.KAGEHA_BROWSER_RECOVERY;
     assert(observed.some(result => result.includes('"element_obscured"')), JSON.stringify(outcome));
-    assert.equal(observed.filter(result => result.includes('"browser_interaction_skill"')).length,
-      ["skill","just-in-time"].includes(mode) ? 1 : 0);
-    assert.equal(observed.filter(result => result.includes('"source":"browser-interaction"')).length,
-      mode === "just-in-time" ? 1 : 0);
     assert.equal(manualEvents.filter(event => event === "/manual-event/overlay-saved").length,1);
-    console.log(JSON.stringify({case:"overlay",mode:mode||"harness",model:"scripted fixture",
+    console.log(JSON.stringify({case:"overlay",mode:"harness",model:"scripted fixture",
       verified:true,saves:1,modelCalls:guidanceModelCalls,elapsedMs:Math.round(performance.now()-started)}));
     return;
   }
@@ -1753,15 +2151,7 @@ async function run() {
   await testPersonalProfilePermission();
   const security = await turn("inspect security fixture", "security-handoff");
   assert.equal(JSON.parse(security.message).browser_access.kind, "security_check");
-  await browserPost("promote", { target: "profile:private" });
-  const steering = turn("wait for panel switch", "panel-steering");
-  await Promise.race([modelStarted, sleep(10000).then(() => { throw Error("Fixture model did not start"); })]);
-  try {
-    await browserPost("promote", { target: "profile:comet", consent: true });
-  } finally {
-    releaseModel();
-  }
-  assert.equal((await steering).message, "The executor received the Comet selection.");
+  await testPanelSteering();
   for (const name of ["chrome", "comet", "alternate", "private", "chrome"]) {
     await browserPost("promote", { target: `profile:${name}`, consent: true });
     assert.equal((await state()).selectedProfile, name);
@@ -1813,7 +2203,6 @@ async function run() {
       (item) => item.path === upload.path,
     ),
   );
-  assert.equal((await ok(`/api/sessions/${chat}/ui-panel`)).enabled, false);
   const truth = await ok(`/api/sessions/${chat}/state`);
   assert.equal(truth.schema_version, 1);
   assert.equal(truth.workspace.schema_version, 1);
@@ -1903,14 +2292,22 @@ async function run() {
     approval_id: approval.approval_id,
     approved: true,
   });
-  assert(JSON.stringify(await changed).includes("upload bytes changed"));
+  const changedUpload = await changed;
+  const { events: changedEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${changedUpload.turn_id}`);
+  assert(changedEvents.some(({tool_card}) => tool_card?.name === "browser_upload"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes('"error_code":"file_changed"')));
+  assert.equal(await pageValue('document.querySelector("#file").files.length'), 1);
+  assert.equal(await pageValue('document.querySelector("#file").files[0].size'), 20);
   const denied = turn("fill denied", "denied");
   approval = await pending();
   await ok("/api/approvals", {
     approval_id: approval.approval_id,
     approved: false,
   });
-  assert(JSON.stringify(await denied).includes("denied"));
+  const deniedResult = await denied;
+  const { events: deniedEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${deniedResult.turn_id}`);
+  assert(deniedEvents.some(({tool_card}) => tool_card?.name === "browser_fill"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes("The user declined this browser action")));
   const cancelled = turn("fill cancel", "cancel");
   approval = await pending();
   await ok("/api/chat/cancel", { session_id: chat, turn_id: approval.turn_id });
@@ -1975,7 +2372,10 @@ async function run() {
   assert.equal(reviewCalls,1);
   assert.equal((await ok(`/api/permissions?session_id=${second}`)).profile,"ask");
   reviewVerdict="deny";
-  assert(JSON.stringify(await turn("fill denied by reviewer","review-deny")).includes("Automatic approval review denied"));
+  const reviewDenied = await turn("fill denied by reviewer","review-deny");
+  const { events: reviewEvents } = await ok(`/api/sessions/${chat}/events?turn_id=${reviewDenied.turn_id}`);
+  assert(reviewEvents.some(({tool_card}) => tool_card?.name === "browser_fill"
+    && tool_card.status === "failed" && tool_card.result_preview?.includes("Automatic approval review denied")));
   const reviewsState=await ok(`/api/permissions?session_id=${chat}`);
   const reviewedDenial=reviewsState.denials.find(d=>d.record.request.action==="browser_fill").record;
   assert.equal((await api("/api/review-overrides",{approval_id:reviewedDenial.id,authority:reviewedDenial.request.authority,expected_revision:reviewedDenial.revision+1})).status,409);

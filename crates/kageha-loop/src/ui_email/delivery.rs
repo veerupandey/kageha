@@ -1,3 +1,4 @@
+use super::handoff;
 use super::{configured, hash, message, require_pair, InboxItem, Pair, ScheduledReply, Thread};
 use crate::{gmail_send, native_auth, ui_settings, ui_store as store, webui::Database};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -71,7 +72,7 @@ pub(super) fn queue(
     let subject = thread.map_or_else(|| subject.to_owned(), Thread::reply_subject);
     let payload = json!({"from":pair.mailbox.address,"to":pair.owner.address,"subject":subject,"body":body,
         "formatted":files["formatted"],"session_id":files["session_id"],"attachments":files["attachments"],
-        "media_turn":files["media_turn"]});
+        "media_turn":files["media_turn"],"schedule_failure":files["schedule_failure"]});
     db.execute(
         "INSERT OR IGNORE INTO ui_email_output(id,pair,message,thread) VALUES (?,?,?,?)",
         params![
@@ -88,6 +89,48 @@ pub(super) fn queue(
     Ok(())
 }
 
+fn scheduled_result_id(target: &ScheduledReply, turn: &str) -> String {
+    format!("mail-{}", hash(format!("schedule-result\0{}\0{turn}", target.pair)))
+}
+
+pub(super) fn scheduled_receipt(
+    db: &Connection, target: &ScheduledReply, turn: &str,
+) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT CASE
+          WHEN state='sent' AND NULLIF(provider,'') IS NOT NULL THEN 'sent'
+          WHEN state='failed' THEN 'failed'
+          WHEN state IN ('uncertain','sent') THEN 'uncertain'
+          WHEN state='dispatching' AND started<?1 THEN 'uncertain'
+          ELSE 'pending' END
+         FROM ui_email_output WHERE id=?2 AND pair=?3",
+        params![store::now() - 60.0, scheduled_result_id(target, turn), target.pair],
+        |row| row.get(0),
+    ).optional()
+}
+
+fn scheduled_pair(db: &Connection, target: &ScheduledReply) -> ApiResult<Pair> {
+    configured(db)?
+        .filter(|pair| pair.id == target.pair && pair.mailbox.account == target.account
+            && pair.owner.address == target.to)
+        .ok_or((409, "This schedule’s Gmail pairing changed.".into()))
+}
+
+pub(super) fn scheduled_result_can_continue(db: &Connection, target: &ScheduledReply, turn: &str) -> ApiResult<bool> {
+    if target.media_followup || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_email_output WHERE id=?)",
+        [scheduled_result_id(target, turn)],
+        |row| row.get::<_, bool>(0),
+    ).map_err(db_error)? {
+        return Ok(false);
+    }
+    match scheduled_pair(db, target).and_then(|pair| super::same_pair(db, &pair)) {
+        Ok(enabled) => Ok(enabled),
+        Err((400..=499, _)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(super) fn scheduled_result(
     db: &Database,
     target: &ScheduledReply,
@@ -99,38 +142,34 @@ pub(super) fn scheduled_result(
     reason: Option<&str>,
 ) -> ApiResult<&'static str> {
     let c = db.lock().map_err(db_error)?;
-    let id = format!(
-        "mail-{}",
-        hash(format!("schedule-result\0{}\0{turn}", target.pair))
-    );
-    let current: Option<String> = c
-        .query_row("SELECT state FROM ui_email_output WHERE id=?", [&id], |r| {
-            r.get(0)
+    let id = scheduled_result_id(target, turn);
+    let current: Option<(String, Option<String>)> = c
+        .query_row("SELECT state,json_extract(message,'$.schedule_failure') FROM ui_email_output WHERE id=?", [&id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })
         .optional()
         .map_err(db_error)?;
-    if let Some(state) = current.as_deref() {
-        return Ok(match state {
+    if let Some((state, failure)) = current {
+        if let Some(reason) = failure.filter(|_| matches!(state.as_str(), "sent" | "failed")) {
+            return Err((409, reason));
+        }
+        return Ok(match state.as_str() {
             "sent" => "sent",
             "failed" => "failed",
             "uncertain" => "uncertain",
             _ => "pending",
         });
     }
-    let pair = configured(&c)?
-        .filter(|pair| {
-            pair.id == target.pair
-                && pair.mailbox.account == target.account
-                && pair.owner.address == target.to
-        })
-        .ok_or((409, "This schedule’s Gmail pairing changed.".into()))?;
+    let pair = scheduled_pair(&c, target)?;
     if !pair.enabled {
         return Err((503, "Email commands are paused.".into()));
     }
+    let (result_turn, result_request) = crate::ui_schedules::email_result_source(&c, turn, session, request)?;
+    let reason = reason.filter(|_| result_request == request);
     let run: Option<(String, Option<String>)> = c
         .query_row(
             "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
-            params![session, request],
+            params![session, result_request],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -143,19 +182,31 @@ pub(super) fn scheduled_result(
         return Ok("pending");
     }
     let mut media_turn = None;
+    let mut schedule_failure = None;
     let (body, attachments) = match run {
         Some((status, answer)) if !missed && status == "completed" => {
             media_turn = target.media_followup.then_some(turn);
             let report = if target.inline_report {
-                crate::ui_workspace::inline_report_source(&c, session, turn).map_err(db_error)?
+                crate::ui_workspace::inline_report_source(&c, session, &result_turn).map_err(db_error)?
             } else {
                 None
             };
             let result = report.or(answer);
             let missing_summary = result.as_deref().is_none_or(|body| body.trim().is_empty());
             let mut body = result.unwrap_or_else(|| name.to_owned());
-            let files = gmail_send::scheduled_attachments(&c, session, turn, &target.required_pdfs);
+            let files = gmail_send::scheduled_attachments(&c, session, &result_turn, &target.required_pdfs, &target.required_attachments);
             let files = match files {
+                Ok(_) if target.inline_report && !target.required_attachments.is_empty() && missing_summary => {
+                    let error = "The scheduled report is missing its email summary";
+                    body = gmail_send::incomplete_report_notice(name, error);
+                    schedule_failure = Some(error.to_owned());
+                    Vec::new()
+                }
+                Err((409 | 413, error)) if !target.required_attachments.is_empty() => {
+                    body = gmail_send::incomplete_report_notice(name, &error);
+                    schedule_failure = Some(error);
+                    Vec::new()
+                }
                 Ok(_) if target.inline_report && !target.required_pdfs.is_empty() && missing_summary => {
                     body = format!("{name} is incomplete. The run did not produce an email summary. Open the run in Kageha for the available files.");
                     Vec::new()
@@ -173,13 +224,13 @@ pub(super) fn scheduled_result(
             };
             (gmail_send::report_email_body(name, body, &files, target.inline_report), files)
         }
-        _ => (
-            format!(
-                "{name} did not complete. {}",
-                reason.unwrap_or("See the scheduled run status in Kageha.")
-            ),
-            vec![],
-        ),
+        _ => {
+            let reason = reason.unwrap_or("See the scheduled run status in Kageha.");
+            if !target.required_attachments.is_empty() {
+                schedule_failure = Some(reason.to_owned());
+            }
+            (format!("{name} did not complete. {reason}"), Vec::new())
+        }
     };
     queue(
         &c,
@@ -188,8 +239,14 @@ pub(super) fn scheduled_result(
         name,
         &body,
         Some(&target.gmail_reply),
-        &json!({"formatted":true,"session_id":session,"attachments":attachments,"media_turn":media_turn}),
-    )?;
+        &json!({"formatted":true,"session_id":session,"attachments":attachments,"media_turn":media_turn,
+            "schedule_failure":schedule_failure}),
+    )
+    .map_err(|(status, reason)| {
+        // This is still the original pair. If it is being reauthorized,
+        // leave this occurrence in the scheduler's delivery retry window.
+        (if matches!(status, 403 | 409) { 503 } else { status }, reason)
+    })?;
     Ok("pending")
 }
 
@@ -203,7 +260,7 @@ pub(super) fn scheduled_media_parent(db: &Connection, target: &ScheduledReply, t
     let row: Option<(String, String, String)> = db.query_row(
         "SELECT provider,provider_thread,message FROM ui_email_output WHERE id=? AND pair=?
          AND state='sent' AND provider IS NOT NULL AND provider_thread IS NOT NULL",
-        params![format!("mail-{}",hash(format!("schedule-result\0{}\0{turn}",target.pair))),pair.id],
+        params![scheduled_result_id(target, turn),pair.id],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional().map_err(db_error)?;
     let Some((provider, thread, message)) = row else { return Ok(None); };
@@ -336,6 +393,14 @@ pub(super) fn approval_reply(
 }
 
 fn completed_commands(db: &Database, pair: &Pair) -> ApiResult<()> {
+    let origin = {
+        let c = db.lock().map_err(db_error)?;
+        let active: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ui_email_commands WHERE pair=? AND state='submitted')",
+            [&pair.id],|r|r.get(0)
+        ).map_err(db_error)?;
+        active
+    }.then(handoff::origin).flatten();
     let mut c = db.lock().map_err(db_error)?;
     let tx = c.transaction().map_err(db_error)?;
     let rows = {
@@ -375,6 +440,15 @@ fn completed_commands(db: &Database, pair: &Pair) -> ApiResult<()> {
             continue;
         }
         if matches!(status.as_str(), "running" | "waiting_for_unlock") {
+            if let Some(question) = crate::ui_questions::pending(&tx,&chat).map_err(db_error)? {
+                if let (Some(base),Some(item)) = (origin.as_ref(),question["approval_id"].as_str()) {
+                    if question["turn_id"] == turn {
+                        let target = handoff::Target {turn:turn.clone(),kind:handoff::TargetKind::Question,item:item.into()};
+                        let link = handoff::public_link(base,&chat,&target);
+                        handoff::origin_delivery(&tx,&chat,&target,&super::handoff_destination(pair),&link)?;
+                    }
+                }
+            }
             if let Some(approval) = crate::ui_approvals::pending(&tx, &chat).map_err(db_error)? {
                 let id = format!(
                     "mail-{}",
@@ -400,6 +474,15 @@ fn completed_commands(db: &Database, pair: &Pair) -> ApiResult<()> {
         };
         let mut body=report.or(answer).filter(|v|!v.trim().is_empty())
             .unwrap_or_else(|| "Kageha could not complete this request. See the matching chat in the home workspace.".into());
+        let target_kind = match status.as_str() {
+            "completed" => Some(handoff::TargetKind::Result),
+            "unverified" => {
+                body = format!("Kageha couldn’t verify completion.\n\n{body}");
+                body.push_str("\n\nReply in this Gmail thread to continue the task.");
+                Some(handoff::TargetKind::Task)
+            }
+            _ => None,
+        };
         let attachments = match gmail_send::turn_attachments(&tx, &chat, &turn) {
             Ok(files) => files,
             Err((413, _)) => {
@@ -412,6 +495,16 @@ fn completed_commands(db: &Database, pair: &Pair) -> ApiResult<()> {
             "mail-{}",
             hash(format!("command-result\0{}\0{}", pair.id, message_id))
         );
+        if let (Some(base), Some(kind)) = (origin.as_ref(), target_kind) {
+            let target = handoff::Target {turn:turn.clone(),kind,item:String::new()};
+            if handoff::target_exists(&tx,&chat,&target)? {
+                let link = handoff::public_link(base,&chat,&target);
+                body.push_str(&format!("\n\n{}\n{link}",handoff::PRIVATE_LINK));
+                if target.kind == handoff::TargetKind::Result {
+                    handoff::record_origin_output(&tx,&id,&chat,&target,&super::handoff_destination(pair),&link)?;
+                }
+            }
+        }
         queue(
             &tx,
             pair,

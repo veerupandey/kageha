@@ -1,5 +1,6 @@
 use crate::cdp::{field, Cdp, Result};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_FRAMES: usize = 8;
@@ -151,6 +152,7 @@ pub async fn capture(
             let visible = nodes.iter().filter(|node| node["ignored"] != true
                 && !node["nodeId"].as_str().is_some_and(|id| private_descendants.contains(id)));
             let is_control = |node: &&Value| control_role(node["role"]["value"].as_str());
+            let controls_complete = visible.clone().filter(is_control).nth(limit).is_none();
             let controls: BTreeSet<_> = visible
                 .clone()
                 .filter(is_control)
@@ -209,7 +211,7 @@ pub async fn capture(
                 }));
             }
             truncated |= visible.next().is_some();
-            retained.push(frame_id);
+            retained.push((frame_id, controls_complete));
         }
         let (_, current, _) = match frame_tree(cdp, &attachment.session, MAX_FRAMES).await {
             Ok(tree) => tree,
@@ -219,7 +221,7 @@ pub async fn capture(
             }
             Err(error) => return Err(error),
         };
-        for frame_id in retained {
+        for (frame_id, controls_complete) in retained {
             let frame = &attachment.frames[frame_id];
             if current
                 .get(frame_id)
@@ -233,7 +235,7 @@ pub async fn capture(
             }
             scopes.insert(frame_id.clone(), json!({
                 "frame_id": frame_id, "document_id": frame.document, "target_id": attachment.target,
-                "parent_frame_id": frame.parent, "url": frame.url,
+                "parent_frame_id": frame.parent, "url": frame.url, "controls_complete": controls_complete,
             }));
         }
         dom.extend(local_dom);
@@ -300,7 +302,7 @@ pub async fn capture(
 
 fn input_descendants(nodes: &[Value]) -> BTreeSet<String> {
     let mut parents: BTreeSet<String> = nodes.iter().filter(|node| matches!(node["role"]["value"].as_str(),
-        Some("textbox" | "searchbox" | "spinbutton" | "combobox")))
+        Some("textbox" | "searchbox" | "spinbutton" | "combobox" | "DateTime")))
         .filter_map(|node| node["nodeId"].as_str().map(str::to_owned)).collect();
     let mut descendants = BTreeSet::new();
     loop {
@@ -348,6 +350,7 @@ pub fn control_role(role: Option<&str>) -> bool {
                 | "option"
                 | "slider"
                 | "spinbutton"
+                | "DateTime"
                 | "treeitem"
                 | "switch"
         )
@@ -623,6 +626,24 @@ fn read_dom(
                 })
             };
             let tag = bounded_text(string(&nodes["nodeName"][index]));
+            let recovery_scope = is_control(&index).then(|| {
+                let mut parent = nodes["parentIndex"][index].as_u64().map(|index| index as usize);
+                let immediate = parent;
+                for _ in 0..64 {
+                    let Some(ancestor) = parent else { break };
+                    let tag = string(&nodes["nodeName"][ancestor]);
+                    let role = nodes["attributes"][ancestor].as_array().map(Vec::as_slice).unwrap_or_default()
+                        .chunks_exact(2).find(|pair| string(&pair[0]) == "role")
+                        .and_then(|pair| string(&pair[1]).as_str());
+                    if matches!(tag.as_str(), Some("FORM" | "DIALOG" | "FIELDSET"))
+                        || matches!(role, Some("form" | "dialog" | "alertdialog" | "region"))
+                    {
+                        return nodes["backendNodeId"][ancestor].as_u64();
+                    }
+                    parent = nodes["parentIndex"][ancestor].as_u64().map(|index| index as usize);
+                }
+                immediate.and_then(|ancestor| nodes["backendNodeId"][ancestor].as_u64())
+            }).flatten();
             let href = if tag.eq_ignore_ascii_case("a") {
                 nodes["attributes"][index].as_array().map(Vec::as_slice).unwrap_or_default()
                     .chunks_exact(2).find(|p| string(&p[0]) == "href")
@@ -638,6 +659,11 @@ fn read_dom(
                 "options": select_options.remove(&index),
                 "href": href,
                 "id": attribute("id"),
+                "control_attributes": is_control(&index).then(|| {
+                    let attrs = ["name", "type", "form", "formaction", "formmethod"].map(attribute);
+                    data_encoding::HEXLOWER.encode(&Sha256::digest(json!(attrs).to_string().as_bytes()))
+                }),
+                "recovery_scope": recovery_scope,
                 "contenteditable": attribute("contenteditable").map(|value| value.to_ascii_lowercase()),
                 "input_type": if tag.eq_ignore_ascii_case("input") { attribute("type") } else { None },
                 "value_present": dom_input_presence(nodes, index, &tag, strings),
@@ -679,7 +705,6 @@ pub fn bounded_text(value: &Value) -> String {
 // Display labels are bounded and sanitized; action identity must retain changes
 // beyond that display boundary, including whitespace and non-ASCII characters.
 pub(crate) fn accessibility_identity_digest(node: &Value) -> String {
-    use sha2::{Digest, Sha256};
     let identity = json!([node["role"]["value"], node["name"]["value"]]);
     data_encoding::HEXLOWER.encode(&Sha256::digest(identity.to_string().as_bytes()))
 }

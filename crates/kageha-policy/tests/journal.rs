@@ -28,6 +28,23 @@ fn decision(r: &ApprovalRecord, approved: bool) -> ApprovalDecision {
     }
 }
 
+#[test]
+fn manual_decline_matches_only_the_same_turn_and_action_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = Journal::open(&root.path().join("policy.sqlite")).unwrap();
+    let input = request();
+    let record = journal.create("declined", &input, false).unwrap();
+    assert!(journal.declined(&input).unwrap().is_none());
+    journal.decide(&record.id, &decision(&record, false)).unwrap();
+    assert_eq!(journal.declined(&input).unwrap().as_deref(), Some("declined"));
+    let mut changed = input.clone();
+    changed.authority.turn = "next-turn".into();
+    assert!(journal.declined(&changed).unwrap().is_none());
+    changed = input;
+    changed.authority.binding = "different-browser".into();
+    assert!(journal.declined(&changed).unwrap().is_none());
+}
+
 fn file_copy_request() -> ApprovalRequest {
     ApprovalRequest {
         authority: Authority {

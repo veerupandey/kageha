@@ -39,8 +39,8 @@ export function CommandCenter() {
 
   return (
     <div className="ka-command-center flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-12">
-      <div className="flex w-full max-w-[700px] flex-col items-center gap-8">
-        <div className="flex flex-col items-center gap-3 text-center">
+      <div className="ka-task-start flex w-full max-w-[700px] flex-col gap-5">
+        <div className="flex flex-col items-start gap-3">
           {customAgent ? (
             <AgentAvatar
               avatar={customAgent.avatar}
@@ -48,13 +48,9 @@ export function CommandCenter() {
               size="lg"
             />
           ) : null}
-          <div className="ka-command-center-kicker">
-            {customAgent ? "Agent" : "Kageha · Workspace"}
-          </div>
           <h1 className="ka-command-center-title text-4xl font-bold tracking-tight text-ink">
-            {customAgent ? customAgent.name : "Where should we begin?"}
+            {customAgent ? customAgent.name : "What should Kageha work on?"}
           </h1>
-          {!customAgent && <p className="ka-home-description">Bring an idea. We’ll find the next step together.</p>}
           {customAgent ? (
             <p className="max-w-md text-sm leading-relaxed text-muted">
               {customAgent.description?.trim() ||

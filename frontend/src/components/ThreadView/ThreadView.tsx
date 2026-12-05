@@ -6,18 +6,23 @@ import { ConversationPanel } from "./ConversationPanel";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { WorkerDetailsPanel } from "../WorkerDetailsPanel";
 import { useSelectedAgent } from "../../lib/useSelectedAgent";
+import { useSessionTruth } from "../../lib/sessionTruth";
+import { shouldAgentFocus } from "../../lib/agentFocus";
 import type { ArtifactFilter } from "./ThreadHeader";
 import { ThreadHeader } from "./ThreadHeader";
+import type { InboxTarget } from "../../lib/workInbox";
 
 interface ThreadViewProps {
   onOpenLightbox: (path: string) => void;
   onOpenSidebar?: () => void;
   rightPanelCollapsed?: boolean;
   onToggleRightPanel?: () => void;
+  inboxTarget?: InboxTarget | null;
 }
 
-export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed, onToggleRightPanel }: ThreadViewProps) {
+export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed, onToggleRightPanel, inboxTarget }: ThreadViewProps) {
   const sessionId = useAppStore(s => s.sessionId);
+  const truth = useSessionTruth(sessionId);
   const [selectedWorker, setSelectedWorker] = useSelectedAgent(sessionId);
   const closeWorker = useCallback(() => {
     setSelectedWorker(null);
@@ -25,10 +30,44 @@ export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed,
   }, [onToggleRightPanel, rightPanelCollapsed, setSelectedWorker]);
   const panelOpen = Boolean(selectedWorker) || !rightPanelCollapsed;
   const closePanel = selectedWorker ? closeWorker : onToggleRightPanel;
+  const openedResult = useRef("");
+  const resultKey = inboxTarget?.kind === "result" && sessionId
+    ? JSON.stringify([sessionId, inboxTarget.turn]) : "";
+  useEffect(() => {
+    if (openedResult.current === resultKey) return;
+    openedResult.current = resultKey;
+    if (!resultKey) return;
+    setSelectedWorker(null);
+    const state = useAppStore.getState();
+    if (!state.prefs.rightPanelCollapsed) state.setPrefs({ rightPanelCollapsed: true });
+  }, [resultKey, setSelectedWorker]);
   const canvasItems = useAppStore((s) => s.canvasItems);
+  const openCanvasItem = useAppStore((s) => s.openCanvasItem);
+  const openResultFile = useCallback((path: string) => {
+    setSelectedWorker(null);
+    openCanvasItem(path);
+  }, [openCanvasItem, setSelectedWorker]);
+  const [openedHandoff, setOpenedHandoff] = useState<string | null>(null);
+  const openInboxBrowser = useCallback((handoffId: string) => {
+    setOpenedHandoff(handoffId);
+    setSelectedWorker(null);
+    const state = useAppStore.getState();
+    state.pinLiveSurface("browser");
+    state.setPrefs({ rightPanelCollapsed: false });
+  }, [setSelectedWorker]);
   const pinWorkspaceSurface = useAppStore((s) => s.pinWorkspaceSurface);
   const machineActive = useAppStore((s) => s.machineActive);
   const liveSurface = useAppStore((s) => s.liveSurface);
+  const observedSurface = truth.status === "current" && truth.data?.selected_target === "local"
+    ? truth.data.live_surface : null;
+  useEffect(() => {
+    if (!observedSurface || selectedWorker) return;
+    const state = useAppStore.getState();
+    if (state.sessionId === sessionId && shouldAgentFocus({ pinnedAt: state.surfacePinnedAt,
+      controlling: state.surfaceControlling, now: Date.now(), firstFrameOfTurn: false })) {
+      state.setLiveSurface(observedSurface);
+    }
+  }, [observedSurface, selectedWorker, sessionId]);
   const [artifactFilter, setArtifactFilter] = useState<ArtifactFilter>("all");
   const layoutRef = useRef<HTMLDivElement>(null);
   const cinematic = !selectedWorker && (machineActive || liveSurface === "computer");
@@ -155,7 +194,9 @@ export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed,
             artifactCounts={artifactCounts}
             onOpenSidebar={onOpenSidebar}
           />
-          <ConversationPanel onInspectWorker={setSelectedWorker} />
+          <ConversationPanel onInspectWorker={setSelectedWorker} onOpenFile={openResultFile}
+            inboxTarget={inboxTarget} onOpenInboxBrowser={openInboxBrowser}
+            truth={truth} />
         </div>
 
         {/* Right panel: collapsed rail or full panel */}
@@ -227,6 +268,7 @@ export function ThreadView({ onOpenLightbox, onOpenSidebar, rightPanelCollapsed,
               artifactCount={canvasItems.length}
               onOpenLightbox={onOpenLightbox}
               onCollapse={onToggleRightPanel}
+              inboxHandoffId={inboxTarget?.kind === "browser" && inboxTarget.id === openedHandoff ? openedHandoff : undefined}
             />}
           </div>
           </>

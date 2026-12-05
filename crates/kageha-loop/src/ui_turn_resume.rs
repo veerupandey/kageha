@@ -415,7 +415,7 @@ pub(crate) enum Resolution {
 }
 
 /// Validation tools that only read state, so they can be dispatched again.
-const READ_ONLY_VALIDATIONS: &[&str] = &["browser_validate"];
+const READ_ONLY_VALIDATIONS: &[&str] = &["browser_validate", "computer_validate"];
 
 /// Host-owned task-state tools with the `Action` effect that are safe to dispatch again
 /// after a restart or "Resume task" ([`Resolution::HostState`]). External actions are not
@@ -448,6 +448,7 @@ pub(crate) fn resolve_plan(dispatched: &[(&str, Option<Effect>, &str, &Value)], 
     dispatched
         .iter()
         .map(|(_, effect, name, arguments)| match effect {
+            _ if *name == "shell_job" && arguments["action"] == "stop" => Resolution::Receipt,
             Some(Effect::Read) if READ_ONLY_VALIDATIONS.contains(name) || catalog(name, arguments) == Effect::Read => {
                 Resolution::Redispatch
             }

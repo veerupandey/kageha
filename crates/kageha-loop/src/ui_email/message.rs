@@ -251,9 +251,16 @@ fn contents<'a>(
     let name = part["filename"].as_str().unwrap_or("");
     let disposition = header(part, "Content-Disposition")?.unwrap_or("");
     let disposition = disposition.split(';').next().unwrap_or("").trim();
-    if !disposition.eq_ignore_ascii_case("inline")
-        && (!name.is_empty() || disposition.eq_ignore_ascii_case("attachment"))
-    {
+    let inline = disposition.eq_ignore_ascii_case("inline");
+    let attachment = !inline && (!name.is_empty() || disposition.eq_ignore_ascii_case("attachment"));
+    // Gmail can describe a pasted image as an attachment in Sent and as inline in Inbox.
+    let embedded_image = inline
+        && !name.is_empty()
+        && ["image/png", "image/jpeg", "image/gif", "image/webp"]
+            .iter()
+            .any(|image| kind.eq_ignore_ascii_case(image))
+        && header(part, "Content-ID")?.is_some_and(|id| !id.trim().is_empty());
+    if attachment || embedded_image {
         let length = part["body"]["size"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -369,19 +376,13 @@ pub(super) fn parse(mail: &Value) -> Result<Incoming, &'static str> {
     })
 }
 
-pub(super) fn same_command(first: &Incoming, second: &Incoming) -> bool {
+pub(super) fn same_conversation(first: &Incoming, second: &Incoming) -> bool {
     first.from == second.from
         && first.to == second.to
         && first.thread.parent == second.thread.parent
         && first.thread.subject == second.thread.subject
         && first.thread.references == second.thread.references
         && first.in_reply_to == second.in_reply_to
-        && first.text == second.text
-        && first
-            .files
-            .iter()
-            .map(|f| (&f.name, f.length))
-            .eq(second.files.iter().map(|f| (&f.name, f.length)))
 }
 
 pub(super) fn approval_code(text: &str) -> Option<&str> {
@@ -434,7 +435,8 @@ mod tests {
         let sent = parse(&message(message_body(
             "text/plain", "Can you provide more examples & a definition?",
         ))).unwrap();
-        assert!(same_command(&received, &sent));
+        assert!(same_conversation(&received, &sent));
+        assert_eq!(received.text, sent.text);
         assert!(approval_code(&received.text).is_none());
     }
 

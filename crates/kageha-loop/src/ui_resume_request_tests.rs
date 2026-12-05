@@ -418,3 +418,29 @@ fn only_the_explicit_resume_fields_select_a_source() {
     assert_eq!(resume_source(&db, "c", "new", &message(json!({"resume":"yes"}))).unwrap_err().0, 400);
     assert_eq!(resume_source(&db, "c", "new", &message(json!({"resume_turn_id":7}))).unwrap_err().0, 400);
 }
+
+
+#[test]
+fn status_exposes_recovery_without_a_saved_assistant_response() {
+    let fixture = Fixture::new(&in_flight_outcomes());
+    fixture.db.lock().unwrap().execute(
+        "UPDATE native_chat_turns SET answer=NULL WHERE chat_id=? AND request_id=?", params![CHAT, REQUEST],
+    ).unwrap();
+    let host = fixture.api.server_addr().to_ip().unwrap();
+    let read = |suffix: &str| reqwest::blocking::get(format!("http://{host}/api/sessions/{CHAT}/{suffix}"))
+        .unwrap().error_for_status().unwrap().json::<Value>().unwrap();
+    let status = read("state");
+    assert_eq!(status["turn"]["id"], fixture.turn);
+    assert_eq!(status["turn"]["status"], "interrupted");
+    assert_eq!(status["turn"]["resume"]["allowed"], true);
+    let saved = read(&format!("turns/{}", fixture.turn));
+    assert_eq!(saved["turn_id"], fixture.turn);
+    assert!(saved["response"].is_null());
+    assert_eq!(fixture.turns().len(), 1);
+    let mut resume = resume_body("no-answer-resume");
+    resume["resume_turn_id"] = json!(fixture.turn);
+    assert_eq!(fixture.send(resume.clone()).0, 200);
+    assert_eq!(fixture.send(resume).0, 200);
+    assert_eq!(fixture.turns().len(), 2);
+    assert_eq!(fixture.configuration("no-answer-resume")["chat_resume_source"], fixture.turn);
+}

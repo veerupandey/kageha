@@ -17,7 +17,23 @@ pub(crate) fn revision(tools:&Tools<'_>,call:&ToolCall)->io::Result<Option<Strin
         let contract={let db=tools.db.lock().map_err(|_|io::Error::other("Completion state unavailable"))?;
             crate::ui_task_completion::load(&db,tools.chat,&root)?};
         let id=call.arguments["outcome_id"].as_str().unwrap_or("");
-        return Ok(Some(outcome_recovery_revision(&contract,id,&attempts)));
+        let revision = outcome_recovery_revision(&contract,id,&attempts);
+        if call.name == "record_outcome_evidence" {
+            let evidence_turn = call.arguments["evidence_turn"].as_str().unwrap_or(tools.turn);
+            if let Some((outcome, reference)) = contract.outcomes.iter()
+                .find(|outcome| outcome.id == id && outcome.kind == kageha_workflow::completion::OutcomeKind::Artifact)
+                .zip(call.arguments["reference"].as_str())
+            {
+                if crate::ui_task_completion::scope(tools.db, evidence_turn)? == root
+                    && crate::ui_task_completion::outcome_proof(tools.db, tools.chat, evidence_turn, outcome, reference)?
+                {
+                    // A newly owned artifact can reopen attachment immediately.
+                    // Changing guessed paths or citing a different request cannot.
+                    return Ok(Some(kageha_policy::input_digest(&json!([revision, evidence_turn, reference]))));
+                }
+            }
+        }
+        return Ok(Some(revision));
     }
     if call.name.starts_with("browser_") && !matches!(call.name.as_str(),"browser_receipts"|"browser_reconcile"|"browser_read_script")
         && crate::browser_client::configured() {
@@ -45,6 +61,28 @@ fn outcome_recovery_revision(contract:&kageha_workflow::completion::Contract,id:
 #[cfg(test)]
 mod recovery_revision_tests {
     use super::*;
+    #[test]
+    fn registered_artifact_reopens_an_exhausted_evidence_attachment() {
+        use kageha_workflow::completion::OutcomeKind;
+        let fixture = crate::audited_session_tests::Fixture::new();
+        let tools = fixture.tools(json!({"id":"main"}));
+        crate::ui_task_completion::record(tools.db, tools.chat, tools.turn,
+            &json!({"outcomes":[{"id":"report","kind":"artifact","description":"Write the report","verify":"Report exists"}]}),
+            &[OutcomeKind::Artifact].into()).unwrap();
+        let call = |reference: &str| ToolCall {id:"attach".into(),name:"record_outcome_evidence".into(),
+            arguments:json!({"outcome_id":"report","reference":reference})};
+        let output = call("workspace/outputs/report.html");
+        let wrong_path = call("workspace/outputs/not-this-report.html");
+        let initial = revision(&tools, &output).unwrap();
+        assert_eq!(revision(&tools, &wrong_path).unwrap(),initial);
+        let workspace = crate::ui_workspace::open_for_chat(tools.db,tools.chat).unwrap();
+        let file = workspace.write("outputs/report.html",b"report").unwrap();
+        assert_eq!(revision(&tools, &output).unwrap(),initial);
+        crate::ui_workspace::register_changes(tools.db,tools.chat,tools.turn,&[file]).unwrap();
+        assert_ne!(revision(&tools, &output).unwrap(),initial);
+        assert_eq!(revision(&tools, &wrong_path).unwrap(),initial);
+    }
+
     #[test]
     fn storefront_rate_limit_is_not_replayed_as_a_read() {
         let fixture = crate::audited_session_tests::Fixture::new();
@@ -100,6 +138,8 @@ mod recovery_revision_tests {
                 RecoveryAction::RefreshObservation, "Find the intended target in the fresh observation"),
             ("browser_click", json!({"error_code":"stale_observation","execution_phase":"not_dispatched"}),
                 RecoveryAction::RefreshObservation, "fresh observation"),
+            ("browser_check", json!({"error_code":"cdp_disconnected","execution_phase":"not_dispatched"}),
+                RecoveryAction::RefreshObservation, "original managed tab"),
         ] {
             let call = ToolCall {id:"browser-read".into(), name:tool.into(), arguments:json!({})};
             let normalized = crate::ui_tool_errors::normalize_call(&call, io::Error::other(error.to_string()));
@@ -190,6 +230,9 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         (ToolOutcomeKind::Blocked, "provider_disabled".into(), Some(RecoveryAction::ChangeStrategy))
     } else if result.is_ok() && call.name == "integration_read" && value["status"] == "error" && value["accounts"].is_array() {
         (ToolOutcomeKind::Recoverable, "account_search_failed".into(), Some(RecoveryAction::ChangeStrategy))
+    } else if result.is_ok() && matches!(call.name.as_str(), "browser_snapshot" | "browser_open")
+        && matches!(value["manual_handoff"]["state"].as_str(), Some("waiting" | "taken")) {
+        (ToolOutcomeKind::Blocked, "browser_handoff_pending".into(), Some(RecoveryAction::RequestInput))
     } else if result.is_ok() && call.name == "browser_validate" && value["validation"]["passed"] == false {
         // Transport success is not validation success. Repeated failed checks
         // must exhaust instead of clearing the failure ledger on every call.
@@ -211,7 +254,9 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         return Some(ToolOutcome{kind:ToolOutcomeKind::Success,code:code.into(),resource,revision,recovery:None,evidence});
     } else {
         let code=value["error_code"].as_str().or_else(||value["error"]["code"].as_str()).or_else(||value["detail"]["code"].as_str())?;
-        if matches!(code,"action_receipt_pending"|"action_outcome_uncertain"|"close_outcome_unknown"|"script_upload_unconfirmed"|"form_refresh_required"|"combobox_selection_unconfirmed")
+        if call.name.starts_with("browser_") && code == "approval_denied" {
+            (ToolOutcomeKind::Blocked,code.into(),None)
+        } else if matches!(code,"action_receipt_pending"|"action_outcome_uncertain"|"close_outcome_unknown"|"script_upload_unconfirmed"|"form_refresh_required"|"combobox_selection_unconfirmed")
             && call.name.starts_with("browser_") {
             // The adapter fences further input. Only observation/reconciliation
             // can resolve this; it is never an automatically retryable action.
@@ -248,14 +293,21 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         } else if code=="browser_profile_disconnected" {
             // Only the user can reconnect a signed-in profile; opening it again cannot help.
             (ToolOutcomeKind::Blocked,code.into(),Some(RecoveryAction::RequestInput))
+        } else if call.name == "browser_upload" && matches!(code, "browser_upload_reference_required" | "file_changed" | "file_missing") {
+            (ToolOutcomeKind::Recoverable, code.into(), Some(RecoveryAction::ChangeStrategy))
+        } else if call.name == "memory_put" && code == "memory_secret_rejected" {
+            (ToolOutcomeKind::Recoverable, code.into(), Some(RecoveryAction::ChangeStrategy))
+        } else if call.name == "memory_put" && code == "memory_vault_unavailable" {
+            (ToolOutcomeKind::Blocked, code.into(), Some(RecoveryAction::ChangeStrategy))
         } else if matches!(code,"browser_not_connected"|"browser_capacity_exceeded") {
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
-        } else if value["manual_handoff"].is_object() || matches!(code, "browser_user_control" | "browser_sign_in_pending" | "browser_form_handoff_pending") {
+        } else if matches!(value["manual_handoff"]["state"].as_str(), Some("waiting" | "taken"))
+            || matches!(code, "browser_user_control" | "browser_sign_in_pending" | "browser_handoff_pending" | "browser_form_handoff_pending") {
             (ToolOutcomeKind::Blocked,code.into(),Some(RecoveryAction::RequestInput))
         } else if code=="invalid_outcome_evidence" && value["recovery"]["terminal"]==true
             && value["recovery"]["original_request_ids"].as_array().is_some_and(|ids|!ids.is_empty()) {
             (ToolOutcomeKind::Blocked,"confirmation_unavailable".into(),Some(RecoveryAction::ChangeStrategy))
-        } else if matches!(code,"invalid_outcome_evidence"|"invalid_blocker"|"submission_proof_locked"|"postcondition_unobserved"|"confirmation_source_missing"|"confirmation_identity_missing"|"confirmation_provider_unsupported"|"confirmation_tab_unavailable"|"submission_identity_changed"|"confirmation_receipt_invalid"|"confirmation_document_changed"|"submission_confirmation_unavailable"|"combobox_commit_evidence_required"|"combobox_option_missing"|"combobox_results_stale") {
+        } else if matches!(code,"invalid_outcome_evidence"|"invalid_blocker"|"saved_view_unverified"|"submission_proof_locked"|"postcondition_unobserved"|"confirmation_source_missing"|"confirmation_identity_missing"|"confirmation_provider_unsupported"|"confirmation_tab_unavailable"|"submission_identity_changed"|"confirmation_receipt_invalid"|"confirmation_document_changed"|"submission_confirmation_unavailable"|"combobox_commit_evidence_required"|"combobox_option_missing"|"combobox_results_stale") {
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
         } else if code=="research_article_unverified" {
             // The page was read but is not the expected article. Reading it again with the
@@ -267,14 +319,15 @@ pub(crate) fn classify(tools:&Tools<'_>,call:&ToolCall,result:&io::Result<String
         } else if matches!(code,"research_recovery_exhausted"|"research_source_unavailable"|"authorization_required"|"agent_not_assigned"|"needs_verification") {
             (ToolOutcomeKind::Blocked,code.into(),Some(RecoveryAction::ChangeStrategy))
         } else if (known_read(&call.name) && matches!(code,"observation_too_large"|"research_response_too_large"|"research_read_failed"))
-            || (call.name == "browser_script" && matches!(code, "script_syntax_error" | "script_result_too_large"))
+            || (call.name == "browser_script" && matches!(code, "script_syntax_error" | "script_result_too_large" | "script_invalid_operation_arguments"))
+            || (call.name == "browser_fill" && code == "month_input_invalid")
             || (call.name == "browser_inspect" && matches!(code, "invalid_params" | "invalid_request"))
             || (call.name == "browser_read_script" && matches!(code, "browser_read_script_invalid" | "browser_read_script_invalid_reply"
                 | "browser_read_script_result_too_large" | "browser_task_scope_read_tab_denied" | "invalid_params" | "invalid_request"))
         {
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::ChangeStrategy))
         } else if call.name.starts_with("browser_")
-            && matches!(code,"observation_stale"|"observation_expired"|"stale_observation"|"stale_document"|"stale_binding"|"document_changed"|"browser_binding_changed"|"observation_changed"|"observed_control_ambiguous"|"observed_password_required"|"element_not_observed_in_main_frame"|"frame_scope_unavailable"|"invalid_locator"|"locator_ambiguous") {
+            && matches!(code,"observation_stale"|"observation_expired"|"stale_observation"|"stale_document"|"stale_binding"|"document_changed"|"browser_binding_changed"|"observation_changed"|"observed_control_ambiguous"|"observed_password_required"|"element_not_observed_in_main_frame"|"frame_scope_unavailable"|"invalid_locator"|"locator_ambiguous"|"cdp_disconnected") {
             // The action did not run. The next step is a fresh observation, not a replay.
             (ToolOutcomeKind::Recoverable,code.into(),Some(RecoveryAction::RefreshObservation))
         } else if known_read(&call.name) && value["retryable"]==true && matches!(code,"network_error"|"transport_error"|"temporarily_unavailable") {

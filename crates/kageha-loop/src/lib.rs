@@ -35,6 +35,9 @@ pub(crate) mod ui_agents;
 pub(crate) mod ui_jobs;
 mod schedule_timing;
 pub(crate) mod ui_schedules;
+mod ui_channel_handoff;
+mod ui_task_review;
+mod ui_work_inbox;
 mod ui_media_queue;
 pub(crate) mod ui_capture_devices;
 pub mod capture_device;
@@ -109,6 +112,7 @@ pub(crate) mod ui_session_events;
 
 pub(crate) mod ui_workflow;
 mod ui_task_completion;
+mod ui_computer_state;
 mod ui_submission_confirmation;
 mod ui_progress;
 pub(crate) mod ui_workspace;

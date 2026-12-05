@@ -390,10 +390,10 @@ mod tests {
     fn worker_projection_lists_only_registered_child_artifacts() {
         let db = db();
         db.execute("INSERT INTO ui_uploads(chat_id,path,filename,mime,sha256,size) VALUES ('child','workspace/outputs/worker.py','worker.py','text/plain','abc',1)",[]).unwrap();
-        db.execute("INSERT INTO ui_turn_artifacts VALUES ('child','child-turn','workspace/outputs/worker.py')",[]).unwrap();
-        db.execute("INSERT INTO ui_turn_artifacts VALUES ('child','child-turn','workspace/outputs/unregistered.py')",[]).unwrap();
+        db.execute("INSERT INTO ui_turn_artifacts(chat_id,turn_id,path) VALUES ('child','child-turn','workspace/outputs/worker.py')",[]).unwrap();
+        db.execute("INSERT INTO ui_turn_artifacts(chat_id,turn_id,path) VALUES ('child','child-turn','workspace/outputs/unregistered.py')",[]).unwrap();
         db.execute("INSERT INTO ui_uploads(chat_id,path,filename,mime,sha256,size) VALUES ('other','workspace/outputs/other.py','other.py','text/plain','abc',1)",[]).unwrap();
-        db.execute("INSERT INTO ui_turn_artifacts VALUES ('other','other-turn','workspace/outputs/other.py')",[]).unwrap();
+        db.execute("INSERT INTO ui_turn_artifacts(chat_id,turn_id,path) VALUES ('other','other-turn','workspace/outputs/other.py')",[]).unwrap();
         let jobs=workers(&db,"parent").unwrap();
         assert_eq!(jobs[0]["artifacts"],json!(["workspace/outputs/worker.py"]));
     }

@@ -98,12 +98,13 @@ export default function App() {
   useEffect(() => {
     const onPopState = () => {
       const urlState = parseUrlState();
+      if (urlState.view === "inbox") return;
       const { sessionId } = urlState;
       const current = useAppStore.getState().sessionId;
-      if (sessionId && sessionId !== current) {
+      if (sessionId && (sessionId !== current || urlState.inboxTarget)) {
         void useAppStore.getState().openSession(sessionId).then(() => {
           if (parseUrlState().sessionId === sessionId) applyUrlSurface(parseUrlState(), useAppStore.getState());
-        });
+        }).catch(() => { /* The thread view exposes session-open errors. */ });
       } else if (sessionId === current) {
         applyUrlSurface(urlState, useAppStore.getState());
       } else if (!sessionId && current) {

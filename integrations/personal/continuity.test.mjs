@@ -1153,7 +1153,8 @@ test("an iMessage picture follow-up reuses the explanation and freezes unboxed d
   assert.equal(files[0].hash,createHash("sha256").update(files[0].bytes).digest("hex"));
   assert.deepEqual(JSON.parse(db.prepare("SELECT refs FROM personal_final WHERE task=?").get(task.id).refs),["diagrams/picture.png"]);
   assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+task.id).text,
-    "Four of the 12 leaves checked had spots.");
+    "Four of the 12 leaves checked had spots.\n\nOpen your private Kageha task:\n" +
+      "https://example.test/workspace/?session=sample&turn=turn-2&workItem=turn-2&focus=result");
 
   inbound(db,"new-picture","Draw a picture of a lighthouse.");
   assert.equal(lookup(db,"new-picture").session,null);

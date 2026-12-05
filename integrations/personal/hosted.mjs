@@ -1,3 +1,4 @@
+import { isTaskHandoffDelivery } from "./task-handoff.mjs";
 import { connectionLabel, connectionLink, connectionRecovery, deskConnections, initConnectionRecovery, requestedConnectionRetry, retrySavedConnection } from "./connections.mjs";
 import { applyTapback, initTapbacks, reconcilingTapback, tapbackFallback, tapbackOffer } from "./tapbacks.mjs";
 import { continuityEnabled, eventPreparation, finalSlideResendAllowed, preferenceSignal, quotedTask, readPreferences, removePreference, savedFinalVideo, setPreference, workRun } from "./continuity.mjs";
@@ -81,7 +82,7 @@ function claimsVendorOutcome(message) {
   return false;
 }
 
-export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input => receive(db,input), emailApi = api) {
+export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input => receive(db,input), emailApi = api, handoff = null) {
   initConnectionRecovery(db);
   const h = cfg.hosted;
   const endpoint = new URL(h.instance);
@@ -567,6 +568,10 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
     )
       throw fail("Unknown sender", 403);
     const id = "linq:" + v.id;
+    const continued = await handoff?.reply({
+      id,channel:"imessage",text:v.text,quotedReceipt:v.reply,files:v.files,
+    },suspended());
+    if (continued != null) return {reply:continued};
     if (typeof v.text === "string" && !v.files?.length && stopMonitoring(v.text))
       return {reply:receive(db,{id,channel:"imessage",text:v.text})};
     const binaryApproval = typeof v.text === "string" && !v.files?.length &&
@@ -613,7 +618,16 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
           return receipt.receipt;
         }
       }
-      const adjacent = !v.reply && (binaryApproval || referenceYes || latestConnectorRetry) && latest.seq > Number(previous?.value || 0) &&
+      const text = typeof v.text === "string" ? v.text.trim() : "";
+      const deliveredQuestionTask = ["delivered", "read"].includes(latest.state) && /^decision:(\d+):[^:]+$/.exec(latest.id);
+      const plainQuestionAnswer = deliveredQuestionTask && !v.reply && !v.files?.length && text.length > 0 && text.length <= 500 &&
+        !/[\r\n?]/.test(text) && !/^(?:\/|#\d|(?:new|next|another)\s+(?:topic|task)\b)/i.test(text) &&
+        !/^(?:(?:can|could|would|will) you\s+|please\s+)*(?:approve|deny|stop|cancel|remember|forget|research|create|write|make|find|prepare|plan|compare|book|schedule|reserve|send|email|submit|upload|download|delete|post|publish|open|show|check)\b/i.test(text) &&
+        !!db.prepare(`SELECT 1 FROM tasks
+          WHERE id=? AND channel='imessage' AND state='waiting' AND session IS NOT NULL AND turn IS NOT NULL
+          AND json_extract(decision,'$.action')='ask_human'
+          AND 'decision:'||id||':'||json_extract(decision,'$.approval_id')=?`).get(Number(deliveredQuestionTask[1]),latest.id);
+      const adjacent = !v.reply && (binaryApproval || referenceYes || latestConnectorRetry || plainQuestionAnswer) && latest.seq > Number(previous?.value || 0) &&
           latest.receipt && latest.delivered && sent >= latest.delivered && sent <= Date.now() + 5000 &&
           !db.prepare(`SELECT 1 FROM outbox o JOIN phone_delivery_times t ON t.id=o.id
             WHERE o.channel='imessage' AND o.rowid < ? AND t.delivered >= ? LIMIT 1`).get(latest.seq, latest.delivered);
@@ -625,6 +639,10 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
         return receipt;
       }
       if (adjacent) {
+        if (plainQuestionAnswer && !binaryApproval) {
+          db.prepare("INSERT INTO meta VALUES(?,?)").run(bindingKey,latest.receipt);
+          return latest.receipt;
+        }
         const recoveryTask = latestConnectorRetry && /^result:(\d+)(?::|$)/.exec(latest.id)?.[1];
         if (recoveryTask && workRun(db,Number(recoveryTask))?.id === projectFocus(db,"imessage")) {
           retryReceipt = latest.receipt;
@@ -1794,6 +1812,13 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
       if (/^event:\d+:due:/.test(row.id)) row.monitored = 1;
       if (/^watch:source:[a-f0-9]{64}:/.test(row.id)) row.monitored = 1;
       if (row.id.startsWith("download:")) row.monitored = 1;
+      if (isTaskHandoffDelivery(row.id)) {
+        if (!handoff?.canDispatch(row.id,"imessage")) {
+          db.prepare("UPDATE outbox SET state='cancelled' WHERE id=? AND state='pending'").run(row.id);
+          continue;
+        }
+        row.monitored = 1;
+      }
       markOffered(db, row.id);
       if (continuityEnabled(db,"imessage") && /^(?:result|decision|file|milestone|resend|caption):/.test(row.id))
         row.monitored = 1;
@@ -1821,6 +1846,7 @@ export function hostedDesk(db, cfg, api, instagram = null, receivePhone = input 
   function allowDelivery(id) {
     if (typeof id !== "string" || id.length > 4096) throw fail("Invalid delivery identifier");
     expireMonitors(db);
+    if (isTaskHandoffDelivery(id) && !handoff?.canDispatch(id,"imessage")) return {allowed:false};
     const fallback = tapbackFallback(db,id);
     if (fallback === false || !finalVideoDeliveryAllowed(id) || !finalSlideResendAllowed(db,"imessage",id)) {
       db.prepare("UPDATE outbox SET state='cancelled' WHERE id=? AND state='pending'").run(id);

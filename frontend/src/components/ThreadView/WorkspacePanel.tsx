@@ -9,7 +9,6 @@ import { ArtifactPanel } from "./ArtifactPanel";
 import type { ArtifactFilter } from "./ThreadHeader";
 import { useSessionTruth } from "../../lib/sessionTruth";
 import { WorkspaceTitleBar } from "./WorkspaceTitleBar";
-import { ReviewPanel, useReviewPanel } from "./ReviewPanel";
 import { useRequestedBrowserTarget } from "../../lib/browserWorkspace";
 
 const AgentCanvas = lazy(() => import("../AgentCanvas").then((module) => ({ default: module.AgentCanvas })));
@@ -27,6 +26,7 @@ function WorkspaceSurfaceFallback() {
 }
 
 interface WorkspacePanelProps {
+  inboxHandoffId?: string;
   artifactFilter: ArtifactFilter;
   artifactCount: number;
   onOpenLightbox: (path: string) => void;
@@ -57,20 +57,14 @@ const surfaceDescriptions: Record<WorkspaceSurface, string> = {
   monitor: "Task overview and activity",
   desktops: "Watch all running Docker desktops",
   artifacts: "Outputs created in this session",
-  review: "Review items with the agent",
 };
 
-export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, onCollapse }: WorkspacePanelProps) {
+export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, onCollapse, inboxHandoffId }: WorkspacePanelProps) {
   const surface = useAppStore((s) => s.workspaceSurface);
   const liveSurface = useAppStore((s) => s.liveSurface);
   const selectedMachine = useAppStore((s) => s.machineActive);
   const sessionId = useAppStore((s) => s.sessionId);
   const browserRequest = useRequestedBrowserTarget(sessionId);
-  const review = useReviewPanel(sessionId);
-  const reviewOpen = Boolean(review.panel?.state?.view);
-  const requestedPanel = review.panel?.state?.focus ?? (reviewOpen ? "checklist" : null);
-  const focusRevision = review.panel?.state?.focus_revision;
-  const revealSurface = useAppStore((s) => s.revealWorkspaceSurface);
   const truth = useSessionTruth(sessionId);
   const targetPending = useAppStore((s) => s.executionTargetPending);
   const machineActive = !targetPending && truth.status === "current" && truth.data?.selected_target
@@ -85,10 +79,12 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
 
   const [expanded, setExpanded] = useState(false);
   const [split, setSplit] = useState(false);
+  const [chooseMacBrowser, setChooseMacBrowser] = useState(false);
   const [focusedCard, setFocusedCard] = useState<"live" | "artifacts" | null>(null);
   useEffect(() => {
     setExpanded(false);
     setSplit(false);
+    setChooseMacBrowser(false);
     setFocusedCard(null);
   }, [sessionId]);
   useEffect(() => { setFocusedCard(null); }, [surface, liveSurface, browserRequest]);
@@ -101,23 +97,11 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
   const browserVisible = hostBrowser && (displayedSurface === "live" || showSplit);
   const filesVisible = displayedSurface === "artifacts" || showSplit;
   const immersiveLive = surface === "live" && (machineActive || liveSurface === "computer" || hostBrowser);
-  const baseTabs = machineActive || liveSurface === "computer"
+  const tabs = machineActive || liveSurface === "computer"
     ? computerSurfaces
     : hostBrowser
       ? browserSurfaces
       : hostSurfaces;
-  const tabs = reviewOpen || surface === "review"
-    ? [...baseTabs, { id: "review" as const, label: "Review" }]
-    : baseTabs;
-
-  useEffect(() => {
-    if (requestedPanel === "checklist") revealSurface("review");
-    if (requestedPanel === "files") revealSurface("artifacts");
-    if (requestedPanel === "activity") revealSurface("monitor");
-    if (requestedPanel === "browser" || requestedPanel === "computer") {
-      revealSurface("live", { liveSurface: requestedPanel });
-    }
-  }, [sessionId, requestedPanel, focusRevision, revealSurface]);
 
   useEffect(() => {
     if (machineActive && !wasMachine.current) setLiveSurface("computer");
@@ -177,7 +161,7 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
         onZoom={() => setExpanded(value => !value)}
         onCollapse={onCollapse ? () => { setExpanded(false); onCollapse(); } : undefined} />
 
-      {surface !== "live" && surface !== "artifacts" && surface !== "review" ? (
+      {surface !== "live" && surface !== "artifacts" ? (
         <div className="flex shrink-0 items-center justify-between border-b border-[var(--color-line)] px-3 py-1.5 text-[0.62rem] text-faint">
           <span>{surfaceDescriptions[surface]}</span>
           <span className="font-mono uppercase tracking-[0.12em] text-[0.56rem] text-[var(--color-faint)]">
@@ -212,6 +196,7 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
                 <ComputerPanel
                   onCollapse={onCollapse}
                   onOpenBrowser={() => pinLiveSurface("browser")}
+                  chooseMacBrowser={chooseMacBrowser}
                 />
               )}
               {/* Retain the panel's state across tabs; BrowserPanel releases its
@@ -221,7 +206,11 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
                 style={{ display: browserVisible ? undefined : "none" }}
               >
                 {showSplit && <WorkspaceCardHeader label="Browser" onSpotlight={() => spotlight("live")} />}
-                <BrowserPanel onCollapse={showSplit ? undefined : onCollapse} embeddedInWorkspace visible={browserVisible} />
+                <BrowserPanel onCollapse={showSplit ? undefined : onCollapse} embeddedInWorkspace visible={browserVisible}
+                  inboxHandoffId={inboxHandoffId}
+                  onOpenMacBrowser={truth.data?.mac_browser_windows && !remoteExecution
+                    ? () => { setChooseMacBrowser(true); pinLiveSurface("computer"); } : undefined}
+                  nativeBrowserSelected={truth.data?.browser_target?.mode === "native"} />
               </div>
             </>
           )}
@@ -242,7 +231,6 @@ export function WorkspacePanel({ artifactFilter, artifactCount, onOpenLightbox, 
             <ArtifactPanel filter={artifactFilter} onOpenLightbox={onOpenLightbox} onCollapse={showSplit ? undefined : onCollapse} />
           </div>
         )}
-        {surface === "review" && <ReviewPanel {...review} />}
       </div>
 
       {/* Hyperagent-style floating workspace dock */}

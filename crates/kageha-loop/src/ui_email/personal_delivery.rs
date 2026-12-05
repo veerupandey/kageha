@@ -127,29 +127,6 @@ pub(crate) fn project_delivery(message: &mut Value, delivery: &(Channel, String)
     }
 }
 
-pub(crate) fn pin_artifacts(
-    db: &Connection,
-    chat: &str,
-    turn: &str,
-    payload: &mut Value,
-) -> rusqlite::Result<()> {
-    if !chat.starts_with("gmail-") || delivery_status(db, turn)?.is_none() {
-        return Ok(());
-    }
-    let mut query = db.prepare(
-        "SELECT a.path,u.sha256 FROM ui_turn_artifacts a
-         JOIN ui_uploads u USING(chat_id,path) WHERE a.chat_id=? AND a.turn_id=?
-         AND (a.path LIKE 'workspace/outputs/%' OR a.path LIKE 'artifacts/%')",
-    )?;
-    let hashes = query
-        .query_map(params![chat, turn], |row| {
-            Ok((row.get::<_, String>(0)?, Value::String(row.get(1)?)))
-        })?
-        .collect::<rusqlite::Result<serde_json::Map<String, Value>>>()?;
-    payload["turn_artifact_hashes"] = Value::Object(hashes);
-    Ok(())
-}
-
 pub(super) fn ready(
     db: &Connection,
     pair: &Pair,

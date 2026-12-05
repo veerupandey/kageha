@@ -1,4 +1,5 @@
 // A linked device for one owner's "Message yourself" conversation.
+import { isTaskHandoffDelivery } from "../personal/task-handoff.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -14,6 +15,7 @@ import makeWASocket, {
   normalizeMessageContent,
   jidNormalizedUser,
   useMultiFileAuthState,
+  fetchLatestWaWebVersion,
 } from "baileys-personal";
 import { whatsappMedia } from "../channels/whatsapp.mjs";
 import { markOffered } from "../personal/assistant.mjs";
@@ -162,7 +164,7 @@ export function replyPresence(db, socket, jid) {
   };
 }
 
-export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, canSendGmail = () => false) {
+export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, canSendGmail = () => false, canSendHandoff = () => false) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const log = logger({ level: "silent" }),
     store = new RetryMessageStore(dir, BufferJSON);
@@ -170,6 +172,9 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
   // recognizing our protocol IDs even after the short resend cache expires.
   const sentReceipt = db.prepare(
     "SELECT 1 FROM outbox WHERE channel='whatsapp' AND receipt=? LIMIT 1",
+  );
+  const quotedHandoff = db.prepare(
+    "SELECT 1 FROM outbox WHERE channel='whatsapp' AND receipt=? AND id GLOB 'kageha-handoff-*' AND state IN ('sent','delivered','read') LIMIT 1",
   );
   const sent = { hasId: (id) => store.hasId(id) || !!sentReceipt.get(id) };
   const generate = (sock, jid, payload, messageId) =>
@@ -185,6 +190,7 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
   // Ignore historical syncs and retain deduplication across reconnects.
   const linkedSince = Date.now() - 1000;
   let receiving = Promise.resolve();
+  let webVersion, lastVersionCheck = -Infinity, versionRejected = false;
   let socket,
     presence,
     owner,
@@ -198,12 +204,22 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
   const waiting = "Waiting for WhatsApp to issue a linking code.";
   async function connect() {
     if (closed) return;
+    if (createSocket === makeWASocket && versionRejected && Date.now() - lastVersionCheck >= 60_000) {
+      lastVersionCheck = Date.now();
+      const current = await fetchLatestWaWebVersion({signal:AbortSignal.timeout(6500)});
+      if (current.isLatest && current.version?.length === 3 && current.version.every(Number.isSafeInteger)) {
+        webVersion = current.version;
+        versionRejected = false;
+      }
+    }
+    if (closed) return;
     const { state, saveCreds } = await useMultiFileAuthState(dir);
     if (closed) return;
     setState("connecting");
     pairingPage(dir, waiting);
     const sock = createSocket({
       auth: state,
+      ...(webVersion && {version:webVersion}),
       logger: log,
       markOnlineOnConnect: false,
       syncFullHistory: false,
@@ -250,10 +266,8 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
         presence = undefined;
         owner = null;
         socket = null;
-        if (
-          lastDisconnect?.error?.output?.statusCode ===
-          DisconnectReason.loggedOut
-        ) {
+        const reason = lastDisconnect?.error?.output?.statusCode;
+        if (reason === DisconnectReason.loggedOut) {
           setState("logged_out");
           pairingPage(
             dir,
@@ -261,6 +275,8 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
           );
           return;
         }
+        // WhatsApp can reject an older web client before it offers a pairing QR.
+        if (reason === 405) versionRejected = true;
         setState("reconnecting");
         pairingPage(dir, waiting);
         retry = setTimeout(
@@ -289,9 +305,15 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
       if (!owner || socket !== sock || !["notify", "append"].includes(type)) return;
       for (const m of messages) {
         const sentAt = Number(m.messageTimestamp) * 1000;
-        if (type === "append" && !(sentAt >= Math.max(linkedSince, Date.now() - 300000) && sentAt <= Date.now() + 60000)) continue;
         const input = selfInput(m,[owner,sock.user?.lid,state.creds.me?.lid],sent);
         if (!input || input.text.length > 16000) continue;
+        if (type === "append") {
+          const now = Date.now();
+          if (!(sentAt >= now - 300000 && sentAt <= now + 60000)) continue;
+          // WhatsApp can append a linked-device reply when this connection resumes.
+          // Only a recent quote of a sent handoff can predate this connection.
+          if (sentAt < linkedSince && !(input.quotedReceipt && quotedHandoff.get(input.quotedReceipt))) continue;
+        }
         const id = "wa-self:" + m.key.id;
         receiving = receiving.then(async () => {
           if (db.prepare("SELECT 1 FROM inbox WHERE id=?").get(id)) return;
@@ -332,8 +354,9 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
     if (!row) return;
     sending.add(acknowledgement);
     try {
-      if (/^(?:result|file|result:preview:file):gmail-[a-f0-9]{32}(?::|$)/.test(row.id)) {
-        if (row.state !== "pending" || !canSendGmail(row.id, owner)) {
+      const handoff = isTaskHandoffDelivery(row.id);
+      if (handoff || /^(?:result|file|result:preview:file):gmail-[a-f0-9]{32}(?::|$)/.test(row.id)) {
+        if (row.state !== "pending" || !(handoff ? canSendHandoff(row.id, owner) : canSendGmail(row.id, owner))) {
           db.prepare("UPDATE outbox SET state='cancelled' WHERE id=? AND state IN ('pending','redeliver')").run(row.id);
           return;
         }
@@ -349,7 +372,7 @@ export function linkedWhatsApp(db, dir, receive, createSocket = makeWASocket, ca
         } catch (error) {
           state = error?.rejected ? "failed" : "uncertain";
           const status = error?.cause?.output?.statusCode;
-          console.warn("Gmail WhatsApp send", error?.stage || "prepare", Number.isInteger(status) ? status : "");
+          console.warn(handoff ? "WhatsApp handoff send" : "Gmail WhatsApp send", error?.stage || "prepare", Number.isInteger(status) ? status : "");
         }
         db.prepare("UPDATE outbox SET state=? WHERE id=? AND state='sending'").run(state, row.id);
         return;

@@ -14,6 +14,7 @@ let knownBrowserBundleIDs: Set<String> = [
   "company.thebrowser.browser",
   "com.vivaldi.vivaldi",
   "com.operasoftware.opera",
+  "ai.perplexity.comet",
   "com.perplexity.comet",
   "org.mozilla.firefox",
 ]

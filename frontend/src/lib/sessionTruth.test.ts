@@ -67,6 +67,18 @@ it("shows unresolved verification as unresolved rather than generic interruption
     .toContain("Verification unresolved");
 });
 
+it.each([
+  ["pending", null, "Run finished · email pending"],
+  ["failed", "Missing required attachments: report.pdf.", "Email blocked"],
+  ["uncertain", null, "Email delivery unconfirmed"],
+  ["sent", null, "Email sent"],
+] as const)("shows scheduled email state %s after the chat finishes", (state, reason, expected) => {
+  const snapshot = data();
+  Object.assign(snapshot.turn!, { status: "completed", phase: "completed", scheduled_email: { state, reason } });
+  validateSessionTruth(snapshot, "fixture");
+  expect(sessionStateLabel({ data: snapshot, status: "current", checkedAt: 100 })).toBe(expected);
+});
+
 it.each([-1, NaN, 0.5])("rejects malformed completion counts: %s", count => {
   for (const field of ["steps_superseded", "outcomes_pending"] as const) {
     const snapshot = data();

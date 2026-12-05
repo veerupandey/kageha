@@ -2,9 +2,10 @@
 //! and 14.5).
 //!
 //! `HttpModel::complete` holds the only retry loop for provider calls. It walks the
-//! providers of one role's chain in order. Each provider gets 1 attempt plus up to
-//! [`MAX_RETRIES`] retries for rate limits, 5xx replies, attempt timeouts and connection
-//! errors, then the loop moves to the next provider and reports
+//! distinct eligible routes of one role's chain in order. Each route gets 1 attempt
+//! plus up to [`MAX_RETRIES`] retries for rate limits, 5xx replies, attempt timeouts
+//! and connection errors. Rate-limit retries also share a [`MAX_RETRIES`] cap across
+//! the entire response. The loop then moves to the next route and reports
 //! `ModelActivity::Fallback`. Hosts only build the chain (kageha-loop `model_router`).
 //! The runtime handles what this loop surfaces without retrying: interrupted streams,
 //! output and context limits, and anything with a partially streamed tool call
@@ -82,7 +83,7 @@ pub(crate) fn classify(error: &io::Error) -> (Next, &'static str) {
     }
 }
 
-/// True when a failed provider should not be tried again for the rest of this model's life.
+/// True when a failed route stays unavailable for this model port's lifetime.
 pub(crate) fn permanent(cause: &str) -> bool {
     matches!(cause, "auth" | "unavailable")
 }

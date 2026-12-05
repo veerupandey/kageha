@@ -151,6 +151,7 @@ fn exact_user_retry_is_one_reviewed_attempt_and_does_not_leak_to_other_inputs() 
     let denied = j
         .prepare_profile(&r, Some(&Review(ReviewVerdict::Deny)), &c)
         .unwrap();
+    assert!(j.declined(&r).unwrap().is_none());
     let mut wrong = r.authority.clone();
     wrong.generation = 2;
     assert!(j

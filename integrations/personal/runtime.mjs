@@ -23,7 +23,14 @@ import { prepareIMessageVideos } from "./imessage-video.mjs";
 import { recordVideoGenerationLimit, recoverClosedVideoQuestion, videoGenerationLimitNotice } from "./media-recovery.mjs";
 import { namedDriveLookup, namedDriveText, readNamedDrive } from "./drive-named-lookup.mjs";
 import { formatZonedInstant } from "./zoned-time.mjs";
+import { taskLink } from "./task-handoff.mjs";
 import { protectScheduledOutput, queueScheduledCapture, scheduledRequest, scheduledTaskBinding, scheduledWorkspaceRouter } from "./scheduled-jobs.mjs";
+
+function withTaskLink(cfg,channel,session,target,text) {
+  if (!target || !(channel === "imessage" && cfg.hosted || channel === "whatsapp" && cfg.whatsappSelfChat)) return text;
+  const link = taskLink(cfg,session,target);
+  return link ? text + "\n\nOpen your private Kageha task:\n" + link : text;
+}
 
 export function backend(origin, token) {
   const base = new URL(origin);
@@ -1037,7 +1044,14 @@ export async function advance(db, task, api, transcribe, cfg = {}, sharedApi) {
     }
     if (receipt) turn = receipt.turn_id;
     else {
-      if (!bookingReceipt) await api("/api/permissions", { session_id: session, profile: "ask" });
+      if (!bookingReceipt) {
+        const full = cfg.permissionProfile === "full" && task.request.startsWith("personal-");
+        await api("/api/permissions", {
+          session_id: session,
+          profile: full ? "full" : "ask",
+          ...(full && { confirm_full: true }),
+        });
+      }
       if (task.media) {
         task.text = await transcribe(task.media, session, api);
         db.prepare("UPDATE tasks SET text=?,media=NULL WHERE id=?").run(
@@ -1806,11 +1820,13 @@ export async function advance(db, task, api, transcribe, cfg = {}, sharedApi) {
           if (continuous) queueResults(db, id, destination, files, "file:" + id, cfg, notice);
           const sentAck = isTextChannel(destination) && !files.length &&
             db.prepare("SELECT text,state FROM outbox WHERE id=? AND channel=?").get("task-ack:" + id, destination);
+          const source = wantsSource(task.text);
           const dupAck = sentAck && sentAck.state !== "scheduled" &&
-            sentAck.text === phoneText(text, destination, {source:wantsSource(task.text)});
+            sentAck.text === phoneText(text, destination, {source});
           const stopAcknowledged = state === "cancelled" && checkoutStopRequested(db,id);
           if (!bookingReceipt && !outcome?.alreadyQueued && !dupAck && !stopAcknowledged)
-            notice(db, "result:" + id, destination, text, {source:wantsSource(task.text)});
+            notice(db, "result:" + id, destination, withTaskLink(cfg,destination,session,
+              state === "success" && !source && {turn,kind:"result"},text), {source});
           if (!continuous) queueResults(db, id, destination, files, "file:" + id, cfg, notice);
         }
       }
@@ -1855,7 +1871,8 @@ export async function advance(db, task, api, transcribe, cfg = {}, sharedApi) {
           db,
           "decision:" + id + ":" + pending.approval_id,
           destination,
-          prompt,
+          withTaskLink(cfg,destination,session,pending.action === "ask_human" &&
+            {turn,kind:"question",item:pending.approval_id},prompt),
         );
     }
     if (

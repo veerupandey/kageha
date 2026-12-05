@@ -1,16 +1,20 @@
 //! Native channel adapters, durable incoming messages and non-replayed delivery intents.
 use crate::{
-    native_io, server, ui_settings,
+    native_io, server, ui_channel_handoff as handoff, ui_settings,
     ui_store::{self as store, db_error, ApiResult},
     webui::{self, Controls, Database},
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
+use std::{collections::HashSet, io, path::Path, sync::atomic::AtomicBool, time::Duration};
 use tiny_http::{Method, Request};
 const KIND: &str = "channel";
+const TELEGRAM_WEB_LINK: &str = "Open in Kageha Web (sign-in may be required)";
+const TELEGRAM_OPTIONAL_WEB_LINK: &str = "Optional Kageha Web link (sign-in may be required)";
+const TELEGRAM_WEB_QUESTION: &str = "View the question in Kageha Web (sign-in may be required)";
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_channel_state(id TEXT PRIMARY KEY,connected INTEGER NOT NULL,error TEXT NOT NULL,observed REAL NOT NULL);")
+    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_channel_state(id TEXT PRIMARY KEY,connected INTEGER NOT NULL,error TEXT NOT NULL,observed REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS ui_telegram_private_origins(turn TEXT PRIMARY KEY,binding TEXT NOT NULL,chat TEXT NOT NULL);")
 }
 fn field(key: &str, label: &str, secret: bool, required: bool) -> Value {
     json!({"key":key,"label":label,"secret":secret,"required":required,"placeholder":"","help_text":""})
@@ -208,17 +212,289 @@ fn explicitly_allowed(cfg: &Value, sender: &str) -> bool {
         .split([',', ';'])
         .any(|v| !v.trim().is_empty() && v.trim() == sender)
 }
+// Telegram's private user chat establishes the route for a single explicitly
+// configured owner. Group and multi-user bot access keep their ordinary behavior.
+fn telegram_owner(cfg: &Value) -> Option<&str> {
+    if cfg["enabled"] != true
+        || cfg["protocol"] == "gateway"
+        || cfg["allow_all_users"] == true
+        || cfg["secret"].as_str().unwrap_or("").is_empty()
+    {
+        return None;
+    }
+    let mut users = cfg["allowed_users"]
+        .as_str()?
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let owner = users.next()?;
+    (users.next().is_none() && owner.parse::<u64>().ok().is_some_and(|id| id > 0)).then_some(owner)
+}
+
+fn telegram_binding(cfg: &Value, owner: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(json!([cfg["revision"], cfg["base_url"], cfg["secret"], owner]).to_string())
+    )
+}
+
+fn telegram_private(message: &Value, owner: &str) -> bool {
+    message["chat"]["type"] == "private"
+        && message["from"]["id"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == owner)
+        && message["chat"]["id"]
+            .as_u64()
+            .is_some_and(|id| id.to_string() == owner)
+}
+
+fn telegram_pair(db: &Database) -> ApiResult<Option<(Value, String, String)>> {
+    let cfg = config(db, "telegram")?;
+    let Some(owner) = telegram_owner(&cfg).map(str::to_owned) else {
+        return Ok(None);
+    };
+    let binding = telegram_binding(&cfg, &owner);
+    let c = db.lock().map_err(db_error)?;
+    let observed = store::get(&c, "channel-private", "telegram").map_err(db_error)?;
+    Ok(observed
+        .filter(|row| row["binding"] == binding && row["chat"] == owner)
+        .map(|_| (cfg, owner, binding)))
+}
+
+fn telegram_destination(owner: &str, binding: String) -> handoff::Destination {
+    let end = owner.len().saturating_sub(4);
+    handoff::Destination {
+        channel: "telegram".into(),
+        binding,
+        label: "Telegram".into(),
+        detail: format!("Private bot chat · •••• {}", &owner[end..]),
+    }
+}
+
+pub(crate) fn handoff_destinations(db: &Database) -> ApiResult<Vec<handoff::Destination>> {
+    Ok(telegram_pair(db)?
+        .into_iter()
+        .map(|(_, owner, binding)| telegram_destination(&owner, binding))
+        .collect())
+}
+
+fn telegram_waiting_question(db: &Database, cfg: &Value) -> ApiResult<()> {
+    let Some(owner) = telegram_owner(cfg) else {
+        return Ok(());
+    };
+    let binding = telegram_binding(cfg, owner);
+    let chat = format!("ch-{}", &webui::turn_id("telegram", owner)[..24]);
+    let target = {
+        let c = db.lock().map_err(db_error)?;
+        let Some(question) = crate::ui_questions::pending(&c, &chat).map_err(db_error)? else {
+            return Ok(());
+        };
+        let Some(turn) = question["turn_id"].as_str() else {
+            return Ok(());
+        };
+        let Some(item) = question["approval_id"].as_str() else {
+            return Ok(());
+        };
+        let target = handoff::Target {
+            turn: turn.into(),
+            kind: handoff::TargetKind::Question,
+            item: item.into(),
+        };
+        let from_private_telegram = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ui_telegram_private_origins WHERE turn=? AND binding=? AND chat=?)",
+            params![turn,binding,chat], |r|r.get::<_,bool>(0),
+        ).map_err(db_error)?;
+        if !from_private_telegram {
+            return Ok(());
+        }
+        target
+    };
+    let Some(base) = handoff::origin() else {
+        return Ok(());
+    };
+    let link = handoff::public_link(&base, &chat, &target);
+    handoff::origin_delivery(
+        &*db.lock().map_err(db_error)?,
+        &chat,
+        &target,
+        &telegram_destination(owner, binding),
+        &link,
+    )
+}
+
+pub(crate) fn handoff_send(
+    db: &Database,
+    id: &str,
+    binding: &str,
+    target: &handoff::Target,
+    link: &str,
+    follow_up: bool,
+) -> ApiResult<handoff::Receipt> {
+    let (cfg, chat, current) = telegram_pair(db)?
+        .filter(|(_, _, b)| b == binding)
+        .ok_or((409, "The Telegram private chat changed.".into()))?;
+    let is_question = target.kind == handoff::TargetKind::Question;
+    let text = if is_question {
+        // Only questions from this same private Telegram chat can include their
+        // text. An explicitly handed-off workspace task still sends a link.
+        let details = db
+            .lock()
+            .map_err(db_error)?
+            .query_row(
+                "SELECT q.question,q.options FROM ui_questions q
+                 JOIN ui_telegram_private_origins o ON o.turn=q.turn AND o.chat=q.chat
+                 WHERE q.id=? AND q.turn=? AND o.binding=? AND q.response IS NULL",
+                params![target.item, target.turn, binding],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some((question, options)) = details {
+            let mut prompt = format!("{question}\n");
+            for choice in serde_json::from_str::<Vec<String>>(&options).unwrap_or_default() {
+                prompt.push_str(&format!("\n• {choice}"));
+            }
+            format!("{prompt}\nReply to this message to answer in Telegram.\n\n{TELEGRAM_OPTIONAL_WEB_LINK}\n{link}")
+        } else {
+            format!("You can reply to this message with your answer in Telegram.\n\n{TELEGRAM_WEB_QUESTION}\n{link}")
+        }
+    } else {
+        handoff::notice_body(target, link, follow_up)
+            .replacen(handoff::PRIVATE_LINK, TELEGRAM_WEB_LINK, 1)
+    };
+    let mut message = telegram_message(&chat, &text);
+    message["link_preview_options"] = json!({"is_disabled":true});
+    if is_question {
+        message["reply_markup"] = json!({
+            "force_reply":true,
+            "input_field_placeholder":"Reply to Kageha in Telegram"
+        });
+    }
+    let descriptor =
+        json!({"id":"telegram-handoff","name":"channel_reply","arguments":message});
+    let dispatched = crate::ui_effects::run(
+        db,
+        id,
+        &descriptor,
+        &json!({"channel":"telegram","binding":current}),
+        || call(&cfg, "sendMessage", &message, &AtomicBool::new(false))
+            .map_err(|(_, e)| io::Error::other(e)),
+    );
+    let parent = dispatched.ok().and_then(|v| {
+        let valid = v["ok"] == true
+            && v["result"]["chat"]["type"] == "private"
+            && v["result"]["chat"]["id"]
+                .as_u64()
+                .is_some_and(|id| id.to_string() == chat);
+        valid
+            .then(|| v["result"]["message_id"].as_u64())
+            .flatten()
+            .map(|id| id.to_string())
+    });
+    if let Some(parent) = parent {
+        handoff::observe_reply_parent(
+            &*db.lock().map_err(db_error)?,
+            id,
+            "telegram",
+            binding,
+            &chat,
+            &parent,
+        )?;
+        Ok(handoff::Receipt {
+            state: "sent".into(),
+            conversation: Some(chat),
+            parent: Some(parent),
+        })
+    } else {
+        Ok(handoff::Receipt {
+            state: "uncertain".into(),
+            conversation: None,
+            parent: None,
+        })
+    }
+}
+
+fn telegram_handoff_reply(db: &Database, cfg: &Value, update: &Value) -> ApiResult<bool> {
+    let message = &update["message"];
+    let quoted = &message["reply_to_message"];
+    let looks_like_handoff = quoted["text"]
+        .as_str()
+        .is_some_and(|text| text.lines().any(|line| {
+            matches!(
+                line,
+                handoff::PRIVATE_LINK | TELEGRAM_WEB_LINK | TELEGRAM_OPTIONAL_WEB_LINK
+                    | TELEGRAM_WEB_QUESTION
+            )
+        }));
+    let Some(owner) = telegram_owner(cfg).filter(|owner| telegram_private(message, owner)) else {
+        return Ok(looks_like_handoff);
+    };
+    let binding = telegram_binding(cfg, owner);
+    {
+        let c = db.lock().map_err(db_error)?;
+        let active = store::get(&c, KIND, "telegram")
+            .map_err(db_error)?
+            .unwrap_or_default();
+        if active["revision"] != cfg["revision"] || active["enabled"] != true {
+            return Ok(true);
+        }
+        let observed = json!({"chat":owner,"binding":binding});
+        if store::get(&c, "channel-private", "telegram")
+            .map_err(db_error)?
+            .as_ref()
+            != Some(&observed)
+        {
+            store::put(&c, "channel-private", "telegram", observed).map_err(db_error)?;
+        }
+    }
+    let (Some(parent), Some(message_id)) = (
+        quoted["message_id"].as_u64(),
+        message["message_id"].as_u64(),
+    ) else {
+        return Ok(looks_like_handoff);
+    };
+    if !quoted["forward_origin"].is_null()
+        || !quoted["forward_date"].is_null()
+        || message["is_automatic_forward"] == true
+    {
+        return Ok(looks_like_handoff);
+    }
+    let reply = handoff::register_reply(
+        db,
+        &handoff::Reply {
+            channel: "telegram".into(),
+            binding: binding.clone(),
+            conversation: owner.into(),
+            parent: parent.to_string(),
+            message: message_id.to_string(),
+            text: message["text"].as_str().unwrap_or("").into(),
+        },
+    )?;
+    if let Some(reply) = reply {
+        let scope = format!(
+            "telegram-handoff-reply-{}",
+            webui::turn_id(&binding, &message_id.to_string())
+        );
+        let effect = json!({"id":"reply","name":"channel_reply","arguments":{"to":owner}});
+        let _ = crate::ui_effects::run(db, &scope, &effect, &json!({"binding":binding}), || {
+            send(cfg, owner, &reply, &AtomicBool::new(false)).map_err(|(_, e)| io::Error::other(e))
+        });
+        return Ok(true);
+    }
+    Ok(looks_like_handoff)
+}
+
+fn telegram_message(to: &str, text: &str) -> Value {
+    json!({"chat_id":to,"text":text.chars().take(4000).collect::<String>()})
+}
+
 fn send(cfg: &Value, to: &str, text: &str, cancel: &AtomicBool) -> ApiResult<Value> {
     if to.is_empty() || to.len() > 256 || text.len() > 16000 {
         return Err((400, "Invalid channel destination or message".into()));
     }
     if cfg["id"] == "telegram" && cfg["protocol"] != "gateway" {
-        call(
-            cfg,
-            "sendMessage",
-            &json!({"chat_id":to,"text":text.chars().take(4000).collect::<String>()}),
-            cancel,
-        )
+        call(cfg, "sendMessage", &telegram_message(to, text), cancel)
     } else {
         call(cfg, "send", &json!({"to":to,"text":text}), cancel)
     }
@@ -493,17 +769,32 @@ fn poll(db: &Database, _controls: &Controls, workspace: &Path, id: &str) -> ApiR
             .unwrap_or(json!({"offset":0}))
     };
     let telegram = id == "telegram" && cfg["protocol"] != "gateway";
+    if telegram { telegram_waiting_question(db,&cfg)?; }
+    let batch_size = if telegram { 100 } else { 20 };
     let updates = call(
         &cfg,
         if telegram { "getUpdates" } else { "updates" },
-        &json!({"offset":offset["offset"],"timeout":0,"limit":20}),
+        &json!({"offset":offset["offset"],"timeout":0,"limit":batch_size}),
         &AtomicBool::new(false),
     )?;
     let rows = updates
         .get(if telegram { "result" } else { "updates" })
         .and_then(Value::as_array)
         .ok_or((502, "Invalid channel updates".into()))?;
-    for update in rows.iter().take(20) {
+    // A queued chat message may be waiting for the very answer that comes
+    // after it. Record exact replies first and keep the provider offset in
+    // order so an earlier ordinary message stays available for admission.
+    let mut handled_quotes = HashSet::new();
+    if telegram {
+        for (index, update) in rows.iter().take(batch_size).enumerate() {
+            if update["message"]["reply_to_message"].is_object()
+                && telegram_handoff_reply(db, &cfg, update)?
+            {
+                handled_quotes.insert(index);
+            }
+        }
+    }
+    for (index, update) in rows.iter().take(batch_size).enumerate() {
         let number = update["update_id"]
             .as_u64()
             .ok_or((502, "Channel update needs a numeric update_id".into()))?;
@@ -522,6 +813,14 @@ fn poll(db: &Database, _controls: &Controls, workspace: &Path, id: &str) -> ApiR
         } else {
             update["text"].as_str().unwrap_or("")
         };
+        if telegram && (handled_quotes.contains(&index)
+            || (!update["message"]["reply_to_message"].is_object()
+                && telegram_handoff_reply(db, &cfg, update)?))
+        {
+            let c = db.lock().map_err(db_error)?;
+            store::put(&c,"channel-offset",id,json!({"offset":number+1})).map_err(db_error)?;
+            continue;
+        }
         let request = format!("channel-{id}-{number}");
         let chat = format!("ch-{}", &webui::turn_id(id, &destination)[..24]);
         let turn = webui::turn_id(&chat, &request);
@@ -594,6 +893,10 @@ fn poll(db: &Database, _controls: &Controls, workspace: &Path, id: &str) -> ApiR
                 );
                 run.input["delivery"] =
                     json!({"id":cfg["id"],"revision":cfg["revision"],"destination":destination});
+                if let Some(owner) = telegram_owner(&cfg).filter(|owner| telegram && telegram_private(&update["message"],owner)) {
+                    tx.execute("INSERT OR IGNORE INTO ui_telegram_private_origins VALUES (?,?,?)",
+                        params![turn,telegram_binding(&cfg,owner),chat]).map_err(db_error)?;
+                }
                 crate::runtime_host::prepare(&tx, &run).map_err(db_error)?;
                 admitted = true;
             }
@@ -641,15 +944,44 @@ pub(crate) fn deliver_run(
     let result: Value = serde_json::from_str(&result).map_err(db_error)?;
     let answer = result["message"].as_str().unwrap_or("");
     let destination = delivery["destination"].as_str().unwrap_or("");
+    let mut answer = answer.to_owned();
+    let mut origin_output = None;
+    if let Some(owner) = telegram_owner(&cfg).filter(|owner| *owner == destination) {
+        let binding = telegram_binding(&cfg,owner);
+        let private: bool = db.lock().map_err(db_error)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ui_telegram_private_origins WHERE turn=? AND binding=?)",
+            params![run.turn,binding], |r|r.get(0),
+        ).map_err(db_error)?;
+        if private {
+            if let Some(base) = handoff::origin() {
+                let target = handoff::Target {turn:run.turn.clone(),kind:handoff::TargetKind::Result,item:String::new()};
+                let link = handoff::public_link(&base,&run.session,&target);
+                // Preserve room for the return link under Telegram's message limit.
+                let end = 3900_usize.saturating_sub(link.chars().count());
+                answer = format!("{}\n\n{TELEGRAM_WEB_LINK}\n{link}",answer.chars().take(end).collect::<String>());
+                origin_output = Some((target,telegram_destination(owner,binding),link));
+            }
+        }
+    }
     let call = json!({"id":"channel-reply","name":"channel_reply","arguments":{"to":destination,"text":answer}});
-    crate::ui_effects::run(
+    let receipt = crate::ui_effects::run(
         db,
         &run.turn,
         &call,
         &json!({"channel":cfg["id"],"revision":cfg["revision"]}),
-        || send(&cfg, destination, answer, cancel).map_err(|(_, e)| io::Error::other(e)),
+        || send(&cfg, destination, &answer, cancel).map_err(|(_, e)| io::Error::other(e)),
     )
     .map_err(|e| (500, e.to_string()))?;
+    if let Some((target,dest,link)) = origin_output {
+        if let Some(parent) = receipt["result"]["message_id"].as_u64().filter(|_| receipt["ok"] == true
+            && receipt["result"]["chat"]["type"] == "private"
+            && receipt["result"]["chat"]["id"].as_u64().is_some_and(|id| id.to_string() == destination)) {
+            let id = format!("telegram-origin-{}",run.turn);
+            let c = db.lock().map_err(db_error)?;
+            handoff::record_origin_output(&c,&id,&run.session,&target,&dest,&link)?;
+            handoff::observe_reply_parent(&c,&id,"telegram",&dest.binding,destination,&parent.to_string())?;
+        }
+    }
     Ok(())
 }
 

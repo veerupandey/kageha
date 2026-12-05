@@ -9,6 +9,9 @@ import { useAppStore } from "../store";
 import { CommandCenter } from "./CommandCenter/CommandCenter";
 import { GeminiLiveVoiceProvider } from "./GeminiLiveVoiceContext";
 import { Sidebar } from "./Sidebar/Sidebar";
+import { appWorkspacePath, parseUrlState, updateUrl, URL_STATE_EVENT } from "../lib/urlSync";
+
+const WorkInboxPanel = lazy(() => import("./WorkInboxPanel").then(module => ({ default: module.WorkInboxPanel })));
 
 const ArtifactLightbox = lazy(() =>
   import("./Lightbox/ArtifactLightbox").then((module) => ({ default: module.ArtifactLightbox })),
@@ -101,6 +104,21 @@ export function AppShell() {
   const setPrefs = useAppStore((s) => s.setPrefs);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
+  const [route, setRoute] = useState(() => parseUrlState());
+  const isInbox = route.view === "inbox";
+  useEffect(() => {
+    const update = () => {
+      const next = parseUrlState();
+      setRoute(next);
+      if (next.view || next.inboxTarget) setActivePanel(null);
+    };
+    window.addEventListener("popstate", update);
+    window.addEventListener(URL_STATE_EVENT, update);
+    return () => {
+      window.removeEventListener("popstate", update);
+      window.removeEventListener(URL_STATE_EVENT, update);
+    };
+  }, []);
   const [lightboxPath, setLightboxPath] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -224,6 +242,8 @@ export function AppShell() {
   );
 
   const handleAgentSelect = useCallback((agentId: string) => {
+    const currentRoute = parseUrlState();
+    if (currentRoute.view || currentRoute.inboxTarget) updateUrl({ view: null, inboxTarget: null });
     if (agentId === "jobs") setActivePanel("jobs");
     else if (agentId === "extensions") setActivePanel("extensions");
     else if (agentId === "worktrees") setActivePanel("worktrees");
@@ -236,7 +256,7 @@ export function AppShell() {
     } else setActivePanel(null);
   }, []);
 
-  const isHome = !sessionId && !activePanel;
+  const isHome = !sessionId && !activePanel && !isInbox;
 
   return (
     <GeminiLiveVoiceProvider>
@@ -250,6 +270,8 @@ export function AppShell() {
           onClose={() => setSidebarOpen(false)}
           onToggleCollapse={() => setPrefs({ sidebarCollapsed: !sidebarCollapsed })}
           onAgentSelect={handleAgentSelect}
+          inboxLink={appWorkspacePath() + "?view=inbox"}
+          inboxActive={isInbox}
         />
 
         {/* Mobile sidebar backdrop */}
@@ -265,7 +287,7 @@ export function AppShell() {
         {/* Main content */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {/* Mobile header: home + resource panels (thread view uses ThreadHeader menu) */}
-          {(!sessionId || activePanel) && (
+          {(!sessionId || activePanel || isInbox) && (
           <div className="ka-mobile-header flex h-11 shrink-0 items-center justify-between border-b border-[var(--color-line)] bg-canvas/80 backdrop-blur-md px-3 lg:hidden">
             <div className="flex items-center gap-2">
               <button
@@ -296,7 +318,9 @@ export function AppShell() {
 
           {/* Content area */}
           <Suspense fallback={<OptionalPanelFallback />}>
-            {activePanel === "jobs" ? (
+            {isInbox ? (
+              <WorkInboxPanel />
+            ) : activePanel === "jobs" ? (
               <JobsPanel onClose={() => setActivePanel(null)} />
             ) : activePanel === "extensions" ? (
               <ExtensionsPanel onClose={() => setActivePanel(null)} />
@@ -334,6 +358,7 @@ export function AppShell() {
                 onOpenLightbox={handleOpenLightbox}
                 rightPanelCollapsed={rightPanelCollapsed}
                 onToggleRightPanel={() => setPrefs({ rightPanelCollapsed: !rightPanelCollapsed })}
+                inboxTarget={route.sessionId === sessionId ? route.inboxTarget : null}
               />
               </>
             )}

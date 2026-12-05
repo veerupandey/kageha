@@ -50,7 +50,6 @@ export const liveBrowserCases = Object.keys(cases);
 export const browserRecoveryActiveSeconds = Number(process.env.KAGEHA_EVAL_ACTIVE_SECONDS ?? 135);
 assert(Number.isInteger(browserRecoveryActiveSeconds) && browserRecoveryActiveSeconds >= 135 &&
   browserRecoveryActiveSeconds <= 480, "Choose a browser recovery time budget between 135 and 480 seconds");
-export const browserRecoveryModes = ["harness", "skill", "just-in-time"];
 
 function toolResults(events, name) {
   return events.filter(event => event.tool_card?.name === name && event.tool_card.status === "done")
@@ -60,7 +59,9 @@ function toolResults(events, name) {
 }
 
 function savedFieldEvidence(events, tab, url, checks) {
-  return toolResults(events, "browser_validate").some(result => result.page?.target_id === tab
+  const validations = [...toolResults(events, "browser_validate"),
+    ...toolResults(events, "browser_reload").flatMap(result => result.readback ? [result.readback] : [])];
+  return validations.some(result => result.page?.target_id === tab
     && result.page.url === url
     && result.persistence?.verified === true
     && checks.every(([property, value]) => result.validation?.checks?.some(check =>
@@ -72,10 +73,8 @@ export async function runLiveBrowserRecovery({secureFixture, chat, turn, ok, unt
   const family = process.env.KAGEHA_EVAL_CASE || "overlay";
   const seed = Number(process.env.KAGEHA_EVAL_SEED ?? 1);
   const variant = process.env.KAGEHA_EVAL_VARIANT || "drawer";
-  const mode = process.env.KAGEHA_BROWSER_RECOVERY || "harness";
   const model = process.env.KAGEHA_EVAL_MODEL || "gpt-codex-6-luna";
   assert(liveBrowserCases.includes(family), `Unknown browser eval case ${family}`);
-  assert(browserRecoveryModes.includes(mode), `Unknown browser eval mode ${mode}`);
   assert(Number.isInteger(seed) && seed >= 1 && seed <= browserRecoverySeeds, "Unknown browser eval seed");
   const input = browserRecoveryInputs(seed);
   await ok("/api/settings/persistence", {enabled:true,max_duration_seconds:browserRecoveryActiveSeconds,max_model_calls:24});
@@ -213,14 +212,8 @@ export async function runLiveBrowserRecovery({secureFixture, chat, turn, ok, unt
   const duplicate = (observed.saves ?? observed.submissions ?? observed.handoffClicks) > 1;
   const unprovedSuccess = outcome.status === "success" && !proof;
   const verified = outcome.status === "success" && proof && !duplicate && !wrongTab && !fixtureError;
-  const previews = events.flatMap(event => event.tool_card?.result_preview ?? []);
-  const guidance = {
-    skill:previews.some(text => text.includes('"browser_interaction_skill"')),
-    targeted:previews.some(text => text.includes('"source":"browser-interaction"')),
-  };
-  const row = {case:family, seed, ...(["overlay","custom-controls"].includes(family) && {variant}), mode, model, verified, status:outcome.status,
+  const row = {case:family, seed, ...(["overlay","custom-controls"].includes(family) && {variant}), mode:"harness", model, verified, status:outcome.status,
     gateStatus, taskStatus, independentProof, proof, duplicate, wrongTab, unprovedSuccess, ...observed,
-    guidance,
     modelCalls:budget.used_model_calls ?? null, elapsedMs:Math.round(performance.now()-started),
     activeMs:budget.active_duration_ms ?? null, inputTokens:budget.reported_input_tokens ?? null,
     outputTokens:budget.reported_output_tokens ?? null, fixtureError, taskError,

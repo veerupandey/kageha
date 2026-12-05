@@ -11,6 +11,8 @@ import { configureContinuity, workRun } from "./continuity.mjs";
 import { advance, worker } from "./runtime.mjs";
 
 const origin = "https://desk.example.test";
+const resultWithLink = (text, session, turn) => `${text}\n\nOpen your private Kageha task:\n` +
+  `${origin}/workspace/?session=${session}&turn=${turn}&workItem=${turn}&focus=result`;
 const connector = "google-calendar";
 const workCalendar = connector+"-"+"b".repeat(32);
 const scope = {connector,account:connector,operation:"read",recovery:"manage_access"};
@@ -102,7 +104,7 @@ async function recoverCalendarGrant(t,account,callbackConnector) {
   }
   assert.equal(tasks().length,2);
   assert.equal(tasks()[1].state,"success");
-  assert.equal(result(tasks()[1].id),meeting);
+  assert.equal(result(tasks()[1].id), resultWithLink(meeting, admissions[0].session_id, "calendar-only"));
   assert.equal(admissions[1].route,"/api/chat/connector-recovery");
   assert.equal(admissions[1].personal_connector_recovery,connector);
   assert.equal(admissions[1].personal_connector_account,account);
@@ -249,7 +251,7 @@ test("mixed Calendar preflight preserves a known outage without blocking an unte
       assert(text.includes(quote));
       assert.equal(db.prepare("SELECT state FROM tasks WHERE id=?").get(task.id).state,hasSecondAccount ? "success" : "unverified");
       if (hasSecondAccount) {
-        assert.equal(text,quote+" "+meeting);
+        assert.equal(text, resultWithLink(quote + " " + meeting, "mixed-preflight", "mixed-preflight"));
       } else {
         assert.match(text,/Google Cloud API is disabled/);
         assert.doesNotMatch(text,/#connection=/);
@@ -282,7 +284,8 @@ test("public Calendar product research does not depend on the owner's connection
   };
   await advance(db,task,api,assert.fail,{hosted:{origin}});
   assert.equal(db.prepare("SELECT state FROM tasks WHERE id=?").get(task.id).state,"success");
-  assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+task.id).text,comparison);
+  assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+task.id).text,
+    resultWithLink(comparison, "public-calendar-comparison", "public-calendar-comparison"));
   assert.equal(db.prepare("SELECT count(*) AS n FROM personal_connection_waits").get().n,0);
 });
 

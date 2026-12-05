@@ -332,7 +332,7 @@ export const ComposerModelMenu = memo(function ComposerModelMenu() {
           id="composer-model-menu"
           className="inline-flex h-7 max-w-[15rem] items-center gap-1 rounded-full border border-line bg-surface/80 px-2 text-xs font-medium text-ink shadow-sm hover:border-line-strong hover:bg-line/40"
           title="Model and reasoning effort"
-          aria-label="Model and reasoning effort"
+          aria-label={`${pillLabel} · Model and reasoning effort`}
         >
           <Icon.Tune size={13} className="shrink-0 text-muted" />
           <span className="min-w-0 truncate">{pillLabel}</span>

@@ -14,8 +14,9 @@ pub const MAX_BEST_CANDIDATE_BYTES: usize = 1 << 20;
 pub const MAX_COMPACTED: usize = 100_000;
 /// Diagnostic novelty cannot buy an unbounded action/validation recovery loop.
 pub const OUTCOME_STALL_LIMIT: u32 = 32;
-/// Consecutive browser batches without a milestone before concluding.
-pub(crate) const BROWSER_STALL_LIMIT: u32 = 9;
+const BROWSER_RECOVERY_AFTER: u32 = 6;
+/// Enough batches to observe, reload, observe again, and try the recovered control.
+pub(crate) const BROWSER_RECOVERY_BATCHES: u32 = 4;
 
 /// Position on the Escalation_Ladder, in escalation order. The derived
 /// ordering lets callers check "at least `ChangeMethod`".
@@ -71,8 +72,13 @@ pub struct RecoveryState {
     pub version: u32,
     pub blocked_browser_steps: u32,
     pub browser_active: bool,
+    /// None in older checkpoints, whose browser inputs cannot be inferred.
+    pub browser_input_attempted: Option<bool>,
+    pub browser_read_evidence: bool,
     pub browser_stall_batches: u32,
-    pub browser_redirected: bool,
+    /// Browser batches spent since the recovery checkpoint, if one is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_recovery_batches: Option<u32>,
     pub browser_milestones: BTreeSet<String>,
     pub browser_update_pending: bool,
     pub failures: BTreeMap<String, Failure>,
@@ -238,6 +244,19 @@ impl RecoveryState {
             && value["handoff"]["tab_handle"].is_string()
         {
             json!([value["profile"], value["handoff"]["tab_handle"], value["document_id"]])
+        } else if matches!(call.name.as_str(), "browser_snapshot" | "browser_tabs") {
+            // Selecting a tab can return the same observation as a snapshot.
+            // Navigation and new observation IDs alone do not change its controls.
+            let Some(controls) = value["controls"].as_array() else { return false; };
+            let controls: BTreeSet<_> = controls.iter().filter_map(|control| {
+                let name = control["name"].as_str()?.trim();
+                (!name.is_empty()).then(|| json!([control["role"], name, control["disabled"] == true,
+                    control["readonly"] == true, control["expanded"], control["checked"]]).to_string())
+            }).collect();
+            let access = &value["browser_access"]["kind"];
+            if controls.is_empty() && access.is_null() { return false; }
+            milestone = "browser_snapshot";
+            json!([value["browser_id"], value["target_id"], value["url"], access, controls])
         } else if matches!(call.name.as_str(), "browser_open" | "browser_navigate")
             && (value["target_id"].is_string() || value["tab_handle"].is_string())
             && value["url"].as_str().is_some_and(|url| !url.is_empty())
@@ -277,9 +296,19 @@ impl RecoveryState {
         } else {
             return false;
         };
-        self.browser_milestones.len() < 4096 && self.browser_milestones.insert(format!(
+        let changed = self.browser_milestones.len() < 4096 && self.browser_milestones.insert(format!(
             "{}:{}", milestone, semantic_revision(&evidence)
-        ))
+        ));
+        if changed && milestone == "browser_snapshot" {
+            if let Some(scope) = context(call).map(|context| context.observation_scope).filter(|scope| !scope.is_empty()) {
+                let prefix = format!("{scope}:");
+                self.diagnostic_reads.retain(|key, _| !key.starts_with(&prefix));
+                if self.stalled_read_scope.as_ref() == Some(&scope) {
+                    self.stalled_read_scope = None;
+                }
+            }
+        }
+        changed
     }
 
     fn observe_inspection_rows(&mut self, rows: &Value) -> bool {
@@ -304,17 +333,25 @@ impl RecoveryState {
         progress
     }
 
+    pub(crate) fn browser_recovery_due(&self) -> bool {
+        self.browser_recovery_batches.is_none()
+            && (self.browser_stall_batches >= BROWSER_RECOVERY_AFTER || self.blocked_browser_steps >= 2)
+    }
+
+    /// A batch spent on browser work or on work that found no independent progress.
     pub fn observe_browser_batch(&mut self, browser: bool, milestone: bool) {
         self.browser_active |= browser;
-        if !self.browser_active {
-            return;
-        }
-        if milestone {
+        if milestone && self.browser_active {
             self.browser_stall_batches = 0;
-            self.browser_redirected = false;
+            self.browser_recovery_batches = None;
             self.browser_update_pending = true;
-        } else if browser || self.browser_redirected {
-            self.browser_stall_batches = self.browser_stall_batches.saturating_add(1);
+        } else {
+            if browser {
+                self.browser_stall_batches = self.browser_stall_batches.saturating_add(1);
+            }
+            if let Some(batches) = &mut self.browser_recovery_batches {
+                *batches = batches.saturating_add(1);
+            }
         }
     }
 }
@@ -406,6 +443,7 @@ impl RecoveryState {
         if value.is_null() {
             return Ok(Self {
                 version: RECOVERY_VERSION,
+                browser_input_attempted: Some(false),
                 ..Self::default()
             });
         }
@@ -434,13 +472,13 @@ impl RecoveryState {
     /// permission to replay an uncertain or already completed effect.
     pub fn resume_after_stall(&mut self) -> bool {
         if self.stalled_batches < OUTCOME_STALL_LIMIT && self.blocked_browser_steps < 2
-            && self.browser_stall_batches < BROWSER_STALL_LIMIT
+            && self.browser_stall_batches < BROWSER_RECOVERY_AFTER && self.browser_recovery_batches.is_none()
         {
             return false;
         }
         self.blocked_browser_steps=0;
         self.browser_stall_batches = 0;
-        self.browser_redirected = false;
+        self.browser_recovery_batches = None;
         self.stalled_batches=0;
         self.conclude_batches=0;
         self.stale_steps=0;
@@ -465,6 +503,19 @@ impl RecoveryState {
         })
     }
     pub fn suppression(&self, call: &ToolCall) -> Option<ToolReply> {
+        if let Some(id) = context(call).and_then(|context| context.browser_handoff) {
+            return Some(ToolReply {
+                content:json!({
+                    "error_code":"browser_handoff_pending","execution_phase":"not_dispatched",
+                    "manual_handoff":{"id":id,"state":"waiting"},
+                    "summary":"This tab is paused for the user. Continue independent work or inspect this tab after control returns."
+                }).to_string(),
+                is_error:true,
+                outcome:Some(ToolOutcome{kind:ToolOutcomeKind::Blocked,code:"browser_handoff_pending".into(),
+                    resource:format!("browser-handoff:{id}"),revision:id,
+                    recovery:Some(RecoveryAction::RequestInput),evidence:vec![]}),
+            });
+        }
         let blocked = self.blocked(call)?;
         let summary = if ineligible_fill(call, &blocked.code) {
             "This field is still ineligible for text input. No input was dispatched. Choose a different observed editable field or continue when the field's state changes."
@@ -489,6 +540,15 @@ impl RecoveryState {
     /// made its operation exhausted.
     pub fn observe_result(&mut self, call: &ToolCall, reply: &ToolReply) -> Observation {
         let value = body(reply);
+        if matches!(call.name.as_str(), "browser_click" | "browser_fill" | "browser_check"
+            | "browser_select" | "browser_press" | "browser_upload" | "browser_script"
+            | "browser_fill_credential" | "browser_fill_email_code" | "browser_credential")
+            && value["input_dispatched"] != false && value["execution_phase"] != "not_dispatched"
+            && reply.outcome.as_ref().is_none_or(|outcome| !matches!(outcome.code.as_str(),
+                "recovery_exhausted" | "tool_unavailable_now" | "automatic_approval_denied" | "unchanged_approval_denial"))
+        {
+            self.browser_input_attempted = Some(true);
+        }
         let connector = &value["connector_outcome"];
         let connector_blocked = matches!(
             connector["state"].as_str(),
@@ -505,7 +565,7 @@ impl RecoveryState {
             // Synthetic suppressions and step-unavailable rejections must not
             // grow the failure map or create evidence that can purchase a continuation.
             if reply.outcome.as_ref().is_some_and(|o| {
-                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted"
+                matches!(o.code.as_str(), "recovery_exhausted" | "tool_unavailable_now" | "observation_loop_exhausted" | "browser_handoff_pending"
                     | "automatic_approval_denied" | "unchanged_approval_denial")
             }) {
                 return Observation::default();
@@ -546,10 +606,13 @@ impl RecoveryState {
             let revision=trusted.as_ref().map(|ctx|context_revision(ctx,&code).to_owned()).unwrap_or(revision);
             let resource=trusted.as_ref().map(|ctx|if journal_failure(&code){format!("browser-journal:{}",ctx.journal_key)}else{format!("browser-resource:{}",ctx.resource_key)}).unwrap_or(resource);
             let script_output_after_possible_input = call.name == "browser_script"
-                && code == "script_result_too_large" && value["input_dispatched"] != false;
+                && matches!(code.as_str(), "script_result_too_large" | "script_invalid_operation_arguments")
+                && value["input_dispatched"] != false;
             let input_specific = (call.name == "discover_capabilities" && code == "capability_not_found")
+                || (call.name == "browser_upload" && matches!(code.as_str(), "browser_upload_reference_required" | "file_changed" | "file_missing"))
                 || (call.name == "browser_script" && (code == "script_syntax_error"
-                    || (code == "script_result_too_large" && value["input_dispatched"] == false)))
+                    || (matches!(code.as_str(), "script_result_too_large" | "script_invalid_operation_arguments")
+                        && value["input_dispatched"] == false)))
                 || matches!(
                 code.as_str(),
                 "invalid_params"
@@ -557,6 +620,8 @@ impl RecoveryState {
                     | "invalid_request"
                     | "invalid_locator"
                     | "numeric_input_invalid"
+                    | "month_input_invalid"
+                    | "memory_secret_rejected"
                     | "locator_ambiguous"
                     | "research_invalid_url"
                     | "unsupported_operation"
@@ -590,6 +655,16 @@ impl RecoveryState {
                 exhausted: entry.count == 2,
             };
         }
+        self.browser_read_evidence |= match call.name.as_str() {
+            "browser_inspect" => value["matches"]["items"].as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["visible"] == true && ["text", "label", "href"]
+                    .iter().any(|key| row[*key].as_str().is_some_and(|text| !text.trim().is_empty())))
+            }),
+            "browser_receipts" => value["receipt"]["state"] == "verified" || value["confirmations"]
+                .as_array().is_some_and(|receipts| receipts.iter().any(|receipt| receipt["receipt"]["state"] == "verified")),
+            "browser_validate" => value["validation"]["passed"] == true,
+            _ => false,
+        };
         let current=context(call);
         let answered=call.name=="ask_human" && value["status"]=="answered";
         let effect=matches!(call.name.as_str(),"browser_click"|"browser_fill"|"browser_fill_credential"|"browser_check"|"browser_select"|"browser_press"|"browser_upload"|"browser_navigate"|"browser_reload"|"browser_close") && objective_result(call,reply);
@@ -599,6 +674,14 @@ impl RecoveryState {
         if answered || effect {
             if answered {self.diagnostic_reads.clear();}
             else if let Some(c)=&current {self.diagnostic_reads.retain(|key,_|!key.starts_with(&format!("{}:",c.observation_scope)));}
+        }
+        if effect {
+            if let Some(scope) = current.as_ref().map(|context| &context.observation_scope).filter(|scope| !scope.is_empty()) {
+                self.failures.retain(|_, failure| {
+                    !failure.operation.starts_with("browser_validate:")
+                        || failure.context.as_ref().is_none_or(|previous| &previous.observation_scope != scope)
+                });
+            }
         }
         if self.stalled_read_scope.is_some() && (answered || effect || independent) {
             self.blocked_browser_steps=0;
@@ -820,15 +903,60 @@ mod tests {
     }
 
     #[test]
+    fn page_milestones_count_changed_controls_across_snapshot_methods() {
+        let mut state = RecoveryState::default();
+        let snapshot = crate::test_support::tool_call("snapshot", "browser_snapshot", json!({}));
+        let tabs = crate::test_support::tool_call("tabs", "browser_tabs", json!({
+            "tab_handle":"tab", "_runtime_context":{"observation_scope":"tab-scope"},
+        }));
+        let observation = |document: &str, names: [&str; 2], access: Value| ToolReply::success(json!({
+            "browser_id":"comet", "target_id":"tab", "url":"https://example.com/deal",
+            "document_id":document, "observation_id":document, "browser_access":access,
+            "controls":names.iter().enumerate().map(|(i, name)| json!({
+                "name":name, "role":"button", "ref":format!("{document}-{i}"),
+            })).collect::<Vec<_>>(),
+        }).to_string());
+        let signed_out = observation("before", ["Sign in", "Help"], json!({"kind":"sign_in"}));
+        assert!(state.browser_milestone(&snapshot, &signed_out));
+        state.browser_recovery_batches = Some(3);
+        state.stalled_read_scope = Some("tab-scope".into());
+        state.diagnostic_reads.insert("tab-scope:query".into(), DiagnosticRead::default());
+        state.diagnostic_reads.insert("other-tab:query".into(), DiagnosticRead::default());
+        let duplicate = observation("reloaded", ["Help", "Sign in"], json!({"kind":"sign_in"}));
+        let milestone = state.browser_milestone(&tabs, &duplicate);
+        assert!(!milestone);
+        state.observe_browser_batch(true, milestone);
+        assert_eq!(state.browser_recovery_batches, Some(4));
+        assert_eq!(state.stalled_read_scope.as_deref(), Some("tab-scope"));
+
+        let signed_in = observation("reloaded", ["Help", "Your profile"], Value::Null);
+        let milestone = state.browser_milestone(&tabs, &signed_in);
+        assert!(milestone);
+        state.observe_browser_batch(true, milestone);
+        assert_eq!(state.browser_recovery_batches, None);
+        assert_eq!(state.browser_stall_batches, 0);
+        assert_eq!(state.stalled_read_scope, None);
+        assert!(!state.diagnostic_reads.contains_key("tab-scope:query"));
+        assert!(state.diagnostic_reads.contains_key("other-tab:query"));
+        assert!(!state.browser_milestone(&snapshot, &signed_in));
+        assert!(!state.browser_milestone(&snapshot, &signed_out));
+    }
+
+    #[test]
     fn explicit_continuation_renews_the_browser_window_and_keeps_existing_milestones() {
-        let mut state = RecoveryState::load(json!({
-            "version": 3, "browser_active": true, "browser_stall_batches": BROWSER_STALL_LIMIT,
+        let previous = json!({
+            "version": 3, "browser_active": true, "browser_stall_batches": 9,
             "browser_redirected": true, "browser_milestones": ["previous-page"],
             "input_blockers": {"operation": "Sign in"},
-        })).unwrap();
+        });
+        let mut state = RecoveryState::load(previous).unwrap();
+        assert!(state.browser_recovery_due());
+        state.browser_recovery_batches = Some(BROWSER_RECOVERY_BATCHES);
+        let mut state = RecoveryState::load(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(state.browser_recovery_batches, Some(BROWSER_RECOVERY_BATCHES));
         assert!(state.resume_after_stall());
         assert_eq!(state.browser_stall_batches, 0);
-        assert!(!state.browser_redirected);
+        assert_eq!(state.browser_recovery_batches, None);
         assert!(state.browser_milestones.contains("previous-page"));
         assert_eq!(state.input_blockers["operation"], "Sign in");
         assert!(!state.resume_after_stall());
@@ -1084,6 +1212,21 @@ mod tests {
         assert!(state.suppression(&call("#resume","tab-one")).is_none());
         assert!(state.suppression(&call("input","tab-two")).is_none());
     }
+
+    #[test]
+    fn bad_upload_references_do_not_suppress_a_corrected_path() {
+        let mut state = RecoveryState::default();
+        let call = |path| ToolCall {id:"upload".into(), name:"browser_upload".into(), arguments:json!({
+            "path":path, "target":"#resume", "_runtime_context":{"resource_key":"resume-control"},
+        })};
+        let failed = ToolReply::failure(json!({"error_code":"browser_upload_reference_required"}));
+        let missing = call("missing.pdf");
+        state.observe(&missing, &failed);
+        state.observe(&missing, &failed);
+        assert!(state.suppression(&missing).is_some());
+        assert!(state.suppression(&call("inputs/resume.pdf")).is_none());
+    }
+
     #[test]
     fn capability_misses_exhaust_only_the_same_query() {
         let mut state = RecoveryState::default();

@@ -1,9 +1,10 @@
 /** Recovery records are independent: one tab never rewrites another request's text. */
-import type { QueuedMessage } from "../api/types";
+import type { QueuedMessage, RevisionSource } from "../api/types";
+import { validRevisionSource } from "./composerDraft";
 const LEGACY = "kageha.delivery.v1";
 const PREFIX = "kageha.delivery.v2.";
 const TTL = 7 * 86400_000;
-export type PendingDelivery = { id: string; sessionId: string; text: string; createdAt: number; state: "pending" | "received" | "cancelled" };
+export type PendingDelivery = { id: string; sessionId: string; text: string; revisionSource?: RevisionSource; createdAt: number; state: "pending" | "received" | "cancelled" };
 const volatile = new Map<string, string>();
 const unpersisted = new Set<string>();
 function keys(): string[] {
@@ -93,7 +94,7 @@ export function pendingDeliveries(sessionId: string): PendingDelivery[] {
     if (read(ackKey(item.id))) { remove(key); continue; }
     if (item.sessionId !== sessionId) continue;
     const state = read(stateKey(item.id)) as { state?: PendingDelivery["state"] } | null;
-    result.push({ ...item, state: state?.state || item.state });
+    result.push({ ...item, revisionSource: validRevisionSource(item.revisionSource) ? item.revisionSource : undefined, state: state?.state || item.state });
   }
   return result.sort((a, b) => a.createdAt - b.createdAt);
 }
@@ -101,15 +102,16 @@ export function rememberQueue(sessionId: string, queue: QueuedMessage[]) {
   migrate();
   if (read(deletedKey(sessionId))) return;
   if (!queue.length) remove(queueKey(sessionId));
-  else write(queueKey(sessionId), { sessionId, savedAt: Date.now(), items: queue.slice(0, 50).map(x => ({ text: x.text, needsFiles: Boolean(x.needsFiles || x.files.length) })) });
+  else write(queueKey(sessionId), { sessionId, savedAt: Date.now(), items: queue.slice(0, 50).map(x => ({ text: x.text, needsFiles: Boolean(x.needsFiles || x.files.length), revisionSource: x.revisionSource })) });
 }
 export function restoredQueue(sessionId: string): QueuedMessage[] {
   migrate();
   if (read(deletedKey(sessionId))) return [];
   const saved = read(queueKey(sessionId)) as { savedAt?: number; items?: unknown[] } | null;
   if (!saved || !Number.isFinite(saved.savedAt) || Number(saved.savedAt) > Date.now() || Date.now() - Number(saved.savedAt) >= TTL) return [];
-  return (Array.isArray(saved.items) ? saved.items : []).filter((x): x is {text:string;needsFiles?:boolean} => Boolean(x && typeof (x as {text?:unknown}).text === "string"))
-    .map(x => ({ text: x.text, files: [], needsFiles: Boolean(x.needsFiles), needsReview: true }));
+  return (Array.isArray(saved.items) ? saved.items : []).filter((x): x is {text:string;needsFiles?:boolean;revisionSource?:unknown} => Boolean(x && typeof (x as {text?:unknown}).text === "string"))
+    .map(x => ({ text: x.text, files: [], needsFiles: Boolean(x.needsFiles), needsReview: true,
+      ...(validRevisionSource(x.revisionSource) ? { revisionSource: x.revisionSource } : {}) }));
 }
 export function clearDeliverySession(sessionId: string) {
   migrate();

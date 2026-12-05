@@ -101,12 +101,12 @@ export function ThreadHeader({
           <Icon.Menu size={18} />
         </button>
       ) : null}
-      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <div className="ka-thread-identity flex min-w-0 flex-1 items-center gap-2.5">
         {editing ? (
           <input
             ref={inputRef}
             type="text"
-            className="min-w-0 flex-1 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-sm text-ink outline-none focus:border-[var(--color-accent)]"
+            className="ka-thread-title min-w-0 flex-1 rounded-md border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-sm text-ink outline-none focus:border-[var(--color-accent)]"
             value={titleDraft}
             onChange={(e) => setTitleDraft(e.target.value)}
             onBlur={() => void commitTitle()}
@@ -118,7 +118,7 @@ export function ThreadHeader({
         ) : (
           <button
             type="button"
-            className="min-w-0 truncate text-left text-sm font-semibold text-ink hover:text-accent rounded px-1.5 py-0.5 -mx-1.5 hover:bg-surface/60 transition-colors"
+            className="ka-thread-title min-w-0 truncate text-left text-sm font-semibold text-ink hover:text-accent rounded px-1.5 py-0.5 -mx-1.5 hover:bg-surface/60 transition-colors"
             disabled={!sessionId}
             onClick={() => {
               setTitleDraft(sessionTitle || "");
@@ -130,50 +130,52 @@ export function ThreadHeader({
           </button>
         )}
         <SessionStateIndicator sessionId={sessionId} />
-        <WorkspaceChip key={sessionId} sessionId={sessionId} />
-        {sessionId && (
-          <ProjectSelectorPopover
-            currentProjectId={currentProject?.id || activeSession?.project_id || null}
-            currentProject={currentProject}
-            onSelectProject={(proj) => {
-              void setSessionProject(sessionId, proj ? proj.id : null);
-            }}
-          />
-        )}
-        {remoteActive && (
-          <span
-            className={
-              "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.7rem] font-medium " +
-              (remoteRiskTier === "production"
-                ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
-                : "bg-accent-soft text-accent")
-            }
-            title={
-              "Selected remote host " +
-              (remoteHostName || "(default)") +
-              (remoteHealth ? " · " + remoteHealth : "") +
-              (remoteRiskTier === "production" ? " · production" : "")
-            }
-          >
+        <div className="ka-thread-context">
+          <WorkspaceChip key={sessionId} sessionId={sessionId} />
+          {sessionId && (
+            <ProjectSelectorPopover
+              currentProjectId={currentProject?.id || activeSession?.project_id || null}
+              currentProject={currentProject}
+              onSelectProject={(proj) => {
+                void setSessionProject(sessionId, proj ? proj.id : null);
+              }}
+            />
+          )}
+          {remoteActive && (
             <span
               className={
-                "h-1.5 w-1.5 rounded-full " +
-                (remoteHealth === "blocked"
-                  ? "bg-rose-500"
-                  : remoteHealth === "connected"
-                    ? "bg-emerald-500"
-                    : "bg-amber-500")
+                "inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.7rem] font-medium " +
+                (remoteRiskTier === "production"
+                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-300"
+                  : "bg-accent-soft text-accent")
               }
-              aria-hidden="true"
-            />
-            <span className="max-w-[9rem] truncate">
-              {remoteHostName || "remote"}
+              title={
+                "Selected remote host " +
+                (remoteHostName || "(default)") +
+                (remoteHealth ? " · " + remoteHealth : "") +
+                (remoteRiskTier === "production" ? " · production" : "")
+              }
+            >
+              <span
+                className={
+                  "h-1.5 w-1.5 rounded-full " +
+                  (remoteHealth === "blocked"
+                    ? "bg-rose-500"
+                    : remoteHealth === "connected"
+                      ? "bg-emerald-500"
+                      : "bg-amber-500")
+                }
+                aria-hidden="true"
+              />
+              <span className="max-w-[9rem] truncate">
+                {remoteHostName || "remote"}
+              </span>
+              {remoteRiskTier === "production" ? (
+                <span className="text-[0.55rem] font-semibold uppercase tracking-wide">prod</span>
+              ) : null}
             </span>
-            {remoteRiskTier === "production" ? (
-              <span className="text-[0.55rem] font-semibold uppercase tracking-wide">prod</span>
-            ) : null}
-          </span>
-        )}
+          )}
+        </div>
       </div>
 
       <button

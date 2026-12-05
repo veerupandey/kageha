@@ -54,6 +54,10 @@ const teamBody = `Consolidated briefing from the specialists.
 \`\`\``;
 const oneOff = {name:"One-off team brief", instruction:"Coordinate and compile the one-off team brief",
   team_id:"coordinators", delivery:"email"};
+const requiredBrief = {name:"Dated vocabulary brief", instruction:"Write both formats of the dated vocabulary brief.",
+  delivery:"email", required_attachments:["vocab-{date}.html", "vocab-{date}.pdf"]};
+const incompleteBrief = {...requiredBrief, name:"Incomplete vocabulary brief",
+  instruction:"Write only the HTML of the dated vocabulary brief."};
 let app, base, provider, gateway, personalDb, providerError, modelError;
 let omitSendReceipt = false;
 let omitClipReceipt = false;
@@ -74,7 +78,14 @@ const model = http.createServer(async (req, res) => {
     const user = input.messages.filter(message => message.role === "user").at(-1)?.content;
     const tools = input.tools?.map(tool => tool.function.name) ?? [];
     let message = {role:"assistant", content:"Fixture report body."};
-    if (user === "Investigate one section of the one-off brief." ||
+    if (["Prepare the lost-receipt inbox report.", "Revise the inbox report in place."].includes(user)) {
+      const results = input.messages.slice(input.messages.findLastIndex(message => message.role === "user") + 1);
+      const reportText = user.startsWith("Revise") ? "Replacement report." : "Verified result for the fixture.";
+      message = results.some(message => message.role === "tool")
+        ? {role:"assistant", content:"The inbox report is ready."}
+        : toolCall("write_file",{path:"outputs/inbox-report.html", format:"markdown-report",
+          content:"# Inbox report\n\n" + reportText});
+    } else if (user === "Investigate one section of the one-off brief." ||
         typeof user === "string" && user.includes("Investigate the user's task as a member")) {
       workers.push(user);
       assert(!tools.some(name => ["scheduled_jobs","gmail_prepare_send","shell","agent_spawn","write_file"].includes(name)));
@@ -89,6 +100,24 @@ const model = http.createServer(async (req, res) => {
       } else {
         assert(results[1].content.includes("Independent specialist findings."));
         message = {role:"assistant", content:"One-off brief coordinated by Kageha."};
+      }
+    } else if ([requiredBrief.instruction, incompleteBrief.instruction].includes(user)) {
+      const scheduleContext = input.messages.find(({role, content}) => role === "system" &&
+        typeof content === "string" && content.includes("Its scheduled local time is"));
+      const date = scheduleContext.content.match(/scheduled local time is (\d{4}-\d{2}-\d{2})/)[1];
+      const results = input.messages.filter(message => message.role === "tool");
+      const format = results.length === 0 ? "html" :
+        results.length === 1 && user === requiredBrief.instruction ? "pdf" : null;
+      if (format) {
+        message = toolCall("write_file", {path:`outputs/vocab-${date}.${format}`,
+          format:"markdown-report", content:"# vocabulary words\n\nWord list and citations."});
+        message.tool_calls[0].id += `-${format}`;
+      } else if (results.length === 2 && user === requiredBrief.instruction) {
+        message = toolCall("read_file", {path:JSON.parse(results[1].content).artifact_path});
+        message.tool_calls[0].id += "-pdf-readback";
+      } else {
+        if (user === requiredBrief.instruction) assert.match(results[2].content,/Word list and citations/);
+        message = {role:"assistant", content:"Words: abate, accrue, allay, curtail, elicit, glean, impede, mitigate, rebut, stem"};
       }
     } else if (user === videoReport.instruction) {
       assert(tools.includes("queue_report_video"));
@@ -313,6 +342,10 @@ try {
   assert.match(decode("plain"), /Repeat run - Label peeled slowly\./);
   assert.match(decode("html"), /class="report-figure"[^]*Two packing runs/);
   assert.doesNotMatch(decode("plain"), /report-figure|Open the attached|The report file is ready/);
+  const delivered = (await api("/api/work-inbox")).results.filter(item => item.session === recovered.session_id);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].channel, "email");
+  assert.equal(delivered[0].delivery, "sent");
 
   const appId = "com.fixture.Codex";
   const device = await api("/api/capture-devices", {op:"enroll", label:"Fixture Mac", apps:[{id:appId,name:"Codex"}]});
@@ -377,11 +410,34 @@ try {
   assert.deepEqual(completed.job.email_destination, {account:"gmail", approval_required:false, to:owner});
 
   omitSendReceipt = true;
-  const uncertain = (await schedule("run_now", {job:{name:"Unverified send", instruction:"Prepare a report.", delivery:"email"}})).job;
-  await until(async () => (await run(uncertain.id))?.delivery_state === "uncertain", "delivery without a provider receipt");
+  const uncertain = (await schedule("run_now", {job:{name:"Unverified send",
+    instruction:"Prepare the lost-receipt inbox report.", delivery:"email"}})).job;
+  const uncertainRun = await until(async () => {
+    const value = await run(uncertain.id);
+    return value?.delivery_state === "uncertain" && value;
+  }, "delivery without a provider receipt");
+  const inbox = (await api("/api/work-inbox")).results.filter(item => item.session === uncertainRun.session_id);
+  assert.equal(inbox.length, 1);
+  assert.equal(inbox[0].delivery, "uncertain");
+  const reportFile = inbox[0].files.find(file => file.path === "workspace/outputs/inbox-report.html");
+  assert.match(reportFile.sha256, /^[0-9a-f]{64}$/);
+  const resultFile = await fetch(base + "/api/sessions/" + uncertainRun.session_id + "/files/" +
+    reportFile.path + "?sha256=" + reportFile.sha256, {headers:{Authorization:"Bearer " + token}});
+  assert.equal(resultFile.status, 200);
+  assert.match(await resultFile.text(), /Verified result for the fixture/);
+  const staleReport = await fetch(base + "/api/sessions/" + uncertainRun.session_id + "/files/" +
+    reportFile.path + "?sha256=" + "0".repeat(64), {headers:{Authorization:"Bearer " + token}});
+  assert.equal(staleReport.status, 409);
   const uncertainDraft = (await api(gmail + "/outbox")).messages.find(item => item.message.subject === "Unverified send");
   assert.equal(uncertainDraft.status, "unverified");
   await api(gmail + "/outbox/" + uncertainDraft.id, {}, {status:409});
+  await api("/api/chat/send", {session_id:uncertainRun.session_id, client_request_id:"revise-inbox-report",
+    message:"Revise the inbox report in place."});
+  const overwritten = (await api("/api/work-inbox")).results.find(item => item.id === inbox[0].id);
+  assert.deepEqual(overwritten.files.find(file => file.path === reportFile.path), {path:reportFile.path, sha256:null});
+  const savedVersion = await fetch(base + "/api/sessions/" + uncertainRun.session_id + "/files/" +
+    reportFile.path + "?sha256=" + reportFile.sha256, {headers:{Authorization:"Bearer " + token}});
+  assert.equal(savedVersion.status, 409);
   assert.equal(mail.length, 5);
   omitSendReceipt = false;
   await api("/api/schedules", {op:"create",job:{...videoReport,email:{to:outside}}}, {status:400});
@@ -439,7 +495,35 @@ try {
     assert.doesNotMatch(mail[current+2], /In-Reply-To:/);
     console.log("Verified Personal scheduling, on-time written delivery, late Gmail threading, and early MP4 bundling.");
   }
-  console.log("Verified one-off and recurring team briefs, Personal and chat entry points, attachments, per-occurrence approval, grant pinning, and ambiguous sends.");
+  const countBeforeIncomplete = mail.length;
+  const incomplete = (await schedule("run_now", {job:incompleteBrief})).job;
+  const failedReport = await until(async () => {
+    const result = await run(incomplete.id);
+    return result?.delivery_state === "failed" && result;
+  }, "missing PDF reported as blocked");
+  assert.match(failedReport.reason, /Missing required attachments: vocab-\d{4}-\d{2}-\d{2}\.pdf/);
+  assert.equal(mail.length, countBeforeIncomplete + 1);
+  const subject = mail.at(-1).match(/Subject: (.*(?:\r\n .*)*)\r\n/)[1];
+  assert.equal(Array.from(subject.matchAll(/=\?UTF-8\?B\?([^?]+)\?=/g),
+    ([, encoded]) => Buffer.from(encoded, "base64").toString()).join(""), "Incomplete vocabulary brief is incomplete");
+  assert.doesNotMatch(mail.at(-1), /filename=/);
+  const failedState = await api(`/api/sessions/${failedReport.session_id}/state`);
+  assert.deepEqual(failedState.turn.scheduled_email, {state:"failed", reason:failedReport.reason});
+
+  if (portableChrome) {
+    const complete = (await schedule("run_now", {job:requiredBrief})).job;
+    const sentReport = await until(async () => {
+      const result = await run(complete.id);
+      return result?.delivery_state === "sent" && result;
+    }, "verified HTML and PDF sent together");
+    const date = sentReport.scheduled_for.slice(0, 10);
+    assert.equal(mail.length, countBeforeIncomplete + 2);
+    assert.ok(mail.at(-1).includes(`filename="vocab-${date}.html"`));
+    assert.ok(mail.at(-1).includes(`filename="vocab-${date}.pdf"`));
+    const sentState = await api(`/api/sessions/${sentReport.session_id}/state`);
+    assert.deepEqual(sentState.turn.scheduled_email, {state:"sent", reason:null});
+  }
+  console.log("Verified one-off and recurring team briefs, Personal and chat entry points, required attachments, per-occurrence approval, grant pinning, and ambiguous sends.");
 } catch (error) {
   if (fs.existsSync(log)) console.error(fs.readFileSync(log, "utf8").slice(-6000));
   throw error;

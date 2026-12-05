@@ -214,6 +214,38 @@ fn rate_limits_honor_retry_after_then_fall_back_along_the_chain() {
 }
 
 #[test]
+fn rate_limit_retries_are_shared_across_distinct_routes_and_reset_next_response() {
+    let (url, server) = serve(vec![
+        reply("401 Unauthorized", "", "application/json", r#"{"error":{"code":"expired_secret_key"}}"#),
+        error("429 Too Many Requests", "Retry-After: 2\r\n"),
+        error("429 Too Many Requests", ""),
+        error("429 Too Many Requests", ""),
+        error("429 Too Many Requests", ""),
+        error("429 Too Many Requests", "Retry-After: 30\r\n"),
+        ok("Distinct fallback"),
+        error("429 Too Many Requests", "Retry-After: 3\r\n"),
+        ok("Next response"),
+    ]);
+    let chain = chain(&url, &["expired", "fast", "fast", "expired", "other", "last"], true);
+    let cancelled = AtomicBool::new(false);
+    assert_eq!(ask(&chain.model, Role::Executor, &cancelled).unwrap(), "Distinct fallback");
+    assert_eq!(ask(&chain.model, Role::Executor, &cancelled).unwrap(), "Next response");
+    assert_eq!(server.join().unwrap(), [
+        "expired", "fast", "fast", "fast", "fast", "other", "last", "last", "last",
+    ]);
+    let waits = chain.waits.lock().unwrap();
+    assert_eq!(waits.len(), 4, "{waits:?}");
+    assert_eq!(waits[0], Duration::from_secs(2));
+    assert!(within(waits[1], 4) && within(waits[2], 16), "{waits:?}");
+    assert_eq!(waits[3], Duration::from_secs(3));
+    assert_eq!(fallbacks(&chain.events), [
+        (Role::Executor, "expired".into(), "fast".into(), "auth"),
+        (Role::Executor, "fast".into(), "other".into(), "rate_limited"),
+        (Role::Executor, "other".into(), "last".into(), "rate_limited"),
+    ]);
+}
+
+#[test]
 fn authentication_failure_falls_back_at_once() {
     let (url, server) = serve(vec![error("401 Unauthorized", ""), ok("From backup")]);
     let chain = chain(&url, &["primary", "backup"], true);

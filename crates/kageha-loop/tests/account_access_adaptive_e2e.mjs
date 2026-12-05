@@ -8,6 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
+import {readBrowserReceipts} from './fixtures/browser_receipts.mjs';
 
 const app=process.env.KAGEHA_LOOP_BIN,browser=process.env.KAGEHA_BROWSER_BIN;
 const useCodex=process.env.KAGEHA_TEST_CODEX==='1';
@@ -120,7 +121,7 @@ try{
  assert(logins.includes(true),JSON.stringify({phase:'signin',answer:signinAnswer,tools:selectedTools,statuses:providerStatuses,relayErrors}));
  const stored=await api('/api/sessions/'+chat);const leaks=[signupCode,resetCode,signupPassword,resetPassword];
  for(const [index,secret] of leaks.entries()){assert(!JSON.stringify(stored).includes(secret),`secret ${index} in session`);for(const [n,request] of models.entries()){const at=request.indexOf(secret);if(at>=0){const excerpt=request.slice(Math.max(0,at-150),at+secret.length+150).replaceAll(secret,'<redacted>');throw Error(`secret ${index} in model request ${n}: ${excerpt}`)}}}
- const journal=JSON.parse(fs.readFileSync(state+'/action-receipts.json','utf8'));
+ const journal=readBrowserReceipts(state);
  const otpReceipts=journal.filter(row=>row.action==='fill'&&row.input_evidence==null);
  assert(otpReceipts.length>=2,'Expected protected verification receipts without value-derived evidence');
  // The app state, browser receipts and process logs are all potential durable leak paths.

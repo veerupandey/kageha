@@ -3,7 +3,6 @@
 use crate::state::{private_metadata, read_private, replace_private};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
@@ -39,10 +38,8 @@ pub(crate) struct Activity {
     pub last_use_ms: u64,
 }
 
-impl Activity {
-    pub(crate) fn idle(&self, now: u64) -> bool {
-        now.checked_sub(self.last_use_ms).is_some_and(|age| age >= IDLE_MS)
-    }
+pub(crate) fn idle(last_use_ms: u64, now: u64) -> bool {
+    now.checked_sub(last_use_ms).is_some_and(|age| age >= IDLE_MS)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -66,7 +63,7 @@ impl PrivateProfile {
     pub(crate) fn for_workspace(root: &Path, workspace: &str, create: bool) -> io::Result<Self> {
         let profiles = root.join(PROFILES);
         directory(&profiles, create)?;
-        let key = data_encoding::HEXLOWER.encode(&Sha256::digest(workspace.as_bytes()));
+        let key = crate::private_idle::fingerprint(workspace);
         let path = profiles.join(key);
         directory(&path, create)?;
         directory(&path.join("chrome"), create)?;
@@ -160,6 +157,27 @@ impl PrivateProfile {
 
     pub(crate) fn activity(&self) -> io::Result<Activity> {
         Ok(serde_json::from_slice(&read_private(&self.path.join(ACTIVITY), 2048)?)?)
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        self.path.file_name().and_then(|name| name.to_str()).unwrap_or_default()
+    }
+
+    pub(crate) fn last_use(&self) -> io::Result<(Option<String>, u64)> {
+        match self.activity() {
+            Ok(activity) => Ok((Some(activity.workspace), activity.last_use_ms)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Older installations recorded the session but had no activity file.
+                let session = self.path.join("session.json");
+                private_metadata(&session, false)?;
+                let endpoint = self.chrome().join("DevToolsActivePort");
+                let modified = fs::metadata(session)?.modified()?.max(fs::symlink_metadata(endpoint)?.modified()?);
+                let millis = modified.duration_since(std::time::UNIX_EPOCH)
+                    .map_err(io::Error::other)?.as_millis();
+                Ok((None, millis.try_into().map_err(io::Error::other)?))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn note_use(&self, workspace: &str, now: u64) -> io::Result<()> {
@@ -299,10 +317,10 @@ mod tests {
         profile.note_use("session", initial).unwrap();
         profile.note_use("session", initial + ACTIVITY_WINDOW_MS - 1).unwrap();
         let activity = PrivateProfile::for_workspace(root.path(), "session", false).unwrap().activity().unwrap();
-        assert!(!activity.idle(initial));
-        assert!(!activity.idle(activity.last_use_ms + IDLE_MS - 1));
-        assert!(activity.idle(activity.last_use_ms + IDLE_MS));
+        assert!(!idle(activity.last_use_ms, initial));
+        assert!(!idle(activity.last_use_ms, activity.last_use_ms + IDLE_MS - 1));
+        assert!(idle(activity.last_use_ms, activity.last_use_ms + IDLE_MS));
         profile.note_use("session", activity.last_use_ms + IDLE_MS).unwrap();
-        assert!(!profile.activity().unwrap().idle(activity.last_use_ms + IDLE_MS));
+        assert!(!idle(profile.activity().unwrap().last_use_ms, activity.last_use_ms + IDLE_MS));
     }
 }

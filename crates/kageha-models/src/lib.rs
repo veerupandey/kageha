@@ -240,7 +240,30 @@ pub struct HttpModel {
 #[derive(Default)]
 struct RouteState {
     preferred: usize,
-    unavailable: std::collections::HashSet<usize>,
+    unavailable: std::collections::HashSet<RouteIdentity>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RouteIdentity {
+    model_route: String,
+    authority: Option<(String, String, String, bool)>,
+}
+
+impl RouteIdentity {
+    fn new(provider: &Provider, binding: Option<&CredentialBinding>) -> Self {
+        Self {
+            model_route: model_route(provider, binding),
+            authority: binding.map(|binding| {
+                let access = &binding.access;
+                (
+                    access.principal.clone(),
+                    access.purpose.clone(),
+                    access.destination.clone(),
+                    binding.allow_empty,
+                )
+            }),
+        }
+    }
 }
 
 fn failure_status(error: &io::Error) -> Option<u16> {
@@ -758,15 +781,21 @@ impl ModelPort for HttpModel {
         };
         let mut order: Vec<_> = (0..self.providers.len())
             .filter(|index| self.providers[*index].protocol != "openai_embeddings")
+            .map(|index| {
+                let binding = self.references.get(index).and_then(Option::as_ref);
+                (index, RouteIdentity::new(&self.providers[index], binding))
+            })
             .collect();
         {
             let routes = self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?;
-            order.retain(|index| !routes.unavailable.contains(index));
-            order.sort_by_key(|index| *index != routes.preferred);
+            let mut seen = std::collections::HashSet::new();
+            order.retain(|(_, route)| !routes.unavailable.contains(route) && seen.insert(route.clone()));
+            order.sort_by_key(|(index, _)| *index != routes.preferred);
         }
         // The last failed model, its error and the fallback cause.
         let mut failed: Option<(io::Error, String, &'static str)> = None;
-        for index in order {
+        let mut rate_limit_retries = 0;
+        for (index, route) in order {
             let provider = &self.providers[index];
             if let Some((_, from, cause)) = &failed {
                 observe(ModelActivity::Fallback { role: request.role, from: from.clone(), to: name(provider), cause });
@@ -808,20 +837,24 @@ impl ModelPort for HttpModel {
                     return Err(error);
                 }
                 if retry::permanent(cause) {
-                    self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?.unavailable.insert(index);
+                    self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?.unavailable.insert(route.clone());
                 }
                 observe(ModelActivity::Failed {
                     model: name(provider), status: failure_status(&error), category: retry::category(cause), elapsed_ms,
                     detail: model_failure(&error).filter(|failure| failure.http_status.is_some()).map(|failure| failure.message.clone()),
                 });
-                if next == retry::Next::Retry && retries < retry::MAX_RETRIES {
+                let rate_limited = cause == "rate_limited";
+                if next == retry::Next::Retry && retries < retry::MAX_RETRIES
+                    && (!rate_limited || rate_limit_retries < retry::MAX_RETRIES) {
+                    let backoff = if rate_limited { retries.max(rate_limit_retries) } else { retries };
                     let after = model_failure(&error).and_then(|failure| failure.retry_after_ms).map(Duration::from_millis);
-                    let delay = retry::delay(retries, after, retry::jitter(retry::BACKOFF[retries] / 4));
+                    let delay = retry::delay(backoff, after, retry::jitter(retry::BACKOFF[backoff] / 4));
                     // A wait that would pass the call's deadline is skipped for the next model.
                     if control.deadline.is_none_or(|end| delay < end.saturating_duration_since(Instant::now())) {
                         observe(ModelActivity::Backoff { seconds: delay.as_secs() });
                         (self.wait)(delay, control)?;
                         retries += 1;
+                        rate_limit_retries += usize::from(rate_limited);
                         continue;
                     }
                 }
@@ -1214,6 +1247,38 @@ mod tests {
         stop.join().unwrap();
         server.join().unwrap();
     }
+    #[test]
+    fn route_identity_distinguishes_credentials_and_their_authority() {
+        let mut provider = Provider {
+            url: "http://127.0.0.1:1/v1/chat/completions".into(),
+            key: "fixture-key".into(),
+            model: "fixture".into(),
+            protocol: "openai_compat".into(),
+        };
+        let inline = RouteIdentity::new(&provider, None);
+        assert!(inline == RouteIdentity::new(&provider.clone(), None));
+        provider.key = "second-fixture-key".into();
+        assert!(inline != RouteIdentity::new(&provider, None));
+
+        provider.key.clear();
+        let mut binding = CredentialBinding {
+            reference: CredentialRef { namespace: "models".into(), id: "fixture".into() },
+            access: CredentialAccess {
+                principal: "fixture-agent".into(),
+                purpose: "model".into(),
+                destination: "http://127.0.0.1:1".into(),
+            },
+            allow_empty: false,
+        };
+        let bound = RouteIdentity::new(&provider, Some(&binding));
+        assert!(bound == RouteIdentity::new(&provider, Some(&binding.clone())));
+        binding.access.purpose = "different-purpose".into();
+        assert!(bound != RouteIdentity::new(&provider, Some(&binding)));
+        binding.access.purpose = "model".into();
+        binding.reference.id = "different-credential".into();
+        assert!(bound != RouteIdentity::new(&provider, Some(&binding)));
+    }
+
     #[test]
     fn endpoint_and_credentials_are_validated_before_execution() {
         let mut config = Provider {

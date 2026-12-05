@@ -125,6 +125,12 @@ fn browser_read_recovery(tool: &str, code: Option<&str>) -> Option<&'static str>
         ("browser_script", "script_syntax_error") => Some(
             "This script did not compile and sent no input. Continue the read on the same tab with browser_snapshot and bounded browser_inspect. For a custom control that these tools cannot reach, write a corrected short synchronous script using observed controls.",
         ),
+        ("browser_script", "script_invalid_operation_arguments") => Some(
+            "Check the failed operation's argument types. Mouse clicks accept finite x and y coordinates. If earlier operations sent input, inspect the original tab and receipts before sending more input.",
+        ),
+        ("browser_fill", "month_input_invalid") => Some(
+            "Use the native month format YYYY-MM, such as 2023-01, or an empty string to clear the field.",
+        ),
         ("browser_script", "script_result_too_large") => Some(
             "The script ran before its result exceeded 8 KiB. Inspect the original tab and check receipts for any input it attempted. Continue with bounded read-only inspection using limit and next_offset, or retrieve a saved artifact. Do not rerun the script or repeat input to obtain output.",
         ),
@@ -136,6 +142,12 @@ fn browser_read_recovery(tool: &str, code: Option<&str>) -> Option<&'static str>
         ),
         (_, "frame_scope_unavailable") => Some(
             "Take a fresh browser_snapshot of the original tab. Find the intended target in the fresh observation before acting on it, using a current frame_id where needed. If input may have been sent, reconcile the original receipt first.",
+        ),
+        (_, "cdp_disconnected") => Some(
+            "Use browser_tabs to find the original managed tab and take a fresh observation. Preserve the open draft. Reconcile any pending receipt before more input, and ask the owner to reconnect in the Browser panel if the original profile is still offline.",
+        ),
+        (_, "element_obscured") => Some(
+            "No click was sent. Inspect the foreground of the original tab and use the page’s normal dismiss control if appropriate. If the target remains covered or the form needs owner input, preserve the draft and direct the owner to the original tab in the Browser panel.",
         ),
         (_, "observation_stale" | "observation_expired" | "stale_observation" | "stale_document" | "stale_binding" | "document_changed" | "browser_binding_changed" | "observation_changed" | "invalid_locator" | "locator_ambiguous") => Some(
             "Read the original tab with browser_snapshot or bounded browser_inspect. Find the same intended control in the fresh observation before choosing another action. If input may have been sent, reconcile the original receipt first.",

@@ -208,7 +208,7 @@ describe("MiniComposer follow-up", () => {
   it("shows the model picker on follow-up input", () => {
     resetStore();
     renderMiniComposer();
-    expect(screen.getByRole("button", { name: "Model and reasoning effort" })).toHaveTextContent(
+    expect(screen.getByRole("button", { name: "GLM 5.3 · Model and reasoning effort" })).toHaveTextContent(
       "GLM 5.3",
     );
     fireEvent.click(screen.getByRole("button", { name: "Tools" }));

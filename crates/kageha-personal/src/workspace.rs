@@ -166,6 +166,39 @@ pub async fn finish_oauth(s: &Hub, service: &str, callback_service: &str, query:
     Ok(true)
 }
 
+fn workspace_signin(query: Option<&str>) -> String {
+    let mut source = reqwest::Url::parse("https://localhost/").expect("valid URL");
+    source.set_query(query);
+    let mut safe = source.clone();
+    safe.set_query(None);
+    {
+        let mut params = safe.query_pairs_mut();
+        params.append_pair("workspace", "");
+        for (key, value) in source.query_pairs() {
+            let valid = match key.as_ref() {
+                "session" | "turn" | "workItem" => {
+                    !value.is_empty()
+                        && value.len() <= 128
+                        && value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }
+                "focus" => matches!(value.as_ref(), "question" | "result"),
+                _ => false,
+            };
+            if valid {
+                params.append_pair(&key, &value);
+            }
+        }
+    }
+    format!(
+        "/personal/#{}",
+        safe.query()
+            .unwrap_or("workspace")
+            .replacen("workspace=", "workspace", 1)
+    )
+}
+
 pub async fn relay(State(s): State<Shared>, request: Request) -> Result<Response> {
     let missing = || Fault(StatusCode::NOT_FOUND, "Page unavailable.");
     let w = s.workspace.as_ref().ok_or_else(missing)?;
@@ -195,15 +228,19 @@ pub async fn relay(State(s): State<Shared>, request: Request) -> Result<Response
         }
         same_origin(&s, h)?;
     }
-    if h.get("sec-fetch-site")
-        .is_some_and(|v| v == "cross-site" || v == "same-site")
+    let document_entry = entry && method == Method::GET
+        && h.get("sec-fetch-mode").is_some_and(|v| v == "navigate")
+        && h.get("sec-fetch-dest").is_some_and(|v| v == "document");
+    if (!document_entry && h.get("sec-fetch-site")
+        .is_some_and(|v| v == "cross-site" || v == "same-site"))
         || h.get(header::ORIGIN)
             .is_some_and(|v| v.as_bytes() != s.config.origin.as_bytes())
         || h.contains_key("service-worker")
     {
         return Err(denied());
     }
-    let signin = || axum::response::Redirect::to("/personal/#workspace").into_response();
+    let signin_location = entry.then(|| workspace_signin(request.uri().query()));
+    let signin = || axum::response::Redirect::to(signin_location.as_deref().unwrap_or("/personal/#workspace")).into_response();
     let id = match owner(&s, h).await {
         Err(Fault(StatusCode::FORBIDDEN, _)) if entry => return Ok(signin()),
         result => result?,
@@ -303,4 +340,17 @@ pub async fn relay(State(s): State<Shared>, request: Request) -> Result<Response
     reply
         .body(Body::from_stream(upstream.bytes_stream()))
         .map_err(|_| offline())
+}
+
+#[cfg(test)]
+mod handoff_signin_tests {
+    use super::workspace_signin;
+
+    #[test]
+    fn keeps_exact_workspace_target_across_sign_in() {
+        let signin = workspace_signin(Some("session=chat-123&turn=turn-456&workItem=question-789&focus=question&redirect=https%3A%2F%2Funtrusted.example"));
+        assert_eq!(signin,"/personal/#workspace&session=chat-123&turn=turn-456&workItem=question-789&focus=question");
+        assert_eq!(workspace_signin(Some("session=%2F%2Fevil.test&focus=browser&workItem=%0D%0Aforged")),
+            "/personal/#workspace");
+    }
 }

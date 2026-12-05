@@ -21,6 +21,10 @@ pub(crate) fn capture(db: &Database, workspace: &Path) -> io::Result<Value> {
     capture_connection(&conn,workspace)
 }
 pub(crate) fn capture_connection(conn: &rusqlite::Connection, workspace: &Path) -> io::Result<Value> {
+    Ok(serde_json::to_value(configured_hooks(conn, workspace)?)?)
+}
+
+fn configured_hooks(conn: &rusqlite::Connection, workspace: &Path) -> io::Result<Set> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("KAGEHA_HOME")
         .map(PathBuf::from)
@@ -40,7 +44,21 @@ pub(crate) fn capture_connection(conn: &rusqlite::Connection, workspace: &Path) 
     )?;
     set.hooks.extend(crate::ui_plugin_components::active_hooks_connection(conn)?);
     if set.hooks.len()>256 {return Err(io::Error::other("Too many active hooks"));}
-    serde_json::to_value(set).map_err(io::Error::other)
+    Ok(set)
+}
+
+pub(crate) fn inventory(db: &Database, workspace: &Path) -> crate::ui_store::ApiResult<Value> {
+    use crate::ui_store::db_error;
+    let connection = db.lock().map_err(db_error)?;
+    let hooks = configured_hooks(&connection, workspace).map_err(db_error)?;
+    let rows: Vec<_> = hooks.hooks.iter().map(|hook| {
+        let plugin = hook.plugin_hook.then(|| hook.config_path.strip_prefix("/plugin").ok())
+            .flatten().and_then(|path| path.iter().next()).and_then(|part| part.to_str());
+        let action = if !hook.command.is_empty() { "command" }
+            else if !hook.http.is_empty() { "webhook" } else { "deny" };
+        json!({"event":hook.event,"action":action,"matcher":hook.matcher,"plugin":plugin})
+    }).collect();
+    Ok(json!({"hooks":rows}))
 }
 pub(crate) fn current(db: &Database, turn: &str) -> io::Result<Set> {
     let store = crate::runtime_host::store(db).map_err(|(_, e)| io::Error::other(e))?;

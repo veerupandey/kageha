@@ -25,7 +25,18 @@ pub(crate) const MAX_IMAGE_REFERENCES: usize = 3;
 // Base64 images and the prompt fit in the Gemini inline request limit.
 const MAX_IMAGE_REFERENCE_BYTES: usize = 14 * 1024 * 1024;
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
-    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_turn_artifacts(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,path TEXT NOT NULL,PRIMARY KEY(chat_id,turn_id,path));")?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ui_turn_artifacts(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,
+         path TEXT NOT NULL,sha256 TEXT,PRIMARY KEY(chat_id,turn_id,path));",
+    )?;
+    let has_version: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_turn_artifacts') WHERE name='sha256')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_version {
+        db.execute("ALTER TABLE ui_turn_artifacts ADD COLUMN sha256 TEXT", [])?;
+    }
     if let Ok(raw) = std::env::var("KAGEHA_MEDIA_CONFIG") {
         let rows: Vec<Value> = serde_json::from_str(&raw)
             .map_err(|_| rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::other("Invalid media provider configuration"))))?;
@@ -329,8 +340,8 @@ pub(crate) fn artifact_batch(
                 params![chat, artifact["path"].as_str(), artifact["filename"].as_str(),
                     artifact["content_type"].as_str(), artifact["sha256"].as_str(), artifact["bytes"].as_u64()],
             ).map_err(io::Error::other)?;
-            tx.execute("INSERT INTO ui_turn_artifacts VALUES (?,?,?)",
-                params![chat, turn, artifact["path"].as_str()]).map_err(io::Error::other)?;
+            tx.execute("INSERT INTO ui_turn_artifacts(chat_id,turn_id,path,sha256) VALUES (?,?,?,?)",
+                params![chat, turn, artifact["path"].as_str(), artifact["sha256"].as_str()]).map_err(io::Error::other)?;
         }
         tx.commit().map_err(io::Error::other)?;
         Ok(artifacts)
@@ -785,9 +796,9 @@ mod tests {
         let connection = rusqlite::Connection::open(directory.path().join("chats.sqlite")).unwrap();
         ui_uploads::initialize(&connection).unwrap();
         crate::ui_legacy::initialize(&connection).unwrap();
+        initialize(&connection).unwrap();
         connection.execute_batch(
             "CREATE TABLE ui_sessions(id TEXT PRIMARY KEY);
-             CREATE TABLE ui_turn_artifacts(chat_id TEXT,turn_id TEXT,path TEXT,PRIMARY KEY(chat_id,turn_id,path));
              INSERT INTO ui_sessions(id) VALUES ('owner'),('other');",
         ).unwrap();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
@@ -956,6 +967,22 @@ pub(crate) fn turn_artifacts(
         .query_map(params![chat, turn], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!(rows))
+}
+
+pub(crate) fn turn_artifact_hashes(
+    db: &rusqlite::Connection,
+    chat: &str,
+    turn: &str,
+) -> rusqlite::Result<Value> {
+    let mut query = db.prepare_cached(
+        "SELECT a.path,COALESCE(a.sha256,u.sha256) FROM ui_turn_artifacts a
+         JOIN ui_uploads u USING(chat_id,path) WHERE a.chat_id=? AND a.turn_id=?
+         AND (a.path LIKE 'workspace/outputs/%' OR a.path LIKE 'artifacts/%')",
+    )?;
+    let hashes = query
+        .query_map(params![chat, turn], |row| Ok((row.get(0)?, Value::String(row.get(1)?))))?
+        .collect::<rusqlite::Result<serde_json::Map<String, Value>>>()?;
+    Ok(Value::Object(hashes))
 }
 
 fn seed_key(db:&rusqlite::Connection,id:&str,key:&str)->rusqlite::Result<()>{let name=format!("media:{id}");if !crate::ui_credentials::managed(db,&name).map_err(|(_,e)|rusqlite::Error::InvalidParameterName(e))?{ui_settings::save_secret(db,&name,key).map_err(|(_,e)|rusqlite::Error::InvalidParameterName(e))?;}Ok(())}

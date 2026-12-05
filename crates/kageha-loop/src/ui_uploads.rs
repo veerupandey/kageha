@@ -168,6 +168,46 @@ pub(crate) fn pinned(db: &Database, chat: &str, path: &str) -> io::Result<(PathB
     ))
 }
 
+/// Resolve the file references returned to agents by the chat and workspace tools.
+pub(crate) fn pinned_for_browser(db: &Database, chat: &str, path: &str) -> io::Result<(PathBuf, Value)> {
+    let lookup = |path| match pinned(db, chat, path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.to_string() == "File is not owned by this chat" => Ok(None),
+        Err(error) => Err(read_failure(error)),
+    };
+    if let Some(file) = lookup(path)? {
+        return Ok(file);
+    }
+
+    let missing = || io::Error::new(io::ErrorKind::NotFound, json!({
+        "error_code":"browser_upload_reference_required", "input_dispatched":false, "retryable":false,
+        "summary":"No file was sent. Use an exact path from list_workspace_files.chat_files or an input path returned by attach_past_files. If the file is still missing, import the named host file or find the authorized earlier attachment."
+    }).to_string());
+    let relative = path.strip_prefix(WORKSPACE_PREFIX).unwrap_or(path);
+    let artifact = crate::ui_workspace::artifact_path(relative).ok_or_else(missing)?;
+    if artifact != path {
+        if let Some(file) = lookup(&artifact)? {
+            return Ok(file);
+        }
+    }
+    if !relative.starts_with("inputs/") || crate::ui_workspace::existing_root(db, chat)?.is_none() {
+        return Err(missing());
+    }
+    let workspace = crate::ui_workspace::open_for_chat(db, chat)?;
+    let input = workspace.inputs()?.into_iter().find(|input| input.path == relative).ok_or_else(missing)?;
+    let (source, file) = lookup(&input.key)?.ok_or_else(missing)?;
+    // A workspace copy may have been edited. Verify it still represents the
+    // approved original before resolving the alias to that original's bytes.
+    if file["sha256"] != input.sha256 {
+        return Err(read_failure(io::Error::other("upload bytes changed")));
+    }
+    pinned_workspace(workspace.root(), relative, path, (
+        input.sha256, file["filename"].as_str().unwrap_or_default().to_owned(),
+        file["content_type"].as_str().unwrap_or_default().to_owned(),
+    )).map_err(read_failure)?;
+    Ok((source, file))
+}
+
 /// Chat-root relative prefix of Task_Workspace artifacts (see `ui_workspace`).
 const WORKSPACE_PREFIX: &str = "workspace/";
 
@@ -497,7 +537,7 @@ pub(crate) fn read_failure(error: io::Error) -> io::Error {
         ),
         "expected a file inside the workspace" | "upload is outside this chat" => (
             "file_outside_workspace",
-            "Select a file inside the current workspace or attach it to this chat.",
+            "Use an exact path from this chat's workspace inventory or use an authorized attachment source.",
         ),
         "Legacy attachment changed after import" | "upload bytes changed" => (
             "file_changed",
@@ -505,8 +545,10 @@ pub(crate) fn read_failure(error: io::Error) -> io::Error {
         ),
         _ if error.kind() == io::ErrorKind::NotFound => (
             "file_missing",
-            "The file is missing. Select an available file or attach it again.",
+            "The file is missing from this workspace. List the current workspace and use an exact owned path or an authorized attachment source.",
         ),
+        "Expected a UTF-8 workspace file" => ("not_utf8",
+            "This file is binary. For a generated PDF or Office document, use its registered workspace/outputs/ artifact path."),
         _ => return error,
     };
     io::Error::new(
@@ -1150,6 +1192,26 @@ pub(crate) fn handle(
                 return Ok(());
             }
         };
+        let expected = crate::webui::query(request.url(), "sha256");
+        if !expected.is_empty() {
+            let snapshot = (metadata["sha256"].as_str() == Some(expected.as_str())).then(|| {
+                kageha_workspace::file_snapshot(&path, Some(&expected), &Control {
+                    cancelled: &std::sync::atomic::AtomicBool::new(false), deadline: None,
+                })
+            }).and_then(Result::ok);
+            let Some(snapshot) = snapshot else {
+                server::response(request, 409, json!({"error":"This saved file version is unavailable"}));
+                return Ok(());
+            };
+            let content_type = metadata["content_type"].as_str().unwrap_or("application/octet-stream");
+            let response = Response::from_data(snapshot.bytes)
+                .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
+                .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
+                .with_header(Header::from_bytes("Content-Security-Policy", "sandbox").unwrap())
+                .with_header(Header::from_bytes("Cache-Control", "private, no-store").unwrap());
+            let _ = request.respond(response);
+            return Ok(());
+        }
         let response = Response::from_file(std::fs::File::open(path)?)
             .with_header(
                 Header::from_bytes("Content-Type", metadata["content_type"].as_str().unwrap())
@@ -1262,11 +1324,11 @@ mod multipart_tests {
             let connection = db.lock().unwrap();
             initialize(&connection).unwrap();
             crate::ui_legacy::initialize(&connection).unwrap();
+            crate::native_media::initialize(&connection).unwrap();
             connection
                 .execute_batch(
                     "CREATE TABLE ui_sessions(id TEXT PRIMARY KEY,title TEXT,created_at REAL,updated_at REAL);
                  CREATE TABLE native_chat_turns(chat_id TEXT,request_id TEXT,message TEXT,PRIMARY KEY(chat_id,request_id));
-                 CREATE TABLE ui_turn_artifacts(chat_id TEXT,turn_id TEXT,path TEXT,PRIMARY KEY(chat_id,turn_id,path));
                  INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES
                  ('source','Source',1,2),('other','Other',1,3),('target','Target',1,4),
                  ('hidden','Hidden',1,5);
@@ -1275,6 +1337,32 @@ mod multipart_tests {
                 .unwrap();
         }
         db
+    }
+
+    #[test]
+    fn browser_upload_pins_workspace_inputs_and_registered_outputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = past_file_db(directory.path());
+        let workspace = crate::ui_workspace::open_for_chat(&db, "target").unwrap();
+        let upload = save(&db, "target", "resume.pdf", b"the original", UploadOrigin::New).unwrap();
+        crate::ui_workspace::place_inputs(&db, "target").unwrap();
+        let key = upload["path"].as_str().unwrap();
+        let original = pinned_for_browser(&db, "target", key).unwrap();
+        assert_eq!(pinned_for_browser(&db, "target", "inputs/resume.pdf").unwrap(), original);
+        assert_eq!(pinned_for_browser(&db, "target", "workspace/inputs/resume.pdf").unwrap(), original);
+        assert!(pinned_for_browser(&db, "other", key).is_err());
+
+        let change = workspace.write("outputs/tailored.pdf", b"the tailored version").unwrap();
+        assert!(pinned_for_browser(&db, "target", "outputs/tailored.pdf").is_err());
+        crate::ui_workspace::register_changes(&db, "target", "turn", &[change]).unwrap();
+        let (_, artifact) = pinned_for_browser(&db, "target", "outputs/tailored.pdf").unwrap();
+        assert_eq!(artifact["path"], "workspace/outputs/tailored.pdf");
+        assert!(pinned_for_browser(&db, "target", "../outputs/tailored.pdf").is_err());
+
+        std::fs::write(workspace.root().join("inputs/resume.pdf"), b"changed without registration").unwrap();
+        let error = pinned_for_browser(&db, "target", "inputs/resume.pdf").unwrap_err();
+        assert_eq!(serde_json::from_str::<Value>(&error.to_string()).unwrap()["error_code"], "file_changed");
+        assert_eq!(pinned_for_browser(&db, "target", key).unwrap(), original);
     }
 
     #[test]

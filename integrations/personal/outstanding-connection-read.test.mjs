@@ -150,7 +150,8 @@ async function exercise(t,initialReadKnown) {
   const resolved = await waitForTurn(initialReadKnown ? "turn-3" : "turn-4");
   assert.equal(resolved.state,"success");
   assert.equal(scope().continuation,resolved.id);
-  assert.equal(message(resolved.id),finishMessage);
+  assert.equal(message(resolved.id), `${finishMessage}\n\nOpen your private Kageha task:\n` +
+    `${origin}/workspace/?session=${resolved.session}&turn=${resolved.turn}&workItem=${resolved.turn}&focus=result`);
   assert.equal(admissions.length,beforeRetry+1);
   assert.equal(callbacks.length,initialReadKnown ? 1 : 2);
   const resumed = admissions.slice(1);

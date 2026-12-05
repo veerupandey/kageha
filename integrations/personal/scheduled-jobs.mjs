@@ -182,9 +182,43 @@ function rejected(message, status) {
   return Object.assign(Error(message), {status});
 }
 
+function scheduledDelivery(db, task) {
+  const fallback = ["queued", "working", "waiting"].includes(task.state) ? "pending" : "failed";
+  return delivery(db, ["result:" + task.id, "file:" + task.id, "failure:" + task.id], fallback);
+}
+
+function scheduledReceipts(db, cfg, runs) {
+  if (!Array.isArray(runs) || runs.length > 50) throw rejected("Invalid scheduled runs", 400);
+  const owner = deliveryBinding(db, cfg, "imessage");
+  if (!owner) throw rejected("Connect iMessage in Kageha Personal first", 409);
+  const find = db.prepare(`SELECT t.id,t.state FROM tasks t
+    JOIN personal_scheduled_jobs j ON j.task=t.id
+    WHERE t.request=? AND t.session=? AND t.turn=? AND t.channel='imessage' AND j.binding=?`);
+  const report = cfg.hosted && db.prepare(`SELECT f.id,f.hash
+    FROM result_files f JOIN result_bytes b ON b.hash=f.hash
+    WHERE f.task=? AND f.mime='application/pdf' AND length(CAST(f.id AS BLOB))<=180
+    ORDER BY f.id LIMIT 1`);
+  const deliveries = {};
+  const reports = {};
+  for (const run of runs) {
+    if (run?.binding !== owner || !scheduledRequest(run.session)
+      || typeof run.turn !== "string" || !/^[0-9a-f]{32}$/.test(run.turn)) continue;
+    const task = find.get(run.session, run.session, run.turn, owner);
+    if (!task) continue;
+    deliveries[run.turn] = scheduledDelivery(db, task);
+    const file = report && report.get(task.id);
+    const path = file?.id.slice(String(task.id).length + 1);
+    if (path?.startsWith("workspace/outputs/") || path?.startsWith("artifacts/")) {
+      reports[run.turn] = {path, sha256:file.hash, href:"/api/personal/files/" + ownerFileLink(file.id,cfg.hosted.token)};
+    }
+  }
+  return {deliveries, reports};
+}
+
 // Only the authenticated private backend can publish a due run to the paired
 // account. The selected transport claims and acknowledges its outbox.
 export function scheduledJob(db, cfg, data) {
+  if (data.op === "receipts") return scheduledReceipts(db, cfg, data.runs);
   const channel = data.channel ?? "imessage";
   const owner = deliveryBinding(db,cfg,channel);
   if (!owner) throw rejected("Connect " + (deliveryName[channel] ?? "the requested channel") + " in Kageha Personal first", 409);
@@ -219,8 +253,7 @@ export function scheduledJob(db, cfg, data) {
         scheduledTaskBinding(db,cfg,task.id) !== owner) {
       throw rejected("Scheduled run does not match the paired account", 409);
     }
-    const fallback = ["queued","working","waiting"].includes(task.state) ? "pending" : "failed";
-    return {delivery: delivery(db, ["result:" + task.id, "file:" + task.id, "failure:" + task.id], fallback)};
+    return {delivery: scheduledDelivery(db, task)};
   });
 }
 

@@ -25,8 +25,7 @@ function setup() {
       { name: "demo:docs", origin: "plugin", plugin: "demo", enabled: false, editable: false, transport: "stdio" },
       { name: "personal", origin: "standalone", plugin: "", enabled: true, editable: true, transport: "http" },
     ] };
-    if (path === "/api/extensions/mods") return { mods: [{ mod: "demo:mod.py", plugin: "demo", enabled: false, callbacks: ["render_ui"] }] };
-    if (path === "/api/hooks") return { hooks: [], events: ["preToolUse"] };
+    if (path === "/api/hooks") return { hooks: [{ event: "preToolUse", action: "command", matcher: "read_file", plugin: "demo" }] };
     throw new Error(`Unexpected path: ${path}`);
   });
 }
@@ -59,11 +58,11 @@ it("keeps package connections read-only while standalone connections remain edit
   expect(await screen.findByRole("region", { name: "Plugin details: demo" })).toBeInTheDocument();
 });
 
-it("shows disabled mods and links to their package", async () => {
+it("shows the active hook and links to its owning package", async () => {
   setup(); render(<ExtensionsPanel />);
-  fireEvent.click(screen.getByRole("tab", { name: "Hooks & Mods" }));
-  expect(await screen.findByText("demo:mod.py · Disabled")).toBeInTheDocument();
-  expect(screen.getByText("render_ui")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Hooks" }));
+  expect(await screen.findByText("preToolUse · Shell command")).toBeInTheDocument();
+  expect(screen.getByText("Matches read_file")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Plugin: demo" }));
   expect(await screen.findByRole("textbox", { name: "Plugin name" })).toHaveValue("demo");
   expect(await screen.findByRole("region", { name: "Plugin details: demo" })).toBeInTheDocument();
@@ -79,8 +78,8 @@ it("supports keyboard navigation between extension views", async () => {
   expect(skills).toHaveAttribute("aria-selected", "true");
   await screen.findByText("demo:review");
   fireEvent.keyDown(skills, { key: "End" });
-  expect(screen.getByRole("tab", { name: "Hooks & Mods" })).toHaveFocus();
-  await screen.findByText("demo:mod.py · Disabled");
+  expect(screen.getByRole("tab", { name: "Hooks" })).toHaveFocus();
+  await screen.findByText("preToolUse · Shell command");
 });
 
 

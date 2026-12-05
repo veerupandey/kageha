@@ -128,4 +128,24 @@ describe("McpSettings", () => {
     expect(api).toHaveBeenCalledWith("/api/mcp/oauth/start", expect.objectContaining({ method: "POST", body: JSON.stringify({ name: server.name }) }));
     popup.mockRestore();
   });
+
+  it("offers reconnect when a saved enabled connection needs OAuth recovery", async () => {
+    const server = { name: "docs", origin: "standalone", enabled: true, editable: true, transport: "http",
+      url: "https://example.test/mcp", oauth: { client_id: "fixture" } };
+    const error = "MCP authorization needs connection or recovery";
+    let needsAuthorization = false;
+    vi.mocked(api).mockImplementation(async (path) => {
+      if (path === "/api/mcp/test") { needsAuthorization = true; throw new Error("Authorization expired"); }
+      if (path === "/api/mcp/oauth/start") return { authorization_url: "https://auth.example.test/reconnect" } as never;
+      if (path === "/api/mcp") return { servers: [{ ...server, connection_error: needsAuthorization ? error : undefined }] } as never;
+      throw Error(`Unexpected request: ${path}`);
+    });
+    const popup = vi.spyOn(window, "open").mockReturnValue(null);
+    render(<McpSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByText(error)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect docs" }));
+    expect(await screen.findByRole("link", { name: "Open authorization" })).toHaveAttribute("href", "https://auth.example.test/reconnect");
+    popup.mockRestore();
+  });
 });

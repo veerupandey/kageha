@@ -7,15 +7,17 @@ import { AgentContributionCard } from "./AgentContribution";
 import { WorkerHandoff } from "./WorkerHandoff";
 import { Icon } from "../lib/icons";
 import { cn } from "../lib/cn";
-import { WORKER_TERMINAL, workerActivity, workerName, workerStatus } from "../lib/workerPresentation";
+import { delegatedWorkers, workerHandoffNeedsReview as handoffNeedsReview, WORKER_TERMINAL, workerActivity, workerName, workerStatus } from "../lib/workerPresentation";
 
-export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: DurableJob) => void }) {
+export function DelegatedWork({ onInspectWorker, summaryExpanded }: { onInspectWorker?: (job: DurableJob) => void; summaryExpanded?: boolean }) {
   const sessionId = useAppStore(s => s.sessionId);
   const openSession = useAppStore(s => s.openSession);
   const runStatus = useAppStore(s => s.runStatus);
   const pendingApproval = useAppStore(s => s.pendingApproval);
   const { jobs, error } = useDurableJobs(sessionId);
-  const [expanded, setExpanded] = useAgentValue(agentKey(sessionId || "", "dock-expanded"), false);
+  const [dockExpanded, setExpanded] = useAgentValue(agentKey(sessionId || "", "dock-expanded"), false);
+  const summaryControls = summaryExpanded !== undefined;
+  const expanded = summaryExpanded ?? dockExpanded;
   const [showHistory, setShowHistory] = useAgentValue(agentKey(sessionId || "", "dock-history"), false);
   const [minimizedJobs, setMinimizedJobs] = useAgentValue<Record<string, boolean>>(agentKey(sessionId || "", "dock-minimized-jobs"), {});
   const [dockMinimized, setDockMinimized] = useAgentValue(agentKey(sessionId || "", "dock-minimized"), false);
@@ -31,8 +33,7 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
     }
     setMinimizedJobs(updated);
   };
-  const workers = jobs.filter(job => job.kind === "agent" && !job.spec?.continuation &&
-    (job.session_id !== sessionId || (job.parent_session && job.parent_session !== sessionId)));
+  const workers = delegatedWorkers(jobs, sessionId);
   const active = workers.filter(job => !WORKER_TERMINAL.has(job.state));
   const past = workers.filter(job => WORKER_TERMINAL.has(job.state));
   const ownWorker = workers.find(job => job.session_id === sessionId);
@@ -45,7 +46,6 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
     ? coordinator?.state === "waiting_input" ? coordinator : workerQuestion : undefined;
   const featured = workerQuestion || active[0] || workers[0];
   // Keep failed or interrupted workers visible while their siblings continue.
-  const handoffNeedsReview = (job: DurableJob) => ["preview", "review_required", "conflict", "uncertain", "rolled_back"].includes(job.handoff?.status || "");
   const unresolved = past.filter(job => ["failed", "interrupted"].includes(job.state) || handoffNeedsReview(job));
   const visible = showHistory ? [...active, ...past] : active.length ? [...active, ...unresolved] : past.slice(0, 3);
   const [filter, setFilter] = useState<"all" | "active" | "attention" | "completed">("all");
@@ -86,14 +86,15 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
   else if (coordinator?.state === "failed" && runStatus !== "running") coordination = "Kageha stopped. Send a follow-up to continue.";
   else if (questionJob) coordination = "Your input is needed to continue this task.";
 
-  if (!workers.length) return error ? (
+  if (!workers.length && !questionJob) return error ? (
     <section aria-label="Specialist updates" className="shrink-0 border-t border-line/70 bg-surface/90 px-4 py-2">
       <p role="alert" className="mx-auto max-w-3xl text-sm text-warn">{error}</p>
     </section>
   ) : null;
-  if (isFinished && dismissed) return null;
+  if (!summaryControls && isFinished && dismissed) return null;
+  if (summaryControls && !expanded && !questionJob && !error && !ownWorker?.parent_session) return null;
 
-  const isCompact = (isFinished || dockMinimized) && !expanded;
+  const isCompact = !summaryControls && (isFinished || dockMinimized) && !expanded;
 
   return (
     <section
@@ -113,7 +114,7 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
           </button>
         )}
 
-        <div className="flex items-center justify-between gap-2">
+        {!summaryControls && <div className="flex items-center justify-between gap-2">
           <button
             aria-label={expanded ? "Hide agents" : "Show agents"}
             aria-expanded={expanded}
@@ -257,9 +258,9 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
               </button>
             )}
           </div>
-        </div>
+        </div>}
 
-        {!expanded && !dockMinimized && active.length > 0 && (
+        {!summaryControls && !expanded && !dockMinimized && active.length > 0 && (
           <div className="mt-1 border-t border-line/50 pt-1">
             <ul aria-label="Agent progress" className="space-y-0.5">
               {[...active, ...unresolved].map(job => (
@@ -295,7 +296,7 @@ export function DelegatedWork({ onInspectWorker }: { onInspectWorker?: (job: Dur
           </div>
         )}
 
-        {!dockMinimized && coordination && <p className="mt-1 px-1 text-xs text-muted">{coordination}</p>}
+        {(summaryControls ? expanded : !dockMinimized) && coordination && <p className="mt-1 px-1 text-xs text-muted">{coordination}</p>}
         {questionJob && (
           <div className="mt-2 max-h-[40vh] overflow-y-auto rounded-lg border border-warn/30 bg-warn-soft/30 p-2.5 sm:p-3" aria-label="Task needs your input">
             <p className="text-sm font-medium text-ink">

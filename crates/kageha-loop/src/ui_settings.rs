@@ -4,7 +4,6 @@ use crate::{
     ui_store::{self as store, db_error, ApiResult},
     webui::{self, Database},
 };
-use rusqlite::params;
 #[derive(Clone)]
 pub(crate) struct Provider {pub url:String,pub key:String,pub model:String,pub protocol:String,pub source:Option<crate::ui_credentials::ModelSource>,
     /// The model entry's `context_window` in tokens, when it has one.
@@ -445,7 +444,6 @@ pub(crate) fn handles(path: &str) -> bool {
         "/api/model",
         "/api/audio8-settings",
         "/api/mcp",
-        "/api/extensions",
     ]
     .iter()
     .any(|p| path == *p || path.starts_with(&format!("{p}/")))
@@ -528,6 +526,18 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
     }
     if path == "/api/mcp/test" && method == &Method::Post {
         return crate::ui_mcp::test_connection(db, &payload);
+    }
+    if path == "/api/mcp" && method == &Method::Get {
+        return Ok(json!({"servers":crate::ui_mcp::catalog(db)?}));
+    }
+    if let Some(name) = path.strip_prefix("/api/mcp/").filter(|name| server::identifier(name)) {
+        if method == &Method::Delete {
+            return crate::ui_mcp::remove(db, name);
+        }
+        if method == &Method::Get {
+            return crate::ui_mcp::catalog(db)?.into_iter().find(|server| server["name"] == name)
+                .ok_or((404, "MCP server not found".into()));
+        }
     }
     if path == "/api/provider-setup/test" {
         let id = payload["model_id"].as_str().unwrap_or("");
@@ -750,30 +760,8 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
             json!({"policy":policy,"browser_action_inheritance":decisions,"purposes":["model_routing","browser_guidance","recovery","browser_review","browser_action"],"providers":rows.iter().map(|v|v["provider"].clone()).collect::<Vec<_>>(),"models":crate::ui_browser_decisions::decision_inventory(&connection, &rows, decisions),"codex":{"supported":false,"reason":"Use a configured HTTP endpoint"},"message":"Settings saved. Applies to new runs."}),
         );
     }
-    // Settings for optional adapters are persisted independently of whether that
-    // adapter is installed. Never claim a remote integration has connected.
-    let parts: Vec<_> = path.trim_start_matches("/api/").split('/').collect();
-    let collection = parts[0];
-    let key = match collection {
-        "mcp" => "servers",
-        "channels" => "channels",
-        "remote" => "hosts",
-        "voice-profiles" => "profiles",
-        "extensions" => parts.get(1).copied().unwrap_or("plugins"),
-        "integrations" => "integrations",
-        _ => "settings",
-    };
-    if path.ends_with("/test")
-        || path.ends_with("/check")
-        || path.ends_with("/qr")
-        || path.ends_with("/calls")
-        || path.ends_with("/transcript")
-        || path.ends_with("/connect")
-    {
-        return Err((409,"This optional adapter is not installed in the native runtime. Its configuration can be managed without Python.".into()));
-    }
-    let connection = db.lock().map_err(db_error)?;
-    if path == "/api/audio8-settings" {
+    if path == "/api/audio8-settings" && matches!(method, Method::Get | Method::Post) {
+        let connection = db.lock().map_err(db_error)?;
         let value = if method == &Method::Post {
             if payload["enabled"] == true {
                 return Err((409, "No native Audio8 adapter is installed".into()));
@@ -790,97 +778,9 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
             json!({"enabled":value["enabled"],"device":value["device"],"installed":false,"model":"Audio8"}),
         );
     }
-    let namespace = format!("config:{collection}:{key}");
-    if method == &Method::Get {
-        let rows = store::list(&connection, &namespace).map_err(db_error)?;
-        if parts.len() > 1 && !matches!(collection, "extensions" | "remote") {
-            return Ok(rows.into_iter().find(|v|v["id"]==parts[1]||v["name"]==parts[1]).unwrap_or(json!({"id":parts[1],"enabled":false,"connected":false,"configured":false,"runtime_available":false})));
-        }
-        return Ok(
-            json!({key:rows,"enabled":true,"runtime_available":false,"default_host_id":setting(&connection,"remote-default",json!({}))?["id"]}),
-        );
-    }
-    if path == "/api/remote/default" {
-        let id = payload["host_id"].as_str().unwrap_or("");
-        store::put(&connection, "setting", "remote-default", json!({"id":id})).map_err(db_error)?;
-        return Ok(json!({"ok":true,"default_host_id":id}));
-    }
-    let id = parts
-        .get(2)
-        .filter(|_| collection == "remote")
-        .or_else(|| {
-            parts
-                .get(1)
-                .filter(|_| collection != "extensions" && collection != "remote")
-        })
-        .copied()
-        .filter(|s| !s.is_empty())
-        .or_else(|| payload["name"].as_str())
-        .or_else(|| payload["id"].as_str())
-        .unwrap_or("default");
-    if !server::identifier(id) {
-        return Err((400, "Invalid settings identity".into()));
-    }
-    if collection == "mcp" && (payload.get("extension_fields").is_some()
-        || store::get(&connection,&namespace,id).map_err(db_error)?.is_some_and(|v| v["extension_fields"].is_array())) {
-        return Err((409,"Configure this plugin in Extensions".into()));
-    }
-    if method == &Method::Delete {
-        connection
-            .execute(
-                "DELETE FROM ui_documents WHERE kind=? AND id=?",
-                params![namespace, id],
-            )
-            .map_err(db_error)?;
-    } else if matches!(method, Method::Post | Method::Put | Method::Patch) {
-        if payload["enabled"] == true {
-            return Err((
-                409,
-                "Install the native adapter before enabling this integration".into(),
-            ));
-        }
-        let mut value = store::get(&connection, &namespace, id)
-            .map_err(db_error)?
-            .unwrap_or(json!({"id":id,"name":id}));
-        for (k, v) in payload
-            .as_object()
-            .ok_or((400, "Expected settings object".into()))?
-        {
-            if {
-                let field = k.to_ascii_lowercase();
-                field.contains("token")
-                    || field.contains("secret")
-                    || field.contains("password")
-                    || matches!(
-                        field.as_str(),
-                        "api_key"
-                            | "private_key"
-                            | "credentials"
-                            | "headers"
-                            | "env"
-                            | "authorization"
-                    )
-            } {
-                save_secret(
-                    &connection,
-                    &format!("{namespace}:{id}:{k}"),
-                    &v.to_string(),
-                )?;
-            } else {
-                value[k] = v.clone();
-            }
-        }
-        value["connected"] = json!(false);
-        value["runtime_available"] = json!(false);
-        value["editable"] = json!(true);
-        value["origin"] = json!("standalone");
-        store::put(&connection, &namespace, id, value).map_err(db_error)?;
-    } else {
-        return Err((405, "Unsupported settings operation".into()));
-    }
-    let rows = store::list(&connection, &namespace).map_err(db_error)?;
-    Ok(json!({"ok":true,key:rows,"message":"Configuration saved; adapter is not installed."}))
+    Err((404, "Unknown settings endpoint".into()))
 }
+
 pub(crate) fn handle(mut request: Request, db: &Database, workspace: &std::path::Path) -> std::io::Result<()> {
     let path = request.url().split('?').next().unwrap_or("").to_owned();
     let method = request.method().clone();

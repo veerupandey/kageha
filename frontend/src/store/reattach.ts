@@ -299,7 +299,7 @@ export function reattachToActiveTurn(
     } else if (sessionId === get().sessionId && (isComputerToolName(eventText) || activityTarget(eventText) === "computer" || (frame.computer_frame && frameApp !== "Kageha Browser"))) {
       if (get().machineActive) {
         revealLiveSurface(get, set, sessionId, "machine");
-      } else if (!isComputerToolName(eventText) || frame.computer_frame) {
+      } else if (!isComputerToolName(eventText) || frame.computer_frame || frame.tool_card?.computerPanel === true) {
         revealLiveSurface(get, set, sessionId, "computer");
       }
     }

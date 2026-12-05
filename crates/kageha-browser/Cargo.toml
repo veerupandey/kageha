@@ -39,7 +39,3 @@ kageha-contracts = { path = "../kageha-contracts" }
 kageha-execution = { path = "../kageha-execution" }
 kageha-browser-decisions = { path = "../kageha-browser-decisions" }
 kageha-models = { path = "../kageha-models" }
-
-[profile.release]
-lto = "thin"
-strip = true

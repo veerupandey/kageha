@@ -42,13 +42,13 @@ use kageha_workspace::shell::{
     resolve_path, sandbox_denials, CommandOutput, Foreground, JobOutput, JobRecord, JobState,
     JobStatus, SessionRoots, ShellManager, ShellPaths,
 };
-use kageha_workspace::task::TaskWorkspace;
+use kageha_workspace::task::{FileChange, TaskWorkspace};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, OnceLock},
+    sync::{atomic::{AtomicBool, Ordering}, OnceLock},
     time::Duration,
 };
 
@@ -66,12 +66,22 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS ui_shell_jobs(job_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,
             command TEXT NOT NULL,pid INTEGER NOT NULL,started_ns INTEGER NOT NULL,
-            state TEXT NOT NULL,exit_code INTEGER,log_path TEXT NOT NULL,machine TEXT);
-         CREATE INDEX IF NOT EXISTS ui_shell_jobs_chat ON ui_shell_jobs(chat_id);",
+            state TEXT NOT NULL,exit_code INTEGER,log_path TEXT NOT NULL,machine TEXT,completion_files TEXT);
+         CREATE INDEX IF NOT EXISTS ui_shell_jobs_chat ON ui_shell_jobs(chat_id);
+         CREATE TABLE IF NOT EXISTS ui_shell_waits(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,
+            call_id TEXT NOT NULL,job_id TEXT NOT NULL,deadline INTEGER NOT NULL,
+            PRIMARY KEY(chat_id,turn_id,call_id));",
     )?;
     let has_machine: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_shell_jobs') WHERE name='machine')", [], |row| row.get(0))?;
     if !has_machine {
         db.execute("ALTER TABLE ui_shell_jobs ADD COLUMN machine TEXT", [])?;
+    }
+    let has_files: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_shell_jobs') WHERE name='completion_files')",
+        [], |row| row.get(0),
+    )?;
+    if !has_files {
+        db.execute("ALTER TABLE ui_shell_jobs ADD COLUMN completion_files TEXT", [])?;
     }
     Ok(())
 }
@@ -242,6 +252,7 @@ pub(crate) fn tool(db: &Database, chat: &str, turn: &str, call: &Value, cancel: 
     crate::supervisor::require("shell")?;
     match call["name"].as_str().unwrap_or("") {
         "shell" => shell(backend(), &Escalation::host(), db, chat, turn, &file_call_id(call["id"].as_str().unwrap_or("")), args, cancel),
+        "shell_job" if args["action"] == "wait" => wait_job(backend(), db, chat, turn, call, cancel),
         "shell_job" => shell_job(backend(), db, chat, turn, args),
         _ => Err(invalid("unknown shell tool")),
     }
@@ -282,6 +293,7 @@ pub(crate) fn docker_tool(db: &Database, chat: &str, turn: &str, machine: &str, 
     match call["name"].as_str().unwrap_or("") {
         "shell" => shell(&backend, &Escalation { allowlist: None, granted_roots: vec![], hidden_roots: vec![] },
             db, chat, turn, &file_call_id(call["id"].as_str().unwrap_or("")), args, cancel),
+        "shell_job" if args["action"] == "wait" => wait_job(&backend, db, chat, turn, call, cancel),
         "shell_job" => shell_job(&backend, db, chat, turn, args),
         _ => Err(invalid("unknown shell tool")),
     }
@@ -370,16 +382,20 @@ impl Changes {
 fn register_changes(db: &Database, chat: &str, turn: &str, workspace: &TaskWorkspace) -> io::Result<Changes> {
     let changes = workspace.scan_changes().map_err(workspace_failure)?;
     ui_workspace::register_changes(db, chat, turn, &changes)?;
+    Ok(list_changes(&changes))
+}
+
+fn list_changes(changes: &[FileChange]) -> Changes {
     let files: Vec<_> = changes.iter()
         .filter_map(|change| ui_workspace::artifact_path(&change.path).map(|path| (path, change)))
         .collect();
-    Ok(Changes {
+    Changes {
         listed: files.iter().take(FILES_LISTED)
             .map(|(path, change)| json!({"artifact_path":path,"sha256":change.sha256,"size":change.size}))
             .collect(),
         paths: files.iter().take(FILES_LISTED).map(|(path, _)| path.clone()).collect(),
         omitted: files.len().saturating_sub(FILES_LISTED),
-    })
+    }
 }
 
 /// Publishes a `shell_command` event for the Run_Journal. Advisory: a failed publication
@@ -466,17 +482,95 @@ fn observe(db: &Database, chat: &str, turn: &str, workspace: &TaskWorkspace, job
     if state == JobState::Running {
         return Ok(None);
     }
-    let ended = db.lock().map_err(|_| io::Error::other("database unavailable"))?.execute(
-        "UPDATE ui_shell_jobs SET state=?,exit_code=? WHERE job_id=? AND chat_id=? AND state='running'",
-        params![state.as_str(), exit_code, job_id, chat],
+    let mut connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let tx = connection.transaction().map_err(io::Error::other)?;
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_shell_jobs WHERE job_id=? AND chat_id=? AND state='running')",
+        params![job_id, chat], |row| row.get(0),
     ).map_err(io::Error::other)?;
-    if ended == 0 {
+    if !open {
         return Ok(None);
     }
-    let changes = register_changes(db, chat, turn, workspace)?;
+    let mut files = workspace.scan_changes().map_err(workspace_failure)?;
+    // The filesystem manifest may have committed before an interrupted database
+    // transaction. Recover unregistered output files from that manifest.
+    for output in workspace.manifest_entries().map_err(workspace_failure)? {
+        if !output.path.starts_with("outputs/") || files.iter().any(|file| file.path == output.path) {
+            continue;
+        }
+        let Some(path) = ui_workspace::artifact_path(&output.path) else { continue };
+        let registered: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ui_uploads WHERE chat_id=? AND path=? AND sha256=?)",
+            params![chat, path, output.sha256], |row| row.get(0),
+        ).map_err(io::Error::other)?;
+        if !registered {
+            files.push(output);
+        }
+    }
+    ui_workspace::register_changes_in(&tx, chat, turn, &files, None)?;
+    let changes = list_changes(&files);
+    let mut receipt = json!({});
+    changes.add_to(&mut receipt);
+    tx.execute(
+        "UPDATE ui_shell_jobs SET state=?,exit_code=?,completion_files=? WHERE job_id=? AND chat_id=?",
+        params![state.as_str(), exit_code, receipt.to_string(), job_id, chat],
+    ).map_err(io::Error::other)?;
+    tx.commit().map_err(io::Error::other)?;
+    drop(connection);
     journal(db, chat, turn, json!({"job_id":job_id,"command":command,"state":state.as_str(),
         "exit_code":exit_code,"files_changed":changes.paths,"completed":true}));
     Ok(Some(changes))
+}
+
+fn wait_job(backend: &dyn ShellBackend, db: &Database, chat: &str, turn: &str,
+    call: &Value, cancel: &AtomicBool) -> io::Result<String> {
+    let args = &call["arguments"];
+    let job_id = args["job_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64)
+        .ok_or_else(|| invalid("job_id must be a job id returned by shell"))?;
+    let call_id = call["id"].as_str().filter(|id| !id.is_empty())
+        .ok_or_else(|| invalid("A shell wait requires a tool call ID"))?;
+    let timeout = match &args["timeout_s"] {
+        Value::Null => DEFAULT_TIMEOUT_S,
+        value => value.as_u64().filter(|seconds| (1..=MAX_TIMEOUT_S).contains(seconds))
+            .ok_or_else(|| invalid("timeout_s must be between 1 and 3600 seconds"))?,
+    };
+    let deadline = {
+        let c = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        c.execute("INSERT OR IGNORE INTO ui_shell_waits VALUES (?,?,?,?,?)",
+            params![chat, turn, call_id, job_id, crate::ui_schedules::timestamp() + timeout as i64],
+        ).map_err(io::Error::other)?;
+        c.query_row(
+            "SELECT deadline FROM ui_shell_waits WHERE chat_id=? AND turn_id=? AND call_id=? AND job_id=?",
+            params![chat, turn, call_id, job_id], |row| row.get::<_, i64>(0),
+        ).map_err(io::Error::other)?
+    };
+    let status_args = json!({"action":"status","job_id":job_id});
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Turn cancelled"));
+        }
+        let mut status: Value = serde_json::from_str(&shell_job(backend, db, chat, turn, &status_args)?)?;
+        if status["state"] != "running" {
+            let saved: Option<String> = db.lock().map_err(|_| io::Error::other("database unavailable"))?
+                .query_row(
+                    "SELECT completion_files FROM ui_shell_jobs WHERE chat_id=? AND job_id=? AND machine IS ?",
+                    params![chat, job_id, backend.machine()], |row| row.get(0),
+                ).map_err(io::Error::other)?;
+            if let Some(saved) = saved {
+                let receipt: Value = serde_json::from_str(&saved)?;
+                status["files_changed"] = receipt["files_changed"].clone();
+                if let Some(omitted) = receipt.get("files_changed_omitted") {
+                    status["files_changed_omitted"] = omitted.clone();
+                }
+            }
+            return Ok(status.to_string());
+        }
+        if crate::ui_schedules::timestamp() >= deadline {
+            status["wait_timed_out"] = json!(true);
+            return Ok(status.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// `shell(command, timeout_s, background, escalate, reason)`.
@@ -1014,6 +1108,47 @@ mod tests {
         assert_eq!(error(missing)["error_code"], "job_not_found");
         let bad = shell_job(&fixture.backend, &fixture.db, "chat", "turn", &json!({"job_id":id,"action":"kill"})).unwrap_err();
         assert_eq!(error(bad)["error_code"], "invalid_arguments");
+    }
+
+    #[test]
+    fn shell_job_wait_returns_saved_completion_after_backend_restart() {
+        if !available() { eprintln!("skipping: OS process sandbox unavailable"); return; }
+        let fixture = fixture();
+        let started = fixture.shell(json!({"command":"printf ready > outputs/wait.txt; exit 7","background":true})).unwrap();
+        let id = started["job_id"].as_str().unwrap();
+        let restarted = ShellManager::new(fixture.directory.path().join("toolchains"));
+        let call = json!({"id":"wait_1","arguments":{"job_id":id,"action":"wait","timeout_s":10}});
+        let cancelled = AtomicBool::new(false);
+        let wait = || -> Value {
+            serde_json::from_str(&wait_job(&restarted, &fixture.db, "chat", "turn", &call, &cancelled).unwrap()).unwrap()
+        };
+        let completed = wait();
+        assert_eq!(completed["state"], "exited", "{completed}");
+        assert_eq!(completed["exit_code"], 7);
+        assert_eq!(completed["files_changed"][0]["artifact_path"], "workspace/outputs/wait.txt");
+        assert_eq!(completed["files_changed"][0]["size"], 5);
+        assert_eq!(wait(), completed);
+        assert_eq!(fixture.events().iter().filter(|event| {
+            event["payload"]["job_id"] == id && event["payload"]["completed"] == true
+        }).count(), 1);
+    }
+
+    #[test]
+    fn shell_job_wait_timeout_and_cancellation_leave_the_job_running() {
+        if !available() { eprintln!("skipping: OS process sandbox unavailable"); return; }
+        let fixture = fixture();
+        let started = fixture.shell(json!({"command":"sleep 30","background":true})).unwrap();
+        let id = started["job_id"].as_str().unwrap();
+        let call = json!({"id":"wait_1","arguments":{"job_id":id,"action":"wait","timeout_s":1}});
+        let cancelled = AtomicBool::new(false);
+        let wait = || wait_job(&fixture.backend, &fixture.db, "chat", "turn", &call, &cancelled);
+        let timed_out: Value = serde_json::from_str(&wait().unwrap()).unwrap();
+        assert_eq!(timed_out["state"], "running");
+        assert_eq!(timed_out["wait_timed_out"], true);
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(wait().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fixture.job(json!({"job_id":id,"action":"status"}))["state"], "running");
+        assert_eq!(fixture.job(json!({"job_id":id,"action":"stop"}))["state"], "killed");
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub(crate) use context::{historical_context, memory_scope};
 pub(crate) use message::Thread;
 
 use crate::{
-    gmail_send, native_auth, server, ui_credentials, ui_store as store, ui_uploads,
+    gmail_send, native_auth, server, ui_channel_handoff as handoff, ui_credentials, ui_store as store, ui_uploads,
     webui::{self, Database},
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -25,6 +25,9 @@ pub(crate) const UNATTENDED_GUIDANCE: &str = "This run delivers by email and the
 const KIND: &str = "gmail-command-channel";
 const KEY: &str = "home";
 const VERIFY_WINDOW: f64 = 180.0;
+const OUTSIDE_INBOX: &str = "This message is outside the paired Gmail inbox.";
+const ALREADY_ACCEPTED: &str = "Kageha already accepted this Sent message.";
+const LEGACY_SENT_MISMATCH: &str = "The incoming Gmail message does not match the owner’s Sent copy.";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Mailbox {
@@ -118,13 +121,48 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(crate) use personal_delivery::{delivery_status, pin_artifacts, project_delivery};
+pub(crate) use personal_delivery::{delivery_status, project_delivery};
 
 fn configured(db: &Connection) -> ApiResult<Option<Pair>> {
     store::get(db, KIND, KEY)
         .map_err(db_error)?
         .map(|value| serde_json::from_value(value).map_err(db_error))
         .transpose()
+}
+
+pub(crate) fn paired_sender(db: &Connection, account: &str) -> ApiResult<bool> {
+    Ok(configured(db)?.is_some_and(|pair| pair.mailbox.account == account))
+}
+
+// Run in the transaction that records the verified Google profile. Keep the
+// pair ID and its Gmail threads, since neither mailbox changed.
+pub(crate) fn renew_gmail_binding(
+    db: &Connection,
+    account: &str,
+    authority: &str,
+    profile: &Value,
+) -> ApiResult<()> {
+    let Some(mut pair) = configured(db)? else {
+        return Ok(());
+    };
+    let sender = pair.mailbox.account == account;
+    let previous = if sender {
+        &mut pair.mailbox
+    } else if pair.owner.account == account {
+        &mut pair.owner
+    } else {
+        return Ok(());
+    };
+    if previous.authority == authority
+        || !profile["email"].as_str().is_some_and(|email| previous.address.eq_ignore_ascii_case(email))
+        || !native_auth::same_gmail_identity(db, account, &previous.authority, profile)?
+        || (sender && gmail_send::permitted(db, account, None)?.as_deref() != Some(authority))
+    {
+        return Ok(());
+    }
+    previous.authority = authority.into();
+    store::put(db, KIND, KEY, json!(pair)).map_err(db_error)?;
+    Ok(())
 }
 
 fn mailbox(db: &Connection, id: &str, send: bool) -> ApiResult<Mailbox> {
@@ -177,6 +215,270 @@ fn require_pair(db: &Connection, pair: &Pair) -> ApiResult<()> {
     }
 }
 
+pub(crate) fn handoff_destinations(db: &Database) -> ApiResult<Vec<handoff::Destination>> {
+    let c = db.lock().map_err(db_error)?;
+    let Some(pair) = configured(&c)? else {
+        return Ok(Vec::new());
+    };
+    if !same_pair(&c, &pair)? {
+        return Ok(Vec::new());
+    }
+    Ok(vec![handoff_destination(&pair)])
+}
+
+fn handoff_destination(pair: &Pair) -> handoff::Destination {
+    let (user, domain) = pair.owner.address.split_once('@').unwrap_or(("", ""));
+    let initial = user.chars().next().unwrap_or('•');
+    handoff::Destination {
+        channel: "email".into(),
+        binding: pair.id.clone(),
+        label: "Email".into(),
+        detail: format!("{initial}•••@{domain}"),
+    }
+}
+
+pub(crate) fn handoff_send(
+    db: &Database,
+    id: &str,
+    binding: &str,
+    chat: &str,
+    target: &handoff::Target,
+    link: &str,
+    follow_from: Option<&str>,
+) -> ApiResult<handoff::Receipt> {
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    let pair = configured(&tx)?
+        .filter(|pair| pair.id == binding)
+        .ok_or((409, "The Gmail pairing changed.".into()))?;
+    require_pair(&tx, &pair)?;
+    let origin = if let Some(source) = follow_from {
+        Some(handoff_return_thread(&tx, &pair, chat, source)?)
+    } else {
+        let origin: Option<String> = tx.query_row(
+            "SELECT thread FROM ui_email_commands WHERE pair=?1 AND chat=?2 AND thread IS NOT NULL
+             ORDER BY (turn=?3) DESC,rowid DESC LIMIT 1",
+            params![pair.id, chat, target.turn], |r| r.get(0),
+        ).optional().map_err(db_error)?;
+        origin.map(|v| serde_json::from_str::<Thread>(&v)).transpose().map_err(db_error)?
+    };
+    delivery::queue(
+        &tx,
+        &pair,
+        id,
+        "Continue in Kageha",
+        &handoff::notice_body(target, link, follow_from.is_some()),
+        origin.as_ref(),
+        &Value::Null,
+    )?;
+    let (state, provider, thread): (String, Option<String>, Option<String>) = tx
+        .query_row(
+            "SELECT state,provider,provider_thread FROM ui_email_output WHERE pair=? AND id=?",
+            params![pair.id, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    drop(c);
+    let parent = if state == "sent" {
+        match (provider.as_deref(), thread.as_deref()) {
+            (Some(provider), Some(thread)) => gmail_notice_parent(db, &pair, provider, thread)?,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let state = match state.as_str() {
+        "sent" if parent.is_some() => "sent",
+        "failed" => "failed",
+        "uncertain" | "sent" => "uncertain",
+        _ => "pending",
+    };
+    Ok(handoff::Receipt {
+        state: state.into(),
+        parent,
+        conversation: thread,
+    })
+}
+
+fn gmail_notice_parent(
+    db: &Database,
+    pair: &Pair,
+    provider: &str,
+    thread: &str,
+) -> ApiResult<Option<String>> {
+    let notice = match pair.mailbox.get(
+        db,
+        &format!("messages/{provider}"),
+        &[("format", "metadata"), ("metadataHeaders", "Message-ID")],
+    ) {
+        Ok(notice) => notice,
+        Err((404, _)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if notice["id"] != provider
+        || notice["threadId"] != thread
+        || !notice["labelIds"]
+            .as_array()
+            .is_some_and(|labels| labels.iter().any(|label| label == "SENT"))
+    {
+        return Ok(None);
+    }
+    Ok(message::header(&notice["payload"], "Message-ID")
+        .ok()
+        .flatten()
+        .filter(|parent| message::message_id(parent))
+        .map(str::to_owned))
+}
+
+fn handoff_return_thread(c: &Connection, pair: &Pair, chat: &str, source: &str) -> ApiResult<Thread> {
+    let (id, parent, subject, previous): (String, String, String, Option<String>) = c.query_row(
+        "SELECT o.provider_thread,h.parent,json_extract(o.message,'$.subject'),o.thread
+         FROM ui_email_output o JOIN ui_channel_handoffs h ON h.id=o.id
+         WHERE o.id=?1 AND o.pair=?2 AND o.state='sent' AND h.chat=?3
+           AND h.channel='email' AND h.binding=?2 AND h.conversation=o.provider_thread AND h.parent IS NOT NULL",
+        params![source, pair.id, chat], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).optional().map_err(db_error)?
+        .ok_or((409, "The original private Gmail conversation is unavailable.".into()))?;
+    let mut references = if let Some(previous) = previous {
+        let previous: Thread = serde_json::from_str(&previous).map_err(db_error)?;
+        let mut references = previous.references;
+        references.push(previous.parent);
+        references
+    } else {
+        Vec::new()
+    };
+    references.drain(..references.len().saturating_sub(16));
+    let thread = Thread { id, parent, subject, references };
+    if !thread.valid() {
+        return Err((409, "The original private Gmail conversation is invalid.".into()));
+    }
+    Ok(thread)
+}
+
+fn handoff_reply(
+    db: &Database,
+    pair: &Pair,
+    item: &InboxItem,
+    incoming: &message::Incoming,
+) -> ApiResult<bool> {
+    let Some(parent) = incoming.in_reply_to.as_deref() else {
+        return Ok(false);
+    };
+    let thread = &incoming.thread.id;
+    let (known, matching_thread, legacy) = {
+        let c = db.lock().map_err(db_error)?;
+        require_pair(&c, pair)?;
+        let (known, matching_thread): (bool, bool) = c
+            .query_row(
+                "SELECT COUNT(*)>0,COALESCE(MAX(conversation=?3
+                    AND state IN ('sent','delivered')),0) FROM ui_channel_handoffs
+                 WHERE channel='email' AND binding=?1 AND parent=?2
+                   AND parent<>'<'||id||'@kageha.local>'",
+                params![pair.id, parent, thread],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_error)?;
+        let mut legacy = Vec::new();
+        if !known {
+            let mut q = c.prepare(
+                "SELECT h.id,o.provider FROM ui_email_output o JOIN ui_channel_handoffs h ON h.id=o.id
+                 WHERE o.pair=?1 AND o.provider_thread=?2 AND o.state='sent'
+                   AND o.provider IS NOT NULL AND h.channel='email' AND h.binding=?1
+                   AND h.dispatch_started=1 AND (h.parent IS NULL OR h.parent='<'||h.id||'@kageha.local>')",
+            ).map_err(db_error)?;
+            legacy = q
+                .query_map(params![pair.id, thread], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?;
+        }
+        (known, matching_thread, legacy)
+    };
+    let mut eligible = matching_thread;
+    // Match the ID recorded by Gmail in the paired mailbox. It may differ from
+    // the Message-ID we supplied when creating the message.
+    for (id, provider) in legacy {
+        if let Some(observed) = gmail_notice_parent(db, pair, &provider, thread)? {
+            let c = db.lock().map_err(db_error)?;
+            require_pair(&c, pair)?;
+            handoff::observe_reply_parent(&c, &id, "email", &pair.id, thread, &observed)?;
+            eligible |= observed == parent;
+        }
+    }
+    if !known && !eligible {
+        let synthetic = parent
+            .strip_prefix('<')
+            .and_then(|id| id.strip_suffix("@kageha.local>"));
+        let Some(id) = synthetic else {
+            return Ok(false);
+        };
+        let c = db.lock().map_err(db_error)?;
+        require_pair(&c, pair)?;
+        if !id.starts_with(handoff::HANDOFF_PREFIX) && !handoff::known_output(&c, id, "email")? {
+            return Ok(false);
+        }
+        let pending: bool = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ui_email_output WHERE id=? AND pair=?
+                               AND state IN ('ready','dispatching','uncertain'))",
+                params![id, pair.id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if pending && store::now() - item.queued < 90.0 {
+            return Err((425, "Waiting to verify the original private email.".into()));
+        }
+    }
+    let reply = if eligible && incoming.to.len() == 1 {
+        handoff::register_reply(
+            db,
+            &handoff::Reply {
+                channel: "email".into(),
+                binding: pair.id.clone(),
+                conversation: incoming.thread.id.clone(),
+                parent: parent.into(),
+                message: item.id.clone(),
+                text: if incoming.files.is_empty() {
+                    incoming.text.clone()
+                } else {
+                    String::new()
+                },
+            },
+        )?
+    } else {
+        None
+    };
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    require_pair(&tx, pair)?;
+    // Avoid sending to a thread whose authority could not be verified.
+    if let Some(reply) = reply {
+        let receipt = format!(
+            "mail-{}",
+            webui::turn_id(&pair.id, &format!("handoff-reply-{}", item.id))
+        );
+        delivery::queue(
+            &tx,
+            pair,
+            &receipt,
+            "Continue in Kageha",
+            &reply,
+            Some(&incoming.thread),
+            &Value::Null,
+        )?;
+    }
+    tx.execute(
+        "UPDATE ui_email_commands SET state='done',reason=NULL WHERE pair=? AND message=?",
+        params![pair.id, item.id],
+    )
+    .map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(true)
+}
+
 fn channel_status(db: &Database) -> ApiResult<Value> {
     let connection = db.lock().map_err(db_error)?;
     let pair = configured(&connection)?;
@@ -205,6 +507,14 @@ fn channel_status(db: &Database) -> ApiResult<Value> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
+    let mut holds = connection.prepare(
+        "SELECT message,queued,reason FROM ui_email_commands WHERE pair=? AND state='held'
+           AND reason IS NOT NULL AND reason NOT IN (?,?) ORDER BY queued DESC LIMIT 5",
+    ).map_err(db_error)?;
+    let recent_holds = holds.query_map(params![pair.id, OUTSIDE_INBOX, ALREADY_ACCEPTED], |row| {
+        Ok(json!({"id":row.get::<_, String>(0)?,"received_at":row.get::<_, f64>(1)?,
+            "reason":row.get::<_, String>(2)?}))
+    }).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
     let current = mailbox(&connection, &pair.owner.account, false)
         .ok()
         .as_ref()
@@ -216,7 +526,8 @@ fn channel_status(db: &Database) -> ApiResult<Value> {
     Ok(
         json!({"state":if !current {"reconnect"} else if !pair.enabled {"paused"} else {"enabled"},
         "owner":pair.owner.account,"mailbox":pair.mailbox.account,"mailbox_email":pair.mailbox.address,
-        "owner_email":pair.owner.address,"last_checked":checked,"error":error,"pending":waiting,"held":held,"accounts":accounts}),
+        "owner_email":pair.owner.address,"last_checked":checked,"error":error,"pending":waiting,"held":held,
+        "recent_holds":recent_holds,"accounts":accounts}),
     )
 }
 
@@ -318,8 +629,8 @@ fn update(db: &Database, value: &Value) -> ApiResult<Value> {
             let updated = c.execute(
                 "UPDATE ui_email_commands SET state='queued',retry=0,reason=NULL
                  WHERE pair=? AND message=? AND state='held' AND chat IS NULL
-                   AND reason IN ('Gmail message needs a plain text command','Invalid recipient')",
-                params![pair.id, id],
+                   AND reason IN ('Gmail message needs a plain text command','Invalid recipient',?)",
+                params![pair.id, id, LEGACY_SENT_MISMATCH],
             ).map_err(db_error)?;
             if updated == 0 {
                 return Err((409, "That Gmail message is not eligible for re-verification.".into()));
@@ -451,7 +762,16 @@ struct VerifiedCommand {
     files: Vec<(String, Vec<u8>)>,
 }
 
-fn verify(db: &Database, pair: &Pair, id: &str) -> ApiResult<VerifiedCommand> {
+enum Verification {
+    Accepted(VerifiedCommand),
+    Held {
+        sent_id: String,
+        thread: Thread,
+        reason: String,
+    },
+}
+
+fn verify(db: &Database, pair: &Pair, id: &str) -> ApiResult<Verification> {
     let incoming = pair.mailbox.message(db, id)?;
     let info = message::parse(&incoming).map_err(|e| (422, e.into()))?;
     let created = incoming["internalDate"]
@@ -465,10 +785,7 @@ fn verify(db: &Database, pair: &Pair, id: &str) -> ApiResult<VerifiedCommand> {
             .is_some_and(|labels| labels.iter().any(|label| label == "INBOX"))
         || created.is_none_or(|time| time <= pair.started)
     {
-        return Err((
-            422,
-            "This message is outside the paired Gmail inbox.".into(),
-        ));
+        return Err((422, OUTSIDE_INBOX.into()));
     }
     let search = format!("rfc822msgid:{}", info.thread.parent);
     let matches = pair.owner.get(
@@ -497,17 +814,50 @@ fn verify(db: &Database, pair: &Pair, id: &str) -> ApiResult<VerifiedCommand> {
     let sent_at = sent["internalDate"]
         .as_str()
         .and_then(|v| v.parse::<i64>().ok());
-    if sent["id"] != owner_id
-        || sent_at.is_none_or(|at| at <= pair.started)
-        || !sent["labelIds"]
-            .as_array()
-            .is_some_and(|labels| labels.iter().any(|label| label == "SENT"))
-        || !message::same_command(&info, &proof)
-    {
+    if sent["id"] != owner_id || !sent["labelIds"].as_array()
+        .is_some_and(|labels| labels.iter().any(|label| label == "SENT")) {
+        return Err((422, "Gmail could not confirm the matching message is in your Sent folder.".into()));
+    }
+    if sent_at.is_none_or(|at| at <= pair.started) {
+        return Err((422, "Gmail could not confirm the Sent copy was sent after this pairing was set up.".into()));
+    }
+    if !message::same_conversation(&info, &proof) {
         return Err((
             422,
-            "The incoming Gmail message does not match the owner’s Sent copy.".into(),
+            "The message headers differ from your Gmail Sent copy.".into(),
         ));
+    }
+    match verified_files(db, pair, id, owner_id, &info, &proof) {
+        Ok(files) => Ok(Verification::Accepted(VerifiedCommand {
+            mail: info,
+            sent_id: owner_id.into(),
+            files,
+        })),
+        // The two copies identify the same owner conversation. Report a permanent
+        // content failure there without using any of the unverified content.
+        Err((404 | 422, reason)) => Ok(Verification::Held {
+            sent_id: owner_id.into(),
+            thread: info.thread,
+            reason,
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+fn verified_files(
+    db: &Database,
+    pair: &Pair,
+    id: &str,
+    owner_id: &str,
+    info: &message::Incoming,
+    proof: &message::Incoming,
+) -> ApiResult<Vec<(String, Vec<u8>)>> {
+    if info.text != proof.text {
+        return Err((422, "The command text differs from your Gmail Sent copy.".into()));
+    }
+    if !info.files.iter().map(|file| (&file.name, file.length))
+        .eq(proof.files.iter().map(|file| (&file.name, file.length))) {
+        return Err((422, "The attachment names or sizes differ from your Gmail Sent copy.".into()));
     }
     let mut files = Vec::new();
     for (received, original) in info.files.iter().zip(&proof.files) {
@@ -520,11 +870,31 @@ fn verify(db: &Database, pair: &Pair, id: &str) -> ApiResult<VerifiedCommand> {
         }
         files.push((received.name.clone(), bytes));
     }
-    Ok(VerifiedCommand {
-        mail: info,
-        sent_id: owner_id.into(),
-        files,
-    })
+    Ok(files)
+}
+
+fn hold_verified(
+    db: &Database, pair: &Pair, item: &InboxItem, sent_id: &str, thread: &Thread, reason: &str,
+) -> ApiResult<()> {
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    require_pair(&tx, pair)?;
+    let held = tx.execute(
+        "UPDATE ui_email_commands SET state='held',reason=? WHERE pair=? AND message=?
+         AND state IN ('queued','admitting')",
+        params![reason, pair.id, item.id],
+    ).map_err(db_error)?;
+    let claimed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_email_sent_claims WHERE pair=? AND sent=?)",
+        params![pair.id, sent_id],
+        |r| r.get(0),
+    ).map_err(db_error)?;
+    if held == 1 && !claimed {
+        let notice = format!("mail-{}", hash(format!("command-held\0{}\0{sent_id}", pair.id)));
+        let body = format!("Kageha put this email command on hold before starting a task.\n\n{reason}");
+        delivery::queue(&tx, pair, &notice, "Email command on hold", &body, Some(thread), &Value::Null)?;
+    }
+    tx.commit().map_err(db_error)
 }
 
 fn file_content(
@@ -643,6 +1013,8 @@ pub(crate) struct ScheduledReply {
     media_followup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_pdfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_attachments: Vec<String>,
 }
 
 pub(crate) fn scheduled_binding(
@@ -706,6 +1078,7 @@ pub(crate) fn scheduled_binding(
         inline_report: false,
         media_followup: false,
         required_pdfs: Vec::new(),
+        required_attachments: Vec::new(),
     };
     Ok(Some(serde_json::to_string(&value).map_err(db_error)?))
 }
@@ -731,6 +1104,18 @@ pub(crate) fn scheduled_delivery(
     Some(delivery::scheduled_result(
         db, &target, turn, session, request, name, missed, reason,
     ))
+}
+
+pub(crate) fn scheduled_result_can_continue(db: &Connection, turn: &str, binding: &str) -> Option<ApiResult<bool>> {
+    let target: ScheduledReply = serde_json::from_str(binding).ok()?;
+    Some(delivery::scheduled_result_can_continue(db, &target, turn))
+}
+
+pub(crate) fn scheduled_receipt(
+    db: &Connection, turn: &str, binding: &str,
+) -> Option<rusqlite::Result<Option<String>>> {
+    let target: ScheduledReply = serde_json::from_str(binding).ok()?;
+    Some(delivery::scheduled_receipt(db, &target, turn))
 }
 
 pub(crate) fn scheduled_media_parent(
@@ -817,11 +1202,11 @@ impl ChatAdmission {
 }
 
 fn submit(db: &Database, pair: &Pair, item: &InboxItem, chat_api: &ChatAdmission) -> ApiResult<()> {
-    let VerifiedCommand {
-        mail: incoming,
-        sent_id,
-        files,
-    } = verify(db, pair, &item.id)?;
+    let VerifiedCommand { mail: incoming, sent_id, files } = match verify(db, pair, &item.id)? {
+        Verification::Accepted(command) => command,
+        Verification::Held { sent_id, thread, reason } =>
+            return hold_verified(db, pair, item, &sent_id, &thread, &reason),
+    };
     {
         let c = db.lock().map_err(db_error)?;
         require_pair(&c, pair)?;
@@ -838,10 +1223,10 @@ fn submit(db: &Database, pair: &Pair, item: &InboxItem, chat_api: &ChatAdmission
             )
             .map_err(db_error)?;
         if original != item.id {
-            return Err((422, "Kageha already accepted this Sent message.".into()));
+            return Err((422, ALREADY_ACCEPTED.into()));
         }
     }
-    if delivery::approval_reply(db, pair, item, &incoming)? {
+    if handoff_reply(db, pair, item, &incoming)? || delivery::approval_reply(db, pair, item, &incoming)? {
         return Ok(());
     }
     let chat = format!("gmail-{}", webui::turn_id(&pair.id, &incoming.thread.id));

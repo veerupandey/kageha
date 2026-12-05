@@ -678,6 +678,7 @@ for (const imessageSignin of [false, true])
         const signed = createHmac("sha256", nativeToken).update("kageha-webui-session-v1").digest("hex");
         const state = randomUUID();
         let completions = 0;
+        const workspaceVisits = [];
         const native = http.createServer((req,res) => {
           if (req.headers.cookie !== "kageha_auth=" + signed || req.headers.authorization) {
             res.writeHead(401).end();
@@ -693,7 +694,9 @@ for (const imessageSignin of [false, true])
             completions++;
           }
           res.setHeader("set-cookie","private=internal");
-          res.end(req.url === "/" ? "Native workspace" : "Native API");
+          const url = new URL(req.url,"http://localhost");
+          if (url.pathname === "/") workspaceVisits.push(url.search);
+          res.end(url.pathname === "/" ? "Native workspace" : "Native API");
         });
         servers.push(native);
         const nativePort = await listen(native);
@@ -709,6 +712,24 @@ for (const imessageSignin of [false, true])
         const workspaceHub = start(["hub",configOne], {PERSONAL_HUB_PORT:String(portOne)});
         const headers = {origin,cookie:cookies.one};
         await until(async () => (await fetch(site+"/workspace/",{redirect:"manual"})).status === 303);
+        const focus = "session=fixture-chat&turn=fixture-turn&workItem=fixture-question&focus=question";
+        const phoneHeaders = {"sec-fetch-site":"cross-site","sec-fetch-mode":"navigate","sec-fetch-dest":"document"};
+        const handoffUrl = site+"/workspace/?"+focus;
+        const phoneVisit = (url,extra) => new Promise((resolve,reject) => {
+          http.get(url,{headers:{...phoneHeaders,...extra}},res=>{
+            let body = "";
+            res.setEncoding("utf8");
+            res.on("data",chunk=>body+=chunk);
+            res.on("end",()=>resolve({status:res.statusCode,location:res.headers.location,body}));
+            res.on("error",reject);
+          }).on("error",reject);
+        });
+        for (const unpaired of [{}, {cookie:cookies.two}, {cookie:cookies.one}]) {
+          const visit = await phoneVisit(handoffUrl,unpaired);
+          assert.equal(visit.status,303);
+          assert.equal(visit.location,"/personal/#workspace&"+focus);
+        }
+        assert.equal(workspaceVisits.length,0);
         assert.equal((await fetch(site+"/api/sessions",{headers})).status,403);
         const {stdout} = await promisify(execFile)(bin, ["pair-workspace",configOne,"one"], {env});
         const code = stdout.trim();
@@ -717,6 +738,13 @@ for (const imessageSignin of [false, true])
         assert.equal((await pair({...headers,origin:"https://other.example"})).status,403);
         assert.equal((await pair(headers)).status,200);
         assert.equal((await pair(headers)).status,403);
+        const fromPhone = await phoneVisit(handoffUrl,{cookie:cookies.one});
+        assert.equal(fromPhone.body,"Native workspace");
+        assert.deepEqual(workspaceVisits,["?"+focus]);
+        const forwarded = await phoneVisit(handoffUrl,{cookie:cookies.two});
+        assert.equal(forwarded.status,303);
+        assert.equal((await phoneVisit(handoffUrl,{cookie:cookies.one,"sec-fetch-dest":"iframe"})).status,403);
+        assert.equal((await phoneVisit(site+"/api/sessions",{cookie:cookies.one})).status,403);
         const app = await fetch(site+"/workspace/",{headers});
         assert.equal(await app.text(),"Native workspace");
         assert.equal(app.headers.get("set-cookie"),null);
@@ -1630,7 +1658,9 @@ test("a missing iMessage video resumes the original request from a private uploa
       assert.deepEqual(uploaded,[{route:"/api/sessions/"+original.session+"/upload",name:file.name,mime:file.mime,bytes:clip}]);
       assert.deepEqual(await status(),{state:"received",request});
       assert.equal(streams.length,3);
-      assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+resumed.id).text,clipAnswer);
+      assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+resumed.id).text,
+        `${clipAnswer}\n\nOpen your private Kageha task:\n` +
+        `${cfg.hosted.origin}/workspace/?session=${resumed.session}&turn=${resumed.turn}&workItem=${resumed.turn}&focus=result`);
     });
   }
 });
@@ -1708,7 +1738,9 @@ test("a private video upload answers AskHuman in the original native turn", asyn
   assert.match(decisionRoutes[0].answer,/Attached files:\n- inputs\/whisking\.mp4$/);
   assert.deepEqual(new Set(polled),new Set([nativeTurn]));
   assert.deepEqual(await status(),{state:"received",request});
-  assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+waiting.id).text,answerText);
+  assert.equal(db.prepare("SELECT text FROM outbox WHERE id=?").get("result:"+waiting.id).text,
+    `${answerText}\n\nOpen your private Kageha task:\n` +
+    `${cfg.hosted.origin}/workspace/?session=${nativeSession}&turn=${nativeTurn}&workItem=${nativeTurn}&focus=result`);
 });
 
 test("appointment planning replies survive while unsupported booking claims are blocked", async () => {
@@ -2285,8 +2317,12 @@ test("an iMessage errand is opened through the real Rust model tool loop", async
     await textOwner("Research fixture background alpha");
     await textOwner("Research fixture background beta");
     await until(() => background.size === 2);
-    await textOwner("What is the capital of France?");
-    await until(() => db.prepare("SELECT 1 FROM outbox WHERE text='Paris.' AND channel='imessage'").get());
+    const question = "What is the capital of France?";
+    await textOwner(question);
+    const result = await until(() => db.prepare(`SELECT t.session,t.turn,o.text FROM tasks t
+      JOIN outbox o ON o.id='result:'||t.id WHERE t.text=? AND o.channel='imessage'`).get(question));
+    assert.equal(result.text, "Paris.\n\nOpen your private Kageha task:\n" +
+      `${cfg.hosted.origin}/workspace/?session=${result.session}&turn=${result.turn}&workItem=${result.turn}&focus=result`);
     assert.equal(background.size,2);
   } finally {
     releaseBackground();

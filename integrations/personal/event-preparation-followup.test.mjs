@@ -202,7 +202,8 @@ test("an unrelated clock question stays a clock question even while the appointm
   const before = f.mailReads.length;
   const result = await f.answer("ordinary-clock","What time is it now?");
   assert.equal(result?.row.state,"success");
-  assert.equal(result.text,"It is 12:15 p.m. UTC.");
+  assert.equal(result.text, "It is 12:15 p.m. UTC.\n\nOpen your private Kageha task:\n" +
+    `${origin}/workspace/?session=${result.row.session}&turn=${result.row.turn}&workItem=${result.row.turn}&focus=result`);
   assert.equal(f.mailReads.length,before);
   assert.deepEqual(f.alerts(),[{event:f.event,due:f.second.start-minute}]);
 });

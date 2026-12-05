@@ -34,35 +34,24 @@ const PAGE: usize = 1000;
 /// Most journal entries read for one request.
 const MAX_EVENTS: usize = 100_000;
 
-/// The decision for one skill use of a request. The worker only logs errors; the
-/// decisions are read by tests.
-#[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) struct Decision {
-    pub success: Option<bool>,
-    /// The skill's new record when this decision degraded it.
-    pub degraded: Option<Record>,
-}
-
 /// Decides the skill uses of the closed `request` and degrades skills whose recent uses
 /// mostly failed (see the module documentation).
 pub(crate) fn decide(db: &Database, store: &SqliteLearning, request: &str, summary: &RequestSummary)
-    -> io::Result<Vec<Decision>> {
+    -> io::Result<()> {
     let uses = store.skill_uses(request)?;
     if uses.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let events = journal(store, request)?;
     let reads = skill_read_positions(&events);
     let positions = evidence_positions(&events);
     let outcomes = outcome_evidence(db, request, summary)?;
-    let mut decisions = Vec::new();
+    let all_attributable = !outcomes.is_empty() && outcomes.values().all(|references| {
+        !references.is_empty() && references.iter().all(|reference| position(&positions, reference).is_some())
+    });
     for used in uses {
         let read = reads.get(&used.skill).copied();
         let verified = verified_after_read(&outcomes, &positions, read);
-        let all_attributable = !outcomes.is_empty() && outcomes.values().all(|references| {
-            !references.is_empty() && references.iter().all(|reference| position(&positions, reference).is_some())
-        });
         let success = (summary.status == "verified" && all_attributable && read.is_some())
             .then_some(verified.len() == outcomes.len());
         store.assess_skill_use(&used.skill, request, success, &verified)?;
@@ -82,9 +71,8 @@ pub(crate) fn decide(db: &Database, store: &SqliteLearning, request: &str, summa
                 eprintln!("kageha: skill_degraded event for {} not emitted: {error}", record.skill.name);
             }
         }
-        decisions.push(Decision { success, degraded });
     }
-    Ok(decisions)
+    Ok(())
 }
 
 /// The request's journal, in order, at most [`MAX_EVENTS`] entries.

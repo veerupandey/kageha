@@ -778,12 +778,22 @@ fn storage_failure_suppression_concludes_despite_snapshot_churn_and_ignored_wrap
         fn save_recovery(&self,state:&Value)->io::Result<()>{*self.state.borrow_mut()=state.clone();Ok(())}
     }
     let call=|id:&str,name:&str|json!({"content":null,"tool_calls":[{"id":id,"name":name,"arguments":{"tab":id,"_runtime_context":{"journal_key":"model-forgery"}}}]});
-    let model=Script::new(vec![call("one","browser_fill"),call("two","browser_click"),call("three","browser_snapshot"),call("four","browser_click"),call("five","browser_snapshot"),call("six","browser_fill")]);
+    let model = Script::new(vec![
+        call("one", "browser_fill"),
+        call("two", "browser_click"),
+        call("three", "browser_snapshot"),
+        call("four", "browser_click"),
+        call("five", "browser_snapshot"),
+        call("six", "browser_fill"),
+        call("seven", "browser_snapshot"),
+        call("eight", "browser_fill"),
+    ]);
     let tools=BrowserTools{calls:RefCell::new(vec![]),state:RefCell::new(Value::Null)};
     let cancel=AtomicBool::new(false);let mut request=start();request.max_model_calls=5000;
     let answer=execute_turn(request,&model,&tools,&Control{cancelled:&cancel,deadline:None},|_|Ok(())).unwrap();
     assert!(!answer.is_empty());assert_eq!(&*tools.calls.borrow(),&["browser_fill","browser_snapshot"]);
-    assert_eq!(model.requests.borrow().len(),6);assert!(tools.state.borrow()["blocked_browser_steps"].as_u64().unwrap()>=4);
+    assert_eq!(model.requests.borrow().len(), 8);
+    assert_eq!(tools.state.borrow()["browser_recovery_batches"], 4);
 }
 
 #[test]
@@ -795,10 +805,17 @@ fn evidence_repair_cannot_extend_itself_with_changed_references_or_diagnostic_fi
   fn execute(&self,call:&ToolCall,_:&Control<'_>)->io::Result<ToolReply>{self.calls.borrow_mut().push(call.name.clone());Ok(if call.name=="write_file"{ToolReply::success("created report".into())}else{ToolReply::failure(json!({"error_code":if call.name=="browser_reconcile"{"postcondition_unobserved"}else{"invalid_outcome_evidence"}}))})}
  }
  let step=|id:&str,name:&str|json!({"content":null,"tool_calls":[{"id":id,"name":name,"arguments":{"reference":id,"path":format!("outputs/{id}.md")}}]});
- let model=Script::new(vec![step("a","record_outcome_evidence"),step("b","browser_reconcile"),step("c","record_outcome_evidence"),step("d","write_file"),step("e","write_file"),step("f","write_file"),step("g","browser_reconcile")]);
+ let model = Script::new(vec![
+    step("a", "record_outcome_evidence"), step("b", "browser_reconcile"),
+    step("c", "record_outcome_evidence"),
+    step("d", "write_file"), step("e", "write_file"), step("f", "write_file"),
+    step("g", "browser_reconcile"), step("h", "record_outcome_evidence"),
+    step("i", "browser_reconcile"), step("j", "record_outcome_evidence"),
+    step("k", "browser_reconcile"), step("l", "record_outcome_evidence"),
+ ]);
  let tools=EvidenceTools{calls:RefCell::new(vec![])};let cancel=AtomicBool::new(false);let mut request=start();request.max_model_calls=5000;
  assert!(!execute_turn(request,&model,&tools,&Control{cancelled:&cancel,deadline:None},|_|Ok(())).unwrap().is_empty());
- assert_eq!(model.requests.borrow().len(),7);assert_eq!(&*tools.calls.borrow(),&["record_outcome_evidence","browser_reconcile","write_file","write_file","write_file"]);
+ assert_eq!(model.requests.borrow().len(),12);assert_eq!(&*tools.calls.borrow(),&["record_outcome_evidence","browser_reconcile","write_file","write_file","write_file"]);
 }
 
 #[test]
@@ -815,12 +832,12 @@ fn repeated_successful_browser_reads_are_stopped_before_dispatch() {
         }
     }
     let mut steps=Vec::new();
-    for i in 0..9 {steps.push(json!({"content":null,"tool_calls":[{"id":i.to_string(),"name":"browser_inspect","arguments":{"selector":"input","observation_id":i.to_string(),"_runtime_context":{"observation_scope":i.to_string()}}}]}));}
+    for i in 0..11 {steps.push(json!({"content":null,"tool_calls":[{"id":i.to_string(),"name":"browser_inspect","arguments":{"selector":"input","observation_id":i.to_string(),"_runtime_context":{"observation_scope":i.to_string()}}}]}));}
     let model=Script::new(steps);let tools=ReadTools{calls:RefCell::new(vec![])};
     let cancel=AtomicBool::new(false);let mut request=start();request.max_model_calls=100;
     assert!(!execute_turn(request,&model,&tools,&Control{cancelled:&cancel,deadline:None},|_|Ok(())).unwrap().is_empty());
     assert_eq!(&*tools.calls.borrow(),&["0","1","2","3"]);
-    assert!(model.requests.borrow().len()<10);
+    assert_eq!(model.requests.borrow().len(),11);
 }
 
 #[test]
@@ -839,7 +856,7 @@ fn acknowledged_noop_clicks_cannot_keep_a_read_and_retry_loop_alive() {
             Ok(reply)
         }
     }
-    let steps=(0..9).map(|i|json!({"content":null,"tool_calls":[
+    let steps=(0..11).map(|i|json!({"content":null,"tool_calls":[
         {"id":format!("observe-{i}"),"name":"browser_inspect","arguments":{"selector":"#apply-section"}},
         {"id":format!("click-{i}"),"name":"browser_click","arguments":{"observation_id":format!("observe-{i}"),"target":"Log in here"}}
     ]})).collect();
@@ -847,6 +864,6 @@ fn acknowledged_noop_clicks_cannot_keep_a_read_and_retry_loop_alive() {
     let mut request=start();request.max_model_calls=100;
     assert!(!execute_turn(request,&model,&tools,&Control{cancelled:&cancel,deadline:None},|_|Ok(())).unwrap().is_empty());
     let calls=tools.calls.borrow();assert_eq!(calls.iter().filter(|c|*c=="browser_inspect").count(),4);
-    assert!(calls.iter().filter(|c|*c=="browser_click").count()<9);
-    assert!(model.requests.borrow().len()<10);
+    assert_eq!(calls.iter().filter(|c|*c=="browser_click").count(),10);
+    assert_eq!(model.requests.borrow().len(),11);
 }

@@ -183,9 +183,23 @@ try {
   assert.equal(pending.question,question);
   const questionId = pending.approval_id;
   assert.match(questionId,/^question-[a-f0-9]{32}$/);
+  const inbox = () => backend(native.origin,nativeToken)("/api/work-inbox");
+  const currentAttention = async () => (await inbox()).attention.find(item => item.session === task.session);
+  const attention = await currentAttention();
+  assert.equal(attention.id,questionId);
+  assert.equal(attention.turn,task.turn);
+  assert.equal(attention.kind,"question");
+  const unauthenticated = await fetch(native.origin+"/api/work-inbox",{redirect:"manual"});
+  assert.equal(unauthenticated.status,401);
   const promptId = `decision:${task.id}:${questionId}`;
   const promptReceipt = "fixture-carrier-question";
-  assert.equal(await deliver(promptId,promptReceipt),question);
+  const promptText = await deliver(promptId,promptReceipt);
+  assert(promptText.startsWith(question));
+  const questionLink = new URL(promptText.match(/https:\/\/[^\s]+/)[0]);
+  assert.equal(questionLink.origin,"https://desk.example.test");
+  assert.equal(questionLink.searchParams.get("session"),task.session);
+  assert.equal(questionLink.searchParams.get("turn"),task.turn);
+  assert.equal(questionLink.searchParams.get("workItem"),questionId);
   assert.equal((await liveEvents(task)).live.pending_approval.approval_id,questionId);
   assert.equal(questionsAskedByModel,1);
 
@@ -203,6 +217,7 @@ try {
     return page.live?.pending_approval;
   },"Original pending question after both restarts");
   assert.equal(recovered.approval_id,questionId);
+  assert.equal((await currentAttention()).id,questionId);
   assert.equal(recovered.turn_id,task.turn);
   assert.equal(recovered.session_id,task.session);
   assert.deepEqual(outbox(promptId),{id:promptId,state:"delivered",receipt:promptReceipt});
@@ -213,13 +228,17 @@ try {
   ]);
 
   const reply = {id:"fixture-label-answer",sender:owner,text:answer,files:[],
-    ...(plainReply ? {} : {reply:promptReceipt})};
+    ...(plainReply ? {sentAt:new Date().toISOString()} : {reply:promptReceipt})};
   // An at-least-once carrier redelivery uses the same inbound message ID.
   await phone("inbox",reply);
   await phone("inbox",reply);
   assert.equal(db.prepare("SELECT count(*) AS n FROM tasks").get().n,1,"The original answer started another iMessage task");
   const resultId = "result:"+task.id;
-  assert.equal(await deliver(resultId,"fixture-carrier-result"),result);
+  const resultText = await deliver(resultId,"fixture-carrier-result");
+  assert(resultText.startsWith(result));
+  const resultLink = new URL(resultText.match(/https:\/\/[^\s]+/)[0]);
+  assert.equal(resultLink.searchParams.get("turn"),task.turn);
+  assert.equal(resultLink.searchParams.get("focus"),"result");
   await phone("inbox",reply);
   await sleep(450);
   const final = db.prepare("SELECT * FROM tasks WHERE id=?").get(task.id);
@@ -237,6 +256,7 @@ try {
   assert.deepEqual({...row,response:JSON.parse(row.response)},
     {id:questionId,chat:task.session,turn:task.turn,response:{status:"answered",answer}});
   const page = await liveEvents(final);
+  assert.equal(await currentAttention(),undefined);
   const events = kind => page.events.filter(event => event.kind === kind);
   assert.deepEqual(events("approval_required").map(event => event.payload.approval_id),[questionId]);
   assert.deepEqual(events("approval_resolved").map(event => [event.payload.approval_id,event.payload.answer]),[[questionId,answer]]);

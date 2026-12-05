@@ -248,6 +248,7 @@ test("iMessage formats headings, nested lists, captions and links and attaches b
       "Collection — https://example.test/tea_(green)",
       "Sketch 1 is in the attached image.", "Sketch 2 is in the attached image.",
       "Post · Format\nTea · Reel", "Copy brand**name exactly.",
+      "Open your private Kageha task:\nhttps://example.test/workspace/?session=test&turn=markdown&workItem=markdown&focus=result",
     ].join("\n\n"));
     assert.equal(db.prepare("SELECT text FROM outbox WHERE id='result:2'").get().text, message);
     const images = db.prepare(`SELECT f.name,b.bytes FROM result_delivery d JOIN result_files f ON f.id=d.file
@@ -1121,6 +1122,39 @@ test("a rejected phone admission resumes once after the model becomes ready, eve
     assert.equal(starts, 1);
     assert.equal(db.prepare("SELECT state FROM tasks").get().state, "success");
   } finally { db.close(); }
+});
+
+test("Personal honors configured Full access on interactive tasks and keeps Ask on background work", async () => {
+  for (const [config, background, permission] of [
+    [{}, false, { profile: "ask" }],
+    [{ permissionProfile: "full" }, false, { profile: "full", confirm_full: true }],
+    [{ permissionProfile: "full" }, true, { profile: "ask" }],
+  ]) {
+    const db = journal(":memory:");
+    try {
+      receive(db, { id: "permission-task", channel: "imessage", text: "Inspect the sample report" });
+      if (background) db.exec("UPDATE tasks SET request='watch-permission-test'");
+      let permissions;
+      const api = async (route, body) => {
+        if (route === "/api/sessions") return { session_id: "personal" };
+        if (route.includes("/requests/")) throw Object.assign(Error("missing"), { status: 404 });
+        if (route === "/api/permissions") {
+          permissions = body;
+          return {};
+        }
+        if (route === "/api/chat/stream") {
+          assert.deepEqual(permissions, { session_id: "personal", ...permission });
+          return { turn_id: "turn" };
+        }
+        if (route.includes("/events?")) return { events: [], next_after: 0 };
+        throw Error("Unexpected request " + route);
+      };
+      await advance(db, db.prepare("SELECT * FROM tasks").get(), api, null, config);
+      assert.equal(db.prepare("SELECT turn FROM tasks").get().turn, "turn");
+    } finally {
+      db.close();
+    }
+  }
 });
 
 test("personal channel turns use the configured Rust executor chain", async () => {

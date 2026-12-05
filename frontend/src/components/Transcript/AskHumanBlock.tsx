@@ -61,7 +61,7 @@ export function AskHumanBlock({
   }
 
   return (
-    <div data-ask-human-message={messageId} className="my-2">
+    <div data-ask-human-message={messageId} className="my-2" tabIndex={-1}>
       {(() => {
         const intent = credentialIntent(block.question || "");
         if (intent === "verification") {

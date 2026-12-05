@@ -1,4 +1,4 @@
-//! WebUI configuration compatibility for the independent MCP adapter.
+//! Connection settings and scoped calls for the native MCP adapter.
 use crate::{
     ui_store::{self as store, db_error, ApiResult},
     webui::Database,
@@ -175,6 +175,28 @@ pub(crate) fn stored(connection: &Connection, name: &str) -> ApiResult<Value> {
     store::get(connection, KIND, name).map_err(db_error)?.ok_or((404,"MCP server not found".into()))
 }
 
+pub(crate) fn remove(db: &Database, name: &str) -> ApiResult<Value> {
+    let mut connection = db.lock().map_err(db_error)?;
+    let tx = connection.transaction().map_err(db_error)?;
+    let config = stored(&tx, name)?;
+    if config["origin"] == "plugin" || config["extension_fields"].is_array()
+        || crate::ui_extension_settings::extra_zoho_account(name)
+    {
+        return Err((409, "Remove this connection through its integration or plugin.".into()));
+    }
+    crate::ui_mcp_oauth::remove_authorization(&tx, name)?;
+    for field in ["env", "headers"] {
+        let credential = format!("mcp:{name}:{field}");
+        if crate::ui_credentials::managed(&tx, &credential)? {
+            crate::ui_credentials::delete(&tx, &credential)?;
+        }
+    }
+    tx.execute("DELETE FROM ui_documents WHERE kind=? AND id=?", (KIND, name)).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    drop(connection);
+    Ok(json!({"ok":true,"servers":catalog(db)?}))
+}
+
 pub(crate) fn save(db: &Database, payload: &Value, test: bool) -> ApiResult<Value> {
     save_impl(db, payload, test, false)
 }
@@ -207,6 +229,7 @@ fn save_impl(db: &Database, payload: &Value, test: bool, extension: bool) -> Api
             .map_err(db_error)?
             .unwrap_or(json!({}))
     };
+    let saved_revision = config["revision"].as_u64();
     if payload.get("extension_fields").is_some() {
         return Err((400,"Extension settings fields come from the installed manifest".into()));
     }
@@ -229,6 +252,13 @@ fn save_impl(db: &Database, payload: &Value, test: bool, extension: bool) -> Api
         if config[field].is_null() {
             let connection = db.lock().map_err(db_error)?;
             let credential_name = format!("mcp:{name}:{field}");
+            if saved_revision.is_none() {
+                // A new server cannot inherit credentials left by a removed server.
+                if crate::ui_credentials::managed(&connection, &credential_name)? {
+                    config[field] = json!({});
+                }
+                continue;
+            }
             let saved = crate::ui_settings::secret(&connection, &credential_name)?;
             if saved.is_empty() && crate::ui_credentials::managed(&connection, &credential_name)? {
                 return Err((403, "MCP credential is revoked or unavailable".into()));
@@ -299,13 +329,11 @@ fn save_impl(db: &Database, payload: &Value, test: bool, extension: bool) -> Api
         let mut connection = db.lock().map_err(db_error)?;
         let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
         let current = store::get(&tx, KIND, &name).map_err(db_error)?;
+        if current.as_ref().and_then(|row| row["revision"].as_u64()) != saved_revision {
+            return Err((409, "MCP configuration changed during connection".into()));
+        }
         if !extension && current.as_ref().is_some_and(|v| v["extension_fields"].is_array()) {
             return Err((409,"Configure this plugin in Extensions".into()));
-        }
-        if let Some(revision)=expected {
-            if current.as_ref().and_then(|row|row["revision"].as_u64())!=Some(revision) {
-                return Err((409,"MCP configuration changed during connection".into()));
-            }
         }
         if zoho {
             config["label"] = current.map_or(Value::Null, |row| row["label"].clone());
@@ -435,8 +463,8 @@ pub(crate) fn activate(db:&Database,name:&str,expected_revision:u64)->ApiResult<
 /// resolving `mcp_call` targets. They are not added to the tool list: the model reaches
 /// them through `mcp_call` (design section 4). Each carries Host-only fields that must
 /// not be sent to the model: `discovery_alias` (`server::tool`), `mcp_server` and
-/// `mcp_tool` (the `mcp_call` arguments), and `mcp_read_only` (the operator tagged the
-/// tool read-only in the server's `read_only_tools`).
+/// `mcp_tool` (the `mcp_call` arguments), `mcp_connected` (a recorded successful
+/// connection), and `mcp_read_only` (the operator's effect classification).
 pub(crate) fn tool_specs(db: &Database) -> Vec<Value> {
     let mut specs = Vec::new();
     for server in catalog(db)
@@ -454,6 +482,7 @@ pub(crate) fn tool_specs(db: &Database) -> Vec<Value> {
                 spec["discovery_alias"] = json!(format!("{name}::{tool}"));
                 spec["mcp_server"] = json!(name);
                 spec["mcp_tool"] = json!(tool);
+                spec["mcp_connected"] = json!(server["connected"] == true);
                 spec["mcp_read_only"] = json!(read_only(&server, tool));
                 specs.push(spec);
             }
@@ -498,6 +527,28 @@ pub(crate) fn resolve(db: &Database, name: &str) -> ApiResult<(Value, String)> {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[test]
+    fn removing_a_standalone_connection_cannot_transfer_its_credentials() {
+        let connection = Connection::open_in_memory().unwrap();
+        store::initialize(&connection).unwrap();
+        crate::ui_credentials::initialize(&connection).unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let setup = json!({"name":"fixture","transport":"http","url":"https://example.test/mcp","enabled":false});
+        let mut authenticated = setup.clone();
+        authenticated["headers"] = json!({"Authorization":"Bearer old-credential"});
+        save(&db, &authenticated, false).unwrap();
+        store::put(&*db.lock().unwrap(), KIND, "plugin-fixture", json!({"name":"plugin-fixture",
+            "origin":"plugin","plugin":"example","enabled":false})).unwrap();
+        assert_eq!(remove(&db, "plugin-fixture").unwrap_err().0, 409);
+        assert!(remove(&db, "fixture").unwrap()["servers"].as_array().unwrap().iter()
+            .all(|server| server["name"] != "fixture"));
+        assert!(crate::ui_settings::secret(&*db.lock().unwrap(), "mcp:fixture:headers").unwrap().is_empty());
+
+        save(&db, &setup, false).unwrap();
+        assert_eq!(crate::ui_settings::secret(&*db.lock().unwrap(), "mcp:fixture:headers").unwrap(), "{}");
+    }
+
     #[test]
     fn inline_mutual_tls_key_material_is_never_saved_as_config() {
         let connection=rusqlite::Connection::open_in_memory().unwrap();

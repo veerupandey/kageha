@@ -84,6 +84,8 @@ struct Job {
     media_followup: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     required_pdfs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_attachments: Vec<String>,
     #[serde(default)]
     knowledge_bases: Vec<String>,
     capture: Option<Capture>,
@@ -111,7 +113,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
            request TEXT NOT NULL, turn TEXT NOT NULL UNIQUE, name TEXT NOT NULL, binding TEXT,
            missed INTEGER NOT NULL DEFAULT 0, reason TEXT, delivery TEXT NOT NULL,
            poll_after INTEGER NOT NULL DEFAULT 0, prepare_after INTEGER NOT NULL DEFAULT 0,
-           channel TEXT NOT NULL DEFAULT 'imessage',
+           channel TEXT NOT NULL DEFAULT 'imessage', continued_request TEXT,
            PRIMARY KEY(schedule_id,due));
          CREATE INDEX IF NOT EXISTS ui_schedule_delivery ON ui_schedule_runs(delivery,poll_after);
          CREATE TABLE IF NOT EXISTS ui_schedule_receipts(
@@ -128,7 +130,81 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    let has_continuation: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_schedule_runs') WHERE name='continued_request')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_continuation {
+        db.execute("ALTER TABLE ui_schedule_runs ADD COLUMN continued_request TEXT", [])?;
+    }
     crate::ui_media_queue::initialize(db)
+}
+
+/// The owner resumed the exact failed task in its original workspace. Keep
+/// the original occurrence and outbox identity, and use the new result only
+/// when the original authorization is current and no delivery was queued.
+pub(crate) fn continue_email_result(
+    db: &Connection,
+    session: &str,
+    previous_request: &str,
+    next_request: &str,
+) -> ApiResult<()> {
+    if !session.starts_with("scheduled-") {
+        return Ok(());
+    }
+    let row: Option<(String, String)> = db.query_row(
+        "SELECT turn,binding FROM ui_schedule_runs
+         WHERE session=? AND COALESCE(continued_request,request)=?
+         AND channel='email' AND binding IS NOT NULL AND missed=0
+         AND delivery IN ('pending','failed')
+         AND NOT EXISTS(SELECT 1 FROM ui_scheduled_captures c WHERE c.turn=ui_schedule_runs.turn)",
+        params![session,previous_request],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(db_error)?;
+    let Some((turn, binding)) = row else { return Ok(()) };
+    let available = crate::ui_email::scheduled_result_can_continue(db, &turn, &binding)
+        .unwrap_or_else(|| gmail_send::scheduled_result_can_continue(db, &turn, &binding));
+    if available? {
+        db.execute(
+            "UPDATE ui_schedule_runs SET continued_request=?,delivery='pending',reason=NULL,poll_after=?
+             WHERE session=? AND turn=?",
+            params![next_request,timestamp(),session,turn],
+        ).map_err(db_error)?;
+    }
+    Ok(())
+}
+
+/// Resolved while holding the same database lock used by the mail outbox.
+/// The return value is content provenance. It does not identify the send.
+pub(crate) fn email_result_source(
+    db: &Connection,
+    occurrence_turn: &str,
+    session: &str,
+    original_request: &str,
+) -> ApiResult<(String, String)> {
+    let continued: Option<String> = db.query_row(
+        "SELECT continued_request FROM ui_schedule_runs
+         WHERE turn=? AND session=? AND request=? AND channel='email'",
+        params![occurrence_turn,session,original_request],
+        |row| row.get(0),
+    ).optional().map_err(db_error)?.flatten();
+    Ok(match continued {
+        Some(request) => (webui::turn_id(session, &request), request),
+        None => (occurrence_turn.to_owned(), original_request.to_owned()),
+    })
+}
+
+pub(crate) fn email_delivery_status(db: &Connection, session: &str, turn: &str) -> rusqlite::Result<Option<Value>> {
+    let row = db.query_row(
+        "SELECT turn,continued_request,delivery,reason FROM ui_schedule_runs WHERE session=? AND channel='email'",
+        [session],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+    ).optional()?;
+    Ok(row.filter(|(occurrence, continued, _, _)| occurrence == turn
+        || continued.as_ref().is_some_and(|request| webui::turn_id(session, request) == turn))
+        .map(|(_, _, state, reason)| json!({"state":state,"reason":reason})))
 }
 
 pub(crate) fn timestamp() -> i64 {
@@ -175,7 +251,7 @@ fn describe(current: &Schedule, job: &Job) -> Value {
         "name":job.name, "instruction":job.instruction, "timing":job.timing,
         "delivery":job.delivery, "knowledge_bases":job.knowledge_bases, "capture":job.capture,
         "email":job.email, "inline_report":job.inline_report, "media_followup":job.media_followup,
-        "required_pdfs":job.required_pdfs, "team_id":job.team_id,
+        "required_pdfs":job.required_pdfs, "required_attachments":job.required_attachments, "team_id":job.team_id,
         "email_destination":current.binding.as_deref().filter(|_| job.delivery == Delivery::Email)
             .and_then(|binding| crate::ui_email::scheduled_destination(binding).or_else(|| gmail_send::scheduled_destination(binding))),
     })
@@ -202,9 +278,9 @@ fn status(db: &Connection, id: &str) -> ApiResult<Value> {
     let mut query = db
         .prepare(
             "SELECT r.due_local,r.session,r.turn,r.missed,r.reason,r.delivery,n.status,
-                    c.turn,d.label,c.captured_at,r.channel
+                    c.turn,d.label,c.captured_at,r.channel,r.continued_request
          FROM ui_schedule_runs r LEFT JOIN native_chat_turns n
-         ON n.chat_id=r.session AND n.request_id=r.request
+         ON n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request)
          LEFT JOIN ui_scheduled_captures c ON c.turn=r.turn
          LEFT JOIN ui_capture_devices d ON d.id=c.device
          WHERE r.schedule_id=? ORDER BY r.due DESC LIMIT 20",
@@ -224,10 +300,13 @@ fn status(db: &Connection, id: &str) -> ApiResult<Value> {
                 .then(|| r.get::<_, String>(2).map(|turn| gmail_send::scheduled_id(&turn)))
                 .transpose()?;
             let turn = r.get::<_, String>(2)?;
+            let result_turn = r.get::<_, Option<String>>(11)?
+                .map(|request| webui::turn_id(&session, &request))
+                .unwrap_or_else(|| turn.clone());
             Ok(json!({
                 "scheduled_for":r.get::<_,String>(0)?,
                 "session_id":(!missed && state.is_some()).then_some(&session),
-                "turn_id":(!missed && state.is_some()).then_some(&turn),
+                "turn_id":(!missed && state.is_some()).then_some(&result_turn),
                 "state":if missed {"missed"} else if waiting {"waiting_for_owner"} else if awaiting_capture {"waiting_for_device"} else { state.as_deref().unwrap_or("waiting") },
                 "device":r.get::<_,Option<String>>(8)?,
                 "captured_at":r.get::<_,Option<i64>>(9)?.and_then(|value| chrono::DateTime::from_timestamp(value,0)).map(|value|value.to_rfc3339()),
@@ -266,11 +345,12 @@ pub(crate) fn personal_request(path: &str, data: &Value) -> ApiResult<Value> {
         .map_err(|_| (503, "The Personal gateway is unavailable".into()))?;
     let status = response.status();
     let mut body = Vec::new();
+    let limit = if path == "/internal/scheduled-job" && data["op"] == "receipts" { 32768 } else { 16384 };
     response
-        .take(16385)
+        .take(limit + 1)
         .read_to_end(&mut body)
         .map_err(db_error)?;
-    if body.len() > 16384 {
+    if body.len() as u64 > limit {
         return Err((502, "Invalid Personal gateway receipt".into()));
     }
     let result: Value = serde_json::from_slice(&body).map_err(db_error)?;
@@ -462,11 +542,15 @@ pub(crate) fn execute(
         ));
     }
     if op != "cancel" {
-        if !job.required_pdfs.is_empty() {
+        if !job.required_pdfs.is_empty() || !job.required_attachments.is_empty() {
             if job.delivery != Delivery::Email || job.capture.is_some() || job.media_followup {
-                return Err(invalid("Required PDFs are for scheduled email reports without additional media"));
+                return Err(invalid("Required attachments are for scheduled email reports without additional media"));
+            }
+            if !job.required_pdfs.is_empty() && !job.required_attachments.is_empty() {
+                return Err(invalid("Use either required_attachments or required_pdfs"));
             }
             gmail_send::validate_required_pdfs(&job.required_pdfs).map_err(invalid)?;
+            gmail_send::validate_required_attachments(&job.required_attachments).map_err(invalid)?;
         }
         if job.delivery != Delivery::Email && job.email.is_some() {
             if arguments["job"].get("email").is_some() {
@@ -735,11 +819,16 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
         "chat"
     };
     let binding = match current.binding.as_deref() {
-        Some(binding) if job.delivery == Delivery::Email && (job.inline_report || job.media_followup || !job.required_pdfs.is_empty()) => {
+        Some(binding) if job.delivery == Delivery::Email && (job.inline_report || job.media_followup || !job.required_pdfs.is_empty() || !job.required_attachments.is_empty()) => {
             let mut value: Value = serde_json::from_str(binding).map_err(db_error)?;
             if job.inline_report { value["inline_report"] = json!(true); }
             if job.media_followup { value["media_followup"] = json!(true); }
             if !job.required_pdfs.is_empty() { value["required_pdfs"] = json!(job.required_pdfs); }
+            if !job.required_attachments.is_empty() {
+                let date = due_local.split('T').next().unwrap_or(&due_local);
+                value["required_attachments"] = json!(job.required_attachments.iter()
+                    .map(|name| name.replace("{date}", date)).collect::<Vec<_>>());
+            }
             Some(value.to_string())
         }
         _ => current.binding.clone(),
@@ -914,12 +1003,12 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
         let mut q = c
             .prepare(
                 "SELECT r.turn,r.session,r.request,r.name,r.binding,r.missed,r.reason,r.channel,
-                    EXISTS(SELECT 1 FROM ui_scheduled_captures c WHERE c.turn=r.turn),r.due
+                    EXISTS(SELECT 1 FROM ui_scheduled_captures c WHERE c.turn=r.turn),r.due,r.continued_request
              FROM ui_schedule_runs r WHERE r.binding IS NOT NULL AND r.poll_after<=?
              AND (r.channel='email')=?2
              AND r.delivery NOT IN ('sent','delivered','failed','uncertain')
              AND (r.missed=1 OR EXISTS(SELECT 1 FROM native_chat_turns n
-                               WHERE n.chat_id=r.session AND n.request_id=r.request))
+                               WHERE n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request)))
              ORDER BY r.poll_after,r.due LIMIT 8",
             )
             .map_err(db_error)?;
@@ -936,6 +1025,7 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
                     r.get::<_, String>(7)?,
                     r.get::<_, bool>(8)?,
                     r.get::<_, i64>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })
             .map_err(db_error)?
@@ -943,7 +1033,7 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
             .map_err(db_error)?;
         rows
     };
-    for (turn, session, request, name, binding, missed, reason, channel, capture, due) in rows {
+    for (turn, session, request, name, binding, missed, reason, channel, capture, due, continued) in rows {
         if email {
             let delivery = crate::ui_email::scheduled_delivery(
                 db,
@@ -974,8 +1064,9 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
                 Err((_, error)) => ("failed", Some(error)),
             };
             db.lock().map_err(db_error)?.execute(
-                "UPDATE ui_schedule_runs SET delivery=?,poll_after=?,reason=COALESCE(?,reason) WHERE turn=?",
-                params![state, now + POLL_INTERVAL, failure, turn],
+                "UPDATE ui_schedule_runs SET delivery=?,poll_after=?,reason=COALESCE(?,reason)
+                 WHERE turn=? AND continued_request IS ?",
+                params![state, now + POLL_INTERVAL, failure, turn, continued],
             ).map_err(db_error)?;
             continue;
         }
@@ -1031,4 +1122,107 @@ pub(crate) fn start(db: Database, workspace: PathBuf) -> io::Result<()> {
             std::thread::sleep(Duration::from_secs(1));
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHAT: &str = "scheduled-resume-fixture";
+    const ORIGINAL: &str = "scheduled";
+    const RESUME: &str = "resume-report";
+
+    fn gmail_account(db: &Connection, revision: u64) {
+        crate::ui_credentials::use_disposable_key(db).unwrap();
+        crate::ui_credentials::oauth_store(db, "gmail", &json!({"access_token":"fixture-token"}), true, revision).unwrap();
+        let authority = crate::ui_credentials::oauth_authority(db, "gmail").unwrap().unwrap();
+        let account = crate::ui_credentials::save_account_metadata(
+            db, "gmail", &json!({"email":"sender@example.test"}), revision,
+        ).unwrap();
+        crate::ui_store::put(db, "integration", "gmail", json!({
+            "id":"gmail","account_ref":account,"agents":["main"],"write_agents":["main"],
+            "authorization_id":authority,"send_authority":authority
+        })).unwrap();
+    }
+
+    fn occurrence(db: &Connection, turn: &str, binding: &str) {
+        db.execute(
+            "INSERT INTO ui_schedule_runs(schedule_id,due,due_local,session,request,turn,name,binding,delivery,channel,reason)
+             VALUES ('report',10,'2026-12-03T20:00:00-07:00',?1,?2,?3,'Report',?4,'failed','email','interrupted')",
+            params![CHAT,ORIGINAL,turn,binding],
+        ).unwrap();
+    }
+
+    fn binding(db: &Connection) -> String {
+        let mut binding: Value = serde_json::from_str(&gmail_send::scheduled_binding(
+            db, Some(&ScheduledAddress { account: None, to: Some("recipient@example.test".into()) }),
+        ).unwrap()).unwrap();
+        binding["required_attachments"] = json!(["brief.html"]);
+        binding.to_string()
+    }
+
+    #[test]
+    fn scheduled_email_resume_uses_completed_successor_and_one_original_review() {
+        let fixture = crate::audited_session_tests::Fixture::for_chat(CHAT);
+        let original_turn = webui::turn_id(CHAT, ORIGINAL);
+        let result_turn = webui::turn_id(CHAT, RESUME);
+        let binding = {
+            let db = fixture.db.lock().unwrap();
+            gmail_account(&db, 0);
+            let binding = binding(&db);
+            occurrence(&db, &original_turn, &binding);
+            db.execute_batch(
+                "INSERT INTO native_chat_turns VALUES
+                 (1,'scheduled-resume-fixture','scheduled','Report',NULL,'failed'),
+                 (2,'scheduled-resume-fixture','resume-report','Resume task',NULL,'running')",
+            ).unwrap();
+            continue_email_result(&db, CHAT, "unrelated", RESUME).unwrap();
+            assert_eq!(email_result_source(&db, &original_turn, CHAT, ORIGINAL).unwrap().1, ORIGINAL);
+            continue_email_result(&db, CHAT, ORIGINAL, RESUME).unwrap();
+            assert_eq!(email_result_source(&db, &original_turn, CHAT, ORIGINAL).unwrap(),
+                (result_turn.clone(), RESUME.to_owned()));
+            binding
+        };
+
+        let deliver = || gmail_send::scheduled_delivery(
+            &fixture.db, &original_turn, CHAT, ORIGINAL, "Report", &binding, false, None,
+        ).unwrap();
+        assert_eq!(deliver(), "pending");
+        let workspace = crate::ui_workspace::open_for_chat(&fixture.db, CHAT).unwrap();
+        let file = workspace.write("outputs/brief.html", b"<h1>Recovered report</h1>").unwrap();
+        crate::ui_workspace::register_changes(&fixture.db, CHAT, &result_turn, &[file]).unwrap();
+        {
+            let db = fixture.db.lock().unwrap();
+            db.execute("UPDATE native_chat_turns SET status='completed',answer='Recovered result' WHERE request_id=?", [RESUME]).unwrap();
+        }
+        assert_eq!(deliver(), "pending_review");
+        assert_eq!(deliver(), "pending_review");
+        relay_delivery(&fixture.db, timestamp() + POLL_INTERVAL, true).unwrap();
+
+        let db = fixture.db.lock().unwrap();
+        assert_eq!(email_delivery_status(&db, CHAT, &result_turn).unwrap().unwrap()["state"], "pending_review");
+        assert_eq!(email_delivery_status(&db, CHAT, "unrelated").unwrap(), None);
+        let id = gmail_send::scheduled_id(&original_turn);
+        let output: Value = serde_json::from_str(&crate::ui_settings::secret(&db, &id).unwrap()).unwrap();
+        assert_eq!(output["body"], "Recovered result");
+        assert_eq!(output["attachments"][0]["path"], "workspace/outputs/brief.html");
+        assert!(crate::ui_store::get(&db, gmail_send::KIND, &gmail_send::scheduled_id(&result_turn)).unwrap().is_none());
+        continue_email_result(&db, CHAT, RESUME, "retry-after-queue").unwrap();
+        assert_eq!(email_result_source(&db, &original_turn, CHAT, ORIGINAL).unwrap().1, RESUME);
+    }
+
+    #[test]
+    fn scheduled_email_resume_does_not_inherit_a_reconnected_sender() {
+        let fixture = crate::audited_session_tests::Fixture::for_chat(CHAT);
+        let db = fixture.db.lock().unwrap();
+        gmail_account(&db, 0);
+        let turn = webui::turn_id(CHAT, ORIGINAL);
+        occurrence(&db, &turn, &binding(&db));
+        gmail_account(&db, 1);
+
+        continue_email_result(&db, CHAT, ORIGINAL, RESUME).unwrap();
+        assert_eq!(email_result_source(&db, &turn, CHAT, ORIGINAL).unwrap().1, ORIGINAL);
+        assert_eq!(db.query_row("SELECT delivery FROM ui_schedule_runs WHERE turn=?", [&turn],
+            |row| row.get::<_, String>(0)).unwrap(), "failed");
+    }
 }

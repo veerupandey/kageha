@@ -39,12 +39,18 @@ export async function collectResults(api, session, event, request = "") {
         "/files/" +
         ref.split("/").map(encodeURIComponent).join("/");
       const bytes = await api.file(route);
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      const expected = event.turn_artifact_hashes?.[ref];
+      if (expected && hash !== expected) {
+        files.push({ ref, name, error: "no longer matches the saved version" });
+        continue;
+      }
       files.push({
         ref,
         name,
         mime: mime.lookup(name) || "application/octet-stream",
         bytes,
-        hash: createHash("sha256").update(bytes).digest("hex"),
+        hash,
       });
     } catch (err) {
       // Transient transport failures retry the same cursor. A removed or oversized

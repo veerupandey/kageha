@@ -1,5 +1,5 @@
 import type { TruthSnapshot } from "./sessionTruth";
-import { completionLabel } from "./runStatus";
+import { completionLabel, terminalRunState } from "./runStatus";
 
 const locations = { local: "This host", machine: "Linux box", remote: "Remote host" };
 export function sessionStateLabel(snapshot: TruthSnapshot): string {
@@ -11,6 +11,12 @@ export function sessionStateLabel(snapshot: TruthSnapshot): string {
   if (data.target_conflict) return "Execution location conflict";
   if (!data.turn) return "Ready";
   const turn = data.turn;
+  const email = turn.scheduled_email;
+  if (email?.state === "failed") return "Email blocked";
+  if (email?.state === "uncertain") return "Email delivery unconfirmed";
+  if (email?.state === "pending_review") return "Email approval needed";
+  if (email?.state === "sent" && terminalRunState(turn.status).status === "success") return "Email sent";
+  if (email?.state === "pending" && terminalRunState(turn.status).status === "success") return "Run finished · email pending";
   const status = turn.status === "stalled" ? "Stalled · recovery pending"
     : turn.status === "waiting_resource" ? `Waiting for shared ${turn.resource_wait?.resource_kind || "resource"}${turn.resource_wait?.owner_session_id ? ` · chat ${turn.resource_wait.owner_session_id.slice(0, 8)}` : ""}`
     : turn.status === "cleanup_pending" ? "Finishing execution cleanup"

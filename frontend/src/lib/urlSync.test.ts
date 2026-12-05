@@ -71,4 +71,22 @@ describe("urlSync", () => {
     window.history.replaceState(null, "", "/");
     expect(parseUrlState()).toEqual({ sessionId: null, agentId: null });
   });
+
+  it("preserves exact inbox destinations on reload and clears them when changing tasks", () => {
+    const target = { kind: "browser", id: "handoff", turn: "turn-a" } as const;
+    updateUrl({ sessionId: "sess", surface: "browser", inboxTarget: target });
+    expect(parseUrlState().inboxTarget).toEqual(target);
+    expect(applyUrlSurface(parseUrlState(), { sessionId: "sess", pinLiveSurface: () => { throw Error("Unverified browser focus"); } })).toBe(false);
+    updateUrl({ sessionId: "sess" }, { replace: true });
+    expect(parseUrlState().inboxTarget).toEqual(target);
+    updateUrl({ sessionId: "another" });
+    expect(parseUrlState().inboxTarget).toBeUndefined();
+  });
+
+  it("keeps the inbox as a distinct location and rejects incomplete item links", () => {
+    window.history.replaceState(null, "", "/workspace?view=inbox");
+    expect(parseUrlState()).toMatchObject({ view: "inbox", sessionId: null });
+    window.history.replaceState(null, "", "/?session=sess&focus=approval&workItem=item");
+    expect(parseUrlState().inboxTarget).toBeUndefined();
+  });
 });

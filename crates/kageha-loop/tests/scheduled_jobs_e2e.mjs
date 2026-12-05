@@ -85,10 +85,16 @@ const model = http.createServer(async (req, res) => {
   res.end(JSON.stringify({choices:[{message}]}));
 });
 
-async function listen(server) {
-  server.listen(0,"127.0.0.1");
+async function listen(server, port = 0) {
+  server.listen(port,"127.0.0.1");
   await once(server,"listening");
   return "http://127.0.0.1:" + server.address().port;
+}
+
+function createGateway() {
+  return createService({toolToken,bridgeToken,macOwner:owner},personalDb,{
+    api:(...args)=>backend(origin,serverToken)(...args),
+  });
 }
 
 async function start(modelOrigin, personal = true) {
@@ -146,6 +152,14 @@ try {
     import fs from "node:fs";
     const call = JSON.parse(fs.readFileSync(0,"utf8"));
     fs.appendFileSync(${JSON.stringify(commerceCalls)}, JSON.stringify(call) + "\\n");
+    const settings = {
+      "/api/integrations/social": {accounts:[{platform:"instagram",key:"fixture-instagram"}]},
+      "/api/integrations/shopify": {configured:true,stores:[{shop:"fixture.myshopify.com"}]},
+    };
+    if (call.kind === "route" && call.method === "GET" && settings[call.url]) {
+      process.stdout.write(JSON.stringify({status:200,body:JSON.stringify(settings[call.url]),type:"application/json"}));
+      process.exit(0);
+    }
     const allowed = call.kind === "tool" && call.action === "read" && call.app === "meta" &&
       call.agent === "editorial-coordinator" && call.arguments.operation === "list";
     process.stdout.write(JSON.stringify(allowed
@@ -154,14 +168,17 @@ try {
   `);
   const modelOrigin = await listen(model);
   personalDb = journal(path.join(root,"personal.sqlite"));
-  gateway = createService({toolToken,bridgeToken,macOwner:owner},personalDb,{
-    api:(...args)=>backend(origin,serverToken)(...args),
-  });
+  gateway = createGateway();
   gatewayOrigin = await listen(gateway);
   await start(modelOrigin);
   const api = (...args) => backend(origin,serverToken)(...args);
 
   assert.equal((await fetch(origin + "/api/schedules")).status,401);
+  for (const integration of ["social", "shopify"]) {
+    assert.equal((await fetch(`${origin}/api/integrations/${integration}`)).status, 401);
+  }
+  assert.equal((await api("/api/integrations/social")).accounts[0].key, "fixture-instagram");
+  assert.equal((await api("/api/integrations/shopify")).stores[0].shop, "fixture.myshopify.com");
   await bridge("/internal/scheduled-job",{op:"binding"},bridgeToken,403);
   const {session_id} = await api("/api/sessions",{});
   await api("/api/chat/stream",{session_id,client_request_id:"web-schedule",
@@ -213,6 +230,27 @@ try {
   },"iMessage receipt projection");
   assert.equal(status.runs.length,1);
   assert.equal(status.runs[0].state,"completed");
+  const findInbox = async () => (await api("/api/work-inbox")).results
+    .filter(entry => entry.session === status.runs[0].session_id);
+  const initialInbox = await findInbox();
+  assert.equal(initialInbox.length, 1);
+  assert.equal(initialInbox[0].delivery, "sent");
+  const gatewayPort = Number(new URL(gatewayOrigin).port);
+  await new Promise(resolve => gateway.close(resolve));
+  const offline = await api("/api/work-inbox");
+  assert.equal(offline.phone_available, false);
+  assert.deepEqual(offline.results.filter(entry => entry.id === initialInbox[0].id), initialInbox);
+  gateway = createGateway();
+  assert.equal(await listen(gateway, gatewayPort), gatewayOrigin);
+  // This standalone bridge only acknowledges assignment to Messages. Reproduce
+  // the outbox state the hosted gateway writes after a carrier callback.
+  personalDb.prepare("UPDATE outbox SET state='delivered' WHERE id=?").run(result.id);
+  assert.equal((await api("/api/work-inbox")).phone_available, true);
+  const reconciled = await findInbox();
+  assert.equal(reconciled.length, 1);
+  assert.equal(reconciled[0].id, initialInbox[0].id);
+  assert.equal(reconciled[0].delivery, "delivered");
+  assert.equal((await api("/api/schedules",{op:"status",id:job.id})).runs[0].delivery_state,"sent");
   await assert.rejects(api("/api/permissions",{session_id:status.runs[0].session_id,
     profile:"full",confirm_full:true}),error=>error.status===409);
   assert.equal((await api("/api/schedules",{op:"status",id:missed.id})).runs[0].state,"missed");
@@ -252,7 +290,10 @@ try {
   assert.doesNotMatch(seenSources,/editorial-unselected/);
   assert.match(seenSources,/fixture-instagram/);
   const adapterCalls = fs.readFileSync(commerceCalls,"utf8").trim().split("\n").map(line=>JSON.parse(line));
-  assert.deepEqual(adapterCalls.map(({agent,action})=>[agent,action]),[["editorial-coordinator","read"]]);
+  assert.deepEqual(adapterCalls.filter(call=>call.kind==="route").map(({method,url})=>[method,url]),
+    [["GET","/api/integrations/social"],["GET","/api/integrations/shopify"]]);
+  assert.deepEqual(adapterCalls.filter(call=>call.kind==="tool").map(({agent,action})=>[agent,action]),
+    [["editorial-coordinator","read"]]);
 
   const later = (await api("/api/schedules",{op:"create",job:{
     name:"Later editorial team brief",instruction:teamInstruction,team_id:"editorial-team",

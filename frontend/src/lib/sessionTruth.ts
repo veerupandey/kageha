@@ -20,11 +20,21 @@ export type SessionTruth = {
   remote_host_id?: string;
   target_conflict: boolean;
   workspace?: FileWorkspace;
+  live_surface?: "browser" | "computer" | null;
+  mac_browser_windows?: boolean;
+  browser_target?: { mode: "native"; pid: number; window_id: number } | { mode: "managed"; profile: string } | null;
   turn: null | {
     id: string; status: string; phase: string; updated_at: number;
     steps_done: number; steps_total: number; failed_calls: number;
     steps_superseded?: number;
     outcomes_pending?: number;
+    scheduled_email?: { state: string; reason: string | null } | null;
+    activity?: { sequence: number; name: string; status: string } | null;
+    recovering?: boolean;
+    resume?: { allowed: boolean; reason: string | null } | null;
+    failure?: { cause: string | null; code: string | null } | null;
+    browser_handoff?: { id: string; kind: string | null } | null;
+    action_unconfirmed?: boolean;
     actual_target: ExecutionTarget | null; actual_target_source: string | null;
     actual_destination?: ExecutionDestination;
     resource_wait?: { resource_kind: string; owner_session_id: string; started_at: number } | null;
@@ -49,6 +59,8 @@ export function validateSessionTruth(value: SessionTruth, sessionId: string): vo
         typeof value.workspace.source_root !== "string" || typeof value.workspace.revision !== "string" || typeof value.workspace.legacy !== "boolean")) ||
       (value.turn !== null && (!value.turn || typeof value.turn.id !== "string" ||
         typeof value.turn.status !== "string" || typeof value.turn.phase !== "string" ||
+        (value.turn.scheduled_email != null && (typeof value.turn.scheduled_email.state !== "string" ||
+          (value.turn.scheduled_email.reason !== null && typeof value.turn.scheduled_email.reason !== "string"))) ||
         !targets.has(value.turn.actual_target) ||
         ![value.turn.updated_at, value.turn.steps_done, value.turn.steps_total, value.turn.failed_calls].every(Number.isFinite) ||
         value.turn.steps_done < 0 || value.turn.steps_total < value.turn.steps_done || value.turn.failed_calls < 0 ||

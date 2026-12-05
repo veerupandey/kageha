@@ -810,12 +810,29 @@ try {
     "/api/channels",
     "/api/remote",
     "/api/extensions/skills",
-    "/api/extensions/mods",
+    "/api/hooks",
     "/api/integrations/github",
     "/api/audio8-settings",
     "/api/voice-profiles",
   ])
     assert.equal((await api(url)).status, 200, url);
+  for (const integration of ["shopify", "meta", "instagram", "social"]) {
+    const response = await api(`/api/integrations/${integration}`);
+    assert.equal(response.status, 503);
+    assert.match(response.data.error, /Commerce integrations are unavailable/);
+  }
+  assert.notEqual((await api("/api/extensions/mods")).status, 200);
+  const hooksDir = path.join(root, "workspace", ".kageha");
+  const hooksFile = path.join(hooksDir, "hooks.json");
+  fs.mkdirSync(hooksDir, { recursive:true });
+  fs.writeFileSync(hooksFile, JSON.stringify({hooks:[{
+    event:"preToolUse", matcher:"integration_fixture_only", command:"private-hook-command",
+  }]}));
+  const hooks = await ok("/api/hooks");
+  assert(hooks.hooks.some(hook => hook.event === "preToolUse" && hook.action === "command" && hook.matcher === "integration_fixture_only"));
+  assert(!JSON.stringify(hooks).includes("private-hook-command"));
+  assert.equal((await api("/api/hooks", {}, "POST")).status, 405);
+  fs.unlinkSync(hooksFile);
   await ok("/api/mcp", {
     name: "configured-http",
     transport: "http",
@@ -825,6 +842,8 @@ try {
   assert(
     (await ok("/api/mcp")).servers.some((v) => v.name === "configured-http"),
   );
+  assert.equal((await api("/api/mcp/configured-http", undefined, "DELETE")).status, 200);
+  assert(!(await ok("/api/mcp")).servers.some((v) => v.name === "configured-http"));
   const mcpFile = path.join(root, "mcp-fixture.mjs");
   fs.writeFileSync(
     mcpFile,

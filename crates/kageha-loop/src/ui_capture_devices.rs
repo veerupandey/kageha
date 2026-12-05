@@ -478,6 +478,7 @@ fn save_capture(
     .map_err(db_error)?;
     db.execute("INSERT INTO native_chat_turns(chat_id,request_id,message,answer,status) VALUES (?,?,?,?,'completed')",
         params![session,request,name,caption]).map_err(db_error)?;
+    let sha256 = digest(jpeg);
     db.execute(
         "INSERT INTO ui_uploads VALUES (?,?,?,?,?,?)",
         params![
@@ -485,14 +486,14 @@ fn save_capture(
             artifact,
             filename,
             "image/jpeg",
-            digest(jpeg),
+            sha256,
             jpeg.len()
         ],
     )
     .map_err(db_error)?;
     db.execute(
-        "INSERT INTO ui_turn_artifacts VALUES (?,?,?)",
-        params![session, turn, artifact],
+        "INSERT INTO ui_turn_artifacts(chat_id,turn_id,path,sha256) VALUES (?,?,?,?)",
+        params![session, turn, artifact, sha256],
     )
     .map_err(db_error)?;
     webui::insert_event(

@@ -40,7 +40,16 @@ const page = http.createServer((req,res)=>{
   if(req.url==='/draft-edited'){draftEdits++;res.end('ok');return;}
   if(req.url==='/started'){markStarted();res.end('ok');return;}
   res.setHeader('content-type','text/html');
-  res.end(`<title>Standalone API fixture</title><label>Draft name<input id="draft-name" oninput="fetch('/draft-edited')"></label><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no" onchange="document.querySelector('#count').textContent=Number(document.querySelector('#count').textContent)+1">No</label><p id="count">0</p><label><input type="checkbox">Confirm</label><button onclick="fetch('/started').then(()=>setTimeout(()=>document.querySelector('#done').textContent='Done',300))">Delayed</button><p id="done"></p><div style="margin-top:180vh"><input type="checkbox" id="vendor-consent" style="opacity:0;pointer-events:none"><label for="vendor-consent">Accept the reservation terms</label></div>`);
+  res.end(`<title>Standalone API fixture</title><label>Draft name<input id="draft-name" oninput="fetch('/draft-edited')"></label><label><input type="radio" name="answer" value="yes">Yes</label><label><input type="radio" name="answer" value="no" onchange="document.querySelector('#count').textContent=Number(document.querySelector('#count').textContent)+1">No</label><p id="count">0</p><label><input type="checkbox">Confirm</label><button onclick="fetch('/started').then(()=>setTimeout(()=>document.querySelector('#done').textContent='Done',300))">Delayed</button><p id="done"></p><div style="margin-top:180vh"><input type="checkbox" id="vendor-consent" style="opacity:0;pointer-events:none"><label for="vendor-consent">Accept the reservation terms</label></div>
+    <style>
+      .custom-radio { position: relative; width: 220px; height: 36px; }
+      .custom-radio input { position: absolute; top: 4px; left: 4px; width: 20px; height: 20px; }
+      .custom-radio label, .shield { position: absolute; inset: 0; }
+      .custom-radio label { padding: 7px 0 0 40px; background: #fff; }
+      .shield { background: #ccc; }
+    </style>
+    <div class="custom-radio"><input type="radio" id="labeled-radio"><label for="labeled-radio">Custom choice</label></div>
+    <div class="custom-radio"><input type="radio" id="blocked-radio"><label for="blocked-radio">Blocked choice</label><div class="shield"></div></div>`);
 });
 page.listen(0,'127.0.0.1');await once(page,'listening');
 try {
@@ -129,6 +138,20 @@ try {
     target:consent.matches.items[0].ref,checked:true},{authority:grant.result.authority})).body;
   assert.equal(picked.status,'ok',JSON.stringify(picked));
   assert.equal((await inspectConsent()).matches.items[0].checked,true);
+  for (const [selector, allowed] of [['#labeled-radio', true], ['#blocked-radio', false]]) {
+    const inspect = async () => (await rpc('query_tab', {selection:formSelection, selector})).body.result;
+    const before = await inspect();
+    assert.equal(before.matches.items[0].visible, true);
+    const result = (await rpc('check_observed', {browser_id, target_id:tab.result.target_id,
+      observation_id:before.observation_id, target:before.matches.items[0].ref, checked:true},
+      {authority:grant.result.authority})).body;
+    assert.equal(result.status, allowed ? 'ok' : 'error', JSON.stringify(result));
+    if (!allowed) {
+      assert.equal(result.error.code, 'element_obscured');
+      assert.equal(result.execution_phase, 'not_dispatched');
+    }
+    assert.equal((await inspect()).matches.items[0].checked, allowed);
+  }
   const count=(await rpc('query_tab',{selection:{browser_id,target_id:tab.result.target_id,binding_id:selection.binding_id},selector:'#count'})).body;
   assert.equal(count.status,'ok',JSON.stringify(count));
   assert.equal(count.result.matches.items[0].text,'1',JSON.stringify(count));

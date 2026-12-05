@@ -234,6 +234,22 @@ impl Journal {
         row(&*self.db.lock().map_err(error)?, id)
     }
 
+    pub fn declined(&self, request: &ApprovalRequest) -> Result<Option<String>> {
+        let db = self.db.lock().map_err(error)?;
+        db.query_row(
+            "SELECT a.id FROM approvals a WHERE session=? AND turn=? AND state='denied'
+             AND json_extract(body,'$.decision')=0 AND json_extract(body,'$.automatic')=0
+             AND json_extract(body,'$.request.action')=? AND json_extract(body,'$.request.authority.binding')=?
+             AND json_extract(body,'$.request.authority.generation')=? AND json_extract(body,'$.request.authority.resource')=?
+             AND json_extract(body,'$.request.authority.input_digest')=?
+             AND NOT EXISTS (SELECT 1 FROM policy_events e WHERE json_extract(e.body,'$.approval_id')=a.id
+                 AND json_extract(e.body,'$.review.verdict')='deny') ORDER BY sequence DESC LIMIT 1",
+            params![request.authority.session,request.authority.turn,request.action,request.authority.binding,
+                request.authority.generation,request.authority.resource,request.authority.input_digest],
+            |row| row.get(0),
+        ).optional().map_err(error)
+    }
+
     /// Restore a manual local file-copy prompt whose owning runtime proved that its
     /// exact call was interrupted before the user decided. Approved or consumed
     /// authority never crosses a process restart.

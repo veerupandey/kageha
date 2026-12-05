@@ -14,6 +14,7 @@ import { ApiError } from "../../api/client";
 import type { SessionSummary } from "../../api/types";
 import { cn } from "../../lib/cn";
 import { Icon, type IconProps } from "../../lib/icons";
+import { formatThreadAge } from "../../lib/threadTime";
 import { useAppStore } from "../../store";
 import { effectiveSessionTurnStatus } from "../../store/sessions";
 import { StatusDot } from "../shared/StatusDot";
@@ -55,37 +56,6 @@ function shortTitle(session: SessionSummary): string {
     return session.objective.trim();
   }
   return session.session_id.slice(0, 8);
-}
-
-function timeAgo(dateStr?: string | number | null): string {
-  if (!dateStr && dateStr !== 0) return "";
-  let ts: number;
-  if (typeof dateStr === "number") {
-    // Unix timestamp (seconds or milliseconds)
-    ts = dateStr > 1e12 ? dateStr : dateStr * 1000;
-  } else {
-    const parsed = Number(dateStr);
-    if (!isNaN(parsed) && parsed > 0) {
-      // Numeric string — treat as Unix timestamp
-      ts = parsed > 1e12 ? parsed : parsed * 1000;
-    } else {
-      ts = new Date(dateStr).getTime();
-    }
-  }
-  if (!ts || isNaN(ts)) return "";
-  const diff = Date.now() - ts;
-  if (diff < 0) return "now";
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return "now";
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d ago`;
-  const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo ago`;
-  const years = Math.floor(months / 12);
-  return `${years}y ago`;
 }
 
 function statusLabel(turn: string): string | null {
@@ -420,7 +390,7 @@ const ThreadItem = memo(function ThreadItem({
   const dot = sessionDotStatus(turn, session);
   const status = statusLabel(turn);
   const title = shortTitle(session);
-  const ago = timeAgo(session.updated_at);
+  const ago = formatThreadAge(session.updated_at);
 
   return (
     <li className="group relative">

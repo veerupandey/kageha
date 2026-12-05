@@ -74,20 +74,14 @@ fn route_path(url: &str) -> &str {
 }
 
 pub(crate) fn handles(url: &str) -> bool {
-    configured()
-        && route_path(url)
-            .strip_prefix("/api/integrations/")
-            .is_some_and(|rest| {
-                matches!(
-                    rest.split('/').next(),
-                    Some("shopify" | "meta" | "instagram" | "social")
-                )
-            })
+    route_path(url).strip_prefix("/api/integrations/").is_some_and(|rest| {
+        matches!(rest.split('/').next(), Some("shopify" | "meta" | "instagram" | "social"))
+    })
 }
 
 pub(crate) fn public(request: &Request) -> bool {
     let path = route_path(request.url());
-    handles(path)
+    configured() && handles(path)
         && match request.method() {
             Method::Get => matches!(
                 path,

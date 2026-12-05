@@ -2,7 +2,7 @@ import { terminalRunState } from "../lib/runStatus";
 import { captureSteeringBoundary } from "../lib/steering";
 import { create } from "zustand";
 import { credentialIntent, detailText } from "../lib/askHumanApproval";
-import { loadComposerDraft, saveComposerDraft } from "./composerDraft";
+import { loadComposerDraft, loadRevisionDrafts, saveComposerDraft, saveRevisionDrafts } from "./composerDraft";
 import { api, ApiError } from "../api/client";
 import { readSession, type SessionDetail } from "../api/sessionReads";
 import { loadSessionPages } from "../api/sessionPages";
@@ -82,7 +82,6 @@ import { validateAttachments } from "../lib/attachments";
 import { uploadSessionFiles } from "../lib/uploadAttachments";
 import { parseModelCatalogPayload } from "../lib/modelCatalog";
 import { parseSearchFromProviderSetup } from "../lib/searchSetup";
-import { isBrowserToolName } from "../lib/activityUi";
 import { reattachToActiveTurn } from "./reattach";
 import { serverTurnFromSession, staleLocalRun, type ServerTurn } from "../lib/turnTruth";
 import { hasLiveRequestStream, localTurn, settleRunFromServer } from "./serverTruth";
@@ -749,6 +748,7 @@ export const useAppStore = create<AppState>((set, get) => {
     permissionScope: initialPrefs.defaultAskMode ? "ask" : "session",
     sending: false,
     draft: loadComposerDraft(),
+    revisionDrafts: loadRevisionDrafts(),
     error: null,
     abort: null,
     modelOverride: "",
@@ -817,6 +817,14 @@ export const useAppStore = create<AppState>((set, get) => {
     resumingSessionId: null,
 
     setDraft: (value) => set({ draft: value }),
+    setRevisionDraft: (sessionId, source) => {
+      const next = { ...get().revisionDrafts };
+      delete next[sessionId];
+      if (source) next[sessionId] = source;
+      const revisionDrafts = Object.fromEntries(Object.entries(next).slice(-25));
+      saveRevisionDrafts(revisionDrafts);
+      set({ revisionDrafts });
+    },
 
     setConnectionOnline: (online) => {
       set({ connectionOnline: online });
@@ -829,7 +837,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().boot();
     },
 
-    resumeLastTask: async (recovery) => {
+    resumeLastTask: async (recovery, expectedTurn) => {
       const current = get();
       if (current.sending || !current.sessionId) return;
       const sessionId = current.sessionId;
@@ -844,13 +852,14 @@ export const useAppStore = create<AppState>((set, get) => {
         if (get().sessionId !== sessionId || get().sending) return;
         if (saved.active_turn?.turn_id) {
           await get().openSession(sessionId);
-          if (get().sessionId === sessionId) set({ draft: current.draft, pendingFiles: current.pendingFiles });
+          if (get().sessionId === sessionId && !get().draft && current.draft) set({ draft: current.draft });
           return;
         }
         const latest = saved.turns?.at(-1);
         const target = latest?.id || latest?.turn_id;
         if (!target) throw new Error("This task has no saved continuation reference. Retry the original request.");
-        if (recovery?.turnId && recovery.turnId !== target) throw new Error("This chat has a newer task. Refresh before recovering this result.");
+        const expected = expectedTurn ?? recovery?.turnId;
+        if (expected && expected !== target) throw new Error("This chat has a newer task. Refresh before continuing.");
         const message = recovery?.mode === "recheck" ? "Check this result again" : recovery ? "Continue unfinished work" : "Resume task";
         await runTurn(sessionId, current.threadId || `web-${sessionId}`,
           message, [], message, { agentMode: current.agentMode, resume: true, resumeTurnId: target,
@@ -1873,7 +1882,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // High priority: refresh top sessions and restore thread immediately
         set({ bootError: null });
         const urlState = parseUrlState();
-        const restoreId = sessionIdToRestoreOnBoot(urlState.sessionId || loadLastSession());
+        const restoreId = urlState.view === "inbox" ? null : sessionIdToRestoreOnBoot(urlState.sessionId || loadLastSession());
         const opening = restoreId ? get().openSession(restoreId) : undefined;
         const sessionsRefresh = get().refreshSessions({ limit: 40 });
         if (restoreId) {
@@ -1936,6 +1945,7 @@ export const useAppStore = create<AppState>((set, get) => {
       sessionLoadController?.abort();
       sessionLoadController = null;
       const prevId = get().sessionId;
+      if (parseUrlState().view === "inbox") updateUrl({ sessionId, view: null });
       if (sessionId !== prevId) {
         historyReplayController?.abort();
         historyReplayController = null;
@@ -2004,15 +2014,6 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         updateRun(sessionId, (r) => ({ ...r, needsAttention: false }));
         void get().refreshArtifacts();
-        if (
-          run.messages.some(
-            (message) =>
-              (message.computerFrames || []).some((frame) => frame.app === "Kageha Browser") ||
-              (message.toolCards || []).some((card) => isBrowserToolName(card.name)),
-          )
-        ) {
-          get().setLiveSurface("browser");
-        }
         await revalidateSelectedSession(sessionId, openSeq);
         return;
       }
@@ -2191,7 +2192,10 @@ export const useAppStore = create<AppState>((set, get) => {
           // Restore for review, never auto-submit. A receipt, rather than the
           // latest unrelated active turn, decides whether this text arrived.
           const restoreText = pendingDelivery.text && !get().draft;
-          if (restoreText) set({ draft: pendingDelivery.text });
+          if (restoreText) {
+            set({ draft: pendingDelivery.text });
+            if (pendingDelivery.revisionSource) get().setRevisionDraft(data.session_id, pendingDelivery.revisionSource);
+          }
           void api<RequestReceipt>(
             `/api/sessions/${encodeURIComponent(data.session_id)}/requests/${encodeURIComponent(pendingDelivery.id)}`,
             { signal: AbortSignal.any([viewAbort.signal, AbortSignal.timeout(5000)]) },
@@ -2199,7 +2203,12 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!isCurrent() || !receipt?.receipt) return;
             if (receipt.receipt.turn_id) {
               acknowledgeDelivery(pendingDelivery.id);
-              if (restoreText && get().draft === pendingDelivery.text) set({ draft: "" });
+              if (restoreText && get().draft === pendingDelivery.text) {
+                set({ draft: "" });
+                if (pendingDelivery.revisionSource && get().revisionDrafts[data.session_id] === pendingDelivery.revisionSource) {
+                  get().setRevisionDraft(data.session_id, null);
+                }
+              }
               if (receipt.turn?.turn_id && receipt.turn.turn_id !== turnId) void recoverLiveProgress(data.session_id);
             } else {
               get().showToast("Recovered your reply for review. It has not been confirmed as a running task; check before resending.");
@@ -2323,17 +2332,6 @@ export const useAppStore = create<AppState>((set, get) => {
               }
             } catch {
               /* ignore */
-            }
-            if (
-              shouldAgentFocus({ pinnedAt: get().surfacePinnedAt, controlling: get().surfaceControlling,
-                now: Date.now(), firstFrameOfTurn: false }) && restoredMessages.some(
-                (message) =>
-                  (message.computerFrames || []).some((frame) => frame.app === "Kageha Browser") ||
-                  (message.toolCards || []).some((card) => isBrowserToolName(card.name)),
-              )
-            ) {
-              if (get().machineActive) get().setLiveSplit(true);
-              else get().setLiveSurface("browser");
             }
           } finally {
             clearTimeout(surfaceTimeout);
@@ -2868,7 +2866,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
     sendNowMessage: async (textOverride, queuedMessage) => {
       if (queuedMessage?.needsFiles) { get().showToast("Reattach this restored message's files before sending."); return; }
-      const { sessionId, draft, pendingFiles } = get();
+      const { sessionId, draft, pendingFiles, revisionDrafts } = get();
+      const revisionSource = queuedMessage ? queuedMessage.revisionSource : sessionId ? revisionDrafts[sessionId] : undefined;
       const text = (textOverride ?? draft).trim();
       const files = (queuedMessage?.files || pendingFiles).slice();
       if ((!text && !files.length) || get().attachmentUpload?.status === "uploading") return;
@@ -2927,7 +2926,9 @@ export const useAppStore = create<AppState>((set, get) => {
         startupReleased = true;
         const slashMode = parseModeSlash(text);
         if (slashMode) get().setAgentMode(slashMode);
-        const sending = runTurn(sessionId, threadId, text, attachments, text || "(attachments)", { agentMode: slashMode || get().agentMode });
+        const sending = runTurn(sessionId, threadId, text, attachments, text || "(attachments)", {
+          agentMode: slashMode || get().agentMode, revisionSource, revisionFiles: files, queuedRevision: Boolean(queuedMessage),
+        });
         if (queuedMessage || savedDraft !== draft) set({ draft: savedDraft });
         await sending;
       } catch (err) {
@@ -2946,6 +2947,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     steerMessage: async (textOverride, queuedMessage) => {
+      if (queuedMessage?.revisionSource) return;
       if (queuedMessage?.needsFiles) { get().showToast("Reattach this restored message's files before sending."); return; }
       const { sessionId, draft, pendingFiles } = get();
       const text = (textOverride ?? draft).trim();
@@ -3003,13 +3005,16 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     sendMessage: async (textOverride) => {
-      const text = (textOverride ?? get().draft).trim();
+      const { draft, sessionId: draftSession, revisionDrafts } = get();
+      const text = (textOverride ?? draft).trim();
+      const revisionSource = draftSession && (textOverride === undefined || text === draft.trim())
+        ? revisionDrafts[draftSession] : undefined;
       // Snapshot before any await — ensureSession / newSession can sync an
       // empty run and wipe top-level pendingFiles mid-send.
       const files = get().pendingFiles.slice();
       if (!text && !files.length) return;
 
-      if (isModeOnlyComposerText(text) && !files.length) {
+      if (!revisionSource && isModeOnlyComposerText(text) && !files.length) {
         const mode = text.replace(/^\//, "").trim().toLowerCase() as AgentMode;
         get().setAgentMode(mode);
         set({ draft: "" });
@@ -3023,7 +3028,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       // Meta slash (admin / bare skill prefix): never mint a session.
-      if (!files.length && isMetaOnlySlash(text)) {
+      if (!revisionSource && !files.length && isMetaOnlySlash(text)) {
         const low = text.toLowerCase();
         if (
           isComputerAdminSlash(text) &&
@@ -3072,7 +3077,8 @@ export const useAppStore = create<AppState>((set, get) => {
       // This is local preparation, not a server acceptance. Keep it separate
       // from the transcript until runTurn owns the request.
       const startingSession = get().sessionId;
-      const queueing = get().composerChip.kind !== "multitask" && Boolean(startingSession && get().runs[startingSession]?.sending);
+      const parallel = !revisionSource && get().composerChip.kind === "multitask";
+      const queueing = !parallel && Boolean(startingSession && get().runs[startingSession]?.sending);
       if (!queueing && get().preparingSends.some(pending => pending.sessionId === startingSession)) return;
       const preparationId = queueing ? "" : uid("prepare");
       const uploadAttemptId = preparationId || uid("upload");
@@ -3080,7 +3086,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const cancelled = () => Boolean(preparationId && !get().preparingSends.some(pending => pending.id === preparationId));
       const checkPreparation = () => { if (cancelled()) throw new DOMException("Request preparation cancelled", "AbortError"); };
       try {
-      if (get().composerChip.kind === "multitask") {
+      if (parallel) {
         get().clearComposerChip({ resetMode: false });
         try {
           await get().newSession({ parallel: true, keepPending: true, beforeOpen: checkPreparation });
@@ -3117,10 +3123,8 @@ export const useAppStore = create<AppState>((set, get) => {
 
       const active = get().runs[sessionId];
       if (active?.sending) {
-        const queued: QueuedMessage = {
-          text,
-          files,
-        };
+        const queued: QueuedMessage = { text, files, revisionSource };
+        if (revisionSource && get().revisionDrafts[sessionId] === revisionSource) get().setRevisionDraft(sessionId, null);
         updateRun(sessionId, (r) => ({
           ...r,
           queue: [...r.queue, queued],
@@ -3180,7 +3184,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // runTurn synchronously creates its own pending bubble before awaiting.
       if (preparationId) set(s => ({ preparingSends: s.preparingSends.filter(pending => pending.id !== preparationId) }));
       await runTurn(sessionId, threadId, text, attachments, display, {
-        agentMode: mode,
+        agentMode: mode, revisionSource, revisionFiles: files,
       });
       } finally {
         if (preparationId) set(s => ({ preparingSends: s.preparingSends.filter(pending => pending.id !== preparationId) }));

@@ -6,6 +6,7 @@ import type {
   EffectiveAgentPersona,
   ChatMessage,
   RecoverySelection,
+  RevisionSource,
   ComposerChip,
   MetaPayload,
   ModelInfo,
@@ -40,7 +41,7 @@ export type SettingsTab = "integrations" | "channels" | "appearance" | "models" 
 
 export type ComputerPanelMode = "default" | "expanded" | "popup" | "fullscreen";
 export type BrowserPanelMode = "default" | "expanded" | "popup" | "fullscreen";
-export type WorkspaceSurface = "live" | "monitor" | "desktops" | "artifacts" | "review";
+export type WorkspaceSurface = "live" | "monitor" | "desktops" | "artifacts";
 export type LiveSurface = "computer" | "browser" | "machine";
 
 /**
@@ -224,11 +225,13 @@ export interface AppState {
   remoteExecution: RemoteExecutionState | null;
 
   setDraft: (value: string) => void;
+  revisionDrafts: Record<string, RevisionSource>;
+  setRevisionDraft: (sessionId: string, source: RevisionSource | null) => void;
   setConnectionOnline: (online: boolean) => void;
   clearError: () => void;
   retryBoot: () => Promise<void>;
   retryLastTurn: () => Promise<void>;
-  resumeLastTask: (recovery?: RecoverySelection) => Promise<void>;
+  resumeLastTask: (recovery?: RecoverySelection, expectedTurn?: string) => Promise<void>;
   retryLastTurnWithGuidance: (guidance: string) => Promise<void>;
   setAgentMode: (mode: AgentMode) => void;
   setMachineActive: (active: boolean, options?: { upgrade?: boolean; synced?: boolean }) => Promise<void>;

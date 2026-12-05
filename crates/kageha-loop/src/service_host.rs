@@ -213,9 +213,13 @@ pub fn tool(
 fn check_memory_note(call: &Value, source: &dyn kageha_learning::secrets::SecretSource) -> io::Result<()> {
     for field in ["id", "body"] {
         if let Some(text) = call["arguments"][field].as_str() {
-            if kageha_learning::secrets::contains_secret(text, source).is_some() {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                    "Memory was not saved because it may contain a secret or the credential vault is unavailable."));
+            if let Some(finding) = kageha_learning::secrets::contains_secret(text, source) {
+                let (code, summary) = if finding.kind == kageha_learning::secrets::VAULT_UNAVAILABLE {
+                    ("memory_vault_unavailable", "The credential vault could not be checked. Continue the task without saving this note.")
+                } else {
+                    ("memory_secret_rejected", "The note contains credential-like material. Save only the reusable fact in plain language, with no passwords, tokens or opaque identifiers.")
+                };
+                return Err(crate::ui_tools::tool_error(io::ErrorKind::PermissionDenied, code, false, summary));
             }
         }
     }

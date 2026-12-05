@@ -263,12 +263,14 @@ fn without_file_tools_artifact_outcomes_are_unsatisfiable_and_the_answer_is_deli
         .map(|(id, code)| (id.to_owned(), code.to_owned())));
     for item in recorded["rejected"].as_array().unwrap() {
         assert!(!item["missing_capability"].as_str().unwrap_or("").is_empty(), "{item}");
-        let expected = if offered.iter().any(|name| name == "computer_execute") {
-            json!(["answer", "action"])
-        } else {
-            json!(["answer"])
-        };
-        assert_eq!(item["alternatives"], expected, "{item}");
+        let mut expected = vec!["answer"];
+        if offered.iter().any(|name| matches!(name.as_str(), "computer_execute" | "computer_validate")) {
+            expected.push("action");
+        }
+        if offered.iter().any(|name| matches!(name.as_str(), "browser_validate" | "computer_validate")) {
+            expected.push("validation");
+        }
+        assert_eq!(item["alternatives"], json!(expected), "{item}");
     }
     assert_eq!(recorded["required_outcomes"].as_array().unwrap().len(), 3);
     assert_eq!(fixture.events("outcome_rejected").len(), 3);

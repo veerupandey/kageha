@@ -63,6 +63,39 @@ h2 {
   font-size: 27px;
   margin: 36px 0 14px;
 }
+.work-inbox .spread h1 {
+  margin-bottom: 0;
+}
+.work-inbox-rows,
+.work-result-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.work-inbox-rows > li {
+  align-items: start;
+  border-top: 1px solid #c5c1b9;
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  overflow-wrap: anywhere;
+  padding: 14px 0;
+}
+.work-inbox-rows > li:last-child {
+  border-bottom: 1px solid #c5c1b9;
+}
+.work-inbox-rows span {
+  display: block;
+  font-size: 0.9em;
+  margin-top: 3px;
+}
+.work-result-files {
+  margin-top: 6px;
+}
+.work-inbox-rows a {
+  color: #223d4c;
+  text-underline-offset: 3px;
+}
 p {
   line-height: 1.65;
 }

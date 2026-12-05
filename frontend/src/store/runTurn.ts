@@ -11,6 +11,7 @@ import type {
   AgentMode,
   ChatMessage,
   PendingApproval,
+  RevisionSource,
   RunStatus,
   SessionRun,
 } from "../api/types";
@@ -158,6 +159,9 @@ export type TurnOptions = {
   /** "Resume task": continue the latest request from its checkpoint (sends `resume: true`). */
   resume?: boolean;
   recoveryMode?: "recheck" | "continue"; recoveryOutcomeIds?: string[];
+  revisionSource?: RevisionSource;
+  revisionFiles?: File[];
+  queuedRevision?: boolean;
 };
 
 export async function runTurn(
@@ -203,7 +207,7 @@ export async function runTurn(
   // Credential answers use their dedicated secure endpoint, never this outbox.
   // Omit text for any explicitly secret approval supplied by legacy callers.
   const recoverySaved = rememberDelivery({ id: clientRequestId, sessionId,
-    text: get().pendingApproval?.secret ? "" : text, createdAt: Date.now(), state: "pending" });
+    text: get().pendingApproval?.secret ? "" : text, revisionSource: opts.revisionSource, createdAt: Date.now(), state: "pending" });
   if (!recoverySaved) get().showToast("Browser recovery storage is unavailable. Keep this tab open until delivery is confirmed.");
 
   updateRun(sessionId, (run) => ({
@@ -236,7 +240,15 @@ export async function runTurn(
       },
     ],
   }));
-  set({ error: null, ...(opts.resume || opts.resumeTurnId ? {} : { draft: "" }), canvasTurnPaths: new Set(), liveRevealedThisTurn: false });
+  const source = opts.revisionSource;
+  const state = get();
+  const revisionStillSelected = source && state.revisionDrafts[sessionId] === source;
+  if (revisionStillSelected && !opts.queuedRevision && state.sessionId === sessionId) {
+    state.setRevisionDraft(sessionId, null);
+  }
+  const preserveDraft = opts.resume || opts.resumeTurnId ||
+    (source && (opts.queuedRevision || state.sessionId !== sessionId || state.draft.trim() !== text || !revisionStillSelected));
+  set({ error: null, ...(preserveDraft ? {} : { draft: "" }), canvasTurnPaths: new Set(), liveRevealedThisTurn: false });
   get().setRemoteExecution(null);
 
   // Explicit computer/browser requests should reveal the matching live
@@ -355,6 +367,7 @@ export async function runTurn(
         message: text,
         ...(opts.resume ? { resume: true } : {}),
         resume_turn_id: opts.resumeTurnId,
+        revision_source_turn_id: opts.revisionSource?.turnId,
         ...(opts.recoveryMode ? { recovery_mode: opts.recoveryMode, recovery_outcome_ids: opts.recoveryOutcomeIds } : {}),
         attachments: attachments.length ? attachments : undefined,
         auto_approve: get().autoApprove,
@@ -477,6 +490,7 @@ export async function runTurn(
           if (jobIds.length) refreshWorkers(sessionId, jobIds);
           if (sessionId === get().sessionId && isComputerToolName(card.name)) {
             if (get().machineActive) revealLiveSurface(get, set, sessionId, "machine");
+            else if (card.computerPanel) revealLiveSurface(get, set, sessionId, "computer");
           } else if (sessionId === get().sessionId && isBrowserToolName(card.name)) {
             revealLiveSurface(get, set, sessionId, "browser");
           } else if (sessionId === get().sessionId && get().machineActive && isMachineShellToolName(card.name)) {
@@ -1179,7 +1193,21 @@ export async function runTurn(
       acknowledgeDelivery(clientRequestId);
       if (get().sessionId === sessionId && !get().draft && !opts.resume && !opts.resumeTurnId) set({ draft: text });
     }
-    if ((opts.resume || opts.resumeTurnId) && err instanceof ApiError && [400, 409].includes(err.status)
+    if (opts.revisionSource && rejection?.admission === "rejected" && rejection.request_id === clientRequestId) {
+      const revisionSource = opts.revisionSource;
+      const files = opts.revisionFiles ?? [];
+      const current = get();
+      if (current.sessionId === sessionId && (!current.draft || current.draft.trim() === text)
+          && (!current.revisionDrafts[sessionId] || current.revisionDrafts[sessionId] === revisionSource)) {
+        set({ draft: text });
+        current.setRevisionDraft(sessionId, revisionSource);
+        updateRun(sessionId, run => ({ ...run, pendingFiles: [...new Set([...run.pendingFiles, ...files])] }));
+      } else {
+        updateRun(sessionId, run => ({ ...run, queue: [{ text, files, revisionSource, needsReview: true }, ...run.queue] }));
+      }
+    }
+    if ((opts.resume || opts.resumeTurnId || (opts.revisionSource && rejection?.admission === "rejected"))
+        && err instanceof ApiError && [400, 409].includes(err.status)
         && !get().runs[sessionId]?.transport?.turnId) {
       // Rejected before acceptance: this is not an agent run or a chat reply.
       updateRun(sessionId, (run) => ({ ...run,

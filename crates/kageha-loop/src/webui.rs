@@ -51,6 +51,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::ui_settings::initialize(db)?;
     crate::native_media::initialize(db)?;
     crate::native_channels::initialize(db)?;
+    crate::ui_channel_handoff::initialize(db)?;
     crate::ui_schedules::initialize(db)?;
     crate::ui_email::initialize(db)?;
     crate::ui_capture_devices::initialize(db)?;
@@ -181,8 +182,11 @@ pub(crate) fn insert_event(
     if event == "event" {
         normalize_event(&mut payload);
     }
-    if event == "done" && payload["status"] == "success" {
-        crate::ui_email::pin_artifacts(db, chat, turn, &mut payload)?;
+    if event == "done" && payload["status"] == "success"
+        && (chat.starts_with("scheduled-")
+            || (chat.starts_with("gmail-") && crate::ui_email::delivery_status(db, turn)?.is_some()))
+    {
+        payload["turn_artifact_hashes"] = crate::native_media::turn_artifact_hashes(db, chat, turn)?;
     }
     payload["session_id"] = json!(chat);
     payload["thread_id"] = json!(format!("web-{chat}"));
@@ -1754,6 +1758,9 @@ pub(crate) fn execute(
             let mut prefix = crate::ui_prompt_budget::research_prefix(&tools);
             prefix.push(guidance);
             messages.splice(0..0, prefix);
+        } else if profile == crate::ui_prompt_budget::Profile::ResearchPrompt {
+            messages.push(guidance);
+            messages.push(crate::ui_prompt_budget::short_research_prompt());
         } else {
             // Built once from this turn's tool list; a resumed checkpoint keeps its copy.
             let working_method = crate::ui_prompt::for_turn(&host)?;
@@ -1813,6 +1820,14 @@ pub(crate) fn execute(
         }
         if host.machine.is_some() {
             messages.push(json!({"role":"system","content":"This turn uses the chat's Docker Linux workstation. The shell starts in /work, with chat attachments in /work/inputs. File tools use paths relative to /work. Use browser tools for Chromium on the workstation and computer tools for the full Linux desktop. Place deliverables under outputs/. Continue only on this workstation if a tool is unavailable."}));
+        }
+        if host.machine.is_none() && spec["remote"].is_null() {
+            let target = crate::web_browser::selected_panel_target(&db, &chat)?;
+            if target["mode"] == "native" {
+                messages.push(json!({"role":"system","content":format!(
+                    "The user selected an open Mac browser in the right panel (pid {}, window_id {}). For browser work, inspect this exact native window and follow later panel changes. Use the computer tools for input on that window when authorized.",
+                    target["pid"], target["window_id"])}));
+            }
         }
         if !spec["remote"].is_null() {
             let display = match crate::linux_session::mode(&spec["remote"]) {
@@ -2020,6 +2035,14 @@ pub(crate) fn execute(
                                 }
                             }
                             classify_browser_card(&mut card);
+                            if matches!(name.map(String::as_str), Some("computer_inspect" | "computer_observe" | "computer_request_control" | "computer_launch_app")) {
+                                if let Some(data) = content.as_str().and_then(|text|
+                                    serde_json::from_str::<Value>(text.strip_prefix("Tool failed: ").unwrap_or(text)).ok()) {
+                                    if data["preview_id"].is_string() || data["error_code"] == "computer_control_paused" {
+                                        card["computerPanel"] = json!(true);
+                                    }
+                                }
+                            }
                             // Served from the read cache (design section 11): still a card, marked cached.
                             let parsed = content.as_str().and_then(|text| serde_json::from_str::<Value>(text).ok());
                             if name.is_some_and(|name| name == "retrieve_storefront_image") && result["is_error"] == true {
@@ -2442,6 +2465,16 @@ pub(crate) fn handle(
     if path == "/api/schedules" {
         return crate::ui_schedules::handle(request, &db, workspace).map_err(Into::into);
     }
+    if path == "/api/internal/handoff-replies" {
+        return crate::ui_channel_handoff::handle_reply(request, &db, personal_stream_bearer).map_err(Into::into);
+    }
+    if path == "/api/work-inbox" && method == Method::Get {
+        match crate::ui_work_inbox::snapshot(&db) {
+            Ok(inbox) => respond(request, 200, inbox),
+            Err((status, error)) => respond(request, status, json!({"error":error})),
+        }
+        return Ok(());
+    }
     if path == "/api/email-commands" {
         return crate::ui_email::handle(request, &db).map_err(Into::into);
     }
@@ -2493,6 +2526,15 @@ pub(crate) fn handle(
     }
     if crate::ui_decide::handles(path) {
         return crate::ui_decide::handle(request, &db).map_err(Into::into);
+    }
+    if path == "/api/hooks" {
+        let result = if method == Method::Get { crate::ui_hooks::inventory(&db, workspace) }
+            else { Err((405, "Method not allowed".into())) };
+        match result {
+            Ok(value) => respond(request, 200, value),
+            Err((status, error)) => respond(request, status, json!({"error":error})),
+        }
+        return Ok(());
     }
     if crate::ui_hooks::handles(path){return crate::ui_hooks::handle(request,&db).map_err(Into::into);}
     if crate::ui_worktrees::handles(path) {return crate::ui_worktrees::handle(request,&db,workspace).map_err(Into::into);}
@@ -2850,15 +2892,6 @@ pub(crate) fn handle(
         if parts.len() == 6 && parts[4] == "files" && parts[5] == "plan.md" {
             return crate::ui_planning::handle(request, &db, chat, true).map_err(Into::into);
         }
-        if parts.len() == 5 && parts[4] == "plugins" {
-            let servers=crate::ui_mcp::catalog(&db).unwrap_or_default().iter().map(|v|json!({"name":v["name"],"enabled":v["enabled"]==true,"ok":v["connected"]==true,"error":"","tools":v["tools"].as_array().map(Vec::len).unwrap_or(0)})).collect::<Vec<_>>();
-            respond(
-                request,
-                200,
-                json!({"pending":false,"plugins":[],"reload":{"status":"ready"},"mcp":servers,"hook_diagnostics":[],"mods":[],"panes":[]}),
-            );
-            return Ok(());
-        }
         if parts.len()==6 && parts[4]=="mcp" && parts[5]=="release" && method==Method::Post {
             let connection=db.lock().map_err(|_|"database unavailable")?;
             let Some(current)=session(&connection,chat)? else {respond(request,404,json!({"error":"Session not found"}));return Ok(());};
@@ -2985,6 +3018,7 @@ pub(crate) fn handle(
                     [chat],
                 )?;
                 tx.execute("DELETE FROM ui_questions WHERE chat=?", [chat])?;
+                crate::ui_channel_handoff::erase_chat(&tx,chat)?;
                 tx.execute("DELETE FROM ui_browser_handoffs WHERE chat=?", [chat])?;
                 tx.execute("DELETE FROM native_chat_turns WHERE chat_id=?", [chat])?;
                 tx.execute("DELETE FROM ui_events WHERE chat_id=?", [chat])?;
@@ -3102,6 +3136,27 @@ pub(crate) fn handle(
             }
             return Ok(());
         }
+        if parts.len() == 5 && parts[4] == "handoff" {
+            return crate::ui_channel_handoff::handle(request, &db, chat).map_err(Into::into);
+        }
+        if parts.len() == 6 && parts[4] == "turns" && method == Method::Get {
+            let result = {
+                let connection = db.lock().map_err(|_| "database unavailable")?;
+                if crate::ui_approvals::owned(&connection)?.session_erased(chat)? {
+                    None
+                } else {
+                    crate::ui_task_review::saved(&connection, chat, parts[5])?
+                }
+            };
+            match result {
+                Some(mut result) => {
+                    crate::ui_task_review::verify_files(&db, chat, &mut result);
+                    respond(request, 200, result);
+                }
+                None => respond(request, 404, json!({"error":"Saved turn not found"})),
+            };
+            return Ok(());
+        }
         if parts.len() == 6 && parts[4] == "requests" && method == Method::Get {
             let connection = db.lock().map_err(|_| "database unavailable")?;
             let value: Option<String> = connection
@@ -3143,10 +3198,6 @@ pub(crate) fn handle(
         }
         if parts.len() >= 6 && parts[4] == "machine" {
             return crate::machine_workspace::handle(request, &db, chat, parts[5], &parts[6..]).map_err(Into::into);
-        }
-        if parts.len() == 5 && parts[4] == "ui-panel" && method == Method::Get {
-            respond(request, 200, json!({"enabled":false}));
-            return Ok(());
         }
         if parts.len() == 5 && parts[4] == "artifacts" && method == Method::Get {
             let connection = db.lock().map_err(|_| "database unavailable")?;
@@ -3346,6 +3397,20 @@ pub(crate) fn handle(
             );
             return Ok(());
         }
+        let revision_source = if let Some(source) = payload.get("revision_source_turn_id") {
+            let Some(source) = source.as_str().filter(|id| crate::ui_task_review::valid_turn(id)) else {
+                respond(request, 400, json!({"error":"Invalid saved result reference","admission":"rejected","request_id":id}));
+                return Ok(());
+            };
+            if connector_recovery || id.starts_with(crate::ui_email::REQUEST_PREFIX)
+                || !payload["personal_context"].is_null() || payload["resume"] == true
+                || !payload["resume_turn_id"].is_null()
+            {
+                respond(request, 400, json!({"error":"A revision must be sent as a new chat message","admission":"rejected","request_id":id}));
+                return Ok(());
+            }
+            Some(source)
+        } else { None };
         let rejection_key = format!("{chat}/{id}");
         let rejection = {
             let connection = db.lock().map_err(|_| "database unavailable")?;
@@ -3492,6 +3557,10 @@ pub(crate) fn handle(
             Err((code, error)) => { respond(request, code, json!({"error":error})); return Ok(()); }
         };
         if team.is_some() {
+            if revision_source.is_some() {
+                respond(request, 400, json!({"error":"Choose an assistant to revise the saved result","admission":"rejected","request_id":id}));
+                return Ok(());
+            }
             if storefront.lookup.is_some() {
                 respond(request, 400, json!({"error":"A storefront lookup requires a single foreground agent."}));
                 return Ok(());
@@ -3678,6 +3747,9 @@ pub(crate) fn handle(
             }
             spec["personal_context"] = context;
         }
+        if let Some(source) = revision_source {
+            spec["revision_source_turn_id"] = json!(source);
+        }
         let max_model_calls = payload["max_steps"].as_u64().unwrap_or(128);
         if !(1..=1000).contains(&max_model_calls) {
             respond(
@@ -3705,6 +3777,9 @@ pub(crate) fn handle(
             }
         };
         let resume = resume_source.as_deref();
+        let revision_context = revision_source
+            .map(|source| crate::ui_task_review::revision_context(&db, &chat, source))
+            .transpose()?.flatten();
         let mut messages = Vec::new();
         let mut start = false;
         {
@@ -3735,6 +3810,7 @@ pub(crate) fn handle(
                         .and_then(|v| serde_json::from_str::<Value>(&v).ok())
                         .is_some_and(|prior| {
                             prior["chat_resume_source"].as_str() != resume
+                            || prior["revision_source_turn_id"].as_str() != revision_source
                             || prior["persona"]["_personal_connector_recovery"] != spec["persona"]["_personal_connector_recovery"]
                             || prior["persona"]["_personal_connector_account"] != spec["persona"]["_personal_connector_account"]
                             || prior["persona"][CONNECTOR_PERSONA_AUTHORIZATION] != spec["persona"][CONNECTOR_PERSONA_AUTHORIZATION]
@@ -3800,6 +3876,10 @@ pub(crate) fn handle(
                     respond(request, 409, json!({"error":"Email command is no longer authorized"}));
                     return Ok(());
                 }
+                if revision_source.is_some() && revision_context.is_none() {
+                    respond(request, 409, json!({"error":"The selected result is unavailable in this chat","admission":"rejected","request_id":id}));
+                    return Ok(());
+                }
                 for row in crate::ui_legacy::records(&connection, &chat)?
                     .into_iter()
                     .rev()
@@ -3845,7 +3925,9 @@ pub(crate) fn handle(
                 if team.is_some() {
                     crate::ui_store::put(&connection, "session-persona", &chat, json!({"id":persona_id}))?;
                 }
-                if resume.is_none() && matches!(mode.as_str(), "normal" | "plan") && !private_read && team.is_none()
+                if let Some(context) = revision_context {
+                    messages.push(context);
+                } else if resume.is_none() && matches!(mode.as_str(), "normal" | "plan") && !private_read && team.is_none()
                     && payload["personal_context"].is_null() && !id.starts_with(crate::ui_email::REQUEST_PREFIX)
                 {
                     messages.extend(crate::ui_task_completion::link_followup(&connection, &chat, &turn, &message)?);
@@ -4157,6 +4239,8 @@ fn native_state(
         |row| row.get(0),
     )?;
     let remote = crate::ui_store::get(&connection, "remote-session", chat)?.unwrap_or(json!({}));
+    let browser_target = crate::web_browser::panel_target(&connection, chat)?;
+    let live_surface = crate::web_browser::live_surface(&connection, chat, &browser_target)?;
     let machine = crate::docker_desktop::binding(&connection, chat)?;
     let selected_target = if machine.is_some() && remote["active"] != true {
         "machine"
@@ -4192,14 +4276,36 @@ fn native_state(
     };
     let last = current["turns"].as_array().and_then(|turns| turns.last());
     let turn = if let Some(last) = last {
-        let mut tools = HashMap::<String, Value>::new();
-        let mut statement=connection.prepare("SELECT payload FROM ui_events WHERE chat_id=? AND turn_id=? AND event='tool_card' ORDER BY sequence")?;
-        for row in statement.query_map(params![chat, last["turn_id"].as_str()], |row| {
-            row.get::<_, String>(0)
+        let id = last["turn_id"].as_str().unwrap_or_default();
+        let phase = last["phase"].as_str().unwrap_or_default();
+        let mut tools = HashMap::<String, (i64, Value)>::new();
+        let mut statement = connection.prepare("SELECT sequence,payload FROM ui_events WHERE chat_id=? AND turn_id=? AND event='tool_card' ORDER BY sequence")?;
+        for row in statement.query_map(params![chat, id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
-            let card: Value = serde_json::from_str(&row?)?;
-            tools.insert(card["id"].as_str().unwrap_or("").into(), card);
+            let (sequence, raw) = row?;
+            let card: Value = serde_json::from_str(&raw)?;
+            if let Some(call) = card["id"].as_str() {
+                tools.insert(call.to_owned(), (sequence, card));
+            }
         }
+        let activity = tools.values()
+            .filter(|(_, card)| card["name"].is_string())
+            .max_by_key(|(sequence, card)| (matches!(card["status"].as_str(), Some("pending" | "running" | "requested")), *sequence))
+            .map(|(sequence, card)| json!({"sequence":sequence,"name":card["name"],"status":card["status"]}));
+        let scope = crate::ui_task_completion::task_scope(&connection, id)?;
+        let handoff = if scope == id {
+            crate::web_browser::pending_handoff_in(&connection, chat, None, Some(id))?
+        } else {
+            crate::web_browser::pending_handoff_in(&connection, chat, None, Some(id))?
+                .or(crate::web_browser::pending_handoff_in(&connection, chat, None, Some(&scope))?)
+        };
+        let recovering: bool = phase == "executing" && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ui_turn_restarts WHERE turn_id=? AND state='resuming')",
+            [id], |row| row.get(0),
+        )?;
+        let resume = crate::ui_task_review::resume(&connection, id, phase)?;
+        let failure = if resume.is_object() { crate::ui_task_review::failure(&connection, chat, id)? } else { Value::Null };
         let plan = crate::ui_planning::stored_board(&connection, chat)?
             .filter(|plan| plan["turn_id"] == last["turn_id"])
             .unwrap_or(Value::Null);
@@ -4208,13 +4314,17 @@ fn native_state(
             .count();
         let failed = tools
             .values()
-            .filter(|card| card["status"] == "failed")
+            .filter(|(_, card)| card["status"] == "failed")
             .count();
-        let waiting = current["pending_approval"].is_object();
+        let waiting = current["pending_approval"]["turn_id"] == id;
+        let scheduled_email = crate::ui_schedules::email_delivery_status(&connection, chat, id)?;
+        let action_unconfirmed = tools.values().any(|(_, card)| card["status"] == "unconfirmed");
         json!({"id":last["turn_id"],"status":if waiting{json!("waiting_approval")}else{last["status"].clone()},
             "phase":if waiting{json!("waiting_approval")}else{last["phase"].clone()},"updated_at":current["updated_at"],
             "steps_done":plan["done"].as_u64().unwrap_or(0),"steps_total":plan["total"].as_u64().unwrap_or(0),
-            "outcomes_pending":pending_outcomes,"failed_calls":failed,
+            "outcomes_pending":pending_outcomes,"failed_calls":failed,"scheduled_email":scheduled_email,
+            "recovering":recovering,"resume":resume,"failure":failure,"activity":activity,"action_unconfirmed":action_unconfirmed,
+            "browser_handoff":handoff.as_ref().map(|item| json!({"id":item["id"],"kind":item["kind"]})),
             "actual_target":actual_target,"actual_target_source":"native_runtime",
             "actual_destination":match actual_target {"remote"=>json!({"id":actual_spec["remote"]["id"],"host":actual_spec["remote"]["host"],"workspace":actual_spec["remote"]["workdir"]}),"machine"=>json!({"id":actual_spec["machine"],"workspace":"/work"}),_=>json!({"id":"host"})}})
     } else {
@@ -4225,7 +4335,8 @@ fn native_state(
     Ok(
         json!({"schema_version":1,"session_id":chat,"observed_at":now(),"revision":revision,
         "selected_target":selected_target,"selected_destination":selected_destination,"target_conflict":machine.is_some() && remote["active"]==true,"remote_host_id":remote["host_id"].as_str(),"turn":turn,
-        "workspace":workspace_state}),
+        "workspace":workspace_state,"browser_target":browser_target,"live_surface":live_surface,
+        "mac_browser_windows":selected_target=="local" && cfg!(target_os="macos") && crate::computer_host::configured()}),
     )
 }
 

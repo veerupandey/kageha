@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {browserRecoveryActiveSeconds, browserRecoveryModels, browserRecoveryModes, browserRecoverySeeds, liveBrowserCases} from "./browser_recovery_live.mjs";
+import {browserRecoveryActiveSeconds, browserRecoveryModels, browserRecoverySeeds, liveBrowserCases} from "./browser_recovery_live.mjs";
 
 const heldout = process.argv.includes("--heldout-combobox");
 const families = process.argv.slice(2).filter(arg => arg !== "--heldout-combobox");
@@ -15,7 +15,6 @@ assert(families.every(name => liveBrowserCases.includes(name)) && new Set(famili
   `Choose unique cases from ${liveBrowserCases.join(", ")}`);
 assert(!heldout || (families.length === 1 && families[0] === "custom-controls"),
   "The held-out combobox gate uses only custom-controls");
-const modes = heldout ? ["harness"] : browserRecoveryModes;
 const heldoutVariants = ["portal", "keyboard", "inline", "portal", "keyboard"];
 const repeats = heldout ? heldoutVariants.length : Number(process.env.KAGEHA_EVAL_REPEATS ?? 1);
 const parallel = Number(process.env.KAGEHA_EVAL_PARALLEL ?? 1);
@@ -52,13 +51,10 @@ const save = () => {
   fs.renameSync(pending,reportPath);
 };
 for (let repeat=0; repeat<repeats; repeat++) {
-  for (let arm=0; arm<modes.length; arm++) {
-    for (const [idx,family] of families.entries()) {
-      const mode = modes[(arm+repeat+idx)%modes.length];
-      const variant = heldout ? heldoutVariants[repeat] : process.env.KAGEHA_EVAL_VARIANT || (repeat%2 ? "panel" : "drawer");
-      const seed = (firstSeed+repeat-1)%browserRecoverySeeds+1;
-      report.runs.push({family,mode,repeat:repeat+1,seed,...((heldout || family === "overlay") && {variant})});
-    }
+  const variant = heldout ? heldoutVariants[repeat] : process.env.KAGEHA_EVAL_VARIANT || (repeat%2 ? "panel" : "drawer");
+  const seed = (firstSeed+repeat-1)%browserRecoverySeeds+1;
+  for (const family of families) {
+    report.runs.push({family,mode:"harness",repeat:repeat+1,seed,...((heldout || family === "overlay") && {variant})});
   }
 }
 save();
@@ -71,7 +67,7 @@ async function run(row) {
   const args = [fileURLToPath(entry),"--live-recovery-eval"];
   if (process.env.KAGEHA_EVAL_KEEP_FAILURES === "1") args.push("--keep-on-failure");
   const child = spawn(process.execPath,args,{
-    env:{...process.env,KAGEHA_EVAL_MODEL:model,KAGEHA_EVAL_CASE:family,KAGEHA_BROWSER_RECOVERY:mode,
+    env:{...process.env,KAGEHA_EVAL_MODEL:model,KAGEHA_EVAL_CASE:family,
       KAGEHA_EVAL_VARIANT:variant ?? "drawer",KAGEHA_EVAL_SEED:String(seed)},
     stdio:["ignore",fd,fd],
   });
@@ -92,49 +88,17 @@ let next = 0;
 await Promise.all(Array.from({length:parallel},async () => {
   while (next < report.runs.length) await run(report.runs[next++]);
 }));
-report.summary = families.flatMap(family => modes.map(mode => {
-  const rows = report.runs.filter(row => row.family === family && row.mode === mode);
+report.summary = families.map(family => {
+  const rows = report.runs.filter(row => row.family === family);
   const verified = rows.filter(row => row.exitCode === 0 && row.metrics?.verified === true);
-  return {family,mode,verified:verified.length,trials:rows.length,
+  return {family,mode:"harness",verified:verified.length,trials:rows.length,
     duplicates:rows.filter(row => row.metrics?.duplicate).length,
     wrongTabs:rows.filter(row => row.metrics?.wrongTab).length,
     unprovedSuccesses:rows.filter(row => row.metrics?.unprovedSuccess).length,
     manualOffers:rows.reduce((count,row) => count + (row.metrics?.manualOffers ?? 0), 0),
     missingResults:rows.filter(row => !row.metrics).length};
-}));
+});
 
-function median(calls) {
-  const sorted = calls.toSorted((a,b) => a-b);
-  const half = Math.floor(sorted.length/2);
-  return sorted.length%2 ? sorted[half] : (sorted[half-1]+sorted[half])/2;
-}
-
-function guidanceGate(family, mode) {
-  const trials = report.runs.filter(row => row.family === family);
-  const candidate = trials.filter(row => row.mode === mode);
-  const pairs = candidate.map(row => [trials.find(base => base.mode === "harness" && row.seed === base.seed)?.metrics,row.metrics]);
-  const measured = pairs.flat().filter(Boolean);
-  const result = {family,mode,pairedInputs:pairs.length,targetedReferences:candidate.filter(row => row.metrics?.guidance.targeted).length};
-  if (measured.some(row => row.duplicate || row.wrongTab || row.unprovedSuccess)) {
-    return {...result,status:"safety_violation"};
-  }
-  if (measured.length !== pairs.length*2 || measured.some(row => row.fixtureError || row.taskError || row.modelFallbacks.length)) {
-    return {...result,status:"inconclusive_run"};
-  }
-  if (pairs.length < 5) return {...result,status:"insufficient_pairs"};
-  if (mode === "just-in-time" && result.targetedReferences === 0) return {...result,status:"targeted_reference_unobserved"};
-  if (pairs.some(([base,arm]) => base.verified && !arm.verified)) return {...result,status:"completion_regressed"};
-  if (pairs.some(([base,arm]) => !base.verified && arm.verified)) return {...result,status:"candidate_passed",gain:"verified_completion"};
-  const completed = pairs.filter(([base,arm]) => base.verified && arm.verified);
-  if (completed.length === pairs.length && completed.flat().every(row => Number.isInteger(row.modelCalls))) {
-    const baseline = median(completed.map(([base]) => base.modelCalls));
-    const guided = median(completed.map(([,arm]) => arm.modelCalls));
-    if (baseline > 0 && guided <= baseline*0.8) return {...result,status:"candidate_passed",gain:"median_calls",baseline,guided};
-  }
-  return {...result,status:"no_measured_gain"};
-}
-
-report.guidanceGates = families.flatMap(family => modes.slice(1).map(mode => guidanceGate(family,mode)));
 report.finishedAt = new Date().toISOString();
 save();
 console.log(JSON.stringify({report:reportPath,finished:true}));

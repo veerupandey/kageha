@@ -441,6 +441,18 @@ fn installed_mcp_only_plugin_discovery_obeys_server_and_tool_access() {
     {
         let db = fixture.db.lock().unwrap();
         let mut server = crate::ui_store::get(&db, "config:mcp:servers", "fixture").unwrap().unwrap();
+        server["connected"] = json!(true);
+        crate::ui_store::put(&db, "config:mcp:servers", "fixture", server).unwrap();
+    }
+    let ready: Value = serde_json::from_str(&tools.invoke(&json!({"id":"mcp-ready","name":"discover_capabilities",
+        "arguments":{"query":"integration-bundle"}})).unwrap()).unwrap();
+    let plugin = ready["results"].as_array().unwrap().iter().find(|item| item["id"] == "plugin:integration-bundle").unwrap();
+    assert_eq!(plugin["runnable"], true);
+    assert_eq!(plugin["mcp_status"], "ready");
+
+    {
+        let db = fixture.db.lock().unwrap();
+        let mut server = crate::ui_store::get(&db, "config:mcp:servers", "fixture").unwrap().unwrap();
         server["enabled"] = json!(false);
         crate::ui_store::put(&db, "config:mcp:servers", "fixture", server).unwrap();
     }

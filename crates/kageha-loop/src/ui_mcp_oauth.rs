@@ -1,6 +1,7 @@
 //! OAuth authorization for an explicitly configured HTTPS MCP resource.
 //! Tokens and PKCE state stay in the managed credential vault.
 use crate::{native_io, ui_credentials, ui_settings, ui_store, webui::Database};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io::Read, net::{IpAddr, TcpListener}, sync::atomic::AtomicBool, time::Duration};
@@ -776,6 +777,23 @@ pub(crate) fn disconnect(db:&Database,name:&str)->Result<Value> {
     config["oauth_binding"]=Value::Null;config["enabled"]=json!(false);config["connected"]=json!(false);config["tools"]=json!([]);
     ui_store::put(&tx,KIND,name,config).map_err(ui_store::db_error)?;tx.commit().map_err(ui_store::db_error)?;
     Ok(json!({"ok":true}))
+}
+
+pub(crate) fn remove_authorization(connection: &Connection, name: &str) -> Result<()> {
+    let id = grant(name);
+    for credential in [format!("oauth:{id}:grant"), format!("mcp:{name}:oauth-client"),
+        format!("mcp:{name}:oauth-mtls-identity")]
+    {
+        if ui_credentials::managed(connection, &credential)? {
+            ui_credentials::delete(connection, &credential)?;
+        }
+    }
+    if ui_store::get(connection, "oauth-pending", &id).map_err(ui_store::db_error)?.is_some() {
+        ui_credentials::pending_delete(connection, &id)?;
+    }
+    connection.execute("DELETE FROM ui_documents WHERE kind=? AND id=?", (REGISTRATION, name))
+        .map_err(ui_store::db_error)?;
+    Ok(())
 }
 
 #[cfg(test)]

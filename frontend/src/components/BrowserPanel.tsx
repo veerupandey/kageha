@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { MouseEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { api } from "../api/client";
+import { refreshSessionTruth } from "../lib/sessionTruth";
 import type { BrowserState } from "../api/types";
 import {
   browserStatePollMs,
@@ -42,6 +43,7 @@ import { BrowserActionNotice } from "./BrowserActionNotice";
 import { BrowserLiveSurface } from "./BrowserLiveSurface";
 import { publishBrowserControls, useRequestedBrowserTarget } from "../lib/browserWorkspace";
 import { agentKey, useAgentValue } from "../lib/agentContinuity";
+import { focusTaskElement } from "../lib/taskFocus";
 
 // Stable handles survive tab reordering; indexes support older backends.
 function tabTarget(tab: BrowserState["tabs"][number]) {
@@ -70,6 +72,7 @@ interface BrowserPanelProps {
   onCollapse?: () => void;
   embeddedInWorkspace?: boolean;
   visible?: boolean;
+  inboxHandoffId?: string;
 }
 
 async function downloadBrowserDrafts(sessionId: string) {
@@ -95,7 +98,10 @@ async function downloadBrowserDrafts(sessionId: string) {
   }
 }
 
-export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible }: BrowserPanelProps) {
+export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible, inboxHandoffId,
+  onOpenMacBrowser, nativeBrowserSelected }: BrowserPanelProps & {
+  onOpenMacBrowser?: () => void; nativeBrowserSelected?: boolean;
+}) {
   const sessionId = useAppStore((s) => s.sessionId);
   const currentSessionRef = useRef(sessionId);
   const sessionGeneration = useRef(0);
@@ -130,6 +136,16 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     catch { /* The approval card handles incomplete details. */ }
   }
   const manualHandoff = state.manualHandoff;
+  const handoffNotice = useRef<HTMLDivElement>(null);
+  const focusedInboxHandoff = useRef<string | undefined>(undefined);
+  const handoffId = manualHandoff?.id;
+  useEffect(() => {
+    if (!inboxHandoffId) focusedInboxHandoff.current = undefined;
+    if (visible !== false && inboxHandoffId && inboxHandoffId === handoffId &&
+      focusedInboxHandoff.current !== inboxHandoffId && focusTaskElement(handoffNotice.current)) {
+      focusedInboxHandoff.current = inboxHandoffId;
+    }
+  }, [visible, inboxHandoffId, handoffId]);
   const onAccountTab = Boolean(accountTab && state.tabs.some(tab => tab.active && tab.tabHandle === accountTab));
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -528,6 +544,8 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         }),
       });
       if (currentSessionRef.current !== requestedSession) return;
+      if (path === "use" || path === "promote" || (path === "action" &&
+        (body.action === "tab_select" || body.action === "claim_user_tab"))) refreshSessionTruth(requestedSession);
       if (!applyState(next, sequence, generation)) return;
       const result = String(next.result || "");
       if (!keepOperationError) operationError.current = "";
@@ -751,7 +769,10 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       try {
         if (state.previewOnly || state.backend === "rust") {
           const heldByAgent = stateRef.current.lockedBy === "agent";
-          const taken = heldByAgent ? await call("lease", { action: "take" }) : undefined;
+          const handoff = stateRef.current.manualHandoff;
+          const taken = heldByAgent ? await call("lease", {
+            action: "take", ...(handoff ? { handoffId: handoff.id } : {}),
+          }) : undefined;
           if (heldByAgent && (taken?.lockedBy !== "user" || generation !== sessionGeneration.current)) return;
           const switched = await call("promote", request);
           // A profile choice borrows control for this switch. An explicit user
@@ -760,7 +781,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
           if (taken?.backend === "rust" && taken.controlGeneration != null &&
               generation === sessionGeneration.current && current.lockedBy === "user" &&
               current.controlGeneration === taken.controlGeneration) {
-            await call("lease", { action: "return" }, !switched);
+            await call("lease", {
+              action: "return", ...(current.manualHandoff ? { handoffId: current.manualHandoff.id } : {}),
+            }, !switched);
           }
           return;
         }
@@ -1213,6 +1236,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
     <section className="relative flex min-h-0 flex-1 flex-col bg-canvas" aria-label="Browser">
       {(targetUnavailable) && (
         <BrowserProfileBar state={state} showSelect={showSessionSelect} disabled={sessionSelectDisabled}
+          onOpenMacBrowser={onOpenMacBrowser}
           onChange={promote} onReconnect={() => void refresh()} />
       )}
       {state.pendingBrowserActions?.length ? <BrowserActionNotice key={sessionId} actions={state.pendingBrowserActions} hold={state.browserActionHold} /> : null}
@@ -1376,15 +1400,16 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
       )}
       {promoting && <p role="status" className="shrink-0 border-b border-line bg-surface px-3 py-2 text-xs text-muted">{promoting === "recovery-tab" ? "Opening a new tab…" : "Switching browser session…"}</p>}
       {manualHandoff && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
+        <div ref={handoffNotice} tabIndex={-1} className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
           <span role="status">{manualHandoff.state === "reconnect" ? "Reconnect or select the original browser tab to continue" :
             manualHandoff.kind === "form" ? (manualHandoff.ready ? `Select the value for ${manualHandoff.field} in this tab` : `Waiting for the live preview to select ${manualHandoff.field}`) :
+            manualHandoff.kind === "session" ? (manualHandoff.ready ? "Your session expired. Restore access in this tab." : "Waiting for the live preview of the expired session") :
             manualHandoff.state === "taken" && controlling ? "Finish the verification in this tab" :
             manualHandoff.ready ? "This tab needs your input" : "Waiting for the live preview of the verification tab"}</span>
           <div className="flex items-center gap-2">
             {manualHandoff.state === "taken" && controlling ? (
               <button type="button" className="browser-control-button" disabled={controlsBusy}
-                onClick={() => void setDriver("agent")}>{manualHandoff.kind === "form" ? "Return control" : "Return control and resume"}</button>
+                onClick={() => void setDriver("agent")}>{manualHandoff.kind ? "Return control" : "Return control and resume"}</button>
             ) : manualHandoff.ready && streamReady && (
               <button type="button" className="browser-control-button" disabled={controlsBusy}
                 onClick={() => void setDriver("you")}>Take over this tab</button>
@@ -1393,6 +1418,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
               onClick={() => void deferManualHandoff()}>Defer</button>
           </div>
         </div>
+      )}
+      {inboxHandoffId && hasSessionState && handoffId !== inboxHandoffId && focusedInboxHandoff.current !== inboxHandoffId && (
+        <p role="status" className="browser-runtime-notice">Select the original tab to review this browser handoff.</p>
       )}
       {rustAccountHandoff ? (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
@@ -1479,7 +1507,9 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
         </div>
       )}
         <BrowserProfileBar state={state} showSelect={showSessionSelect} disabled={sessionSelectDisabled}
-          hidden={blankPage}
+          hidden={blankPage && state.connected && !onOpenMacBrowser}
+          onOpenMacBrowser={onOpenMacBrowser}
+          onUse={nativeBrowserSelected && state.connected ? () => void call("use", {}) : undefined}
           onChange={promote} onReconnect={() => {
             if (state.backend === "rust" && (state.selectedProfile === "chrome" || state.selectedProfile === "comet")) {
               promote(`profile:${state.selectedProfile}`);
@@ -2156,13 +2186,15 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible 
   );
 }
 
-function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect, hidden }: {
+function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect, hidden, onOpenMacBrowser, onUse }: {
   state: BrowserState;
   showSelect: boolean;
   disabled: boolean;
   onChange: (target: string) => void;
   onReconnect: () => void;
   hidden?: boolean;
+  onOpenMacBrowser?: () => void;
+  onUse?: () => void;
 }) {
   return (
     <div className={cn("browser-window-header flex shrink-0 items-center gap-2 border-b border-line bg-surface px-3 py-1.5", hidden && "sr-only")}>
@@ -2173,6 +2205,8 @@ function BrowserProfileBar({ state, showSelect, disabled, onChange, onReconnect,
           <span aria-hidden="true" /><span className="browser-connection-label">{state.connected ? "Connected" : "Disconnected"}</span>
         </span>
         {!state.connected && <button type="button" className="browser-reconnect" disabled={disabled} onClick={onReconnect}>Reconnect</button>}
+        {onUse && <button type="button" className="browser-reconnect" disabled={disabled} onClick={onUse}>Use this browser</button>}
+        {onOpenMacBrowser && <button type="button" className="browser-reconnect" onClick={onOpenMacBrowser}>Mac browser windows</button>}
       </div>
     </div>
   );

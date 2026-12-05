@@ -82,9 +82,17 @@ interface ComputerPanelProps {
   onCollapse?: () => void;
   onOpenBrowser?: () => void;
   machine?: boolean;
+  chooseMacBrowser?: boolean;
 }
 
-export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: ComputerPanelProps) {
+interface MacBrowserWindow {
+  pid: number;
+  windowId: number;
+  browser: string;
+  title: string;
+}
+
+export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false, chooseMacBrowser = false }: ComputerPanelProps) {
   const sessionId = useAppStore((s) => s.sessionId);
   const currentSessionRef = useRef(sessionId);
   currentSessionRef.current = sessionId;
@@ -115,6 +123,16 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
   const pollPreview = hostedLinux || state.provider === "local_x11";
   const [text, setText] = useState("");
   const [appName, setAppName] = useState("");
+  const [browserWindows, setBrowserWindows] = useState<MacBrowserWindow[] | null>(null);
+  const [browserWindowBusy, setBrowserWindowBusy] = useState(false);
+  const [browserWindowError, setBrowserWindowError] = useState("");
+  const openedBrowserPicker = useRef(false);
+  useEffect(() => {
+    openedBrowserPicker.current = false;
+    setBrowserWindows(null);
+    setBrowserWindowBusy(false);
+    setBrowserWindowError("");
+  }, [sessionId]);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [inputError,setInputError] = useState("");
@@ -431,8 +449,8 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
     };
   }, [panelMode, setPanelMode]);
 
-  const call = useCallback(async (path: string, body: Record<string, unknown>) => {
-    const changesControl = path === "lease" || path === "access" || path === "refresh" || path === "provider";
+  const call = useCallback(async (path: string, body: Record<string, unknown>, showError = setError) => {
+    const changesControl = ["start", "lease", "access", "refresh", "provider"].includes(path);
     const manualInput = path === "action";
     if (manualInput && hostedLinux && !liveFrame?.id) return false;
     if (!sessionId || (!changesControl && !manualInput && captureBusyRef.current)) return;
@@ -443,7 +461,7 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
     if (hostedLinux && (changesControl || manualInput)) {
       setLiveFrame(frame => frame ? {...frame, id: undefined} : null);
     }
-    else captureBusyRef.current = true;
+    else if (!changesControl) captureBusyRef.current = true;
     const revision = controlRevision.current;
     setCapturing(true);
     try {
@@ -463,7 +481,7 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
     } catch (err) {
       if (currentSessionRef.current !== requestedSession || revision !== controlRevision.current) return false;
       if (manualInput || path === "provider") setInputError(err instanceof Error ? err.message : String(err));
-      else setError(err instanceof Error ? err.message : String(err));
+      else showError(err instanceof Error ? err.message : String(err));
       return false;
     } finally {
       if (manualInput) inputBusyRef.current = false;
@@ -492,6 +510,62 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
       await call("start", { app: appName.trim() });
     } finally {
       setStarting(false);
+    }
+  };
+
+  const listBrowserWindows = useCallback(async () => {
+    if (!sessionId || browserWindowBusy) return;
+    const requestedSession = sessionId;
+    setBrowserWindowBusy(true);
+    setBrowserWindowError("");
+    try {
+      const fetchWindows = () => api<{ windows: MacBrowserWindow[] }>(
+        `/api/sessions/${encodeURIComponent(requestedSession)}/computer/browser-windows`,
+        { headers: { "X-Kageha-Computer": "local_mac" } },
+      );
+      let reply = await fetchWindows();
+      if (!reply.windows.length) {
+        // The desktop helper can return an empty list while it starts.
+        await new Promise(resolve => window.setTimeout(resolve, 400));
+        if (currentSessionRef.current !== requestedSession) return;
+        reply = await fetchWindows();
+      }
+      if (currentSessionRef.current === requestedSession) {
+        const titles = new Set(reply.windows.map(window => `${window.pid}:${window.title}`));
+        setBrowserWindows(reply.windows.filter(window => !window.title.startsWith("Find in page\n")
+          || !titles.has(`${window.pid}:${window.title.slice("Find in page\n".length).trim()}`)));
+      }
+    } catch (error) {
+      if (currentSessionRef.current === requestedSession) {
+        setBrowserWindowError(error instanceof Error ? error.message : "Could not list open Mac browser windows.");
+      }
+    } finally {
+      if (currentSessionRef.current === requestedSession) setBrowserWindowBusy(false);
+    }
+  }, [sessionId, browserWindowBusy]);
+
+  useEffect(() => {
+    if (!chooseMacBrowser || state.provider !== "local_mac" || !state.available
+      || openedBrowserPicker.current) return;
+    openedBrowserPicker.current = true;
+    void listBrowserWindows();
+  }, [chooseMacBrowser, state.provider, state.available, listBrowserWindows]);
+
+  const selectBrowserWindow = async (window: MacBrowserWindow) => {
+    if (!sessionId || browserWindowBusy) return;
+    const requestedSession = sessionId;
+    setBrowserWindowBusy(true);
+    setBrowserWindowError("");
+    setLiveFrame(null);
+    try {
+      if (await call("start", { pid: window.pid, window_id: window.windowId }, setBrowserWindowError)
+        && currentSessionRef.current === requestedSession) {
+        setBrowserWindows(null);
+        refreshSessionTruth(requestedSession);
+        void refresh();
+      }
+    } finally {
+      if (currentSessionRef.current === requestedSession) setBrowserWindowBusy(false);
     }
   };
 
@@ -659,6 +733,7 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
 
   if (!sessionId) return null;
   const localProvider = state.localProvider || (state.provider === "local_x11" ? "local_x11" : "local_mac");
+  const showMacBrowserPicker = !machine && state.provider === "local_mac" && state.available;
 
   return (
     <section
@@ -671,7 +746,7 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
       aria-modal={maximized || undefined}
       {...chromeBind}
     >
-      <div className={cn("stage-hud-wrap", !chromeVisible && "is-hidden")}>
+      <div className={cn("stage-hud-wrap", showMacBrowserPicker && "computer-stage-hud-wrap", !chromeVisible && "is-hidden")}>
         <div className="stage-hud">
           <StageDriver
             controlling={controlling}
@@ -727,6 +802,24 @@ export function ComputerPanel({ onCollapse, onOpenBrowser, machine = false }: Co
           </div>
         </div>
       </div>
+      {showMacBrowserPicker && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1.5 text-xs">
+        {browserApp && state.app && <span className="min-w-0 flex-1 truncate text-muted" title={state.app}>{state.app}</span>}
+        <button type="button" className="stage-chip" onClick={() => void listBrowserWindows()} disabled={browserWindowBusy}>
+          {browserWindowBusy ? "Updating windows…" : "Switch Mac browser window"}
+        </button>
+        {browserWindows?.length ? <select aria-label="Open Mac browser windows"
+          className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-ink"
+          value="" disabled={browserWindowBusy} onChange={event => {
+            const selected = browserWindows.find(window => `${window.pid}:${window.windowId}` === event.target.value);
+            if (selected) void selectBrowserWindow(selected);
+          }}>
+          <option value="">Choose a window for the agent</option>
+          {browserWindows.map(window => <option key={`${window.pid}:${window.windowId}`} value={`${window.pid}:${window.windowId}`}>
+            {window.browser} · {window.title}
+          </option>)}
+        </select> : browserWindows && <span role="status">Open a browser window on your Mac.</span>}
+        {browserWindowError && <span role="alert">{browserWindowError}</span>}
+      </div>}
       <StageWindow>
         <div ref={previewStageRef} className="relative h-full min-h-0 flex-1 overflow-hidden bg-canvas">
             <canvas

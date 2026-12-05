@@ -539,6 +539,25 @@ fn journal_capacity_never_evicts_previous_deduplication_records() {
         4096
     );
 }
+
+#[test]
+fn releasing_an_expired_lease_disarms_the_helper_before_relaunch() {
+    let directory = Directory::new();
+    let fake = Fake { activity: Some(Arc::new(Mutex::new(json!({
+        "available":true,"active":false,"revision":"idle"
+    })))), ..Fake::default() };
+    let mut service = Controller::open(fake.clone(), &directory.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    let acquired = call(&mut service, "acquire", json!({"ttl_ms":1}), "short-lease");
+    assert_eq!(acquired["status"], "ok", "{acquired}");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let released = call(&mut service, "release", json!({"lease_id":acquired["lease_id"]}), "release-expired");
+    assert_eq!(released["status"], "ok", "{released}");
+    drop(service);
+
+    let mut service = Controller::open(fake, &directory.journal()).unwrap();
+    assert!(call(&mut service, "info", json!({}), "after-relaunch")["control"].is_null());
+}
 #[test]
 fn separate_journals_cannot_own_the_same_real_adapter_identity() {
     struct Device(Fake);

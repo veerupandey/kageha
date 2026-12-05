@@ -19,6 +19,8 @@ import { useComposerAutocomplete } from "../useComposerAutocomplete";
 export function MiniComposer({ home = false }: { home?: boolean }) {
   const localDraft = useAppStore((s) => s.draft);
   const setLocalDraft = useAppStore((s) => s.setDraft);
+  const revisionSource = useAppStore(s => s.sessionId ? s.revisionDrafts[s.sessionId] : undefined);
+  const setRevisionDraft = useAppStore(s => s.setRevisionDraft);
   const uploading = useAppStore(s => s.attachmentUpload?.status === "uploading" && s.attachmentUpload.sessionId === s.sessionId);
   const preparing = useAppStore(s => s.preparingSends.some(pending => pending.sessionId === s.sessionId));
   const cancelPreparingSend = useAppStore(s => s.cancelPreparingSend);
@@ -118,6 +120,14 @@ export function MiniComposer({ home = false }: { home?: boolean }) {
       <AttachmentUploadStatus />
       {preparing && !uploading && <div className="mb-2 text-xs text-muted" role="status" aria-live="polite">Preparing request…</div>}
       {!home && sessionId && <RunChangeCard key={sessionId} sessionId={sessionId} />}
+      {!home && sessionId && revisionSource && (
+        <div className="ka-revision-draft">
+          <Icon.File size={15} aria-hidden="true" />
+          <span><strong>Revising</strong> {revisionSource.title}</span>
+          <button type="button" className="ka-icon-btn" aria-label="Remove revision reference"
+            onClick={() => setRevisionDraft(sessionId, null)}><Icon.Close size={14} /></button>
+        </div>
+      )}
       <PendingAttachments files={pendingFiles} onRemove={removePendingFile} disabled={uploading} />
       <QueuedMessages />
       <VoiceStatus recording={recording} transcribing={transcribing} onFinish={handleMic} onCancel={cancelRecording} />
@@ -169,7 +179,7 @@ export function MiniComposer({ home = false }: { home?: boolean }) {
             aria-label="Message Kageha"
             className="max-h-[160px] min-h-[24px] min-w-0 flex-1 resize-none bg-transparent py-0.5 text-sm leading-relaxed text-ink outline-none placeholder:truncate placeholder:text-faint focus-visible:!outline-none focus-visible:!ring-0"
             rows={1}
-            placeholder={home ? "Ask anything or start a task… / commands · @ agents · & teams" : "Add a follow-up… / commands · @ agents · & teams"}
+            placeholder={home ? "Describe a task or ask a question" : revisionSource ? "What should change?" : "Add a follow-up"}
             readOnly={uploading || recording || transcribing}
             value={localDraft}
             aria-autocomplete="list"

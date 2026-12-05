@@ -66,20 +66,15 @@ fn return_pooled_client(chat: &str, actor: &str, client: Client) {
     }
 }
 
-fn is_binding_changed(error: &io::Error) -> bool {
-    let raw = error.to_string();
-    serde_json::from_str::<Value>(&raw)
+fn browser_error_code(error: &io::Error) -> Option<String> {
+    serde_json::from_str::<Value>(&error.to_string())
         .ok()
         .and_then(|detail| detail["error_code"].as_str().map(str::to_owned))
-        .is_some_and(|code| {
-            matches!(
-                code.as_str(),
-                "browser_binding_changed"
-                    | "browser_not_launched"
-                    | "target_not_owned"
-                    | "cdp_unavailable"
-            )
-        })
+}
+
+fn is_binding_changed(error: &io::Error) -> bool {
+    matches!(browser_error_code(error).as_deref(),
+        Some("browser_binding_changed" | "browser_not_launched" | "target_not_owned" | "cdp_unavailable"))
 }
 
 
@@ -102,63 +97,85 @@ pub(crate) fn handoff_target(selection: &Value) -> Value {
 }
 
 pub(crate) fn pending_handoff(db: &Database, chat: &str) -> io::Result<Option<Value>> {
+    pending_handoff_for(db, chat, None)
+}
+
+pub(crate) fn tab_handoff(db: &Database, chat: &str, selection: &Value) -> io::Result<Option<Value>> {
+    pending_handoff_for(db, chat, Some(handoff_target(selection).to_string()))
+}
+
+fn pending_handoff_for(db: &Database, chat: &str, identity: Option<String>) -> io::Result<Option<Value>> {
     let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    pending_handoff_in(&connection, chat, identity, None)
+}
+
+pub(crate) fn pending_handoff_in(connection: &rusqlite::Connection, chat: &str, identity: Option<String>, turn: Option<&str>) -> io::Result<Option<Value>> {
     let rows = connection.prepare(
         "SELECT turn,id,target,state FROM ui_browser_handoffs
          WHERE chat=? AND state IN ('waiting','taken')
-         ORDER BY COALESCE(json_extract(target,'$.kind'),'')='form',rowid DESC"
-    ).map_err(io::Error::other)?.query_map([chat], |row| {
+         AND (?2 IS NULL OR json_extract(target,'$.identity')=?2)
+         AND (?3 IS NULL OR turn=?3)
+         ORDER BY COALESCE(json_extract(target,'$.kind'),'') IN ('form','session'),rowid DESC"
+    ).map_err(io::Error::other)?.query_map(params![chat,identity,turn], |row| {
         Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
             row.get::<_,String>(2)?, row.get::<_,String>(3)?))
     }).map_err(io::Error::other)?.collect::<Result<Vec<_>,_>>().map_err(io::Error::other)?;
     for (turn,id,target,state) in rows {
         let target: Value = serde_json::from_str(&target)?;
-        if target["kind"] == "form" || crate::ui_questions::active(&connection, chat, &turn).map_err(io::Error::other)? {
-            return Ok(Some(json!({"id":id,"target":target["identity"],"state":state,
-                "kind":target["kind"],"field":target["field"]})));
+        if matches!(target["kind"].as_str(), Some("form" | "session"))
+            || crate::ui_questions::active(connection, chat, &turn).map_err(io::Error::other)? {
+            return Ok(Some(json!({"id":id,"turn_id":turn,"target":target["identity"],"state":state,
+                "kind":target["kind"],"field":target["field"],"tab_handle":target["identity"]["tab"]})));
         }
     }
     Ok(None)
 }
 
-pub(crate) fn handoff_pending(db: &Database, chat: &str) -> io::Result<bool> {
-    Ok(pending_handoff(db, chat)?.is_some_and(|handoff| handoff["kind"] != "form"))
-}
-
-pub(crate) fn form_handoff_pending(db: &Database, chat: &str, selection: &Value) -> io::Result<bool> {
-    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
-    let identity = handoff_target(selection).to_string();
-    connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=? AND state IN ('waiting','taken')
-         AND json_extract(target,'$.kind')='form' AND json_extract(target,'$.identity')=?)",
-        params![chat, identity], |row| row.get(0),
-    ).map_err(io::Error::other)
-}
-
-pub(crate) fn offer_form_handoff(db: &Database, chat: &str, turn: &str, selection: &Value, field: &str) -> io::Result<Value> {
+pub(crate) fn offer_tab_handoff(db: &Database, chat: &str, turn: &str, selection: &Value, kind: &str, field: &str) -> io::Result<Value> {
     let root = crate::ui_task_completion::scope(db, turn)?;
     let identity = handoff_target(selection);
-    let key = format!("form:{}", identity);
-    let record = json!({"kind":"form","identity":identity,"field":field});
+    let key = if kind == "form" { format!("form:{identity}:{field}") } else { format!("session:{identity}") };
+    let record = json!({"kind":kind,"identity":identity,"field":field});
     let mut connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
     let transaction = connection.transaction().map_err(io::Error::other)?;
-    let inserted = transaction.execute(
+    let mut offered = transaction.execute(
         "INSERT OR IGNORE INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES (?,?,?,?,?,'waiting')",
         params![chat, root, key, uuid::Uuid::new_v4().simple().to_string(), record.to_string()],
-    ).map_err(io::Error::other)?;
+    ).map_err(io::Error::other)? != 0;
+    if kind == "session" && !offered {
+        // Return checks that the expired view is gone. A later expiration can
+        // therefore open a new handoff even on the same single-page document.
+        offered = transaction.execute(
+            "UPDATE ui_browser_handoffs SET state='waiting',generation=NULL WHERE chat=? AND turn=? AND call_id=? AND state='returned'",
+            params![chat, root, key],
+        ).map_err(io::Error::other)? != 0;
+    }
     let (id, state): (String, String) = transaction.query_row(
         "SELECT id,state FROM ui_browser_handoffs WHERE chat=? AND turn=? AND call_id=?",
         params![chat, root, key], |row| Ok((row.get(0)?, row.get(1)?)),
     ).map_err(io::Error::other)?;
-    if inserted != 0 {
+    if offered {
+        let label = if kind == "form" { format!("Manual selection needed for {field}") }
+            else { "Website session expired. Sign in on the original tab".to_owned() };
         crate::webui::insert_event(&transaction, chat, turn, "event", json!({
-            "kind":"browser_manual_handoff","label":format!("Manual selection needed for {field}"),
-            "payload":{"handoff_id":id,"field":field,"tab_handle":identity["tab"]},
+            "kind":"browser_manual_handoff","label":label,
+            "payload":{"handoff_id":id,"field":field,"kind":kind,"tab_handle":identity["tab"]},
         })).map_err(io::Error::other)?;
     }
     transaction.commit().map_err(io::Error::other)?;
-    if inserted != 0 { crate::ui_session_events::notify(); }
-    Ok(json!({"id":id,"state":state,"offered":inserted != 0,"tab_handle":identity["tab"]}))
+    if offered { crate::ui_session_events::notify(); }
+    Ok(json!({"id":id,"state":state,"kind":kind,"offered":offered,"tab_handle":identity["tab"]}))
+}
+
+pub(crate) fn returned_tab_handoffs(db: &Database, chat: &str, selection: &Value) -> io::Result<Vec<String>> {
+    let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    let identity = handoff_target(selection).to_string();
+    let mut query = connection.prepare(
+        "SELECT id FROM ui_browser_handoffs WHERE chat=? AND state='returned'
+         AND json_extract(target,'$.identity')=? ORDER BY rowid DESC LIMIT 16",
+    ).map_err(io::Error::other)?;
+    let rows = query.query_map(params![chat,identity], |row| row.get(0)).map_err(io::Error::other)?;
+    rows.collect::<Result<_, _>>().map_err(io::Error::other)
 }
 
 fn mark_handoff_taken(db: &Database, chat: &str, handoff: &Value, authority: &Value) -> io::Result<()> {
@@ -376,6 +393,11 @@ pub(crate) fn claim(
     actor: &str,
     force: bool,
 ) -> io::Result<(Client, Value)> {
+    if actor == "agent" && !crate::docker_desktop::selected(db, chat)?
+        && crate::ui_remote::selection(db, chat).map_err(|(_, error)| io::Error::other(error))?.is_null()
+    {
+        require_managed_target(db, chat)?;
+    }
     let client = connect(db, chat, actor)?;
     claim_client(db, chat, actor, force, client)
 }
@@ -413,6 +435,11 @@ fn claim_client(
     if let Some((epoch, owner, authority, expires)) = prior {
         if epoch == client.epoch && expires > browser_client::milliseconds() && owner != actor {
             if !force {
+                if actor == "agent" && owner == "user" {
+                    return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock,
+                        "browser_user_control", false,
+                        "The user took control of the browser. Continue independent work and inspect the original tab after control returns."));
+                }
                 return Err(io::Error::other("Browser is controlled by another actor"));
             }
             let mut previous = Client::connect(chat, &owner)?;
@@ -636,7 +663,7 @@ fn personal_profile_unavailable(profile: &str) -> String {
     } else {
         ("Comet", "KAGEHA_COMET_CDP_ENDPOINT")
     };
-    format!("Kageha could not find a local browser connection for {name}. Start a dedicated {name} profile with a loopback remote debugging port, or set {setting} in the Kageha host. Then choose {name} profile in the Browser panel. You can also take control of Private browser and sign in there.")
+    format!("Kageha could not connect to the managed {name} profile. To use your already-open {name} window, choose Mac browser windows in the Browser panel. For a managed profile, set {setting} to its loopback debugging endpoint.")
 }
 
 fn personal_profile_blocked(summary: &str) -> io::Error {
@@ -685,11 +712,63 @@ fn requested_profile<'a>(intent: &'a str, selected: &'a str, available: &[&'a st
 }
 
 fn personal_connection_lost(error: &io::Error) -> bool {
-    let raw = error.to_string();
-    let detail = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-    matches!(detail["error_code"].as_str(),
+    matches!(browser_error_code(error).as_deref(),
         Some("browser_profile_disconnected" | "cdp_unavailable" | "cdp_disconnected"
             | "cdp_invalid_endpoint" | "cdp_invalid_reply" | "browser_profile_endpoint_conflict"))
+}
+
+fn idle_candidates(db: &Database, client: &mut Client) -> io::Result<Vec<Value>> {
+    use sha2::{Digest, Sha256};
+
+    let report = client.call("private_idle_candidates", json!({}), None)?;
+    let mut candidates = report["candidates"].as_array().cloned().unwrap_or_default();
+    if candidates.iter().any(|candidate| candidate["profile_key"].is_string()) {
+        let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        let mut statement = connection.prepare(
+            "SELECT id FROM ui_sessions UNION SELECT id FROM ui_documents WHERE kind='session-persona'",
+        ).map_err(io::Error::other)?;
+        let by_key = statement.query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.map(|id| id.map(|id| (format!("{:x}", Sha256::digest(id.as_bytes())), id)))
+                .collect::<rusqlite::Result<HashMap<_, _>>>()).map_err(io::Error::other)?;
+        for candidate in &mut candidates {
+            if let Some(chat) = candidate["profile_key"].as_str().and_then(|key| by_key.get(key)) {
+                *candidate = json!({"workspace_id":chat,"browser_id":candidate["browser_id"]});
+            }
+        }
+    }
+    candidates.retain(|candidate| candidate["workspace_id"].is_string());
+    Ok(candidates)
+}
+
+fn idle_chat(connection: &Connection, chat: &str) -> io::Result<bool> {
+    connection.query_row(&format!(
+        "SELECT (EXISTS(SELECT 1 FROM ui_sessions WHERE id=?1)
+            OR EXISTS(SELECT 1 FROM ui_documents WHERE kind='session-persona' AND id=?1))
+         AND NOT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=?1 AND status IN {})
+         AND NOT EXISTS(SELECT 1 FROM ui_pending_admissions WHERE chat_id=?1)
+         AND NOT EXISTS(SELECT 1 FROM ui_jobs WHERE (parent_chat=?1 OR child_chat=?1)
+            AND state IN ('queued','running','cancelling','waiting_input'))
+         AND NOT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=?1
+            AND state IN ('waiting','taken','deferred'))
+         AND NOT EXISTS(SELECT 1 FROM ui_browser_control WHERE chat_id=?1 AND expires_ms>?2)",
+        crate::ui_turn_resume::LIVE_STATUSES),
+        params![chat, browser_client::milliseconds()], |row| row.get(0),
+    ).map_err(io::Error::other)
+}
+
+fn cleanup_call(client: &mut Client, method: &str, params: Value, timeout: Duration) -> io::Result<Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    // If transport fails after dispatch, keep admissions fenced until the daemon deadline.
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let control = kageha_contracts::execution::Control { cancelled: &cancelled, deadline: Some(deadline) };
+    let result = client.call_controlled(method, params, None, &browser_client::unique_id(), &control);
+    if result.as_ref().is_err_and(|error| serde_json::from_str::<Value>(&error.to_string())
+        .ok().is_none_or(|detail| !detail["error_code"].is_string()))
+    {
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        return Err(cleanup_unconfirmed());
+    }
+    result
 }
 
 fn recover_private_capacity(
@@ -697,57 +776,56 @@ fn recover_private_capacity(
     client: &mut Client,
     binding: &Value,
 ) -> io::Result<Value> {
-    let discovered = client.call("private_idle_candidates", json!({}), None)?;
+    let discovered = idle_candidates(host.db, client)?;
     let runtime = crate::runtime_host::store(host.db).map_err(|(_, error)| io::Error::other(error))?;
     let mut connection = host.db.lock().map_err(|_| io::Error::other("database unavailable"))?;
-    // Admissions, handoffs and host-side control grants are written here.
-    // Keep the check valid through the bounded daemon transaction.
     let gate = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(io::Error::other)?;
     let active = runtime.active().map_err(io::Error::other)?;
-    let now = browser_client::milliseconds();
     let mut candidates = Vec::new();
-    for candidate in discovered["candidates"].as_array().into_iter().flatten() {
-        let Some(chat) = candidate["workspace_id"].as_str() else { continue };
-        if chat == host.chat || active.iter().any(|run| run.spec.session == chat) {
-            continue;
-        }
-        let eligible: bool = gate.query_row(&format!(
-            "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?1)
-             AND NOT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=?1 AND status IN {})
-             AND NOT EXISTS(SELECT 1 FROM ui_pending_admissions WHERE chat_id=?1)
-             AND NOT EXISTS(SELECT 1 FROM ui_jobs WHERE (parent_chat=?1 OR child_chat=?1)
-                AND state IN ('queued','running','cancelling','waiting_input'))
-             AND NOT EXISTS(SELECT 1 FROM ui_browser_handoffs WHERE chat=?1
-                AND state IN ('waiting','taken','deferred'))
-             AND NOT EXISTS(SELECT 1 FROM ui_browser_control WHERE chat_id=?1 AND expires_ms>?2)",
-            crate::ui_turn_resume::LIVE_STATUSES),
-            params![chat, now], |row| row.get(0),
-        ).map_err(io::Error::other)?;
-        if eligible {
-            candidates.push(candidate.clone());
+    for candidate in discovered {
+        let chat = candidate["workspace_id"].as_str().unwrap_or_default();
+        if chat != host.chat && !active.iter().any(|run| run.spec.session == chat) && idle_chat(&gate, chat)? {
+            candidates.push(candidate);
         }
     }
     if host.cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "Browser open cancelled"));
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    // Once sent, finish the bounded operation even if the requesting turn
-    // stops. Otherwise new work could be admitted while Chromium is closing.
-    let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let control = kageha_contracts::execution::Control { cancelled: &cancelled, deadline: Some(deadline) };
-    let recovered = client.call_controlled("recover_private_capacity",
-        json!({"binding_id":binding,"candidates":candidates}), None,
-        &browser_client::unique_id(), &control);
-    if recovered.as_ref().is_err_and(|error| serde_json::from_str::<Value>(&error.to_string())
-        .ok().is_none_or(|detail| !detail["error_code"].is_string()))
-    {
-        // A broken connection does not cancel an already dispatched request.
-        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-        return Err(cleanup_unconfirmed());
+    cleanup_call(client, "recover_private_capacity", json!({"binding_id":binding,"candidates":candidates}), Duration::from_secs(8))
+}
+
+fn suspend_idle_browsers(db: &Database) -> io::Result<usize> {
+    let mut client = Client::connect("browser-maintenance", "agent")?;
+    let candidates = idle_candidates(db, &mut client)?;
+    if candidates.is_empty() { return Ok(0); }
+    let runtime = crate::runtime_host::store(db).map_err(|(_, error)| io::Error::other(error))?;
+    let mut closed = 0;
+    for candidate in candidates {
+        let chat = candidate["workspace_id"].as_str().unwrap_or_default();
+        let mut connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        let gate = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        if !idle_chat(&gate, chat)? || runtime.active().map_err(io::Error::other)?.iter().any(|run| run.spec.session == chat) {
+            continue;
+        }
+        match cleanup_call(&mut client, "suspend_idle_private", candidate, Duration::from_secs(5)) {
+            Ok(result) => closed += usize::from(result["closed"] == true),
+            Err(error) => eprintln!("Kageha could not suspend an idle private browser: {error}"),
+        }
     }
-    drop(gate);
-    recovered
+    Ok(closed)
+}
+
+pub(crate) fn start_idle_cleanup(db: Database) -> io::Result<()> {
+    if !browser_client::configured() { return Ok(()); }
+    std::thread::Builder::new().name("private-browser-cleanup".into()).spawn(move || loop {
+        if let Ok(closed) = suspend_idle_browsers(&db) {
+            if closed > 0 { eprintln!("Kageha suspended {closed} idle private browser session(s)"); }
+        }
+        std::thread::sleep(Duration::from_secs(15 * 60));
+    })?;
+    Ok(())
 }
 
 fn cleanup_unconfirmed() -> io::Error {
@@ -761,6 +839,10 @@ fn switch_for_agent(
     params: Value,
     url: &str,
 ) -> io::Result<Value> {
+    let target = managed_panel_target(host.db, host.chat)?;
+    if let Some(profile) = params["profile"].as_str() {
+        enforce_panel_profile(&target, host.turn, profile)?;
+    }
     let first = client.call("switch_profile", params.clone(), None);
     let Err(error) = first else { return first };
     let detail = serde_json::from_str::<Value>(&error.to_string()).unwrap_or(Value::Null);
@@ -848,6 +930,7 @@ pub(crate) fn select_for_open(
         Ok(())
     };
     check_control()?;
+    let target = managed_panel_target(host.db, host.chat)?;
     let choices: Vec<_> = if intent == "personal" && !personal(current) {
         eligible_personal_profiles()
     } else {
@@ -861,6 +944,7 @@ pub(crate) fn select_for_open(
         }
         Err(error) => return Err(error),
     };
+    enforce_panel_profile(&target, host.turn, profile)?;
     if profile == current && (!personal(profile) || selection["browser_id"].as_str().is_some_and(|id| !id.is_empty())) {
         if profile != "private" || selection["browser_id"].as_str().is_some_and(|id| !id.is_empty()) {
             return Ok(reopen_profile(client, selection)?.unwrap_or_else(|| selection.clone()));
@@ -941,15 +1025,55 @@ pub(crate) fn access_hint(page: &Value, selection: &Value) -> Option<Value> {
     let login_path = url.path_segments().into_iter().flatten()
         .any(|part| matches!(part.to_ascii_lowercase().as_str(), "login" | "log-in" | "signin" | "sign-in" | "authwall"));
     let controls = page["controls"].as_array().into_iter().flatten();
+    let expiry_text = |text: &str| matches!(text.trim().trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "your session has expired" | "session expired" | "your session expired" | "your session timed out");
+    let expired = page["text"].as_array().into_iter().flatten().filter_map(Value::as_str).any(expiry_text)
+        || page["ax"].as_array().into_iter().flatten().any(|node| {
+            node["frame_id"] == page["main_frame_id"]
+                && matches!(node["role"].as_str(), Some("dialog" | "alertdialog" | "heading"))
+                && node["name"].as_str().is_some_and(expiry_text)
+        });
+    let recovery_control = controls.clone().any(|control| matches!(control["role"].as_str(), Some("button" | "link"))
+        && control["name"].as_str().is_some_and(|name| {
+            matches!(name.trim().to_ascii_lowercase().as_str(),
+                "go back to home page" | "back to home page" | "sign in" | "sign in again" | "log in" | "log in again")
+        }));
+    if expired && recovery_control {
+        return Some(json!({"kind":"session_expired","next":"Use the existing Browser panel handoff to restore access on this tab. Continue independent work, then inspect the same tab after control is returned."}));
+    }
     let password_field = controls.clone().any(|control| control["input_type"] == "password");
     let sign_in_control = controls.clone().any(|control| control["role"] == "button" &&
         control["name"].as_str().is_some_and(|name|
             matches!(name.trim().to_ascii_lowercase().as_str(), "sign in" | "log in" | "login")));
-    if !(account_host || login_path || (password_field && sign_in_control)) {
+    // A guest page can keep its URL and show an account gate over public content.
+    let gate_prompt = |text: &str| {
+        let text = text.trim().to_ascii_lowercase();
+        ["sign in to view", "log in to view", "sign in to continue", "log in to continue"]
+            .iter().any(|prefix| text == *prefix || text.strip_prefix(*prefix).is_some_and(|tail|
+                tail.starts_with([' ', '.', '!', ':'])))
+    };
+    let modal = (page["text"].as_array().into_iter().flatten().filter_map(Value::as_str).any(gate_prompt)
+        || page["ax"].as_array().into_iter().flatten().any(|node|
+            node["frame_id"] == page["main_frame_id"]
+                && matches!(node["role"].as_str(), Some("heading" | "dialog" | "StaticText"))
+                && node["name"].as_str().is_some_and(gate_prompt)))
+        && controls.clone().any(|control| matches!(control["role"].as_str(), Some("button" | "link")) &&
+            control["name"].as_str().is_some_and(|name| {
+                let name = name.trim().to_ascii_lowercase();
+                name.starts_with("sign in with ") || name.starts_with("log in with ")
+                    || name.starts_with("continue with ")
+                    || matches!(name.as_str(), "sign in" | "log in")
+            }));
+    if !(account_host || login_path || (password_field && sign_in_control) || modal) {
         return None;
     }
     if matches!(selection["profile"].as_str(), Some("chrome" | "comet" | "cdp")) {
-        return Some(json!({"kind":"sign_in","next":"The selected profile reached sign-in. Request a user handoff on this tab."}));
+        let next = if cfg!(target_os = "macos") && crate::computer_host::configured() {
+            "The managed profile reached sign-in. If the owner authorized an open Mac browser, use the exact window from Mac browser windows and verify sign-in there. Otherwise request a user handoff on this tab."
+        } else {
+            "The selected profile reached sign-in. Request a user handoff on this tab."
+        };
+        return Some(json!({"kind":"sign_in","next":next}));
     }
     let eligible = if selection["private_sign_in_fallback"] == true || selection["profile"] == "machine" {
         Vec::new()
@@ -957,10 +1081,13 @@ pub(crate) fn access_hint(page: &Value, selection: &Value) -> Option<Value> {
         eligible_personal_profiles()
     };
     Some(json!({"kind":"sign_in","eligible_personal_profiles":eligible,
-        "next":if eligible.is_empty() {
+        "next":if eligible.is_empty() && selection["profile"] != "machine"
+            && cfg!(target_os = "macos") && crate::computer_host::configured() {
+            "For requested account data, use an applicable integration or locate the authorized Mac browser with computer_apps and computer_windows. Inspect the exact window to verify the website and sign-in. If none is usable or the user chose private, request sign-in on this tab."
+        } else if eligible.is_empty() {
             "Keep this tab open. Ask the user to take control in the Browser panel, sign in on this tab, and return control to resume on the same tab."
         } else {
-            "For requested account data, use a capable integration or open the original URL with profile=personal. If the user chose private, keep this tab and request a user handoff."
+            "For requested account data, use an applicable integration or open the original URL with profile=personal (or the profile the user named). Verify sign-in there. If the user chose private, keep this tab and request a user handoff."
         }}))
 }
 
@@ -974,27 +1101,117 @@ pub(crate) fn sign_in_fallback(snapshot: &mut Value, selection: &Value) {
 }
 
 fn notify_panel_choice(db: &Database, chat: &str, profile: &Value, action: &str) -> io::Result<()> {
-    use kageha_runtime::lifecycle::{RunStore, Steering};
     let profile = match profile.as_str() {
         Some(p @ ("chrome" | "comet" | "private" | "alternate" | "lightpanda" | "embedded" | "machine" | "docker")) => p,
         _ => "selected",
     };
-    let turn: Option<String> = db.lock().map_err(|_| io::Error::other("Database unavailable"))?
-        .query_row(&format!("SELECT request_id FROM native_chat_turns WHERE chat_id=? AND status IN {}", crate::ui_turn_resume::LIVE_STATUSES),
-            [chat], |row| row.get(0)).optional().map_err(io::Error::other)?;
-    let Some(request) = turn else { return Ok(()); };
-    let turn = crate::webui::turn_id(chat, &request);
+    notify_browser_target(db, chat, &format!(
+        "Browser panel update: {action}. The selected managed profile is {profile}. Refresh browser_tabs and observe the selected tab before continuing. Respect user control."
+    ))
+}
+
+pub(crate) fn panel_target(db: &rusqlite::Connection, chat: &str) -> rusqlite::Result<Value> {
+    Ok(crate::ui_store::get(db, "browser-panel-target", chat)?.unwrap_or(Value::Null))
+}
+
+pub(crate) fn selected_panel_target(db: &Database, chat: &str) -> io::Result<Value> {
+    let connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+    panel_target(&connection, chat).map_err(io::Error::other)
+}
+
+pub(crate) fn require_managed_target(db: &Database, chat: &str) -> io::Result<()> {
+    managed_panel_target(db, chat).map(drop)
+}
+
+fn managed_panel_target(db: &Database, chat: &str) -> io::Result<Value> {
+    let target = selected_panel_target(db, chat)?;
+    if target["mode"] == "native" {
+        return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock, "browser_target_changed", false,
+            &format!("The user selected an open Mac browser in the right panel (pid {}, window_id {}). Inspect that exact window with computer_inspect before continuing.", target["pid"], target["window_id"])));
+    }
+    Ok(target)
+}
+
+fn enforce_panel_profile(target: &Value, turn: &str, profile: &str) -> io::Result<()> {
+    if target["mode"] == "managed" && target["chosen_during_turn"] == turn && target["profile"] != profile {
+        return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock, "browser_target_changed", false,
+            "The user chose a different browser in the right panel during this turn. Read browser_tabs and use that profile."));
+    }
+    Ok(())
+}
+
+fn active_browser_turn(db: &Connection, chat: &str) -> rusqlite::Result<Option<String>> {
+    let request: Option<String> = db.query_row(
+        &format!("SELECT request_id FROM native_chat_turns WHERE chat_id=? AND status IN {}", crate::ui_turn_resume::LIVE_STATUSES),
+        [chat], |row| row.get(0)).optional()?;
+    Ok(request.map(|request| crate::webui::turn_id(chat, &request)))
+}
+
+pub(crate) fn set_panel_target(db: &Database, chat: &str, target: &Value) -> io::Result<()> {
+    let mut connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+    let tx = connection.transaction().map_err(io::Error::other)?;
+    let mut target = target.clone();
+    let previous = panel_target(&tx, chat).map_err(io::Error::other)?;
+    if target["mode"] == "managed" {
+        target["chosen_during_turn"] = json!(active_browser_turn(&tx, chat).map_err(io::Error::other)?);
+        target["previous_native_pid"] = if previous["mode"] == "native" { previous["pid"].clone() } else { previous["previous_native_pid"].clone() };
+    } else if previous["mode"] == "native" && (previous["pid"] != target["pid"] || previous["window_id"] != target["window_id"]) {
+        target["previous_window"] = json!({"pid":previous["pid"],"window_id":previous["window_id"]});
+    }
+    crate::ui_store::put(&tx, "browser-panel-target", chat, target.clone()).map_err(io::Error::other)?;
+    if matches!(target["mode"].as_str(), Some("native" | "managed")) {
+        // A different browser can resolve the access blocker. Leave the
+        // original tab intact, including any separate manual form handoff.
+        tx.execute("UPDATE ui_browser_handoffs SET state='deferred' WHERE chat=? AND state IN ('waiting','taken')
+            AND COALESCE(json_extract(target,'$.kind'),'') != 'form'
+            AND (?2 IS NULL OR json_extract(target,'$.identity.profile') != ?2)",
+            params![chat, target["profile"].as_str()]).map_err(io::Error::other)?;
+    }
+    tx.commit().map_err(io::Error::other)?;
+    drop(connection);
+    #[cfg(feature = "computer")]
+    if target["mode"] == "managed" {
+        crate::computer_host::release_browser_window(chat, previous["mode"] == "native")?;
+    }
+    crate::ui_session_events::notify();
+    Ok(())
+}
+
+pub(crate) fn notify_browser_target(db: &Database, chat: &str, note: &str) -> io::Result<()> {
+    use kageha_runtime::lifecycle::{RunStore, Steering};
+    let turn = {
+        let connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+        active_browser_turn(&connection, chat).map_err(io::Error::other)?
+    };
+    let Some(turn) = turn else { return Ok(()); };
     let store = crate::runtime_host::store(db).map_err(|(_, e)| io::Error::other(e))?;
     if let Some(run) = store.find_turn(&turn).map_err(io::Error::other)?.filter(|r| r.spec.session == chat && !r.state.terminal() && !r.cancel_requested) {
         // No tab title or URL enters the trusted steering channel.
-        let note = format!("Browser panel update: {action}. The selected profile is {profile}. Refresh browser_tabs and observe the selected tab before continuing. Respect user control.");
-        if let Err(error) = store.steer(&run.spec.id, &Steering { id: uuid::Uuid::new_v4().to_string(), body: note }) {
+        if let Err(error) = store.steer(&run.spec.id, &Steering { id: uuid::Uuid::new_v4().to_string(), body: note.into() }) {
             if store.get(&run.spec.id).map_err(io::Error::other)?.is_some_and(|r| !r.state.terminal() && !r.cancel_requested) {
                 return Err(io::Error::other(error));
             }
         }
     }
     Ok(())
+}
+
+pub(crate) fn live_surface(db: &rusqlite::Connection, chat: &str, target: &Value) -> rusqlite::Result<Option<String>> {
+    match target["mode"].as_str() {
+        Some("native") => return Ok(Some("computer".into())),
+        Some("managed") => return Ok(Some("browser".into())),
+        _ => {}
+    }
+    db.query_row(
+        "SELECT CASE WHEN name LIKE 'computer_%' THEN 'computer' ELSE 'browser' END
+         FROM (SELECT sequence, json_extract(payload,'$.name') AS name, json_extract(payload,'$.status') AS status
+               FROM ui_events WHERE chat_id=? AND event='tool_card' ORDER BY sequence DESC LIMIT 160)
+         WHERE status='done' AND name IN (
+             'computer_inspect','computer_observe','computer_validate','computer_validate_draft','computer_execute',
+             'computer_execute_batch','computer_execute_script',
+             'browser_open','browser_navigate','browser_snapshot','browser_inspect','browser_validate',
+             'browser_sign_in_handoff','browser_click','browser_fill','browser_upload')
+         ORDER BY sequence DESC LIMIT 1", [chat], |row| row.get(0)).optional()
 }
 
 pub(crate) fn state(db: &Database, chat: &str) -> io::Result<Value> {
@@ -1074,6 +1291,15 @@ fn build_panel_command(action: &str, payload: &Value, selected: &Value) -> io::R
 }
 
 fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Result<Value> {
+    if name == "use" {
+        let mut client = connect(db, chat, "user")?;
+        let selection = client.selection()?;
+        matches(&selection, &payload["bindingId"])?;
+        require_connected(&selection)?;
+        set_panel_target(db, chat, &json!({"mode":"managed","profile":selection["profile"]}))?;
+        notify_panel_choice(db, chat, &selection["profile"], "the user chose this managed browser")?;
+        return view(db, chat, &mut client, selection);
+    }
     if name == "lease" && payload["action"] == "defer-handoff" {
         let pending = pending_handoff(db, chat)?
             .filter(|handoff| handoff["id"] == payload["handoffId"])
@@ -1168,11 +1394,17 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if payload["consent"] != true {
                     return Err(io::Error::other("browser_profile_consent_required"));
                 }
-                let endpoint = personal_endpoint(profile).ok_or_else(|| personal_profile_blocked(&personal_profile_unavailable(profile)))?;
+                let endpoint = personal_endpoint(profile).filter(|endpoint| personal_port_listening(endpoint))
+                    .ok_or_else(|| personal_profile_blocked(&personal_profile_unavailable(profile)))?;
                 params["consent"] = json!(true);
                 params["endpoint"] = json!(endpoint);
             }
-            client.call("switch_profile", params, None)?;
+            if let Err(error) = client.call("switch_profile", params, None) {
+                if matches!(profile, "chrome" | "comet") && personal_connection_lost(&error) {
+                    return Err(personal_profile_blocked(&personal_profile_unavailable(profile)));
+                }
+                return Err(error);
+            }
         }
         "revoke-login" => {
             client.call(
@@ -1196,10 +1428,13 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if action == "take" && preview_status(db, chat, &selected)?["displayed"] != true {
                     return Err(io::Error::other("Wait for the live preview of this tab"));
                 }
-                if action == "return" && handoff["kind"] == "form" {
+                if action == "return" && matches!(handoff["kind"].as_str(), Some("form" | "session")) {
                     // Check the original tab with a fresh observation before handback.
-                    client.call("observe_tab", json!({"browser_id":selected["browser_id"],
-                        "target_id":selected["target_id"],"compact":true}), None)?;
+                    let page = client.call("observe_tab", json!({"browser_id":selected["browser_id"],
+                        "target_id":selected["target_id"],"compact":false}), None)?;
+                    if handoff["kind"] == "session" && access_hint(&page, &selected).is_some() {
+                        return Err(io::Error::other("Restore access on the original tab before returning control"));
+                    }
                 }
             } else if payload["handoffId"].is_string() {
                 return Err(io::Error::other("Browser handoff changed"));
@@ -1289,7 +1524,10 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 };
                 let current = client.selection()?;
                 cache_selection(chat, &current);
-                if action == "claim_user_tab" { notify_panel_choice(db, chat, &current["profile"], "the user shared an open tab")?; }
+                if action == "claim_user_tab" {
+                    set_panel_target(db, chat, &json!({"mode":"managed","profile":current["profile"]}))?;
+                    notify_panel_choice(db, chat, &current["profile"], "the user shared an open tab")?;
+                }
                 let mut result = view(db, chat, &mut client, current)?;
                 if let Some(candidates) = candidates {
                     result["userTabCandidates"] = candidates["tabs"].clone()
@@ -1358,6 +1596,9 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
     }
     selected = client.selection()?;
     cache_selection(chat, &selected);
+    if name == "promote" || name == "action" && action == "tab_select" {
+        set_panel_target(db, chat, &json!({"mode":"managed","profile":selected["profile"]}))?;
+    }
     let change = match (name, payload["action"].as_str()) {
         ("promote", _) => Some("the user chose a browser profile"),
         ("revoke-login", _) => Some("the user detached the personal browser"),
@@ -1380,11 +1621,32 @@ struct Frames {
     first: bool,
     sequence: u64,
 }
+
+type PreviewFrame = (Option<Vec<u8>>, u64, u64, u64);
+
+fn read_preview_frame(
+    sequence: u64,
+    wait_ms: u64,
+    mut read: impl FnMut(u64, u64) -> io::Result<PreviewFrame>,
+) -> io::Result<PreviewFrame> {
+    match read(sequence, wait_ms) {
+        Err(error) if browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
+            // The browser service checks the same tab and binding on every
+            // request. A recreated screencast starts numbering frames at one.
+            read(0, 4000)
+        }
+        result => result,
+    }
+}
+
 impl Frames {
     fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             let wait_ms = if self.first { 4000 } else { 1500 };
-            match self.client.stream_frame(&self.selected, self.sequence, wait_ms) {
+            let frame = read_preview_frame(self.sequence, wait_ms, |sequence, wait| {
+                self.client.stream_frame(&self.selected, sequence, wait)
+            });
+            match frame {
                 Ok((Some(bytes), seq, width, height)) => {
                     self.first = false;
                     self.sequence = seq;
@@ -1408,7 +1670,10 @@ impl Frames {
                     self.sequence = seq;
                     continue;
                 }
-                Err(error) if is_binding_changed(&error) => return Ok(None),
+                Err(error) if is_binding_changed(&error)
+                    || browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
+                    return Ok(None);
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1779,7 +2044,7 @@ pub(crate) fn handle(
         Err(error) => {
             let message = error.to_string();
             let detail = serde_json::from_str::<Value>(&message).unwrap_or(Value::Null);
-            if detail["error_code"] == "comet_restart_required" {
+            if matches!(detail["error_code"].as_str(), Some("comet_restart_required" | "browser_profile_disconnected")) {
                 server::response(request, 409, json!({"error":detail["summary"],"code":detail["error_code"]}));
             } else {
                 server::response(request, 409, json!({"error":message}));
@@ -1792,6 +2057,31 @@ pub(crate) fn handle(
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn preview_resets_its_cursor_once_after_a_dropped_connection() {
+        let mut reads = Vec::new();
+        let frame = read_preview_frame(81, 1500, |sequence, wait| {
+            reads.push((sequence, wait));
+            if sequence == 0 {
+                Ok((Some(vec![1]), 1, 800, 600))
+            } else {
+                Err(io::Error::other(r#"{"error_code":"cdp_disconnected"}"#))
+            }
+        }).unwrap();
+        assert_eq!(reads, [(81, 1500), (0, 4000)]);
+        assert_eq!(frame, (Some(vec![1]), 1, 800, 600));
+
+        for (code, expected_reads) in [("cdp_disconnected", 2), ("browser_binding_changed", 1)] {
+            let mut reads = 0;
+            let error = read_preview_frame(81, 1500, |_, _| {
+                reads += 1;
+                Err(io::Error::other(json!({"error_code":code}).to_string()))
+            }).unwrap_err();
+            assert_eq!(reads, expected_reads);
+            assert!(error.to_string().contains(code));
+        }
+    }
 
     #[test]
     fn panel_switch_steers_only_the_current_run_in_the_same_chat() {
@@ -1809,9 +2099,52 @@ mod preview_tests {
         notify_panel_choice(&db, "a", &json!("comet"), "the user chose a browser profile").unwrap();
         let received = store.steering("current").unwrap();
         assert_eq!(received.len(), 1);
-        assert!(received[0].body.contains("selected profile is comet"));
+        assert!(received[0].body.contains("selected managed profile is comet"));
         assert!(store.steering("old").unwrap().is_empty());
         assert!(store.steering("other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn managed_panel_choice_fences_the_active_turn() {
+        let connection = Connection::open_in_memory().unwrap();
+        crate::ui_store::initialize(&connection).unwrap();
+        initialize(&connection).unwrap();
+        connection.execute_batch("CREATE TABLE native_chat_turns(chat_id,request_id,status);
+            INSERT INTO native_chat_turns VALUES ('a','current','running');
+            INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES
+              ('a','turn','call','first','{\"identity\":{\"profile\":\"private\"}}','waiting');").unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        set_panel_target(&db, "a", &json!({"mode":"managed","profile":"private"})).unwrap();
+        let target = selected_panel_target(&db, "a").unwrap();
+        let turn = crate::webui::turn_id("a", "current");
+        assert!(enforce_panel_profile(&target, &turn, "private").is_ok());
+        assert!(enforce_panel_profile(&target, &turn, "comet").is_err());
+        assert!(enforce_panel_profile(&target, &crate::webui::turn_id("a", "next"), "comet").is_ok());
+        let handoff_state = || db.lock().unwrap().query_row("SELECT state FROM ui_browser_handoffs", [],
+            |row| row.get::<_, String>(0)).unwrap();
+        assert_eq!(handoff_state(), "waiting");
+        set_panel_target(&db, "a", &json!({"mode":"managed","profile":"comet"})).unwrap();
+        assert_eq!(handoff_state(), "deferred");
+    }
+
+    #[test]
+    fn native_window_choice_releases_the_waiting_browser_route_in_its_chat() {
+        let connection = Connection::open_in_memory().unwrap();
+        crate::ui_store::initialize(&connection).unwrap();
+        initialize(&connection).unwrap();
+        connection.execute_batch("INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES
+            ('selected','turn','call','first','{}','waiting'),('other','turn','call','second','{}','waiting');").unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let target = json!({"mode":"native","pid":7,"window_id":8});
+        set_panel_target(&db, "selected", &target).unwrap();
+        assert!(require_managed_target(&db, "selected").is_err());
+        assert!(require_managed_target(&db, "other").is_ok());
+        let connection = db.lock().unwrap();
+        assert_eq!(live_surface(&connection, "selected", &target).unwrap().as_deref(), Some("computer"));
+        let waiting: String = connection.query_row(
+            "SELECT group_concat(state,',') FROM (SELECT state FROM ui_browser_handoffs ORDER BY id)",
+            [], |row| row.get(0)).unwrap();
+        assert_eq!(waiting, "deferred,waiting");
     }
 
     #[test]
@@ -1838,6 +2171,20 @@ mod preview_tests {
         assert!(access_hint(&page, &json!({"profile":"comet"})).unwrap()["next"].as_str().unwrap().contains("handoff"));
         page["text"] = json!(["Performing security verification"]);
         assert_eq!(access_hint(&page, &selection).unwrap()["kind"], "security_check");
+    }
+
+    #[test]
+    fn detects_an_inline_sign_in_gate_without_misclassifying_a_public_sign_in_button() {
+        let selection = json!({"profile":"private","private_sign_in_fallback":true});
+        let mut page = json!({"url":"https://www.linkedin.com/jobs/search/",
+            "controls":[{"role":"button","name":"Sign in with Email"}],
+            "text":["Senior AI Engineer Jobs"]});
+        assert!(access_hint(&page, &selection).is_none());
+        page["ax"] = json!([{"role":"heading","name":"Sign in to view more jobs","frame_id":"main"}]);
+        page["main_frame_id"] = json!("main");
+        assert_eq!(access_hint(&page, &selection).unwrap()["kind"], "sign_in");
+        page["controls"] = json!([]);
+        assert!(access_hint(&page, &selection).is_none());
     }
 
     #[test]

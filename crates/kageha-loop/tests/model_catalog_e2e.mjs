@@ -454,6 +454,25 @@ try {
   assert(!toolNames(researchCalls[0]).includes("write_file"));
   assert(toolNames(researchCalls[1]).includes("write_file"));
   assert(!toolNames(researchCalls[1]).includes("shell"));
+  const measureResearch = async (mode) => {
+    await stop();
+    await start(false, mode);
+    const checkpoint = records.length;
+    assert.equal((await runCompact("measure-" + mode, "Search the web for the fixture.")).message, "Fixture research finished.");
+    const initial = records[checkpoint];
+    return {
+      tools: toolNames(initial),
+      system_bytes: Buffer.byteLength(JSON.stringify(initial.body.messages.filter((message) => message.role === "system"))),
+    };
+  };
+  const baseline = await measureResearch("");
+  const promptOnly = await measureResearch("research-prompt");
+  const toolsOnly = await measureResearch("research-tools");
+  assert.deepEqual(promptOnly.tools, baseline.tools);
+  assert(promptOnly.system_bytes < baseline.system_bytes);
+  assert(toolsOnly.tools.length < baseline.tools.length);
+  assert.equal(toolsOnly.system_bytes, baseline.system_bytes);
+  assert(toolsOnly.tools.includes("discover_capabilities"));
   console.log(
     JSON.stringify({
       ok: true,
@@ -462,6 +481,9 @@ try {
       catalog: true,
       override_preserved: true,
       requests: records.length,
+      research_baseline: { system_bytes: baseline.system_bytes, tools: baseline.tools.length },
+      research_prompt_only: { system_bytes: promptOnly.system_bytes, tools: promptOnly.tools.length },
+      research_tools_only: { system_bytes: toolsOnly.system_bytes, tools: toolsOnly.tools.length },
     }),
   );
 } finally {

@@ -13,6 +13,7 @@ import { ResourcesNav } from "./ResourcesNav";
 import { SidebarFooter } from "./SidebarFooter";
 import { SidebarHeader } from "./SidebarHeader";
 import { SidebarSearch } from "./SidebarSearch";
+import { followWorkLink } from "../../lib/urlSync";
 
 interface SidebarProps {
   open: boolean;
@@ -20,9 +21,11 @@ interface SidebarProps {
   onClose?: () => void;
   onToggleCollapse?: () => void;
   onAgentSelect?: (agentId: string) => void;
+  inboxLink?: string;
+  inboxActive?: boolean;
 }
 
-export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSelect }: SidebarProps) {
+export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSelect, inboxLink, inboxActive }: SidebarProps) {
   const sessions = useAppStore((s) => s.sessions);
   const sessionId = useAppStore((s) => s.sessionId);
   const openSession = useAppStore((s) => s.openSession);
@@ -123,6 +126,14 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
     if (closeDrawer) onClose?.();
   };
 
+  const inboxEntry = (rail = false) => inboxLink && (
+    <a href={inboxLink} className={cn("ka-inbox-nav", rail && "ka-inbox-nav-rail")}
+      aria-label="Work Inbox" aria-current={inboxActive ? "page" : undefined}
+      title={rail ? "Work Inbox" : undefined} onClick={event => { followWorkLink(event); if (event.defaultPrevented) onClose?.(); }}>
+      <Icon.Inbox size={17} />{!rail && <span>Work Inbox</span>}
+    </a>
+  );
+
   // Desktop collapsed rail — mobile always uses the slide-over drawer below.
   const collapsedRail = collapsed ? (
     <aside
@@ -151,6 +162,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
       >
         <Icon.NewThread size={18} />
       </button>
+      {inboxEntry(true)}
       <div className="w-6 border-t border-[var(--color-line)] my-1" />
       {agents.slice(0, 6).map((agent) => {
         const RailIcon = agent.id === "command-center" ? Icon.CommandCenter
@@ -204,6 +216,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
           else onToggleCollapse?.();
         }}
       />
+      {inboxEntry()}
       <SidebarSearch query={query} onChange={setQuery} />
 
       {/* Navigation stays visible; threads get the flexible reading space. */}
@@ -249,7 +262,7 @@ export function Sidebar({ open, collapsed, onClose, onToggleCollapse, onAgentSel
       <div className="ka-sidebar-threads min-h-0 flex-1 overflow-y-auto">
         <RecentThreadsList
           sessions={filteredSessions}
-          activeSessionId={sessionId}
+          activeSessionId={inboxActive ? null : sessionId}
           onNewThread={handleNewThread}
           onForked={() => {
             onAgentSelect?.("command-center");

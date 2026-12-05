@@ -1,6 +1,15 @@
 import type { DurableJob } from "../components/DurableJobs";
 
 export const WORKER_TERMINAL = new Set(["succeeded", "failed", "cancelled", "interrupted"]);
+
+export function delegatedWorkers(jobs: DurableJob[], sessionId: string | null) {
+  return jobs.filter(job => job.kind === "agent" && !job.spec?.continuation &&
+    (job.session_id !== sessionId || (job.parent_session && job.parent_session !== sessionId)));
+}
+
+export function workerHandoffNeedsReview(job: DurableJob) {
+  return ["preview", "review_required", "conflict", "uncertain", "rolled_back"].includes(job.handoff?.status || "");
+}
 export function workerArtifactUrl(job: DurableJob, path: string, index: number) {
   if (path.startsWith("workspace/") || path.startsWith("artifacts/")) {
     return `/api/sessions/${encodeURIComponent(job.session_id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;

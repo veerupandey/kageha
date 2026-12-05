@@ -1,4 +1,4 @@
-// Local HTTPS account + protected MCP mailbox fixture, exercised through chat tools and a scripted model.
+// Exercise protected verification codes through either MCP mailbox transport.
 // Configure absolute paths: KAGEHA_LOOP_BIN and KAGEHA_BROWSER_BIN; no real accounts are used.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,9 +7,12 @@ import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
 import {spawn,execFileSync} from 'node:child_process';
+import {readBrowserReceipts} from './fixtures/browser_receipts.mjs';
 
 const app=process.env.KAGEHA_LOOP_BIN,browser=process.env.KAGEHA_BROWSER_BIN;
 assert(app&&browser,'Set KAGEHA_LOOP_BIN and KAGEHA_BROWSER_BIN');
+const outlook = process.argv[2] === '--outlook';
+assert(process.argv.length === 2 || (process.argv.length === 3 && outlook), 'Usage: account_mcp_e2e.mjs [--outlook]');
 const root=fs.mkdtempSync('/tmp/kageha-account-e2e-'), children=[], token='account-fixture-authentication-token-123456';
 const credentialService=process.env.KAGEHA_TEST_BROWSER_CREDENTIAL_SERVICE==='1';
 const socket=root+'/credential.sock',serviceToken=crypto.randomUUID()+crypto.randomUUID(),tokenFile=root+'/service.token',connectionFile=root+'/connection.json';
@@ -48,8 +51,8 @@ const site=https.createServer({key:fs.readFileSync(root+'/key'),cert:fs.readFile
  <script>async function save(){let r=await fetch('/submit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({mode:'${mode}',password:first.value,confirm:second.value,code:code.value})});result.textContent=(await r.json()).ok?'Account ready':'Rejected'}</script>`);
 });
 await new Promise(r=>site.listen(0,'127.0.0.1',r));siteOrigin=`https://127.0.0.1:${site.address().port}`;
-// Operator-configured protected MCP mailbox adapter; no response is journaled.
-const mail=http.createServer(async(req,res)=>{
+// The HTTP transport supplies a protected MCP tool directly.
+async function mcpMailbox(req, res) {
  let data='';for await(const b of req)data+=b;
  const message=JSON.parse(data); if(message.id===undefined){res.statusCode=202;res.end();return}
  let result;
@@ -60,7 +63,48 @@ const mail=http.createServer(async(req,res)=>{
   result={structuredContent:{complete:true,messages:currentCode?[{sender:'security@vendor.test',recipient:account,received_ms:currentSent,authentication:{dmarc:'pass',aligned_domain:'vendor.test'},text:`Your code is ${currentCode}`}]:[]}};
  } else throw Error('unexpected MCP method');
  res.setHeader('Content-Type','application/json');res.end(JSON.stringify({jsonrpc:'2.0',id:message.id,result}));
-});await new Promise(r=>mail.listen(0,'127.0.0.1',r));const mailBase=`http://127.0.0.1:${mail.address().port}`;
+}
+
+// The Outlook transport runs the real MCP adapter with a local Graph API.
+const graphToken = 'graph-fixture-token';
+const graphAuthserv = 'trusted.mail.test';
+function graphMailbox(req, res) {
+  assert.equal(req.headers.authorization, `Bearer ${graphToken}`);
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const receivedDateTime = new Date(currentSent).toISOString();
+  res.setHeader('Content-Type', 'application/json');
+  if (url.pathname === '/v1.0/me/messages') {
+    res.end(JSON.stringify({ value: currentCode ? [{ id: 'message1', receivedDateTime }] : [] }));
+  } else if (url.pathname === '/v1.0/me/messages/message1') {
+    res.end(JSON.stringify({
+      from: { emailAddress: { address: 'security@vendor.test' } },
+      toRecipients: [{ emailAddress: { address: account } }],
+      receivedDateTime,
+      internetMessageHeaders: [{
+        name: 'Authentication-Results',
+        value: `${graphAuthserv}; spf=pass; dmarc=pass action=none header.from=vendor.test`,
+      }],
+      body: { contentType: 'text', content: `Your code is ${currentCode}` },
+    }));
+  } else {
+    res.statusCode = 404;
+    res.end('{}');
+  }
+}
+
+const mail = http.createServer(outlook ? graphMailbox : mcpMailbox);
+await new Promise(resolve => mail.listen(0, '127.0.0.1', resolve));
+const mailBase = `http://127.0.0.1:${mail.address().port}`;
+const mailbox = outlook ? {
+  transport: 'stdio',
+  command: process.execPath,
+  args: [path.resolve('crates/kageha-loop/tests/outlook_graph_mcp_fixture.mjs')],
+  env: {
+    KAGEHA_GRAPH_FIXTURE_URL: mailBase,
+    KAGEHA_GRAPH_ACCESS_TOKEN: graphToken,
+    KAGEHA_GRAPH_TRUSTED_AUTHSERV_ID: graphAuthserv,
+  },
+} : { transport: 'http', url: mailBase };
 let modelCalls=0;
 const model=http.createServer(async(req,res)=>{
  let raw='';for await(const b of req)raw+=b;models.push(raw);const payload=JSON.parse(raw);modelCalls++;
@@ -99,7 +143,7 @@ try{
  const log=start(app,['serve',root+'/workspace',root+'/state','127.0.0.1:0'],env);base=await until(()=>{const m=fs.readFileSync(log,'utf8').match(/listening on ([^\s]+)/);return m&&'http://'+m[1]});
  chat=(await api('/api/sessions',{})).session_id;
  if(credentialService){const namespace='browser:'+crypto.createHash('sha256').update(JSON.stringify([chat,siteOrigin])).digest('hex');const config=root+'/credentials.json';fs.writeFileSync(config,JSON.stringify({vault:root+'/service-vault.sqlite',key_id:'browser',key_files:{browser:key},socket,grants:[{principal:'browser-device',namespace,ids:['*'],purposes:['password_fill'],destinations:[siteOrigin],permissions:['metadata','resolve','write']}],clients:[{principal:'browser-device',authentication_generation:1,uid:process.getuid(),local_token_sha256:crypto.createHash('sha256').update(serviceToken).digest('hex')}]}),{mode:0o600});start(process.env.KAGEHA_CREDENTIALS_BIN||path.resolve('target/debug/kageha-credentials'),['serve','--config',config],{PATH:''});await until(()=>fs.existsSync(socket))}
- const saved=await api('/api/mcp',{name:'mail',transport:'http',url:mailBase,enabled:true,read_only_tools:['verification_mail'],verification_mail_tool:'verification_mail'});
+ const saved=await api('/api/mcp',{name:'mail',...mailbox,enabled:true,read_only_tools:['verification_mail'],verification_mail_tool:'verification_mail'});
  const configured=await api('/api/mcp');assert(configured.servers.some(v=>v.name==='mail'&&v.verification_mail_tool==='verification_mail'));assert(saved.ok);
  await turn('open signup');const signupAttempt=await turn('start');await turn('send');const created=await turn('credential');assert.equal(created.status,'completed');const old=created.result.credential;
  for(const field of ['first','confirm'])assert.equal((await turn(field+' '+old)).status,'completed');
@@ -118,12 +162,12 @@ try{
  assert.equal((await turn('first '+old)).status,'completed');await turn('submit');await until(()=>logins.length===3);assert.equal(logins[2],true);
  const stored=await api('/api/sessions/'+chat);const leaks=[signupCode,resetCode,signupPassword,resetPassword];
  for(const [index,secret] of leaks.entries()){assert(!JSON.stringify(stored).includes(secret),`secret ${index} in session`);for(const [n,request] of models.entries()){const at=request.indexOf(secret);if(at>=0){const excerpt=request.slice(Math.max(0,at-150),at+secret.length+150).replaceAll(secret,'<redacted>');throw Error(`secret ${index} in model request ${n}: ${excerpt}`)}}}
- const journal=JSON.parse(fs.readFileSync(state+'/action-receipts.json','utf8'));
+ const journal=readBrowserReceipts(state);
  for(const id of otpReceipts){const receipt=journal.find(row=>row.request_id===id);assert(receipt,`missing OTP receipt ${id}`);assert(receipt.input_evidence==null,'OTP receipt must not persist an offline-guessable digest')}
  // The app state, browser receipts and process logs are all potential durable leak paths.
  function scan(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const name=path.join(dir,entry.name);if(entry.isDirectory()){if(!['chromium','Default','Cache','Code Cache'].includes(entry.name))scan(name)}else if(entry.isFile()&&fs.statSync(name).size<32*1024*1024){const bytes=fs.readFileSync(name);for(const secret of leaks)assert(!bytes.includes(secret),`secret in ${name}`)}}}
  scan(root+'/state');scan(root+'/workspace');scan(root+'/browser');for(const file of fs.readdirSync(root).filter(x=>x.endsWith('.log'))){const text=fs.readFileSync(path.join(root,file),'utf8');for(const secret of leaks)assert(!text.includes(secret),`secret in ${file}`)}
- passed=true;console.log(JSON.stringify({signup:true,failed_reset_preserved_old:true,reset:true,credential_service:credentialService,verification_codes_protected:true,mailbox:"configured-mcp",model_calls:modelCalls}));
+ passed=true;console.log(JSON.stringify({signup:true,failed_reset_preserved_old:true,reset:true,credential_service:credentialService,verification_codes_protected:true,mailbox:outlook?'outlook-graph-mcp':'configured-mcp',model_calls:modelCalls}));
 }finally{
  if(!passed){console.error(JSON.stringify({modelCalls,attempts,fixture:root}));for(const file of fs.readdirSync(root).filter(name=>name.endsWith('.log')))console.error(file,fs.readFileSync(path.join(root,file),'utf8').slice(-2000))}
  for(const child of children.toReversed())child.kill('SIGTERM');await sleep(200);for(const child of children)if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');

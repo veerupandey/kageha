@@ -84,7 +84,7 @@ function resetStore() {
 }
 
 function openMenu() {
-  const trigger = screen.getByRole("button", { name: "Model and reasoning effort" });
+  const trigger = screen.getByRole("button", { name: /Model and reasoning effort$/ });
   fireEvent.pointerDown(trigger, { button: 0, pointerId: 1, pointerType: "mouse" });
   fireEvent.pointerUp(trigger, { button: 0, pointerId: 1, pointerType: "mouse" });
   fireEvent.click(trigger);
@@ -151,7 +151,7 @@ describe("ComposerModelMenu", () => {
   it("shows the current model on the composer pill", () => {
     resetStore();
     render(<ComposerModelMenu />);
-    expect(screen.getByRole("button", { name: "Model and reasoning effort" })).toHaveTextContent(
+    expect(screen.getByRole("button", { name: "3.7 Flash · Model and reasoning effort" })).toHaveTextContent(
       "3.7 Flash",
     );
   });

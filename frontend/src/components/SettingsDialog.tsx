@@ -82,7 +82,7 @@ const NAV: {
   },
   {
     id: "extensions", label: "Extensions", icon: Icon.Plug, group: "Tools",
-    title: "Extensions", description: "Manage plugins, skills, MCP connections, hooks, and mods.",
+    title: "Extensions", description: "Manage plugins, skills, and MCP connections. Review active hooks.",
   },
   {
     id: "appearance",

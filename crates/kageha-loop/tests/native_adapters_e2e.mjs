@@ -156,6 +156,20 @@ const fixture = https.createServer(
         );
         return;
       }
+      if (req.url === "/linkedin-token") {
+        const form = new URLSearchParams(raw);
+        assert.equal(form.get("client_id"), "linkedin-fixture-client");
+        assert.equal(form.get("client_secret"), "linkedin-fixture-secret");
+        assert.equal(form.get("code"), "linkedin-fixture-code");
+        assert.equal(form.get("code_verifier").length, 43);
+        res.end(JSON.stringify({access_token:"fixture-linkedin-access",expires_in:3600,scope:"openid profile email"}));
+        return;
+      }
+      if (req.url === "/linkedin/userinfo") {
+        assert.equal(req.headers.authorization, "Bearer fixture-linkedin-access");
+        res.end(JSON.stringify({sub:"fixture-linkedin-subject",name:"Fixture LinkedIn Profile",email:"linkedin@example.test"}));
+        return;
+      }
       if (req.url === "/oauth/token") {
         const form = new URLSearchParams(raw);
         assert.equal(form.get("client_secret"), "oauth-client-secret");
@@ -367,6 +381,9 @@ const fixture = https.createServer(
           }
           if (last.role !== "tool") message = call("integration_read", { integration: "gmail", path: "profile" });
           else message.content = last.content;
+        } else if (text === "Read the LinkedIn fixture profile") {
+          if (last.role !== "tool") message = call("integration_read", { integration:"linkedin", path:"userinfo" });
+          else message.content = last.content;
         } else if (text.startsWith("Read Gmail account ")) {
           if (last.role !== "tool") message = call("integration_read", { integration: "gmail", path: "profile", account: text.split(" ").at(-1) });
           else message.content = last.content;
@@ -522,6 +539,10 @@ async function start() {
         KAGEHA_OAUTH_GITHUB_TOKEN_URL: provider + "/github-token",
         KAGEHA_OAUTH_GITHUB_PROFILE_URL: provider + "/profile",
         KAGEHA_OAUTH_GITHUB_API_URL: provider,
+        KAGEHA_OAUTH_LINKEDIN_AUTHORIZE_URL: provider + "/authorize",
+        KAGEHA_OAUTH_LINKEDIN_TOKEN_URL: provider + "/linkedin-token",
+        KAGEHA_OAUTH_LINKEDIN_PROFILE_URL: provider + "/linkedin/userinfo",
+        KAGEHA_OAUTH_LINKEDIN_API_URL: provider + "/linkedin",
         KAGEHA_OAUTH_GMAIL_AUTHORIZE_URL: provider + "/authorize",
         KAGEHA_OAUTH_GMAIL_TOKEN_URL: provider + "/oauth/token",
         KAGEHA_OAUTH_GMAIL_PROFILE_URL: provider + "/profile",
@@ -755,6 +776,20 @@ try {
   assert.deepEqual(deniedEdit.turn_artifacts ?? [], []);
   assert.equal(records.filter(r => r.url === "/v1/images/edits").length, 1);
   assert.equal(records.filter(r => r.url === "/v1/images/generations").length, 1);
+  const linkedIn = "/api/integrations/linkedin";
+  await ok(linkedIn + "/setup", {client_id:"linkedin-fixture-client", client_secret:"linkedin-fixture-secret",
+    redirect_uri:base + linkedIn + "/callback"}, "PUT");
+  const linkedinAuth = new URL((await ok(linkedIn + "/connect", {})).authorization_url);
+  assert.equal(linkedinAuth.searchParams.get("scope"), "openid profile email");
+  await ok(linkedIn + "/callback?" + new URLSearchParams({state:linkedinAuth.searchParams.get("state"),code:"linkedin-fixture-code"}));
+  const linkedinStatus = await ok(linkedIn + "/check", {});
+  assert.equal(linkedinStatus.name, "Fixture LinkedIn Profile");
+  assert.equal(linkedinStatus.read_only, true);
+  await ok(linkedIn + "/access", {agents:["main"],expected_agents:linkedinStatus.agents}, "PUT");
+  assert.match((await turn(await chat(), "linkedin-profile", "Read the LinkedIn fixture profile")).message,/Fixture LinkedIn Profile/);
+  assert.equal((await api(linkedIn + "/actions")).status, 404);
+  assert.equal((await ok(linkedIn, undefined, "DELETE")).connected, false);
+
   const setup = {
     client_id: "fixture-client.apps.googleusercontent.com",
     client_secret: "oauth-client-secret",
@@ -1325,6 +1360,7 @@ try {
         "image artifacts",
         "reference image edits and chat isolation",
         "OAuth PKCE, refresh, replay rejection, disconnect races, device polling and model login",
+        "LinkedIn OAuth and read-only profile access through the assigned agent",
         "Gmail and Zoho account selection, isolated credentials and independent disconnect",
         "Persistent account labels and case-insensitive Gmail routing",
         "GitHub device and token accounts with scoped repository grants",

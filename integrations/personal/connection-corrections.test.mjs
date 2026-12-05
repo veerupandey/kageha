@@ -133,7 +133,8 @@ test("a private-read correction retires the old lookup and keeps the independent
       assert.equal(admissions.at(-1).route,"/api/chat/stream");
       assert.equal(admissions.at(-1).body.session_id,corrected.session);
       assert.ok(admissions.at(-1).body.message.includes(correction));
-      assert.equal(result(corrected.id).text,`The 2025 report was found. ${gmailFinding}`);
+      assert.equal(result(corrected.id).text, `The 2025 report was found. ${gmailFinding}\n\nOpen your private Kageha task:\n` +
+        `${origin}/workspace/?session=${corrected.session}&turn=corrected&workItem=corrected&focus=result`);
       assert.equal(admissions.filter(attempt=>attempt.route === "/api/chat/connector-recovery").length,obsolete ? 1 : 0);
     });
   }

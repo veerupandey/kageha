@@ -89,10 +89,72 @@ async fn commit_display(cdp: &mut Cdp, page: &Page, object: &str, selector: Opti
     Ok(reply["result"]["value"].clone())
 }
 
+// Some searchable widgets replace the query with a sibling chip. Limit the
+// read to a small field wrapper with exactly one combobox and ignore popup
+// text. The calling action compares the display before and after selection.
+async fn widget_display(cdp: &mut Cdp, page: &Page, object: &str, label: &str) -> Result<Value> {
+    page.check_document(cdp).await?;
+    let reply = cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
+        "objectId":object,"returnByValue":true,"arguments":[{"value":label}],
+        "functionDeclaration":r#"function(label) {
+            if (!this.isConnected || this.ownerDocument !== document || !this.matches('input[role=combobox]')) return null;
+            const root = this.getRootNode();
+            for (let scope = this.parentElement, depth = 0; scope && depth < 3; scope = scope.parentElement, depth++) {
+                if (scope.matches('body,html,form,[role=form]')) break;
+                if (scope.querySelectorAll('input:not([type=hidden]),textarea,select').length !== 1) break;
+                const nodes = scope.querySelectorAll('*');
+                if (nodes.length > 80) break;
+                const matches = [...nodes].filter(node =>
+                    !node.contains(this) && !node.closest('[role=listbox],[role=option],[aria-hidden=true],[inert]')
+                    && node.checkVisibility({opacityProperty:true,visibilityProperty:true})
+                    && node.innerText?.trim() === label
+                    && ![...node.children].some(child => child.innerText?.trim() === label));
+                if (matches.length > 1) break;
+                if (matches.length === 1) {
+                    const node = matches[0];
+                    const selector = node.id ? '#' + CSS.escape(node.id) : null;
+                    return {shown:true,collapsed:this.getAttribute('aria-expanded') === 'false',
+                        selector:selector && root.querySelectorAll(selector).length === 1 ? selector : null};
+                }
+            }
+            return {shown:false};
+        }"#,
+    })).await?;
+    Ok(reply["result"]["value"].clone())
+}
+
 pub(super) async fn committed(cdp: &mut Cdp, page: &Page, expected: &Expected) -> Result<bool> {
     let backend = expected.selection_control.ok_or("combobox_commit_evidence_unassociated")?;
     let object = page.object(cdp, backend).await?;
+    if expected.selector.is_empty() {
+        // Widget-only evidence. The caller must have a durable dispatch
+        // acknowledgement before using this readback on a pending receipt.
+        page.check_document(cdp).await?;
+        return page.test_object(cdp, &object, r#"function(label) {
+            return this.isConnected && this.ownerDocument === document
+                && this.matches('input[role=combobox][aria-expanded=false]')
+                && this.value.trim() === label
+                && this.checkVisibility({opacityProperty:true,visibilityProperty:true});
+        }"#, json!([{"value":expected.text}])).await;
+    }
     Ok(commit_display(cdp, page, &object, Some(&expected.selector), &expected.text).await?["committed"] == true)
+}
+
+fn widget_query<'a>(query: &'a str, label: &'a str) -> Option<&'a str> {
+    if !same_option_text(query, label) {
+        return Some(query);
+    }
+    query.split_once(',').map(|(prefix, _)| prefix.trim_end()).filter(|prefix| prefix.chars().count() >= 3)
+        .or_else(|| shorter_query(query, label)).or_else(|| {
+        let (end, _) = query.char_indices().next_back()?;
+        let prefix = query[..end].trim_end();
+        (!prefix.is_empty()).then_some(prefix)
+    })
+}
+
+fn same_option_text(left: &str, right: &str) -> bool {
+    let normalize = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    normalize(left) == normalize(right)
 }
 
 async fn options(
@@ -245,17 +307,23 @@ pub(super) async fn select(
         return Err("combobox_not_searchable");
     }
     let display = commit_display(cdp, page, object, expected.map(|e| e.selector.as_str()), label.trim()).await?;
-    let Some(selector) = display["selector"].as_str().filter(|selector| selector.len() <= 512) else {
-        return Err(if expected.is_some() { "combobox_commit_evidence_unassociated" } else { "combobox_commit_evidence_required" });
-    };
-    let committed_value = json!({"selector":selector,"property":"text","expected":label.trim()});
+    let selector = display["selector"].as_str().filter(|selector| selector.len() <= 512);
+    if expected.is_some() && selector.is_none() {
+        return Err("combobox_commit_evidence_unassociated");
+    }
+    let mut committed_value = selector.map(|selector| json!({"selector":selector,"property":"text","expected":label.trim()}));
+    if selector.is_none() {
+        // A distinct draft query makes the post-selection change observable.
+        // Matching text that the agent just typed would prove only search.
+        query = widget_query(query, label.trim()).ok_or("combobox_commit_evidence_required")?;
+    }
     if display["committed"] == true {
         if display["direct"] != true { return Err("combobox_commit_evidence_unassociated"); }
         page.detach(cdp).await?;
         return Ok(json!({"verification":"already_applied","committed_value":committed_value,
             "input_sent":false,"selection_sent":false}));
     }
-    let expected = Expected { selector: selector.to_owned(), text: label.trim().to_owned(), url: None,
+    let expected = Expected { selector: selector.unwrap_or_default().to_owned(), text: label.trim().to_owned(), url: None,
         selection_control: Some(backend) };
     let receipt = Receipt {
         request_id: request.request_id.clone(),
@@ -304,7 +372,9 @@ pub(super) async fn select(
     )
     .await?;
 
-    let shorter = shorter_query(query, label).filter(|_| remaining >= 2400 && journal.supports_combobox_search_retry());
+    let shorter = shorter_query(query, label).filter(|candidate| remaining >= 2400
+        && journal.supports_combobox_search_retry()
+        && (selector.is_some() || !same_option_text(candidate, label)));
     let first_deadline = if shorter.is_some() { deadline - Duration::from_millis(1100) } else { deadline };
     let mut found = wait_options(cdp, page, object, label, query, &before, first_deadline, shorter.is_some()).await;
     let mut search_retried = false;
@@ -342,9 +412,16 @@ pub(super) async fn select(
     if !ready(&current) {
         return blocked(cdp, page, journal, &receipt, "combobox_results_stale").await;
     }
-    if commit_display(cdp, page, object, Some(&expected.selector), &expected.text).await?["selector"] != expected.selector {
-        return blocked(cdp, page, journal, &receipt, "combobox_commit_evidence_unassociated").await;
+    if let Some(selector) = selector {
+        if commit_display(cdp, page, object, Some(selector), &expected.text).await?["selector"] != selector {
+            return blocked(cdp, page, journal, &receipt, "combobox_commit_evidence_unassociated").await;
+        }
     }
+    let display_before = if selector.is_none() {
+        widget_display(cdp, page, object, label.trim()).await?["shown"] == true
+    } else {
+        false
+    };
     journal.authorize(request).await?;
     if let Some((x, y)) = current["point"][0]
         .as_f64()
@@ -398,7 +475,15 @@ pub(super) async fn select(
         .await?;
     let selected = loop {
         page.check_document(cdp).await?;
-        let applied = commit_display(cdp, page, object, Some(&expected.selector), &expected.text).await?["committed"] == true;
+        let mut applied = committed(cdp, page, &expected).await?;
+        if !applied && selector.is_none() && !display_before {
+            let after = widget_display(cdp, page, object, label.trim()).await?;
+            applied = after["shown"] == true && after["collapsed"] == true;
+            if applied {
+                committed_value = after["selector"].as_str().filter(|selector| selector.len() <= 512)
+                    .map(|selector| json!({"selector":selector,"property":"text","expected":label.trim()}));
+            }
+        }
         if applied {
             break journal
                 .finish(
@@ -414,8 +499,12 @@ pub(super) async fn select(
         tokio::time::sleep(Duration::from_millis(65)).await;
     };
     page.detach(cdp).await?;
-    Ok(
-        json!({"receipt":selected,"verification":"selection_applied","committed_value":committed_value,
-            "input_sent":true,"selection_sent":true,"search_retried":search_retried}),
-    )
+    let mut result = json!({"receipt":selected,"verification":"selection_applied",
+        "input_sent":true,"selection_sent":true,"search_retried":search_retried});
+    if let Some(value) = committed_value {
+        result["committed_value"] = value;
+    } else {
+        result["widget_selection"] = json!({"label":label.trim(),"verification":"collapsed_value_after_selection"});
+    }
+    Ok(result)
 }

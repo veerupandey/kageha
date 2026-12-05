@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { initActions } from "./actions.mjs";
-import { journal } from "./assistant.mjs";
+import { journal, notice } from "./assistant.mjs";
 import { configureContinuity } from "./continuity.mjs";
+import { collectResults, ownerFileId, queueResults } from "./results.mjs";
 import { worker } from "./runtime.mjs";
 import { initScheduledJobs, scheduledJob } from "./scheduled-jobs.mjs";
 
@@ -107,6 +108,57 @@ async function until(check, description) {
 
 const receiptCalls = source => source.calls.filter(path => path.includes("/requests/"));
 const eventCalls = source => source.calls.filter(path => path.includes("/events?"));
+
+test("scheduled receipts expose only the paired run's frozen PDF", t => {
+  const db = open(t);
+  const occurrence = track(db);
+  const path = "workspace/outputs/release.pdf";
+  const ref = { ref: path, name: "release.pdf", mime: "application/pdf" };
+  const original = Buffer.from("%PDF-1.4\nOriginal report\n%%EOF");
+  const revision = Buffer.from("%PDF-1.4\nLater revision\n%%EOF");
+  const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+  for (const bytes of [original, revision]) {
+    queueResults(db, occurrence.id, "imessage", [{ ...ref, bytes, hash: sha(bytes) }],
+      "file:" + occurrence.id, cfg, notice);
+  }
+  db.prepare("UPDATE outbox SET state='delivered'").run();
+
+  const { binding, session, turn } = occurrence.command;
+  const receipts = runs => scheduledJob(db, cfg, { op: "receipts", runs });
+  const before = inspect(db, occurrence).outbox();
+  assert.deepEqual(receipts([{ binding: "OTHER_OWNER", session, turn },
+    { binding, session, turn: "0".repeat(32) },
+    { binding, session: "scheduled-" + "0".repeat(32), turn }]), { deliveries: {}, reports: {} });
+  const { deliveries, reports } = receipts([{ binding, session, turn }]);
+  assert.deepEqual(deliveries, { [turn]: "delivered" });
+  assert.equal(reports[turn].path, path);
+  assert.equal(reports[turn].sha256, sha(original));
+  assert.match(reports[turn].href, /^\/api\/personal\/files\//);
+  const id = ownerFileId(reports[turn].href.split("/").at(-1), cfg.hosted.token);
+  assert.equal(id, occurrence.id + ":" + path);
+  assert.deepEqual(inspect(db, occurrence).outbox(), before);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM tasks").get().n, 1);
+});
+
+test("reading a scheduled artifact after an overwrite never queues the replacement", async t => {
+  const db = open(t);
+  const occurrence = track(db);
+  const ref = "workspace/outputs/release.pdf";
+  const original = Buffer.from("%PDF-1.4\nOriginal report\n%%EOF");
+  const expected = createHash("sha256").update(original).digest("hex");
+  const replacement = Buffer.from("%PDF-1.4\nReplacement report\n%%EOF");
+  const api = { file: async () => replacement };
+  const files = await collectResults(api, occurrence.session, {
+    turn_artifacts: [ref],
+    turn_artifact_hashes: { [ref]: expected },
+  });
+  assert.deepEqual(files, [{ ref, name: "release.pdf", error: "no longer matches the saved version" }]);
+  queueResults(db, occurrence.id, "imessage", files, "file:" + occurrence.id, cfg, notice);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM result_files").get().n, 0);
+  assert.deepEqual(inspect(db, occurrence).outbox(), [
+    { id: "file:" + occurrence.id + ":" + ref, text: "release.pdf no longer matches the saved version." },
+  ]);
+});
 
 test("a sole exact email workspace owns every scheduled event page after the gateway restarts", async t => {
   const dir = mkdtempSync(join(tmpdir(), "kageha-schedule-workspace-"));

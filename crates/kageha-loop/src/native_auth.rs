@@ -560,6 +560,19 @@ pub(super) fn historical_gmail_subject(connection: &rusqlite::Connection, author
     Ok(profile.as_ref().and_then(|profile| google_subject(&profile["google_subject"])).map(str::to_owned))
 }
 
+pub(crate) fn same_gmail_identity(
+    db: &rusqlite::Connection,
+    account: &str,
+    previous_authority: &str,
+    verified: &Value,
+) -> ApiResult<bool> {
+    let Some(subject) = google_subject(&verified["google_subject"]) else {
+        return Ok(false);
+    };
+    Ok(historical_google_profile(db, account, previous_authority)?
+        .is_some_and(|profile| google_subject(&profile["google_subject"]) == Some(subject)))
+}
+
 fn oauth_profile(id: &str, token: &str) -> ApiResult<Value> {
     let endpoint = endpoints(id);
     let url = endpoint["profile"].as_str().unwrap_or("");
@@ -662,8 +675,11 @@ fn write_profile(db: &rusqlite::Connection, id: &str, profile: &Value) -> ApiRes
         info["label"] = Value::Null;
     }
     let revision=info["revision"].as_u64().unwrap_or(0)+1;let reference=crate::ui_credentials::save_account_metadata(db,id,&account,revision)?;for key in ["account_id","login","email","name"]{if let Some(v)=info.as_object_mut(){v.remove(key);}}info["account_ref"]=json!(reference);
-    info["authorization_id"]=json!(authority);
+    info["authorization_id"] = json!(authority);
     store::put(db, "integration", id, info).map_err(db_error)?;
+    if let Some(authority) = authority.as_deref().filter(|_| provider == "gmail") {
+        crate::ui_email::renew_gmail_binding(db, id, authority, &account)?;
+    }
     Ok(())
 }
 fn start_pending(db: &rusqlite::Connection, id: &str, new_account: bool) -> ApiResult<u64> {
@@ -708,7 +724,14 @@ fn start_authorization(db: &Database, id: &str, payload: &Value, new_account: bo
     } else {
         state
     };
-    let request_send = service(id) == "gmail" && (payload["enable_send"] == true || status(db, id)?["send_enabled"] == true);
+    let request_send = if service(id) == "gmail" {
+        let connection = db.lock().map_err(db_error)?;
+        payload["enable_send"] == true
+            || crate::gmail_send::permitted(&connection, id, None)?.is_some()
+            || crate::ui_email::paired_sender(&connection, id)?
+    } else {
+        false
+    };
     let request_drive_content = service(id) == "google-drive" && payload["enable_drive_content"] == true;
     let verifier = nonce().map_err(db_error)?;
     let challenge = data_encoding::BASE64URL_NOPAD.encode(&Sha256::digest(verifier.as_bytes()));
@@ -723,7 +746,7 @@ fn start_authorization(db: &Database, id: &str, payload: &Value, new_account: bo
     let mut fields = json!({"client_id":config["client_id"],"redirect_uri":config["redirect_uri"],"response_type":"code","scope":endpoints["scope"],"access_type":"offline","state":state,"code_challenge":challenge,"code_challenge_method":"S256"});
     if id == twitter::ID { fields.as_object_mut().unwrap().remove("access_type"); }
     if request_send {
-        fields["scope"] = json!(crate::gmail_send::SCOPE);
+        fields["scope"] = json!(format!("{GMAIL_READ_SCOPE} {}", crate::gmail_send::SCOPE));
         fields["include_granted_scopes"] = json!("true");
     }
     if service(id) == "gmail" && gmail_identity_endpoint().is_some() {

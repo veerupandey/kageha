@@ -23,6 +23,8 @@ const email = "Gmail confirms the renewal estimate is CAD 306.";
 const calendar = "Google Calendar lists the renewal for January 29.";
 const ordinary = "I still need to identify the file.";
 const session = "personal-named-drive";
+const ordinaryResult = ordinary + "\n\nOpen your private Kageha task:\n" +
+  `${cfg.hosted.origin}/workspace/?session=${session}&turn=named-drive-fallback&workItem=named-drive-fallback&focus=result`;
 
 function fixture(t,{message=ordinary,lookup,driveAccounts=[]}={}) {
   const db = journal(":memory:");
@@ -215,7 +217,7 @@ test("verified Drive metadata joins Gmail and Calendar results on the original m
 test("a primary-only lookup preserves the normal cross-account path when the owner did not name an account",async t=>{
   const driveAccounts = [{id:"google-drive-"+"a".repeat(32),connected:true}];
   const f = fixture(t,{lookup:exactNative([]),driveAccounts});
-  assert.equal((await f.send(direct)).text,ordinary);
+  assert.equal((await f.send(direct)).text,ordinaryResult);
   assert.deepEqual(f.exactReads(),[]);
   assert.equal(f.admissions().length,1);
   assert.equal(f.admissions()[0].body.personal_drive_exact_lookup,undefined);
@@ -232,7 +234,7 @@ test("a broad, ambiguous, or content-reading command does not use the metadata s
   for (const prompt of prompts) await t.test(prompt,async t=>{
     const f = fixture(t,{lookup:exactNative([fileId])});
     const result = await f.send(prompt);
-    assert.equal(result.text,ordinary);
+    assert.equal(result.text,ordinaryResult);
     assert.deepEqual(f.exactReads(),[]);
     assert.equal(f.admissions().length,1);
     assert.equal(f.admissions()[0].route,"/api/chat/stream");

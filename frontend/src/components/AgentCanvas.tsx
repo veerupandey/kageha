@@ -472,9 +472,12 @@ export function PlanTab() {
     : runStatus === "success" ? finishedLabel
     : runStatus === "running" && hasBoard && todoBoard!.done === todoBoard!.total ? "Verifying outcomes"
     : runStatus === "running" ? "Working" : "Ready";
+  const email = truth.status === "current" ? truth.data?.turn?.scheduled_email : undefined;
   const attention = runStatus === "waiting_approval"
     ? pendingApproval?.question || pendingApproval?.label || pendingApproval?.action || "A response is needed to continue."
-    : runStatus === "interrupted" || runStatus === "error"
+    : email?.state === "failed"
+      ? email.reason || "The scheduled email could not be sent."
+      : runStatus === "interrupted" || runStatus === "error"
       ? latestAssistant?.resume?.reason || latestAssistant?.failureCause || statusLabel || "Execution has stopped. Your saved work is retained."
       : undefined;
 
@@ -486,8 +489,8 @@ export function PlanTab() {
           <div className="flex shrink-0 items-center gap-1.5">
             {liveTurn && <LadderChip step={latestAssistant?.ladderStep} />}
             <span role="status" className={cn("inline-flex items-center gap-1.5 rounded-full border px-2 py-1 text-[0.65rem] font-medium",
-              runStatus === "error" ? "border-danger/25 bg-danger-soft text-danger" :
-              runStatus === "interrupted" || runStatus === "waiting_approval" ? "border-warn/25 bg-warn-soft text-warn" :
+              runStatus === "error" || email?.state === "failed" ? "border-danger/25 bg-danger-soft text-danger" :
+              runStatus === "interrupted" || runStatus === "waiting_approval" || email?.state === "uncertain" ? "border-warn/25 bg-warn-soft text-warn" :
               allDone ? "border-accent/25 bg-accent-soft text-accent" : "border-line text-muted")}>
               <span className={cn("h-1.5 w-1.5 rounded-full bg-current", runStatus === "running" && "animate-pulse")} />
               {progressLabel}

@@ -367,7 +367,7 @@ fn host_result(content: &str) -> Option<Value> {
 // Full adapter results are immutable proof, independent of clipped transcript cards.
 pub(crate) fn remember_tool(db:&Database,chat:&str,turn:&str,call:&Value,content:&str)->io::Result<()> {
     let name=call["name"].as_str().unwrap_or("");
-    if !matches!(name,"remote_exec"|"remote_verify_file"|"remote_job"|"shell"|"shell_job"|"browser_validate"|"computer_execute"|"computer_execute_batch"|"computer_execute_script"|"computer_receipt"|"browser_reconcile"|"browser_receipts") && !name.starts_with("browser_") {return Ok(());}
+    if !matches!(name,"remote_exec"|"remote_verify_file"|"remote_job"|"shell"|"shell_job"|"computer_validate"|"computer_execute"|"computer_execute_batch"|"computer_execute_script"|"computer_receipt") && !name.starts_with("browser_") {return Ok(());}
     let Some(mut value)=host_result(content) else{return Ok(())};
     if matches!(name, "browser_receipts" | "browser_sign_in_handoff") {
         if let Some(receipts)=value["receipts"].as_array() {
@@ -451,13 +451,33 @@ pub(crate) fn field_assertion(result:&Value,assertion:&Value)->Value {
         },
         _=>None,
     });
-    let passed = item.is_some_and(|item| item["visible"] == true
+    let visible = item.is_some_and(|item| item["visible"] == true
             || (assertion["property"] == "checked" && item["checked"].is_boolean()
-                && item["visible_labels"].as_array().is_some_and(|labels| !labels.is_empty())))
-        && result["matches"]["next_offset"].is_null()
-        && item.is_some_and(|item|match assertion["property"].as_str() {Some("value")=>item["value_truncated"]!=true,Some("text")=>item["text_truncated"]!=true,_=>true})
-        && actual.is_some_and(|actual|!actual.is_null() && matches_expected(actual, &assertion["expected"]));
-    json!({"selector":assertion["selector"],"property":assertion["property"],"expected":assertion["expected"],"passed":passed})
+                && item["visible_labels"].as_array().is_some_and(|labels| !labels.is_empty())));
+    let truncated = item.is_some_and(|item| match assertion["property"].as_str() {
+        Some("value") => item["value_truncated"] == true,
+        Some("text") => item["text_truncated"] == true,
+        _ => false,
+    });
+    let reason = if result["matches"]["count"] == 0 || items.is_some_and(Vec::is_empty) {
+        Some("selector_missing")
+    } else if item.is_none() || !result["matches"]["next_offset"].is_null() {
+        Some("selector_ambiguous")
+    } else if !visible {
+        Some("field_hidden")
+    } else if truncated {
+        Some("value_truncated")
+    } else if let Some(actual) = actual.filter(|actual| !actual.is_null()) {
+        (!matches_expected(actual, &assertion["expected"])).then_some("value_mismatch")
+    } else {
+        Some("property_unavailable")
+    };
+    let mut check = json!({"selector":assertion["selector"],"property":assertion["property"],
+        "expected":assertion["expected"],"passed":reason.is_none()});
+    if let Some(reason) = reason {
+        check["reason_code"] = json!(reason);
+    }
+    check
 }
 
 pub(crate) fn verified_action_receipt_id<'a>(
@@ -585,6 +605,14 @@ fn verified_validation(name: &str, value: &Value) -> bool {
             && value["job_id"].as_str().is_some_and(|id|!id.is_empty()))
         || (name == "browser_validate" && value["validation"]["passed"] == true
             && value["validation"]["checks"].as_array().is_some_and(|checks|!checks.is_empty() && checks.iter().all(|check|check["passed"]==true)))
+        || (name == "computer_validate" && value["input_sent"] == false && value["validation"]["passed"] == true
+            && value["validation"]["checks"].as_array().zip(value["proof"]["assertions"].as_array())
+                .is_some_and(|(checks, assertions)| !checks.is_empty() && checks.len() == assertions.len()
+                    && checks.iter().all(|check| check["passed"] == true)))
+        // The retired adapter's saved receipts remain readable.
+        || (name == "computer_validate_draft" && value["input_sent"] == false
+            && value["validation"]["passed"] == true && value["validation"]["resume_selected"] == true
+            && value["validation"]["draft_open_for_review"] == true)
 }
 
 pub(crate) fn proof(db: &Database, chat: &str, turn: &str, kind: &OutcomeKind, reference: &str) -> io::Result<bool> {
@@ -668,6 +696,19 @@ pub(crate) fn recent_saved_validation_ref(db: &Database, chat: &str, turn: &str)
          AND json_extract(body,'$.persistence.verified')=1 ORDER BY rowid DESC LIMIT 1",
         params![chat, turn], |row| row.get::<_, String>(0),
     ).optional().map(|id| id.map(|id| format!("tool:{id}"))).map_err(io::Error::other)
+}
+
+pub(crate) fn current_reload_ref(db: &Database, chat: &str, turn: &str, selection: &Value, url: Option<&str>) -> io::Result<Option<String>> {
+    let (Some(browser), Some(tab), Some(document), Some(url)) = (selection["browser_id"].as_str(),
+        selection["target_id"].as_str(), selection["document_id"].as_str(), url) else { return Ok(None) };
+    let connection = db.lock().map_err(|_| io::Error::other("Tool evidence unavailable"))?;
+    connection.query_row(
+        "SELECT call_id FROM ui_tool_evidence WHERE chat_id=? AND turn_id=? AND name='browser_reload'
+         AND json_extract(body,'$.reload.browser_id')=? AND json_extract(body,'$.reload.target_id')=?
+         AND json_extract(body,'$.reload.document_id')=? AND json_extract(body,'$.reload.url')=?
+         ORDER BY rowid DESC LIMIT 1",
+        params![chat, turn, browser, tab, document, url], |row| row.get(0),
+    ).optional().map_err(io::Error::other)
 }
 
 fn checks_cover(value: &Value, assertions: &[FieldCheck]) -> bool {
@@ -784,6 +825,23 @@ fn assess_tool_evidence(
     let Some(requirement) = &outcome.proof else {
         return Ok(Err(EvidenceFailure::MissingProof));
     };
+    if matches!(requirement, Verification::ComputerState { .. }) {
+        let exact = name == "computer_validate" && verified_validation(name, value)
+            && crate::ui_computer_state::requirement(&value["_host_arguments"]).is_ok_and(|observed| {
+                observed.covers(requirement) && serde_json::to_value(observed).is_ok_and(|proof| proof == value["proof"])
+            });
+        return Ok(if exact { Ok(()) } else { Err(EvidenceFailure::ProofMismatch(vec!["window identity and Accessibility assertions"])) });
+    }
+    if matches!(requirement, Verification::LinkedinDraft { .. }) {
+        let mut args = value["_host_arguments"].clone();
+        if let Some(fields) = args.as_object_mut() {
+            fields.insert("type".into(), json!("linkedin_draft"));
+        }
+        let exact = verified_validation(name, value) && name == "computer_validate_draft"
+            && serde_json::to_value(requirement)? == value["proof"]
+            && args == value["proof"];
+        return Ok(if exact { Ok(()) } else { Err(EvidenceFailure::ProofMismatch(vec!["LinkedIn draft identity and selected résumé"])) });
+    }
     if value["verification"] == "independent_site_confirmation" {
         let valid = tool_proves_kind(db, chat, turn, &outcome.kind, name, value)?
             && crate::ui_submission_confirmation::valid(db, chat, turn, &outcome.id, value)?;
@@ -977,7 +1035,7 @@ pub(crate) fn attach_submission(db:&Database,chat:&str,turn:&str,content:&str)->
 
 /// Attach an exact click receipt to one action, or a validation to each
 /// declared check it fully proves. All matches pass the normal proof gate.
-pub(crate) fn attach_browser_result(
+pub(crate) fn attach_observed_result(
     db: &Database, chat: &str, turn: &str, call: &Value, value: &Value,
 ) -> io::Result<Option<Value>> {
     let name = call["name"].as_str().unwrap_or("");
@@ -985,7 +1043,7 @@ pub(crate) fn attach_browser_result(
         "browser_click" if call["arguments"]["application_submission"] != true
             && value["receipt"]["state"] == "verified" && value["receipt"]["expected"].is_object() =>
             value["receipt"]["request_id"].as_str().map(|id| format!("receipt:{id}")),
-        "browser_validate" if value["validation"]["passed"] == true =>
+        "browser_validate" | "computer_validate" if value["validation"]["passed"] == true =>
             call["id"].as_str().map(|id| format!("tool:{id}")),
         _ => None,
     };
@@ -1000,7 +1058,8 @@ pub(crate) fn attach_browser_result(
     for outcome in &contract.outcomes {
         if !matches!((&outcome.proof, name),
             (Some(Verification::BrowserPostcondition { .. }), "browser_click")
-                | (Some(Verification::BrowserFields { .. } | Verification::BrowserSavedFields { .. }), "browser_validate")) {
+                | (Some(Verification::BrowserFields { .. } | Verification::BrowserSavedFields { .. }), "browser_validate")
+                | (Some(Verification::ComputerState { .. }), "computer_validate")) {
             continue;
         }
         if assess_tool_evidence(db, chat, turn, outcome, &evidence_name, &evidence)?.is_ok() {
@@ -1063,6 +1122,18 @@ pub(crate) fn attach(db: &Database, chat: &str, turn: &str, args: &Value) -> io:
         .ok_or_else(||io::Error::other("Record this required outcome first"))?;
     let evidence_turn=args["evidence_turn"].as_str().unwrap_or(turn);
     if scope(db,evidence_turn)? != root {return Err(EvidenceFailure::WrongRequestScope.error(id))}
+    if outcome.kind == OutcomeKind::Validation && outcome.proof.is_none() && evidence_turn == turn {
+        if let Some(observed) = saved_validation_result(db, chat, turn, reference)?
+            .filter(|value| value["persistence"]["verified"] == true && value["saved_fields_proof"].is_object()) {
+            let mut error = EvidenceFailure::MissingProof.value(id);
+            error["summary"] = json!("The saved values were verified. Add the returned proof to this outcome and attach the same validation in one amendment.");
+            error["required_arguments"] = json!(["id", "proof", "reason", "saved_validation_ref"]);
+            error["next_call"] = json!({"name":"amend_required_outcome","arguments":{"id":id,
+                "proof":observed["saved_fields_proof"], "reason":"Bind the saved-state proof to this validation outcome.",
+                "saved_validation_ref":reference}});
+            return Err(io::Error::other(error.to_string()));
+        }
+    }
     assess_evidence(db,chat,evidence_turn,outcome,reference)?.map_err(|failure|{
         let mut value=failure.value(id);
         if outcome.kind == OutcomeKind::Artifact {
@@ -1475,6 +1546,43 @@ impl Tools<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn native_state_readback_supersedes_a_blocker_without_certifying_submission() {
+        let db = fixture();
+        let args = json!({"pid":7,"window_id":8,"assertions":[{
+            "element":{"role":"AXRadioButton","label":"Attachment.pdf"},"value":1
+        }]});
+        let draft = crate::ui_computer_state::requirement(&args).unwrap();
+        record(&db,"chat","turn",&json!({"outcomes":[
+            {"id":"draft","kind":"action","description":"Prepare the existing draft","proof":draft},
+            {"id":"submit","kind":"action","description":"Submit the application",
+                "proof":{"type":"browser_submission","target_id":"tab","document_id":"page","source_url":"https://example.test/apply"}}
+        ]}),&provable_kinds(["computer_validate"])).unwrap();
+        {
+            let connection = db.lock().unwrap();
+            let mut contract = load(&connection, "chat", "root").unwrap();
+            contract.block(Blocker{outcome_id:"draft".into(),category:BlockerCategory::ExternalFailure,
+                reason:"Native receipt uncertain".into(),references:vec!["upload".into()],at:1.0,missing_capability:false}).unwrap();
+            save(&connection,"chat","root",&contract).unwrap();
+        }
+        let call = json!({"name":"computer_validate","id":"readback","arguments":args});
+        let result = json!({"input_sent":false,"proof":draft,
+            "validation":{"passed":true,"checks":[{"passed":true}]}});
+        let mut mismatch = call.clone();
+        mismatch["id"] = json!("mismatch");
+        mismatch["arguments"]["window_id"] = json!(9);
+        remember_tool(&db,"chat","turn",&mismatch,&result.to_string()).unwrap();
+        assert!(attach_observed_result(&db,"chat","turn",&mismatch,&result).unwrap().is_none());
+        remember_tool(&db,"chat","turn",&call,&result.to_string()).unwrap();
+        assert_eq!(attach_observed_result(&db,"chat","turn",&call,&result).unwrap().unwrap()["outcome_id"], "draft");
+        assert!(attach(&db,"chat","turn",&json!({"outcome_id":"submit","reference":"tool:readback"})).is_err());
+        let contract = contract(&db);
+        let verified = verified_outcomes(&db,"chat",&contract).unwrap();
+        let check = kageha_workflow::completion::evaluate(&contract,&verified,"The draft is ready.",None);
+        assert!(check.blocked.is_empty());
+        assert_eq!(check.unmet.iter().map(|outcome| outcome.id.as_str()).collect::<Vec<_>>(), ["submit"]);
+    }
+
+    #[test]
     fn deferred_submission_requires_independent_proof_and_cannot_be_replayed() {
         let db=fixture();
         let context=json!({"url":"https://web.wd1.myworkdayjobs.com/en-US/Careers/job/Remote/AI_R15157/apply",
@@ -1878,7 +1986,7 @@ mod tests {
             let value = json!({"receipt":{"request_id":id,"state":"verified","action":"click",
                 "target_id":"tab","document_id":"document","expected":{"selector":"#status","text":text}}});
             remember_tool(&db,"chat","turn",&call,&value.to_string()).unwrap();
-            assert_eq!(attach_browser_result(&db,"chat","turn",&call,&value).unwrap().is_some(), matched);
+            assert_eq!(attach_observed_result(&db,"chat","turn",&call,&value).unwrap().is_some(), matched);
         }
         assert_eq!(verified_outcomes(&db,"chat",&contract(&db)).unwrap()["saved"], ["receipt:saved"]);
     }
@@ -1895,6 +2003,15 @@ mod tests {
         remember_tool(&db,"chat","turn",&json!({"id":"reload","name":"browser_reload"}),
             &json!({"reload":{"browser_id":"browser","target_id":"tab","url":url,
                 "source_document_id":"original","document_id":"new"}}).to_string()).unwrap();
+        let selected = json!({"browser_id":"browser","target_id":"tab","document_id":"new"});
+        assert_eq!(current_reload_ref(&db,"chat","turn",&selected,Some(url)).unwrap().as_deref(),Some("reload"));
+        assert!(current_reload_ref(&db,"chat","other-turn",&selected,Some(url)).unwrap().is_none());
+        assert!(current_reload_ref(&db,"chat","turn",&selected,Some("https://example.test/other")).unwrap().is_none());
+        for field in ["browser_id", "target_id", "document_id"] {
+            let mut changed = selected.clone();
+            changed[field] = json!("different");
+            assert!(current_reload_ref(&db,"chat","turn",&changed,Some(url)).unwrap().is_none());
+        }
         for (id,document,reload,passed) in [
             ("valid","new","reload",true),("same-document","original","reload",true),
             ("missing-reload","new","missing",true),("value-missing","new","reload",false),
@@ -1933,7 +2050,7 @@ mod tests {
             "validation":{"passed":true,"checks":checks}});
         remember_tool(&db,"chat","turn",&call,&result.to_string()).unwrap();
         for _ in 0..2 {
-            assert_eq!(attach_browser_result(&db,"chat","turn",&call,&result).unwrap(),
+            assert_eq!(attach_observed_result(&db,"chat","turn",&call,&result).unwrap(),
                 Some(json!({"outcome_ids":["name","weekly"],"verified_reference":"tool:validated"})));
         }
         let current = contract(&db);
@@ -2072,7 +2189,7 @@ mod tests {
             // Credential rotation uses a scoped commit receipt and host arguments,
             // not the generic action receipt. The dedicated test above checks both
             // successful commits and rejected mismatches.
-            if spec.proves.contains(&OutcomeKind::Action) && spec.name != "browser_credential" {
+            if spec.proves.contains(&OutcomeKind::Action) && !matches!(spec.name, "browser_credential" | "computer_validate") {
                 let accepted = if matches!(spec.name, "computer_execute" | "computer_execute_batch" | "computer_execute_script") {
                     let (arguments, receipt) = desktop_proof_fixture(spec.name, "r");
                     verified_action_receipt_id(spec.name, &receipt, &arguments) == Some("r")

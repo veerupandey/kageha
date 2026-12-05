@@ -421,6 +421,9 @@ pub(crate) fn chat_resume(
         "INSERT OR REPLACE INTO ui_turn_uploads SELECT chat_id,?1,paths FROM ui_turn_uploads WHERE chat_id=?2 AND request_id=?3",
         params![next.request,chat,request],
     ).map_err(db_error)?;
+    if status != "completed" || recovery["recovery_mode"] == "continue" {
+        crate::ui_schedules::continue_email_result(db, chat, &request, &next.request)?;
+    }
     Ok(())
 }
 pub(crate) fn expected(payload: &Value, row: &Value) -> ApiResult<()> {

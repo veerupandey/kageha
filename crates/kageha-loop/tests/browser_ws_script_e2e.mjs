@@ -293,8 +293,14 @@ try {
   const scriptTurn = ok("/api/chat/send", { session_id: chat, client_request_id: "script-1", message: "script allowed" });
   const approval = await until(async () => (await ok(`/api/sessions/${chat}`)).pending_approval);
   assert.equal(approval.action, "browser_script");
+  const approvalInInbox = async () => (await ok("/api/work-inbox")).attention.find(item => item.session === chat);
+  const inboxApproval = await approvalInInbox();
+  assert.equal(inboxApproval.id, approval.approval_id);
+  assert.equal(inboxApproval.turn, approval.turn_id);
+  assert.equal(inboxApproval.kind, "approval");
   await ok("/api/approvals", { approval_id: approval.approval_id, approved: true, scope: "once" });
   const scriptRes = await scriptTurn;
+  assert.equal(await approvalInInbox(), undefined);
   const parsed = JSON.parse(scriptRes.message);
   assert.equal(parsed.status, "completed", scriptRes.message);
   assert.equal(parsed.result.count, 1);

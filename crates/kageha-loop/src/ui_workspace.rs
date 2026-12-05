@@ -426,6 +426,15 @@ fn register_file_changes(
         .lock()
         .map_err(|_| io::Error::other("database unavailable"))?;
     let tx = connection.transaction().map_err(io::Error::other)?;
+    let registered = register_changes_in(&tx, chat, turn, changes, inline_report)?;
+    tx.commit().map_err(io::Error::other)?;
+    Ok(registered)
+}
+
+pub(crate) fn register_changes_in(
+    tx: &rusqlite::Transaction<'_>, chat: &str, turn: &str, changes: &[FileChange],
+    inline_report: Option<&str>,
+) -> io::Result<Vec<String>> {
     let mut registered = Vec::new();
     for change in changes {
         if kageha_workspace::task::is_dependency_path(&change.path) {
@@ -444,8 +453,9 @@ fn register_file_changes(
         )
         .map_err(io::Error::other)?;
         tx.execute(
-            "INSERT OR IGNORE INTO ui_turn_artifacts(chat_id,turn_id,path) VALUES (?,?,?)",
-            params![chat, turn, path],
+            "INSERT INTO ui_turn_artifacts(chat_id,turn_id,path,sha256) VALUES (?,?,?,?)
+             ON CONFLICT(chat_id,turn_id,path) DO UPDATE SET sha256=excluded.sha256",
+            params![chat, turn, path, change.sha256],
         )
         .map_err(io::Error::other)?;
         if let Some(markdown) = inline_report {
@@ -459,7 +469,6 @@ fn register_file_changes(
         }
         registered.push(path);
     }
-    tx.commit().map_err(io::Error::other)?;
     Ok(registered)
 }
 

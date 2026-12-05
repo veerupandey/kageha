@@ -74,12 +74,11 @@ pub(crate) fn owned(db: &Database) -> ApiResult<Registry> {
     Ok(registry)
 }
 
-/// Loads the shipped catalog locally, keeping user edits and lifecycle choices intact.
-pub(crate) fn sync_creative_tool_catalog(db: &Database, root: &Path) -> std::io::Result<()> {
-    const NAME: &str = "creative-tool-catalog";
-    const ORIGIN: &str = "bundled:creative-tool-catalog@";
+/// Loads a shipped skill locally, keeping user edits and lifecycle choices intact.
+pub(crate) fn sync_bundled_skill(db: &Database, root: &Path, name: &str) -> std::io::Result<()> {
+    let origin = format!("bundled:{name}@");
     let resources = kageha_resources::Resources::open(root)?;
-    let directory = match resources.directory(Path::new("skills").join(NAME).as_path()) {
+    let directory = match resources.directory(Path::new("skills").join(name).as_path()) {
         Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -91,24 +90,24 @@ pub(crate) fn sync_creative_tool_catalog(db: &Database, root: &Path) -> std::io:
             deadline: None,
         },
     )?;
-    if package.skill.name != NAME {
-        return Err(std::io::Error::other("Invalid creative tool catalog skill name"));
+    if package.skill.name != name {
+        return Err(std::io::Error::other("Bundled skill name does not match its directory"));
     }
     let mut registry = owned(db).map_err(|(_, error)| std::io::Error::other(error))?;
-    let revision = match registry.get(NAME)? {
+    let revision = match registry.get(name)? {
         None => 0,
         Some(record)
             if !record.deleted
                 && !record.degraded
                 && record.package_sha256 != package.sha256
                 // Edits retain the source but change the package digest.
-                && record.source.strip_prefix(ORIGIN) == Some(record.package_sha256.as_str()) =>
+                && record.source.strip_prefix(&origin) == Some(record.package_sha256.as_str()) =>
         {
             record.revision
         }
         Some(_) => return Ok(()),
     };
-    registry.install(&package, &format!("{ORIGIN}{}", package.sha256), Some(revision))?;
+    registry.install(&package, &format!("{origin}{}", package.sha256), Some(revision))?;
     Ok(())
 }
 

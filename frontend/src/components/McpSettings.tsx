@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import { cn } from "../lib/cn";
-import { usePluginRuntime } from "../lib/usePluginRuntime";
 import { McpAssertionCredential } from "./McpAssertionCredential";
 import { McpMtlsCredential } from "./McpMtlsCredential";
 
@@ -18,6 +17,7 @@ type Server = {
   enabled: boolean;
   plugin_enabled?: boolean;
   editable: boolean;
+  connection_error?: string;
   revision?: number;
   extension_fields?: unknown[];
   oauth?: { client_id?: string; callback_url?: string } | null;
@@ -61,7 +61,6 @@ function transportLabel(transport: string): string {
 }
 
 export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (name: string) => void; onConfigure?: (name: string) => void }) {
-  const { runtime, runtimeError } = usePluginRuntime();
   const [servers, setServers] = useState<Server[]>([]);
   const configuredServers = servers.filter(server => !/^zoho-mail-[a-f0-9]{32}$/.test(server.name));
   const [name, setName] = useState("");
@@ -174,7 +173,7 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
       setMailTool("");
       setEnvironment("");
       setTone("ok");
-      setNote("Saved. Use Plugins → Reload active sessions to expose new tools.");
+      setNote("Connection saved.");
     } catch (error) {
       setTone("warn");
       setNote(error instanceof Error ? error.message : "Could not save MCP server");
@@ -208,6 +207,7 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
       setTone("warn");
       setNote(error instanceof Error ? error.message : "Connection test failed");
     } finally {
+      if (server) await load().catch(() => {});
       setBusy("");
     }
   };
@@ -223,7 +223,7 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
       setServers(data.servers || []);
       setJson("");
       setTone("ok");
-      setNote("Imported. Use Plugins → Reload active sessions to expose new tools.");
+      setNote("Connections imported.");
     } catch (error) {
       setTone("warn");
       setNote(error instanceof Error ? error.message : "Invalid MCP JSON");
@@ -369,9 +369,7 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
           </p>
         ) : (
           <div className="grid gap-2.5 sm:grid-cols-2">
-            {configuredServers.map((server) => {
-              const connection = runtime?.mcp.find((row) => row.name === server.name);
-              return (
+            {configuredServers.map((server) => (
               <div key={server.name} className="rounded-2xl border border-line bg-canvas/40 p-3.5">
                 <div className="flex items-start gap-3">
                   <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent-soft text-[0.68rem] font-semibold tracking-wide text-accent">
@@ -390,18 +388,18 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
                   </div>
                 </div>
                 <p className="mt-2 text-xs text-muted">{server.enabled ? "Enabled" : "Disabled"} · {server.origin === "plugin" ? "Provided by plugin" : "Standalone"}</p>
-                {!server.enabled && <div className="flex flex-wrap gap-2">
-                  {!server.oauth && !server.extension_fields?.length && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => void enable(server)}>Enable {server.name}</button>}
-                  {(server.oauth || (server.origin === "plugin" && (server.transport === "http" || server.transport === "streamable_http"))) && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => connectOAuth(server)}>Connect {server.name}</button>}
+                {(!server.enabled || (server.oauth && server.connection_error)) && <div className="flex flex-wrap gap-2">
+                  {!server.enabled && !server.oauth && !server.extension_fields?.length && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => void enable(server)}>Enable {server.name}</button>}
+                  {(server.oauth || (server.origin === "plugin" && (server.transport === "http" || server.transport === "streamable_http"))) && <button type="button" className={`${btnClass} mt-2 bg-accent-soft text-ink`} disabled={busy !== "" || !!oauthPending} onClick={() => connectOAuth(server)}>{server.enabled ? "Reconnect" : "Connect"} {server.name}</button>}
                 </div>}
                 {oauthPending?.name === server.name && <div role="status" className="mt-2 space-y-2 text-xs"><p>Finish authorization in your browser.</p><a href={oauthPending.url} target="_blank" rel="noreferrer" className="text-accent underline">Open authorization</a><button type="button" className="ml-2 underline" onClick={() => { const name = oauthPending.name; ++oauthEpoch.current; setOauthPending(null); void api("/api/mcp/oauth/cancel", { method: "POST", body: JSON.stringify({ name }) }).catch(error => { setTone("warn"); setNote(error instanceof Error ? error.message : "Could not cancel authorization"); }); }}>Cancel authorization</button></div>}
                 {(server.transport === "http" || server.transport === "streamable_http") && <><McpAssertionCredential server={server} onSaved={load} /><McpMtlsCredential server={server} onSaved={load} /></>}
-                {connection && <p className="mt-1 text-xs text-muted">Last recorded in selected session: {connection.ok ? "Connected" : connection.enabled ? "Not connected" : "Disabled"}{connection.error ? ` · ${connection.error}` : ""}</p>}
+                {server.connection_error && <p className="mt-1 text-xs text-warn">{server.connection_error}</p>}
                 <button type="button" className={`${btnClass} mt-2 bg-line/70 text-ink`} disabled={!server.enabled || busy !== ""} onClick={() => void testServer(server)}>Test connection</button>
                 {onConfigure && (server.name === "zoho-mail" || !!server.extension_fields?.length) &&
                   <button type="button" className={`${btnClass} mt-2 text-accent`} onClick={() => onConfigure(server.name)}>Configure {server.name === "zoho-mail" ? "Zoho Mail" : server.name}</button>}
                 {server.plugin && <button type="button" className="mt-2 text-xs text-accent underline" onClick={() => onOpenPlugin?.(server.plugin)}>Plugin: {server.plugin}</button>}
-                {server.editable && !server.extension_fields?.length && <button
+                {server.origin !== "plugin" && server.editable && !server.extension_fields?.length && <button
                   type="button"
                   className={`${btnClass} mt-3 w-full bg-danger-soft text-danger hover:brightness-95`}
                   disabled={busy !== ""}
@@ -410,13 +408,11 @@ export function McpSettings({ onOpenPlugin, onConfigure }: { onOpenPlugin?: (nam
                   {busy === `remove-${server.name}` ? "Removing…" : "Remove"}
                 </button>}
               </div>
-              );
-            })}
+            ))}
           </div>
         )}
       </section>
 
-      {runtimeError && <p role="alert" className="text-sm text-warn">Could not read recorded session connections: {runtimeError}</p>}
       {note ? (
         <p className={cn("text-[0.7rem]", tone === "warn" ? "text-warn" : "text-muted")}>{note}</p>
       ) : null}

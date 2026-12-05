@@ -33,7 +33,7 @@ export function QuickActions() {
   };
 
   return (
-    <div className="flex flex-wrap justify-center gap-2">
+    <div className="flex flex-wrap gap-2">
       {SUGGESTIONS.map((s) => {
         const ActionIcon = s.icon;
         return (
