@@ -37,6 +37,29 @@ jobs:
         env:
           KAGEHA_TEST_HTTPS: ${{ runner.os == 'Linux' && '1' || '0' }}
           KAGEHA_NGINX: /usr/sbin/nginx
+      - if: runner.os == 'macOS'
+        name: Verify browser recovery from the Mac archive
+        run: |
+          set -euo pipefail
+          name=kageha-macos-arm64
+          archive="$PWD/dist/$name.tar.gz"
+          (cd dist && shasum -a 256 -c "$name.tar.gz.sha256")
+          staged=$(mktemp -d "$RUNNER_TEMP/kageha-browser-package.XXXXXXXX")
+          trap 'rm -rf -- "$staged"' EXIT
+          tar -xzf "$archive" -C "$staged"
+          bundle="$staged/$name"
+          test "$(head -1 "$bundle/RELEASE-INFO")" = "revision=$(git rev-parse HEAD)"
+          grep -Fxq 'checkout=clean' "$bundle/RELEASE-INFO"
+          chrome='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          test -x "$chrome"
+          KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
+            KAGEHA_RUNTIME_BIN="$bundle/bin/kageha-runtime-service" KAGEHA_TEST_RESOURCE_DIR="$bundle/share/kageha" \
+            KAGEHA_TEST_MANAGED_BROWSER="$chrome" \
+              node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs | tee "$staged/report.json"
+          digest=$(awk '{print $1}' "$archive.sha256")
+          jq -e --arg sha "$digest" 'select(.passed == true) |
+            {archiveSha256: $sha, browserVersion, metricWindows, passed}' \
+            "$staged/report.json" > dist/mac-browser-qualification.json
       - if: runner.os == 'Linux'
         name: Start and restart the packaged systemd installation
         run: |
@@ -85,6 +108,7 @@ jobs:
           path: |
             dist/kageha-*.tar.gz*
             dist/docker-qualification.log
+            dist/mac-browser-qualification.json
           if-no-files-found: error
   linux-qualification:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.qualify_linux)
@@ -162,11 +186,16 @@ jobs:
         run: |
           set -euo pipefail
           archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
+          qualified_mac=$(jq -er 'select(.passed == true) | .archiveSha256' mac-browser-qualification.json)
           assets=()
           for archive in "${archives[@]}"; do
             digest=$(sha256sum -- "$archive")
             if ! printf '%s\n' "$digest" | cmp -s -- - "$archive.sha256"; then
               echo "::error::Missing or invalid release archive or checksum for $archive."
+              exit 1
+            fi
+            if [[ "$archive" == kageha-macos-arm64.tar.gz && "${digest%% *}" != "$qualified_mac" ]]; then
+              echo "::error::The Mac archive does not match the packaged browser qualification."
               exit 1
             fi
             assets+=("$archive" "$archive.sha256")
