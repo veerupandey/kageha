@@ -22,7 +22,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "docx-preview": "^0.4.1",
-    "dompurify": "^3.4.12",
+    "dompurify": "^3.5.0",
     "highlight.js": "11.11.1",
     "katex": "^0.19.1",
     "lucide-react": "^1.30.0",
