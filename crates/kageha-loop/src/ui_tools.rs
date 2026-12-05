@@ -3460,16 +3460,7 @@ impl Tools<'_> {
             compact_form_observation(&mut snapshot);
             return Ok(snapshot.to_string());
         }
-        let selected_tab = selection["tabs"]
-            .as_array()
-            .and_then(|tabs| {
-                tabs.iter()
-                    .find(|tab| tab["target_id"] == selection["target_id"])
-            })
-            .cloned()
-            .unwrap_or(Value::Null);
-        let destination = selected_tab["url"]
-            .as_str()
+        let destination = approved_tab_url(&selection)
             .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
             .ok_or_else(|| io::Error::other("Open a website before sending browser input"))?
             .to_owned();
@@ -3477,6 +3468,9 @@ impl Tools<'_> {
             kageha_tools::browser::validate_click_expectation(args)?;
         }
         if name == "browser_upload" {
+            if approved_document(&selection).is_none() {
+                return Err(approval_binding_changed("The upload page is unreadable. Observe the original tab before requesting approval."));
+            }
             let target = args["target"].as_str().unwrap_or("");
             if target.trim().is_empty() || target.len() > 512
                 || target.strip_prefix('e').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) {
@@ -3659,23 +3653,42 @@ impl Tools<'_> {
         };
         let client = web_browser::connect(self.db, self.chat, "agent")?;
         if client.epoch != approved_epoch {
-            return Err(io::Error::other(
-                "Browser restarted during approval. Take a fresh snapshot.",
-            ));
+            return Err(approval_binding_changed("The browser restarted during approval. Observe the original tab again."));
         }
         let (mut client, authority) = web_browser::claim(self.db, self.chat, "agent", false)?;
         let result = (|| {
-            let current = client.selection()?;
-            if client.epoch != approved_epoch || !same_approval_target(&selection, &current) {
-                return Err(io::Error::other(
-                    "Browser selection changed during approval. Take a fresh snapshot.",
-                ));
+            let mut current = client.selection()?;
+            if client.epoch != approved_epoch {
+                return Err(approval_binding_changed("The browser restarted during approval. Observe the original tab again."));
             }
-            let current_tab = current["tabs"].as_array().and_then(|tabs| {
-                tabs.iter().find(|tab| tab["target_id"] == current["target_id"])
-            });
-            if current_tab.is_none_or(|tab| tab["url"] != destination) {
-                return Err(io::Error::other("Approval destination changed"));
+            if name == "browser_upload"
+                && current["document_id"].as_str() == Some("")
+                && same_approved_tab(&selection, &current)
+            {
+                // The daemon keeps a 250 ms cooldown after a renderer attach
+                // failure. Read the same tab once after that cooldown.
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "turn cancelled"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(275));
+                if self.machine.is_none() && self.remote.is_null() {
+                    web_browser::require_managed_target(self.db, self.chat)?;
+                }
+                current = client.call_controlled("browser_selection", json!({}), None,
+                    &browser_client::unique_id(), &kageha_contracts::execution::Control {
+                        cancelled: self.cancel,
+                        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+                    })?;
+            }
+            let approved = if name == "browser_upload" {
+                // The upload grant carries the exact loader and URL into the daemon.
+                // Viewport and renderer availability may change the binding revision.
+                same_approved_document(&selection, &current)
+            } else {
+                same_approval_target(&selection, &current)
+            };
+            if !approved {
+                return Err(approval_binding_changed("The approved page is no longer verified. Observe the original tab before continuing."));
             }
             let selection = current;
             if let Some(held) = browser_write_handoff(self.db, self.chat, name, args, &selection)? {
@@ -3760,7 +3773,8 @@ impl Tools<'_> {
                 };
                 let report=client.call("run_script",json!({"version":3,"code":code,
                     "browser_id":selection["browser_id"],"binding_id":selection["binding_id"],"target_id":selection["target_id"],
-                    "upload":{"origin":origin,"files":[{"path":staged_path,"sha256":file["sha256"]}]}}),Some(&authority));
+                    "upload":{"origin":origin,"destination":{"url":destination,"document_id":selection["document_id"]},
+                        "files":[{"path":staged_path,"sha256":file["sha256"]}]}}),Some(&authority));
                 let _ = std::fs::remove_file(destination_dir.join(filename));
                 let _ = std::fs::remove_dir(&destination_dir);
                 if let (Some(fingerprint), Ok(value)) = (reservation, &report) {
@@ -3881,8 +3895,8 @@ impl Tools<'_> {
                     crate::ui_verification::mcp_code(self.db, self.chat, self.turn, &config, sender, recipient, after, self.cancel)?
                 } else { return Err(io::Error::other("Unknown protected mailbox")); };
                 let current = client.selection()?;
-                if !same_approval_target(&selection, &current) || current["tabs"].as_array().and_then(|tabs| tabs.iter().find(|tab| tab["target_id"] == current["target_id"])).is_none_or(|tab| tab["url"] != destination) {
-                    return Err(io::Error::other("Browser selection changed while checking the mailbox"));
+                if !same_approval_target(&selection, &current) {
+                    return Err(approval_binding_changed("The browser page changed while checking the mailbox. Observe the original tab again."));
                 }
                 if self.cancel.load(Ordering::Relaxed) { return Err(io::Error::new(io::ErrorKind::Interrupted, "turn cancelled")); }
                 let control = fresh["controls"].as_array().and_then(|items| items.iter().find(|item| item["ref"] == target));
@@ -5688,19 +5702,43 @@ pub(crate) fn complete_plugin_activation(db: &Database, plugin: &str, server: &s
     tx.commit().map_err(io::Error::other)
 }
 
+fn approved_tab_url(selection: &Value) -> Option<&str> {
+    let target = selection["target_id"].as_str().filter(|id| !id.is_empty())?;
+    selection["tabs"].as_array()?.iter()
+        .find(|tab| tab["target_id"] == target)?["url"].as_str()
+}
+
+fn approved_document(selection: &Value) -> Option<&str> {
+    selection["document_id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn same_approved_tab(approved: &Value, current: &Value) -> bool {
+    ["browser_id", "target_id", "profile"].iter().all(|key| {
+        approved[*key].as_str().is_some_and(|value| !value.is_empty() && current[*key] == value)
+    }) && approved_tab_url(approved).is_some_and(|url| approved_tab_url(current) == Some(url))
+}
+
+fn same_approved_document(approved: &Value, current: &Value) -> bool {
+    same_approved_tab(approved, current)
+        && approved_document(approved).is_some_and(|id| approved_document(current) == Some(id))
+}
+
+fn approval_binding_changed(summary: &str) -> io::Error {
+    io::Error::other(json!({
+        "error_code": "browser_binding_changed", "execution_phase": "not_dispatched",
+        "input_dispatched": false, "retryable": false, "summary": summary,
+    }).to_string())
+}
+
 // Rebind an observed reference after a possibly long approval wait. Never reuse
 // an e-number whose ordering may have changed, and never replay dispatched input.
 // A responsive preview resize changes the binding revision. An approval still
 // applies to the same tab and live document, with a fresh action observation.
 fn same_approval_target(approved: &Value, current: &Value) -> bool {
-    ["browser_id", "target_id", "profile"]
-        .iter()
-        .all(|key| approved[*key] == current[*key])
+    same_approved_document(approved, current)
         && (approved["binding_id"] == current["binding_id"]
-            || ((approved["viewport"] != current["viewport"]
-                || approved["layout"] != current["layout"])
-                && approved["document_id"].as_str().is_some_and(|id| !id.is_empty())
-                && approved["document_id"] == current["document_id"]))
+            || approved["viewport"] != current["viewport"]
+            || approved["layout"] != current["layout"])
 }
 
 fn observed_control<'a>(original:&'a Value,target:&str)->io::Result<Option<&'a Value>> {
@@ -6346,13 +6384,33 @@ mod tests {
 
     #[test]
     fn approval_survives_resize_only_on_the_same_document() {
-        let approved = serde_json::json!({"browser_id":"browser","target_id":"tab","profile":"private","binding_id":"browser:1","document_id":"doc","viewport":{"width":800}});
+        let approved = serde_json::json!({
+            "browser_id": "browser", "target_id": "tab", "profile": "private",
+            "binding_id": "browser:1", "document_id": "doc", "viewport": {"width": 800},
+            "tabs": [{"target_id": "tab", "url": "https://example.com/original"}],
+        });
         let mut resized = approved.clone();
         resized["binding_id"] = serde_json::json!("browser:2");
         resized["viewport"]["width"] = serde_json::json!(640);
         assert!(super::same_approval_target(&approved, &resized));
-        resized["document_id"] = serde_json::json!("new-doc");
-        assert!(!super::same_approval_target(&approved, &resized));
+
+        let mut rebound = approved.clone();
+        rebound["binding_id"] = serde_json::json!("browser:3");
+        assert!(super::same_approved_document(&approved, &rebound));
+        assert!(!super::same_approval_target(&approved, &rebound));
+
+        for (field, replacement) in [
+            ("document_id", ""), ("document_id", "new-doc"), ("target_id", "other-tab"),
+            ("browser_id", "other-browser"), ("profile", "comet"),
+        ] {
+            let mut changed = approved.clone();
+            changed[field] = serde_json::json!(replacement);
+            assert!(!super::same_approved_document(&approved, &changed), "{field}");
+            assert!(!super::same_approval_target(&approved, &changed), "{field}");
+        }
+        let mut changed_url = approved.clone();
+        changed_url["tabs"][0]["url"] = serde_json::json!("https://example.com/other");
+        assert!(!super::same_approved_document(&approved, &changed_url));
     }
 
     #[test]

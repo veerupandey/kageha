@@ -1,5 +1,5 @@
 use crate::action_journal::{Action, Receipt, ReceiptState};
-use crate::actions::{resolve_target, valid_script_locator, Page};
+use crate::actions::{frame_url, resolve_target, valid_script_locator, Page};
 use crate::application_journal::ActionJournal;
 use crate::cdp::{field, Cdp, Result};
 use crate::protocol::{now_ms, Request};
@@ -149,6 +149,15 @@ pub(crate) async fn reconcile(
 pub(crate) struct Approval {
     origin: String,
     files: Vec<ApprovedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<ApprovedDestination>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovedDestination {
+    url: String,
+    document_id: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,6 +183,12 @@ impl Approval {
                         .is_some_and(|(_, host)| host == authority.as_str())
             })
             || !(1..=MAX_FILES).contains(&self.files.len())
+            || self.destination.as_ref().is_some_and(|destination| {
+                destination.document_id.is_empty()
+                    || destination.document_id.len() > 256
+                    || destination.url.is_empty()
+                    || destination.url.len() > 2048
+            })
         {
             return Err("invalid_script_upload_approval");
         }
@@ -195,6 +210,11 @@ impl Approval {
         let frame = page.current_frame(cdp).await?;
         if frame["url"] == "about:blank" || frame["securityOrigin"] != self.origin {
             return Err("script_upload_destination_mismatch");
+        }
+        if let Some(destination) = &self.destination {
+            if frame["loaderId"] != destination.document_id || frame_url(&frame)? != destination.url {
+                return Err("script_upload_destination_mismatch");
+            }
         }
         Ok(())
     }
