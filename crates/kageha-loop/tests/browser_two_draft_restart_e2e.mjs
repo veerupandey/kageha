@@ -166,7 +166,10 @@ function replyFor(payload) {
       call = browserTool("browser_upload", { target: "#resume", path: uploadPath });
     }
     if (step === 2) {
-      assert.equal(result.upload_receipt_ids?.length, 1, results.at(-1).content);
+      if (result.upload_receipt_ids?.length !== 1) {
+        const failure = toolFailure(results.at(-1)?.content);
+        return { role: "assistant", content: `Fixture ${phase} ${id} stopped at upload: ${JSON.stringify(failure)}.` };
+      }
       call = browserTool("browser_inspect", { selector: "#file-status" });
     }
     if (step === 3) assert(result.matches.items.some(item => item.text === `bytes-${id}`));
@@ -596,6 +599,7 @@ try {
 } catch (error) {
   report.error = String(error.stack ?? error);
   if (error.cause) report.errorCause = String(error.cause);
+  report.observedUploads = pageEvents.filter(event => event.kind === "upload").map(event => event.id);
   for (const process of children) {
     if (process.name !== "managed browser" && process.log) console.error(process.name, process.log.slice(-1800));
   }
