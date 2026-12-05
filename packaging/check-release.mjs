@@ -121,6 +121,11 @@ async function api(route, body) {
 try {
   execFileSync('tar', ['-xzf', archive, '-C', home]);
   assert(fs.existsSync(path.join(bundle, 'docs/LINUX_DEPLOYMENT.md')), 'Packaged README must link to the Linux deployment guide');
+  if (process.platform === 'linux') {
+    for (const file of ['kageha-workstation-seccomp.json', 'MOBY-PROFILES-LICENSE']) {
+      assert(fs.existsSync(path.join(bundle, 'share/kageha/linux', file)), `Packaged bundle must include ${file}`);
+    }
+  }
   // Isolate from the tester's macOS Keychain. Linux exercises first-run key generation.
   if (process.platform === 'darwin') Object.assign(env, credentialFixture(home));
   provider.listen(0, '127.0.0.1');

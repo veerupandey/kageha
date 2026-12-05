@@ -53,6 +53,7 @@ if [[ "$os" == Darwin ]]; then
 else
   mkdir -p "$root/share/kageha/linux"
   install -m 644 packaging/linux/kageha.service packaging/linux/kageha.nginx.conf "$root/share/kageha/linux/"
+  install -m 644 docker/desktop/kageha-workstation-seccomp.json docker/desktop/MOBY-PROFILES-LICENSE "$root/share/kageha/linux/"
   install -m 755 packaging/linux/kageha-linux-session "$root/bin/"
 fi
 "$root/bin/kageha" doctor --resources "$root/share/kageha"

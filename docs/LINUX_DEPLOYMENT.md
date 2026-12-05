@@ -33,6 +33,14 @@ The Computer panel can preview one X11 window. After approval, the agent can mov
 
 The service user needs access to the local Docker daemon. Access to that daemon is an administrative privilege on the Kageha server. Load the release workstation image with `docker load -i kageha-desktop-linux-x64.tar.gz`, or build it from the matching checkout with `docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .`. Run `/machine doctor` in Kageha to check the daemon and image. The workstation uses Linux namespaces for Chromium and needs an engine and kernel that allow its Chromium sandbox to start. `/machine status` shows the current workstation state. For an older chat workstation, select **Upgrade Linux desktop** from the execution menu. The prior container remains available as a stopped backup.
 
+On Linux hosts where Docker's default seccomp policy blocks Chromium's Linux sandbox, select the workstation profile from the extracted bundle.
+
+```sh
+KAGEHA_DOCKER_SECCOMP_PROFILE="$PWD/share/kageha/linux/kageha-workstation-seccomp.json" ./start
+```
+
+For the systemd installation, add `Environment=KAGEHA_DOCKER_SECCOMP_PROFILE=/opt/kageha/current/share/kageha/linux/kageha-workstation-seccomp.json` under `[Service]` in a drop-in for `kageha.service` and restart the service. The profile is based on [Moby Profiles seccomp v0.2.1](https://github.com/moby/profiles/tree/seccomp/v0.2.1/seccomp). It applies when Kageha creates a workstation and permits Chromium to start its namespace and seccomp sandboxes while Docker still drops all capabilities and enforces `no-new-privileges`.
+
 ## Diagnose, upgrade, and restore
 
 Check `systemctl status kageha` and `journalctl -u kageha` from the server. The health endpoint requires the same token as the WebUI.

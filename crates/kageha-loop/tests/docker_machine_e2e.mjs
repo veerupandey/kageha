@@ -13,6 +13,7 @@ const repo = fileURLToPath(new URL("../../../", import.meta.url));
 const host = process.env.KAGEHA_LOOP_BIN ?? path.join(repo, "target/debug/kageha-loop");
 const browser = process.env.KAGEHA_BROWSER_BIN ?? path.join(repo, "target/debug/kageha-browser");
 const chromium = process.env.KAGEHA_CHROMIUM ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const seccompProfile = process.env.KAGEHA_DOCKER_SECCOMP_PROFILE;
 const root = fs.mkdtempSync("/tmp/kg-docker-");
 const token = randomBytes(32).toString("hex");
 const browserRoot = path.join(root, "browser");
@@ -148,6 +149,7 @@ try {
     PATH: process.env.PATH, HOME: path.join(root, "home"),
     DOCKER_HOST: docker(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]),
     ...(process.env.KAGEHA_DESKTOP_IMAGE ? { KAGEHA_DESKTOP_IMAGE: process.env.KAGEHA_DESKTOP_IMAGE } : {}),
+    ...(seccompProfile ? { KAGEHA_DOCKER_SECCOMP_PROFILE: seccompProfile } : {}),
     KAGEHA_HOME: path.join(root, "home"), KAGEHA_SERVER_TOKEN: token, KAGEHA_MODEL: "fixture",
     KAGEHA_MODELS_FILE: path.join(root, "models.yaml"), KAGEHA_MODEL_ENV_FILE: path.join(root, "models.env"),
     KAGEHA_LEGACY_SESSIONS_DIR: path.join(root, "legacy"), KAGEHA_BROWSER_STATE_DIR: browserRoot,
@@ -172,6 +174,18 @@ try {
   const computer = await ok(chat + "/computer");
   container = computer.containerName;
   assert.match(container, /^kageha-linux-[a-f0-9]{32}$/);
+  if (seccompProfile) {
+    const policy = JSON.parse(docker(["inspect", "--format", "{{json .HostConfig}}", container]));
+    assert.equal(policy.Privileged, false);
+    assert.deepEqual(policy.CapDrop, ["ALL"]);
+    assert(policy.SecurityOpt.includes("no-new-privileges"));
+    const sandbox = docker(["exec", container, "timeout", "12s", "chromium", "--headless", "--disable-setuid-sandbox",
+      "--disable-background-networking", "--disable-gpu", "--no-first-run", "--user-data-dir=/tmp/kageha-sandbox-proof",
+      "--allow-chrome-scheme-url", "--dump-dom", "chrome://sandbox/"]);
+    assert.match(sandbox, /<td\b[^>]*>\s*Layer 1 Sandbox\s*<\/td>\s*<td\b[^>]*>\s*Namespace\s*<\/td>/i);
+    assert.match(sandbox, /<td\b[^>]*>\s*Seccomp-BPF sandbox\s*<\/td>\s*<td\b[^>]*>\s*Yes\s*<\/td>/i);
+    console.log("Chromium used its namespace and seccomp sandboxes with the workstation policy");
+  }
   assert.equal(docker(["exec", container, "cat", "/work/outputs/proof.txt"]), "docker-proof");
   const terminal = await ok(chat + "/machine/exec", { command: "pwd; printf '%s' \"$KAGEHA_TEST\"" });
   assert.equal(terminal.stdout, "/work/outputs\nworkstation");
@@ -300,6 +314,7 @@ try {
   const legacyWork = path.join(root, "legacy-work");
   fs.mkdirSync(legacyWork);
   docker(["run", "-d", "--name", backup, "--mount", "type=bind,source=" + legacyWork + ",target=/work",
+    ...(seccompProfile ? ["--cap-drop=ALL", "--security-opt=no-new-privileges", "--security-opt", `seccomp=${seccompProfile}`] : []),
     process.env.KAGEHA_DESKTOP_IMAGE || "kageha-desktop:machine-v3"]);
   const database = path.join(root, "state", "native-chats.sqlite");
   execFileSync("/usr/bin/sqlite3", [database,

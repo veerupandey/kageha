@@ -269,6 +269,7 @@ fn new_machine(db: &Database, chat: &str, name: &str) -> io::Result<()> {
         "--tmpfs", "/work/.kageha:ro,mode=0555", "--workdir", "/work"];
     let user;
     let home;
+    let seccomp;
     if cfg!(target_os = "linux") {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
@@ -276,6 +277,13 @@ fn new_machine(db: &Database, chat: &str, name: &str) -> io::Result<()> {
         user = format!("{uid}:{gid}");
         home = mount(&private_directory(db, chat, "machine-home")?, "/home/desktop")?;
         args.extend(["--user", user.as_str(), "--env", "HOME=/home/desktop", "--mount", home.as_str()]);
+        if let Some(path) = std::env::var_os("KAGEHA_DOCKER_SECCOMP_PROFILE") {
+            let path = PathBuf::from(path);
+            let profile = path.to_str().filter(|_| path.is_absolute() && path.is_file())
+                .ok_or_else(|| io::Error::other("KAGEHA_DOCKER_SECCOMP_PROFILE must name an absolute path to a seccomp profile file"))?;
+            seccomp = format!("seccomp={profile}");
+            args.extend(["--security-opt", seccomp.as_str()]);
+        }
     }
     args.push(&image);
     docker(&args, 15, &cancel)?;

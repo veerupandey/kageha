@@ -75,7 +75,8 @@ jobs:
           docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .
           tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
           bundle="$RUNNER_TEMP/kageha-linux-x64"
-          KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
+          KAGEHA_DOCKER_SECCOMP_PROFILE="$bundle/share/kageha/linux/kageha-workstation-seccomp.json" \
+            KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
             KAGEHA_CHROMIUM="$(command -v google-chrome)" node crates/kageha-loop/tests/docker_machine_e2e.mjs | tee dist/docker-qualification.log
           docker save kageha-desktop:machine-v3 | gzip -1 > dist/kageha-desktop-linux-x64.tar.gz
           (cd dist && sha256sum kageha-desktop-linux-x64.tar.gz > kageha-desktop-linux-x64.tar.gz.sha256)
@@ -110,6 +111,7 @@ jobs:
           tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
           docker load -i dist/kageha-desktop-linux-x64.tar.gz
           echo "KAGEHA_TEST_BUNDLE=$RUNNER_TEMP/kageha-linux-x64" >> "$GITHUB_ENV"
+          echo "KAGEHA_DOCKER_SECCOMP_PROFILE=$RUNNER_TEMP/kageha-linux-x64/share/kageha/linux/kageha-workstation-seccomp.json" >> "$GITHUB_ENV"
           echo "KAGEHA_TEST_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Qualify host and SSH routes with a live model
@@ -157,15 +159,16 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          assets=(dist/kageha-*.tar.gz dist/kageha-*.tar.gz.sha256)
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
             jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .draft')
           case "$existing" in
             true)
-              gh release upload "$TAG" dist/*
+              gh release upload "$TAG" "${assets[@]}"
               ;;
             '')
               gh release create "$TAG" --verify-tag --draft --title "Kageha $TAG" \
-                --notes 'Download the archive for your system, extract it, and follow the included README.' dist/*
+                --notes 'Download the archive for your system, extract it, and follow the included README.' "${assets[@]}"
               ;;
             *)
               echo "::error::Expected at most one unpublished release for $TAG"

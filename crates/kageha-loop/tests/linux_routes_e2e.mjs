@@ -122,7 +122,7 @@ function fixtureReply(body) {
 async function start(mode) {
   childLog = '';
   const env = {KAGEHA_DATA_DIR:path.join(state,mode),KAGEHA_WEBUI_PORT:'0',KAGEHA_LINUX_BROWSER:mode};
-  for (const name of ['PATH','HOME','USER','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','KAGEHA_CREDENTIAL_KEY_FILE','DOCKER_HOST','KAGEHA_DESKTOP_IMAGE']) {
+  for (const name of ['PATH','HOME','USER','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','KAGEHA_CREDENTIAL_KEY_FILE','DOCKER_HOST','KAGEHA_DESKTOP_IMAGE','KAGEHA_DOCKER_SECCOMP_PROFILE']) {
     if (process.env[name]) env[name] = process.env[name];
   }
   if (process.env.KAGEHA_TEST_CHROMIUM) env.KAGEHA_LINUX_CHROMIUM = process.env.KAGEHA_TEST_CHROMIUM;
