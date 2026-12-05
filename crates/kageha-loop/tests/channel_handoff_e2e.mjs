@@ -110,7 +110,8 @@ const model = http.createServer(async (req,res) => {
 });
 
 execFileSync("/usr/bin/openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1",
-  "-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1","-keyout",path.join(root,"key.pem"),
+  "-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1",
+  "-addext","basicConstraints=critical,CA:FALSE","-keyout",path.join(root,"key.pem"),
   "-out",path.join(root,"cert.pem")],{stdio:"ignore"});
 const telegram = https.createServer({key:fs.readFileSync(path.join(root,"key.pem")),cert:fs.readFileSync(path.join(root,"cert.pem"))},async (req,res) => {
   const data = await collect(req);
@@ -298,6 +299,7 @@ try {
 
   await api("/api/channels/telegram",{bot_token:"fixture-bot",base_url:botOrigin,allowed_users:"123",enabled:true},
     200,"PUT");
+  assert.equal((await api("/api/channels/telegram/check",{})).ok,true);
   telegramUpdate({number:1,text:"Ask about the fixture finish in Telegram."});
   const telegramQuestion = await until("Telegram-originated exact question link",()=>telegramSent.find(row=>row.text.includes("focus=question")));
   assert(telegramQuestion.text.startsWith(questions));
