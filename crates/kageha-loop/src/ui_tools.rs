@@ -5546,7 +5546,7 @@ impl Tools<'_> {
                     result["manual_handoff"] = handoff;
                 }
             } else if result["browser_access"].is_null() {
-                let returned = web_browser::returned_tab_handoffs(self.db, self.chat, selection)?;
+                let returned = web_browser::returned_tab_handoffs(self.db, self.chat, selection, &result["tab_document_id"])?;
                 if !returned.is_empty() {
                     result["returned_handoffs"] = json!(returned);
                 }

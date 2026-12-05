@@ -1390,6 +1390,7 @@ export function BrowserPanel({ onCollapse, embeddedInWorkspace = false, visible,
       {manualHandoff && (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-3 py-1.5 text-xs text-muted">
           <span role="status">{manualHandoff.state === "reconnect" ? "Reconnect or select the original browser tab to continue" :
+            manualHandoff.state === "document-changed" ? "This form changed. Defer this handoff to continue." :
             manualHandoff.kind === "form" ? (manualHandoff.ready ? `Select the value for ${manualHandoff.field} in this tab` : `Waiting for the live preview to select ${manualHandoff.field}`) :
             manualHandoff.state === "taken" && controlling ? "Finish the verification in this tab" :
             manualHandoff.ready ? "This tab needs your input" : "Waiting for the live preview of the verification tab"}</span>

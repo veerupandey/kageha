@@ -408,7 +408,7 @@ export interface BrowserState {
     mode?: "off" | "shadow" | "active"; reason?: string | null; elapsed_ms?: number; verified_actions?: number;
     last_action?: string; execution?: string; score_metric?: string; cutoff?: number; batch_cutoff?: number; minimum_score?: number | null } | null;
   previewAcknowledgment?: boolean;
-  manualHandoff?: { id: string; tabHandle: string; ready: boolean; state: "waiting" | "taken" | "reconnect"; kind?: "form" | null; field?: string | null } | null;
+  manualHandoff?: { id: string; tabHandle: string; ready: boolean; state: "waiting" | "taken" | "reconnect" | "document-changed"; kind?: "form" | null; field?: string | null } | null;
   previewOnly?: boolean;
   stateUnavailable?: boolean;
   selectedProfile?: string;

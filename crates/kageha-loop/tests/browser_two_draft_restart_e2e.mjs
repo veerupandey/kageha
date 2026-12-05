@@ -2,6 +2,7 @@
 // Requires KAGEHA_LOOP_BIN, KAGEHA_RUNTIME_BIN, and KAGEHA_BROWSER_BIN.
 // Set KAGEHA_TEST_MANAGED_BROWSER to qualify another Chromium executable.
 // --observe-baseline records a failed restoration as evidence and still exits zero.
+// --reject-form-reload verifies that a form handoff cannot outlive its document.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -534,6 +535,29 @@ async function main() {
       await panel("action", { action: "tab_select", tabHandle: expected.tab, controlGeneration });
       assert.equal((await readState()).controlGeneration, controlGeneration);
       report.wrongTabHandbackRejected = true;
+      if (process.argv.includes("--reject-form-reload")) {
+        await panel("action", { action: "reload", controlGeneration });
+        const replacement = await until("reloaded form", async () => {
+          const current = await inspect(expected.tab);
+          return current?.url === expected.document.url && current.nonce !== expected.document.nonce && await readState();
+        });
+        assert.equal(currentTab(replacement), expected.tab);
+        const rejected = await api(scoped + "/browser/lease", {
+          bindingId: replacement.bindingId, action: "return", handoffId: expected.handoff, controlGeneration,
+        });
+        assert.equal(rejected.status, 409, JSON.stringify(rejected));
+        const active = await readState();
+        assert.equal(active.manualHandoff?.id, expected.handoff);
+        assert.equal(active.manualHandoff.state, "document-changed");
+        assert.equal(active.controlGeneration, controlGeneration);
+        await ok(scoped + "/browser/lease", { action: "defer-handoff", handoffId: expected.handoff });
+        await panel("lease", { action: "return", controlGeneration });
+        assert.equal((await readState()).lockedBy, null);
+        assert.equal(pageEvents.filter(event => event.kind === "upload").length, 0);
+        report.formReloadHandoffRejected = true;
+        report.passed = true;
+        return;
+      }
     }
     await panel("action", { action: "click", x: 30, y: 75, button: "left", controlGeneration });
     const type = { action: "type", text: drafts[id].role, controlGeneration };

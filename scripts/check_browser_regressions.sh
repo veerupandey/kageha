@@ -20,6 +20,7 @@ managed_browser="${KAGEHA_TEST_MANAGED_BROWSER:-${KAGEHA_CHROMIUM:-${CHROMIUM_BI
 CHROMIUM_BIN="$managed_browser" node crates/kageha-browser/tests/dead_selected_tab.mjs
 CHROMIUM_BIN="$managed_browser" node crates/kageha-browser/bench/upload-recovery.mjs
 KAGEHA_TEST_MANAGED_BROWSER="$managed_browser" node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs
+KAGEHA_TEST_MANAGED_BROWSER="$managed_browser" node crates/kageha-loop/tests/browser_two_draft_restart_e2e.mjs --reject-form-reload
 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 KAGEHA_RESEARCH_BRIDGE=1 node crates/kageha-loop/tests/research_recovery_e2e.mjs
 for suite in webui_credentials account_access account_mcp; do
