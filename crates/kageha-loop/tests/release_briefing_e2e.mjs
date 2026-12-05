@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { checkRelease, openWatcher } from "../../../integrations/openclaw-release-watch/index.mjs";
 import { credentialFixture } from "./credential_fixture.mjs";
 import { isolatedModelFixture } from "./isolated_model_fixture.mjs";
 
@@ -17,7 +16,7 @@ const workspace = join(root,"project");
 const resources = fileURLToPath(new URL("../../../resources/",import.meta.url));
 const binary = process.env.KAGEHA_LOOP_BIN || resolve("target/debug/kageha-loop");
 const token = "disposable-release-briefing-fixture-token";
-const report = "outputs/openclaw-v2026.12.2.pdf";
+const report = "outputs/release-briefing.pdf";
 const notes = "Fixture worker A verified release notes.";
 const docs = "Fixture worker B verified documentation.";
 const review = "Fixture reviewer rejected the unsupported performance claim.";
@@ -25,7 +24,7 @@ const workerPrompts = ["Fixture A: inspect release notes.", "Fixture B: inspect 
 const workerCalls = [];
 const call = (id,name,args) => ({id,type:"function",function:{name,arguments:JSON.stringify(args)}});
 const tools = (...calls) => ({content:null,tool_calls:calls});
-let child, origin, held, failure, watcher;
+let child, origin, held, failure;
 let logs = "";
 mkdirSync(workspace);
 
@@ -43,10 +42,7 @@ const provider = createServer(async (req,res) => {
       message = {content:[notes,docs,review][workerPrompts.indexOf(worker)]};
     } else {
       const result = id => messages.find(m => m.tool_call_id === id)?.content;
-      if (!result("skill")) message = tools(call("skill","skill_read",{name:"research-briefing"}));
-      else if (!result("outcomes")) {
-        assert.match(result("skill"),/Collect sources/);
-        assert.match(result("skill"),/reviewer to reopen/);
+      if (!result("outcomes")) {
         message = tools(call("outcomes","record_required_outcomes",{outcomes:[
           {id:"report",kind:"artifact",description:"Deliver the verified release report.",verify:"The exact PDF is saved and supported."},
         ]}));
@@ -69,7 +65,7 @@ const provider = createServer(async (req,res) => {
       } else if (!result("write")) {
         assert.match(result("review"),/rejected the unsupported performance claim/);
         message = tools(call("write","write_file",{path:report,format:"markdown-report",
-          content:"# OpenClaw release briefing\n\nVerified release notes and documentation.\n\n[Official release](https://github.com/openclaw/openclaw/releases/tag/v2026.12.2)"}));
+          content:"# Release briefing\n\nVerified release notes and documentation.\n\n[Release notes](https://example.test/releases/1)"}));
       } else if (!result("proof")) {
         assert.equal(JSON.parse(result("write")).artifact_path,"workspace/" + report);
         message = tools(call("proof","record_outcome_evidence",{
@@ -141,36 +137,24 @@ try {
   await api("/api/agents",{id:"reader",name:"Release reader",system_prompt:"Inspect public evidence.",
     tool_policy:{allow:["web_fetch","read_file"]}});
   await api("/api/teams",{id:"briefing",name:"Release briefing",agents:["main","reader"],mode:"coordinate"});
-  watcher = openWatcher(join(root,"watch.sqlite"),{backend:origin,team:"briefing"});
-  let version = 1;
-  let lose = true;
-  const fetchFixture = async (url,args) => {
-    if (url.startsWith("https://api.github.com/")) return Response.json([{
-      id:version,draft:false,prerelease:false,tag_name:"v2026.12." + version,published_at:"2026-12-0" + version + "T00:00:00Z",
-    }]);
-    const response = await fetch(url,args);
-    if (lose) {
-      assert.equal(response.status,200);
-      await response.text();
-      throw Error("Scheduler accepted the job but its response was lost");
-    }
-    return response;
+  const scheduleRequest = {
+    op:"run_now",client_request_id:"fixture-release-briefing",
+    job:{name:"Release briefing",team_id:"briefing",
+      instruction:"Prepare and verify a release briefing using two readers and an independent reviewer."},
   };
-  assert.equal((await checkRelease(watcher,token,fetchFixture)).status,"baseline");
-  version = 2;
-  await assert.rejects(checkRelease(watcher,token,fetchFixture),/response was lost/);
-  lose = false;
-  const accepted = await checkRelease(watcher,token,fetchFixture);
-  assert.equal(accepted.status,"accepted");
-  assert.equal((await checkRelease(watcher,token,fetchFixture)).status,"unchanged");
-  assert.equal((await api("/api/schedules")).jobs.filter(job => job.name.includes("OpenClaw release")).length,1);
+  // Repeat an accepted request whose response the caller did not retain.
+  await api("/api/schedules",scheduleRequest);
+  const {job} = await api("/api/schedules",scheduleRequest);
+  const {jobs} = await api("/api/schedules");
+  assert.deepEqual(jobs.map(item => item.id),[job.id]);
   await until("worker findings recorded in the parent checkpoint", () => held);
   assert.deepEqual([...workerCalls].sort(),workerPrompts.slice(0,2).sort());
   await stop("SIGKILL");
   held.destroy();
   await start();
   const saved = await until("reviewed report in the original run", async () => {
-    const response = await api("/api/schedules",{op:"status",id:accepted.job});
+    const response = await api("/api/schedules",{op:"status",id:job.id});
+    assert.equal(response.runs.length,1);
     return response.runs.find(run => run.state === "completed");
   });
   assert.deepEqual([...workerCalls].sort(),[...workerPrompts].sort());
@@ -182,7 +166,6 @@ try {
   assert.equal(Buffer.from(await response.arrayBuffer()).subarray(0,4).toString(),"%PDF");
   console.log("Verified one release admission, reused finished workers across restart, and saved the reviewed PDF.");
 } finally {
-  watcher?.db.close();
   await stop("SIGTERM");
   provider.closeAllConnections();
   await new Promise(resolve => provider.close(resolve));

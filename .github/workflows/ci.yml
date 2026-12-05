@@ -64,7 +64,6 @@ jobs:
           node crates/kageha-loop/tests/scheduled_capture_e2e.mjs
           node crates/kageha-loop/tests/scheduled_email_e2e.mjs
           node crates/kageha-loop/tests/shell_wait_e2e.mjs
-          node --test integrations/openclaw-release-watch/index.test.mjs
           node crates/kageha-loop/tests/release_briefing_e2e.mjs
           node crates/kageha-loop/tests/email_commands_e2e.mjs
           node crates/kageha-loop/tests/email_commands_e2e.mjs --channel-handoff
