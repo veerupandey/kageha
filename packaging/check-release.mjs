@@ -1,4 +1,4 @@
-// Exercise the archive as a new user, outside the checkout and without a paid provider.
+// Exercise the archive or installed Mac app as a new user without a paid provider.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -10,9 +10,15 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { credentialFixture } from '../crates/kageha-loop/tests/credential_fixture.mjs';
 
-const archive = path.resolve(process.argv[2]);
+const source = path.resolve(process.argv[2]);
+const macApp = source.endsWith('.app');
+assert(!macApp || process.platform === 'darwin', 'Run the installed Mac app check on macOS');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kageha release '));
-const bundle = path.join(home, path.basename(archive, '.tar.gz'));
+const bundle = macApp ? path.join(source, 'Contents', 'Resources') : path.join(home, path.basename(source, '.tar.gz'));
+const launcher = macApp ? path.join(source, 'Contents', 'MacOS', 'Kageha') : path.join(bundle, 'start');
+const gui = path.join(home, 'gui');
+const openedUrl = path.join(gui, 'opened-url');
+const clipboard = path.join(gui, 'clipboard');
 const reply = 'Your first Kageha chat is ready.';
 const provider = http.createServer((request, response) => {
   request.resume();
@@ -81,12 +87,25 @@ async function startProxy(upstream) {
 }
 async function start() {
   let log = '';
-  child = spawn(path.join(bundle, 'start'), {cwd: home, env, stdio: ['ignore', 'pipe', 'pipe']});
+  if (macApp) for (const file of [openedUrl, clipboard]) fs.rmSync(file, {force: true});
+  child = spawn(launcher, {cwd: home, env, stdio: ['ignore', 'pipe', 'pipe'], detached: macApp});
   done = once(child, 'exit');
   for (const stream of [child.stdout, child.stderr]) stream.on('data', b => { log += b; });
   for (let i = 0; i < 400; i++) {
-    const match = log.match(/Rust chat service listening on (127\.0\.0\.1:\d+)/);
-    if (match) { base = testTls ? await startProxy(match[1]) : 'http://' + match[1]; return; }
+    const match = macApp
+      ? fs.existsSync(openedUrl) && fs.readFileSync(openedUrl, 'utf8').match(/^http:\/\/(127\.0\.0\.1:\d+)\/$/)
+      : log.match(/Rust chat service listening on (127\.0\.0\.1:\d+)/);
+    if (match && (!macApp || fs.existsSync(clipboard))) {
+      if (macApp) {
+        const token = fs.readFileSync(path.join(home, '.kageha-local/state/server.token'), 'utf8').trim();
+        const copied = fs.readFileSync(clipboard, 'utf8');
+        if (copied.length < token.length) { await sleep(25); continue; }
+        assert.ok(token.length > 0 && copied === token, 'The Mac app must copy its own access token');
+        assert.ok(!log.includes(token), 'The Mac app must keep the access token out of startup output');
+      }
+      base = testTls ? await startProxy(match[1]) : 'http://' + match[1];
+      return;
+    }
     if (child.exitCode !== null || child.signalCode) break;
     await sleep(25);
   }
@@ -102,7 +121,13 @@ async function stop() {
     const descriptor = path.join(home,'.kageha-local/browser/daemon.json');
     const browserPid = fs.existsSync(descriptor) ? JSON.parse(fs.readFileSync(descriptor,'utf8')).pid : undefined;
     child.kill();
-    await done;
+    const exit = macApp ? await Promise.race([done, sleep(15000, null, {ref: false})]) : await done;
+    if (!exit) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+      await done;
+      assert.fail('The Mac app did not stop within 15 seconds');
+    }
+    if (macApp) assert.deepEqual(exit, [0, null], 'The Mac app must shut down cleanly');
     if (browserPid) {
       assert.throws(()=>process.kill(browserPid,0), error=>error.code === 'ESRCH', 'Packaged browser must stop with its launcher');
     }
@@ -119,17 +144,29 @@ async function api(route, body) {
   return value;
 }
 try {
-  execFileSync('tar', ['-xzf', archive, '-C', home]);
+  if (macApp) {
+    fs.mkdirSync(gui);
+    fs.writeFileSync(path.join(gui, 'open'), '#!/bin/sh\nprintf "%s" "$1" > "$KAGEHA_TEST_OPENED_URL"\n', {mode: 0o700});
+    fs.writeFileSync(path.join(gui, 'pbcopy'), '#!/bin/sh\ncat > "$KAGEHA_TEST_CLIPBOARD"\n', {mode: 0o700});
+    Object.assign(env, {PATH: `${gui}:${env.PATH}`, KAGEHA_TEST_OPENED_URL: openedUrl, KAGEHA_TEST_CLIPBOARD: clipboard});
+  } else {
+    execFileSync('tar', ['-xzf', source, '-C', home]);
+  }
   assert(fs.existsSync(path.join(bundle, 'docs/LINUX_DEPLOYMENT.md')), 'Packaged README must link to the Linux deployment guide');
   // Isolate from the tester's macOS Keychain. Linux exercises first-run key generation.
   if (process.platform === 'darwin') Object.assign(env, credentialFixture(home));
+  if (macApp) {
+    const doctor = execFileSync(launcher, ['--doctor'], {cwd: home, env, encoding: 'utf8'});
+    assert.equal(JSON.parse(doctor).ready, true, 'The installed Mac app doctor must find its binaries and resources');
+  }
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
   await start();
   const browserDescriptor = path.join(home,'.kageha-local/browser/daemon.json');
   for (let i=0; i<200 && !fs.existsSync(browserDescriptor); i++) await sleep(25);
   assert(fs.existsSync(browserDescriptor), 'Packaged browser service must be ready');
-  const token = execFileSync(path.join(bundle, 'start'), ['token'], {env, encoding: 'utf8'}).trim();
+  const token = macApp ? fs.readFileSync(clipboard, 'utf8')
+    : execFileSync(path.join(bundle, 'start'), ['token'], {env, encoding: 'utf8'}).trim();
   const login = await transport(base + '/login', {
     method: 'POST', body: new URLSearchParams({token}), redirect: 'manual', headers: {'Content-Type':'application/x-www-form-urlencoded'}
   });
@@ -158,7 +195,8 @@ try {
   assert.ok(await hasReply(), 'Login and chat must survive a restart');
   console.log('Release passed first login, web assets, provider setup, first reply, and restart.');
 } finally {
-  await stop();
-  provider.close();
-  fs.rmSync(home, {recursive: true, force: true});
+  try { await stop(); } finally {
+    provider.close();
+    fs.rmSync(home, {recursive: true, force: true});
+  }
 }
