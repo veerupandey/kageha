@@ -93,49 +93,19 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   {
     id: "browser",
     label: "/browser",
-    description: "Browser backend status / select",
-    kind: "browser",
-  },
-  {
-    id: "browser-list",
-    label: "/browser list",
-    description: "List browser backends",
+    description: "Open this chat’s Browser panel",
     kind: "browser",
   },
   {
     id: "browser-comet",
     label: "/browser comet",
-    description: "Use logged-in Comet CDP",
-    kind: "browser",
-  },
-  {
-    id: "browser-lightpanda",
-    label: "/browser lightpanda",
-    description: "Private browser session",
-    kind: "browser",
-  },
-  {
-    id: "browser-chromium",
-    label: "/browser chromium",
-    description: "Warm Chromium headless pool",
-    kind: "browser",
-  },
-  {
-    id: "browser-headless",
-    label: "/browser headless",
-    description: "Interactive headless Chromium",
-    kind: "browser",
-  },
-  {
-    id: "browser-diagnose",
-    label: "/browser diagnose",
-    description: "Console, network, and performance diagnostics for a URL",
+    description: "Open the Browser panel to choose Comet",
     kind: "browser",
   },
   {
     id: "research",
     label: "/research",
-    description: "Blink research (native, no LLM loop)",
+    description: "Start a research request in chat",
     kind: "browser",
   },
   {
@@ -277,7 +247,7 @@ export function filterSlashByCapabilities(
       cmds.push({
         id: "comet",
         label: "/comet",
-        description: "Logged-in browser · start / status",
+        description: "Open the Browser panel to choose Comet",
         kind: "browser",
       });
     }

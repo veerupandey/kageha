@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applySlashCommand,
   filterSlashCommands,
@@ -195,16 +195,58 @@ describe("meta-only slash (must not mint sessions)", () => {
     expect(isMetaOnlySlash("/computer_use open Chrome")).toBe(false);
     expect(isMachineAdminSlash("/machine install deps")).toBe(false);
     expect(isMetaOnlySlash("/machine install deps")).toBe(false);
+    expect(isMetaOnlySlash("/browser navigate to https://example.test/")).toBe(false);
+    expect(isMetaOnlySlash("/browser diagnose https://example.test/")).toBe(false);
   });
 });
 
+
+describe("Browser slash navigation", () => {
+  it.each([
+    { command: "/browser", sessionId: "origin", reveal: true },
+    { command: "/browser status", sessionId: "origin", reveal: true },
+    { command: "/browser comet", sessionId: "origin", reveal: true, tip: "Choose Comet in the Browser profile menu." },
+    { command: "/browser", sessionId: null, reveal: false, tip: "Open a chat to use its Browser panel." },
+    { command: "/browser", sessionId: "origin", enabled: false, reveal: false, tip: "The Browser panel is unavailable." },
+    { command: "/browser comet", sessionId: "origin", reveal: false, switchChat: true },
+  ])("routes $command using the chat’s panel", async ({ command, sessionId, reveal, tip, switchChat, enabled = true }) => {
+    const previous = useAppStore.getState();
+    const pinLiveSurface = vi.fn();
+    const setPrefs = vi.fn();
+    const showToast = vi.fn();
+    useAppStore.setState({
+      sessionId, draft: command, pinLiveSurface, setPrefs, showToast,
+      capabilities: { ...previous.capabilities, browserApi: enabled },
+    });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    try {
+      const sending = useAppStore.getState().sendMessage();
+      if (switchChat) useAppStore.setState({ sessionId: "other", draft: "Other draft" });
+      await sending;
+      if (reveal) {
+        expect(pinLiveSurface).toHaveBeenCalledExactlyOnceWith("browser");
+        expect(setPrefs).toHaveBeenCalledExactlyOnceWith({ rightPanelCollapsed: false });
+      } else {
+        expect(pinLiveSurface).not.toHaveBeenCalled();
+        expect(setPrefs).not.toHaveBeenCalled();
+      }
+      if (tip) expect(showToast).toHaveBeenCalledExactlyOnceWith(tip);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(useAppStore.getState().draft).toBe(switchChat ? "Other draft" : "");
+    } finally {
+      vi.unstubAllGlobals();
+      useAppStore.setState(previous);
+    }
+  });
+});
 
 describe("catalog command contexts", () => {
   it("completes underscored skills", () => {
     expect(getSlashContext("/my_skill", 9)?.query).toBe("my_skill");
   });
   it("completes subcommands without treating task arguments as commands", () => {
-    expect(getSlashContext("/browser ch", 11, SLASH_COMMANDS)?.query).toBe("browser ch");
+    expect(getSlashContext("/browser co", 11, SLASH_COMMANDS)?.query).toBe("browser co");
     expect(getSlashContext("/permissions ", 13, SLASH_COMMANDS)?.query).toBe("permissions ");
     expect(getSlashContext("/research explain gravity", 25, SLASH_COMMANDS)).toBeNull();
   });

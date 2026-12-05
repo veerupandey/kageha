@@ -946,6 +946,17 @@ export function isMachineAdminSlash(text: string): boolean {
   return MACHINE_ADMIN_ACTIONS.has(parts[1].toLowerCase());
 }
 
+const BROWSER_PANEL_COMMANDS = new Set([
+  "/browser", "/browser help", "/browser status", "/browser list",
+  "/browser chromium", "/browser headless", "/browser lightpanda",
+  "/browser comet", "/browser comet start", "/browser comet status",
+  "/comet", "/comet start", "/comet status",
+]);
+
+export function isBrowserPanelSlash(text: string): boolean {
+  return BROWSER_PANEL_COMMANDS.has(text.trim().toLowerCase().replace(/\s+/g, " "));
+}
+
 /**
  * Slash that should never mint a chat session / agent turn by itself:
  * mode-only, bare skill prefixes, computer/browser/machine admin.
@@ -956,15 +967,7 @@ export function isMetaOnlySlash(text: string): boolean {
   if (isModeOnlyComposerText(t)) return true;
   if (isComputerAdminSlash(t)) return true;
   if (isMachineAdminSlash(t)) return true;
-  const low = t.toLowerCase();
-  if (
-    low === "/browser" ||
-    low.startsWith("/browser ") ||
-    low === "/comet" ||
-    low.startsWith("/comet ")
-  ) {
-    return true;
-  }
+  if (isBrowserPanelSlash(t)) return true;
   // Bare skill invoke with no task body: `/computer_use` or `/web_research`
   if (/^\/[a-z][a-z0-9_-]*$/i.test(t) && !isModeOnlyComposerText(t)) {
     const id = t.slice(1).toLowerCase();

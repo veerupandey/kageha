@@ -56,6 +56,7 @@ import {
   suppressCredentialApproval,
   beginApprovalResolution,
   finishApprovalResolution,
+  isBrowserPanelSlash,
   isComputerAdminSlash,
   isMachineAdminSlash,
   isMetaOnlySlash,
@@ -3022,16 +3023,11 @@ export const useAppStore = create<AppState>((set, get) => {
           dispatchNativeAdminSlash(text);
           return;
         }
-        if (
-          (low === "/browser" ||
-            low.startsWith("/browser ") ||
-            low === "/comet" ||
-            low.startsWith("/comet ")) &&
-          get().capabilities.browserApi !== false
-        ) {
-          const { dispatchNativeAdminSlash } = await import("../lib/slash");
+        if (isBrowserPanelSlash(text)) {
+          const origin = get();
           set({ draft: "" });
-          dispatchNativeAdminSlash(text);
+          const { dispatchNativeAdminSlash } = await import("../lib/slash");
+          dispatchNativeAdminSlash(text, origin);
           return;
         }
         // Bare `/computer` / `/computer_use` / other skill with no task body.

@@ -2,6 +2,10 @@
 # Build a relocatable native archive from this checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+revision=$(git rev-parse HEAD)
+tag=$(git describe --tags --exact-match "$revision" 2>/dev/null || true)
+checkout_state=clean
+if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then checkout_state=dirty; fi
 out=${1:-dist}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -22,6 +26,8 @@ release_dir="${CARGO_TARGET_DIR:-target}${target:+/$target}/release"
 name="kageha-$platform-$arch"
 root="$stage/$name"
 mkdir -p "$root/bin" "$root/share/kageha/webui"
+printf 'revision=%s\ntag=%s\ntarget=%s\ncheckout=%s\n' \
+  "$revision" "$tag" "$platform-$arch" "$checkout_state" > "$root/RELEASE-INFO"
 cargo build --locked --release -p kageha-harness -p kageha-loop -p kageha-workspace -p kageha-browser -p kageha-runtime-service \
   --bin kageha --bin kageha-loop --bin kageha-shell-service --bin kageha-browser --bin kageha-runtime-service
 npm --prefix frontend ci

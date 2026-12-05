@@ -142,6 +142,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build, linux-qualification]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-draft-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -151,21 +154,52 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Create a draft with the tested downloads
+        working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
+          assets=()
+          for archive in "${archives[@]}"; do
+            digest=$(sha256sum -- "$archive")
+            if ! printf '%s\n' "$digest" | cmp -s -- - "$archive.sha256"; then
+              echo "::error::Missing or invalid release archive or checksum for $archive."
+              exit 1
+            fi
+            assets+=("$archive" "$archive.sha256")
+          done
           existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .draft')
-          case "$existing" in
+            jq -cs --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] |
+              if length > 1 then error("Multiple releases match the tag") else .[0] // empty end')
+          case "$(jq -r '.draft' <<<"$existing")" in
             true)
-              gh release upload "$TAG" dist/*
+              release_id=$(jq -r '.id' <<<"$existing")
+              remote_assets=$(gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" |
+                jq -cs 'add // []')
+              missing=()
+              for asset in "${assets[@]}"; do
+                remote_state=$(jq -r --arg name "$asset" '.[] | select(.name == $name) |
+                  if .state == "uploaded" then "uploaded:\(.digest)" else "incomplete" end' <<<"$remote_assets")
+                if [[ -z "$remote_state" ]]; then
+                  missing+=("$asset")
+                  continue
+                fi
+                digest=$(sha256sum -- "$asset")
+                if [[ "$remote_state" != "uploaded:sha256:${digest%% *}" ]]; then
+                  echo "::error::Draft asset $asset is incomplete or does not match the qualified release files."
+                  exit 1
+                fi
+              done
+              if ((${#missing[@]})); then
+                gh release upload "$TAG" "${missing[@]}"
+              fi
               ;;
             '')
               gh release create "$TAG" --verify-tag --draft --title "Kageha $TAG" \
-                --notes 'Download the archive for your system, extract it, and follow the included README.' dist/*
+                --notes 'Download the archive for your system, extract it, and follow the included README.' "${assets[@]}"
               ;;
             *)
               echo "::error::Expected at most one unpublished release for $TAG"

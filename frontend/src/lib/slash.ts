@@ -1,6 +1,6 @@
 import { api } from "../api/client";
 import type { AgentMode, SlashCommand } from "../api/types";
-import { isComputerAdminSlash, isMachineAdminSlash } from "../store/helpers";
+import { isBrowserPanelSlash, isComputerAdminSlash, isMachineAdminSlash } from "../store/helpers";
 import { useAppStore } from "../store";
 
 export interface TokenContext {
@@ -240,31 +240,25 @@ function toastApiResult(
   store.showToast(text);
 }
 
-async function postBrowser(command: string) {
-  const store = useAppStore.getState();
-  const cmd = String(command || "/browser").trim();
-  // Don't auto-send (avoids minting a session + recurse via sendMessage).
-  if (store.capabilities.browserApi === false) {
-    store.setDraft(cmd);
-    store.showToast("Browser · API unavailable — press Send");
+function openBrowserPanel(command: string, store: StoreSlice) {
+  if (store.sessionId !== useAppStore.getState().sessionId) return;
+  if (!store.sessionId) {
+    store.showToast("Open a chat to use its Browser panel.");
     return;
   }
-  store.showToast(cmd.startsWith("/research") ? "Research…" : "Browser…");
-  try {
-    const data = await api<{ message?: string; status?: string; ok?: boolean }>(
-      "/api/browser",
-      {
-        method: "POST",
-        body: JSON.stringify({ command: cmd }),
-      },
-    );
-    const full = String(data.message || data.status || "Done");
-    if (store.sessionId) store.appendLocalMessage("assistant", full);
-    toastApiResult(store, data, cmd.startsWith("/research") ? "Research" : "Browser");
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : `Browser failed: ${err}`;
-    if (store.sessionId) store.appendLocalMessage("assistant", msg);
-    store.showToast(msg.slice(0, 180));
+  if (store.capabilities.browserApi === false) {
+    store.showToast("The Browser panel is unavailable.");
+    return;
+  }
+  store.pinLiveSurface("browser");
+  store.setPrefs({ rightPanelCollapsed: false });
+  const words = command.trim().toLowerCase().split(/\s+/);
+  if (words[0] === "/comet" || words[1] === "comet") {
+    store.showToast("Choose Comet in the Browser profile menu.");
+  } else if (words[1] === "lightpanda") {
+    store.showToast("Ask in chat to read public pages.");
+  } else if (words[1] === "chromium" || words[1] === "headless") {
+    store.showToast("Choose a private browser in the Browser profile menu.");
   }
 }
 
@@ -329,9 +323,8 @@ async function postMachine(cmd: string) {
 }
 
 /** Handle native admin slash without creating a chat session. */
-export function dispatchNativeAdminSlash(command: string): boolean {
+export function dispatchNativeAdminSlash(command: string, store = useAppStore.getState()): boolean {
   const cmd = String(command || "").trim();
-  const low = cmd.toLowerCase();
   // Admin only — `/computer <task>` and `/machine <task>` belong in chat.
   if (isComputerAdminSlash(cmd)) {
     void postComputer(cmd);
@@ -341,16 +334,8 @@ export function dispatchNativeAdminSlash(command: string): boolean {
     void postMachine(cmd);
     return true;
   }
-  if (
-    low === "/browser" ||
-    low.startsWith("/browser ") ||
-    low === "/comet" ||
-    low.startsWith("/comet ")
-  ) {
-    const browserCmd = low.startsWith("/comet")
-      ? `/browser ${cmd.replace(/^\//, "")}`
-      : cmd;
-    void postBrowser(browserCmd);
+  if (isBrowserPanelSlash(cmd)) {
+    openBrowserPanel(cmd, store);
     return true;
   }
   return false;
@@ -480,15 +465,13 @@ export function applySlashCommand(
     return "focus-model";
   }
 
-  if (id === "comet") {
-    clearToken();
-    void postBrowser("/browser comet start");
-    return;
-  }
-
-  if (cmd.kind === "browser" || id === "browser" || id.startsWith("browser-") || id.startsWith("research")) {
-    clearToken();
-    const label = String(cmd.label || "").trim();
+  if (cmd.kind === "browser" || id === "browser" || id === "comet" || id.startsWith("browser-") || id.startsWith("research")) {
+    const label = cmd.label?.trim() || (id === "comet" ? "/comet" : "/browser");
+    if (isBrowserPanelSlash(label)) {
+      clearToken();
+      openBrowserPanel(label, store);
+      return;
+    }
     if (label === "/research" || label.startsWith("/research")) {
       const parts = label.split(/\s+/).filter(Boolean);
       if (
@@ -496,6 +479,7 @@ export function applySlashCommand(
         (parts.length === 2 &&
           ["flash", "standard", "deep"].includes(parts[1].toLowerCase()))
       ) {
+        clearToken();
         const prefix =
           parts.length === 1 ? "/research flash " : `${label} `;
         store.setDraft(prefix + store.draft.replace(/^\s*/, ""));
@@ -503,7 +487,7 @@ export function applySlashCommand(
         return;
       }
     }
-    void postBrowser(label || "/browser");
+    replaceTokenInDraft(start, end, `${label} `);
     return;
   }
 

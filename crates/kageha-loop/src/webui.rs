@@ -2558,7 +2558,8 @@ pub(crate) fn handle(
             "/api/peers/grants" => Some(json!({"grants":[]})),
             "/api/slash-catalog" => {
                 let mut commands=vec![json!({"id":"plan","label":"/plan","kind":"mode","description":"Review a plan before execution"}),
-                    json!({"id":"goal","label":"/goal","kind":"mode","description":"Keep working toward a saved objective"})];
+                    json!({"id":"goal","label":"/goal","kind":"mode","description":"Keep working toward a saved objective"}),
+                    json!({"id":"browser","label":"/browser","kind":"browser","description":"Open this chat’s Browser panel"})];
                 commands.extend(crate::ui_plugin_components::slash_commands(&db).unwrap_or_default());
                 Some(json!({"commands":commands,"capabilities":{"browser":crate::browser_client::configured(),"computer":crate::computer_host::configured() || crate::docker_desktop::installed()
                     || crate::linux_session::local_mode()==Some("desktop") || crate::ui_remote::desktop_configured(&db),"machine":crate::docker_desktop::installed(),"models":true}}))
