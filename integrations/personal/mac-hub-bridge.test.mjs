@@ -377,8 +377,18 @@ input.once("line", (line) => {
     assert.match(research.text, /\/fixture\/alpha/);
     assert.match(research.text, /\/fixture\/beta/);
     const mismatch = sentRows().find((row) => row.text.includes("I found the mismatch."));
-    assert.ok(mismatch.text.startsWith("That’s stressful, especially when the two amounts disagree."));
-    assert.ok(mismatch.text.endsWith(pilotEmojis));
+    const [answer, link] = mismatch.text.split("\n\nOpen your private Kageha task:\n");
+    assert.ok(answer.startsWith("That’s stressful, especially when the two amounts disagree."));
+    assert.ok(answer.endsWith(pilotEmojis));
+    const invoiceTask = tenants.owner1.prepare("SELECT session,turn FROM tasks WHERE text=? ORDER BY id DESC LIMIT 1")
+      .get(cases.at(-1)[0]);
+    const destination = new URL(link);
+    assert.equal(destination.origin, origin);
+    assert.equal(destination.pathname, "/workspace/");
+    assert.deepEqual([...destination.searchParams], [
+      ["session", invoiceTask.session], ["turn", invoiceTask.turn],
+      ["workItem", invoiceTask.turn], ["focus", "result"],
+    ]);
     const artifact = await until(() => sentRows().slice(firstCapabilitySend).find((row) =>
       row.chat_id === 1 && row.text.includes("/api/personal/files/")),
       "Generated image link did not arrive in iMessage");

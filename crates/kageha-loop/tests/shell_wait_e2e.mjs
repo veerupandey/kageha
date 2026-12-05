@@ -2,25 +2,28 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { credentialFixture } from "./credential_fixture.mjs";
 import { isolatedModelFixture } from "./isolated_model_fixture.mjs";
 
-const root = mkdtempSync(join(tmpdir(), "kageha-shell-wait-"));
+const root = mkdtempSync(join(tmpdir(), "ksw-"));
 const state = join(root, "state");
 const workspace = join(root, "project");
 const token = "disposable-shell-wait-fixture-token";
 const resumePrompt = "Wait for the fixture command.";
 const stopPrompt = "Stop this fixture before it finishes.";
 const binary = process.env.KAGEHA_LOOP_BIN || resolve("target/debug/kageha-loop");
+const shellBinary = resolve(process.env.KAGEHA_SHELL_SERVICE_BIN || join(dirname(binary), "kageha-shell-service"));
+const shellSocket = join(root, "shell.sock");
+const fixtureEnv = {PATH:process.env.PATH, HOME:root, ...credentialFixture(root), ...isolatedModelFixture(root)};
 const starts = new Map();
 const confirmations = new Map();
-let host, origin, failure;
+let host, shell, origin, failure;
 let logs = "";
 mkdirSync(workspace);
 
@@ -43,7 +46,7 @@ const provider = createServer(async (req,res) => {
     let message;
     if (outcome?.tool_call_id === "wait-shell") {
       const status = JSON.parse(outcome.content);
-      assert.equal(status.exit_code, 0);
+      assert.equal(status.exit_code, 0, `Unexpected shell wait result: ${JSON.stringify(status)}`);
       assert(status.files_changed.some(file => file.artifact_path === "workspace/outputs/shell.txt"));
       confirmations.set(request,(confirmations.get(request) ?? 0) + 1);
       message = {content:"The shell finished and saved its report."};
@@ -75,7 +78,8 @@ async function until(label, observe) {
 async function start() {
   origin = undefined;
   host = spawn(binary, ["serve",workspace,state,"127.0.0.1:0"], {
-    env:{PATH:process.env.PATH, HOME:root, ...credentialFixture(root), ...isolatedModelFixture(root),
+    env:{...fixtureEnv, KAGEHA_SHELL_SERVICE:"process", KAGEHA_SHELL_SERVICE_BIN:shellBinary,
+      KAGEHA_SHELL_SERVICE_SOCKET:shellSocket,
       KAGEHA_SERVER_TOKEN:token, KAGEHA_LEGACY_SESSIONS_DIR:join(root,"empty"),
       KAGEHA_PROVIDER_URL:"http://127.0.0.1:" + provider.address().port + "/v1/chat/completions",
       KAGEHA_MODEL:"shell-wait-fixture"},
@@ -91,10 +95,10 @@ async function start() {
   await until("backend startup", () => origin);
 }
 
-async function stop(signal) {
-  if (!host || host.exitCode !== null || host.signalCode !== null) return;
-  const exit = once(host,"exit");
-  host.kill(signal);
+async function stop(child, signal) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const exit = once(child,"exit");
+  child.kill(signal);
   await exit;
 }
 
@@ -127,10 +131,19 @@ async function waiting(message, request) {
 try {
   provider.listen(0,"127.0.0.1");
   await once(provider,"listening");
+  // Keep the sandbox owner alive while the host restarts.
+  shell = spawn(shellBinary, ["--socket",shellSocket,"--toolchains",join(fixtureEnv.KAGEHA_HOME,"toolchains")], {
+    env:fixtureEnv, stdio:["ignore","ignore","pipe"],
+  });
+  shell.on("error", error => { failure = error; });
+  shell.stderr.on("data", chunk => { logs += chunk; });
+  await until("shell service startup", () => statSync(shellSocket,{throwIfNoEntry:false})?.isSocket());
   await start();
   const first = await waiting(resumePrompt,"sleep-and-restart");
   assert.equal(confirmations.size,0);
-  await stop("SIGKILL");
+  await stop(host,"SIGKILL");
+  assert.equal(shell.exitCode, null);
+  assert.equal(shell.signalCode, null);
   await first.submitted;
   writeFileSync(join(state,"sessions",first.session,"workspace","wait-gate"), "");
   await start();
@@ -149,7 +162,7 @@ try {
   const cancelled = await waiting(stopPrompt,"sleep-and-stop");
   assert.equal((await api("/api/chat/cancel",{session_id:cancelled.session,turn_id:cancelled.wait.turn_id})).cancelled,true);
   await cancelled.submitted;
-  await stop("SIGTERM");
+  await stop(host,"SIGTERM");
   writeFileSync(join(state,"sessions",cancelled.session,"workspace","wait-gate"), "");
   await start();
   const cancelledState = await api("/api/sessions/" + cancelled.session);
@@ -158,7 +171,8 @@ try {
   assert.equal(starts.get(stopPrompt),1);
   console.log("Verified one shell continuation across restart and a stopped wait that stayed cancelled.");
 } finally {
-  await stop("SIGTERM");
+  await stop(host,"SIGTERM");
+  await stop(shell,"SIGTERM");
   provider.closeAllConnections();
   await new Promise(resolve => provider.close(resolve));
   rmSync(root,{recursive:true,force:true});
