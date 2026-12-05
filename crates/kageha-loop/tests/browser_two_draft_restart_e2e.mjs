@@ -166,7 +166,7 @@ function replyFor(payload) {
       call = browserTool("browser_upload", { target: "#resume", path: uploadPath });
     }
     if (step === 2) {
-      if (result.upload_receipt_ids?.length !== 1) {
+      if (result.status !== "completed" || result.error_code || result.upload_receipt_ids?.length !== 1) {
         const failure = toolFailure(results.at(-1)?.content);
         return { role: "assistant", content: `Fixture ${phase} ${id} stopped at upload: ${JSON.stringify(failure)}.` };
       }
@@ -223,11 +223,11 @@ function draftPage(id, nonce) {
     };
     document.querySelector('#resume').onchange = async e => {
       const file = e.target.files[0];
+      // Consume the file immediately, as widgets do when they replace the input state.
+      e.target.value = '';
       const bytes = await file.text();
       document.querySelector('#file-status').textContent = bytes;
       await event('upload', { name: file.name, bytes });
-      // Permit independent detection of a repeated setFileInputFiles call with identical bytes.
-      e.target.value = '';
     };
   </script>`;
 }

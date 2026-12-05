@@ -21,6 +21,7 @@ const MAX_FILES: usize = 8;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const STAGE_PREFIX: &str = "browser-upload-";
 const STAGE_SUFFIX_LENGTH: usize = 6;
+const READBACK_GROUP: &str = "kageha-upload-readback";
 
 /// Approved names and destination survive input replacement and daemon restarts.
 /// They prove the requested attachment, not a server-side application submission.
@@ -491,7 +492,9 @@ impl Uploads {
         journal.authorize(request).await?;
         check_live(request, stop)?;
         journal.begin(receipt).await?;
+        let capture = arm_file_capture(cdp, &page, &object, count, request.deadline_ms).await;
         let ready = async {
+            let capture = capture.as_ref().map_err(|error| *error)?;
             page.check_document(cdp).await?;
             if resolve_target(cdp, &page, snapshot, locator).await? != node
                 || !page
@@ -502,19 +505,24 @@ impl Uploads {
             }
             journal.authorize(request).await?;
             approval.check_destination(&page, cdp).await?;
-            check_live(request, stop)
+            check_live(request, stop)?;
+            Ok(capture.as_str())
         }
         .await;
-        if let Err(error) = ready {
-            journal
-                .finish(
-                    &request.workspace_id,
-                    &request.request_id,
-                    ReceiptState::NotDispatched,
-                )
-                .await?;
-            return Err(error);
-        }
+        let capture = match ready {
+            Ok(capture) => capture,
+            Err(error) => {
+                release_file_capture(cdp, &page, capture.as_deref().ok()).await;
+                journal
+                    .finish(
+                        &request.workspace_id,
+                        &request.request_id,
+                        ReceiptState::NotDispatched,
+                    )
+                    .await?;
+                return Err(error);
+            }
+        };
 
         let files: Vec<_> = staged.files.iter().map(|file| json!(file.path)).collect();
         // Retain the copies before sending CDP. Chromium reads them lazily, including
@@ -537,7 +545,7 @@ impl Uploads {
                     ReceiptState::Returned,
                 )
                 .await?;
-            let files = read_files(cdp, &page, &object, &staged.files).await?;
+            let files = read_files(cdp, &page, capture, &staged.files).await?;
             page.check_document(cdp).await?;
             journal
                 .finish(
@@ -549,6 +557,7 @@ impl Uploads {
             Ok::<_, &'static str>(json!({"files": files}))
         }
         .await;
+        release_file_capture(cdp, &page, confirmed.is_err().then_some(capture)).await;
         confirmed.map_err(|_| "script_upload_unconfirmed")
     }
 }
@@ -569,48 +578,87 @@ fn check_live(request: &Request, stop: &watch::Receiver<bool>) -> Result<()> {
     Ok(())
 }
 
-async fn read_files(
+async fn arm_file_capture(
     cdp: &mut Cdp,
     page: &Page,
     object: &str,
-    expected: &[StagedFile],
-) -> Result<Vec<Value>> {
-    const GROUP: &str = "kageha-upload-readback";
-    let verified = async {
-        // Capture a single FileList before checking its individual File objects.
-        let snapshot = cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
-            "objectId": object, "objectGroup": GROUP,
-            "functionDeclaration": "function(count) { return this.isConnected && this.files?.length === count ? Array.from(this.files) : null; }",
-            "arguments": [{"value": expected.len()}],
-        })).await?;
-        let snapshot = field(&snapshot["result"], "objectId")?;
-        let properties = cdp.call(Some(&page.session), "Runtime.getProperties", json!({
-            "objectId": snapshot, "ownProperties": true,
-        })).await?;
-        let properties = properties["result"].as_array().ok_or("cdp_invalid_reply")?;
-        if properties.len() != expected.len() + 1
-            || !properties.iter().any(|property| property["name"] == "length" && property["value"]["value"] == expected.len())
-        {
-            return Err("script_upload_unconfirmed");
-        }
-        for (index, file) in expected.iter().enumerate() {
-            let index = index.to_string();
-            let property = properties.iter().find(|property| property["name"] == index)
-                .ok_or("cdp_invalid_reply")?;
-            let id = field(&property["value"], "objectId")?;
-            let info = cdp.call(Some(&page.session), "DOM.getFileInfo", json!({"objectId": id})).await?;
-            if info["path"].as_str() != file.path.to_str() {
-                return Err("script_upload_unconfirmed");
-            }
-        }
-        Ok(expected.iter().map(|file| json!({"name": file.name, "size": file.size})).collect())
-    }.await;
+    count: usize,
+    deadline_ms: u64,
+) -> Result<String> {
+    // Chromium emits input before change. Hold the actual File objects even
+    // when a widget clears its input while handling the attachment.
+    let reply = cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
+        "objectId": object, "objectGroup": READBACK_GROUP,
+        "arguments": [{"value": count}, {"value": deadline_ms.saturating_sub(now_ms()).min(30_000)}],
+        "functionDeclaration": r#"function(count, timeout) {
+            const input = this;
+            const snapshot = () => input.isConnected && input.files?.length === count
+                ? Array.from(input.files) : null;
+            const controller = new AbortController();
+            let files = null;
+            const timer = setTimeout(() => controller.abort(), timeout);
+            window.addEventListener("input", event => {
+                if (event.target !== input || !event.isTrusted) return;
+                files = snapshot();
+                if (files) controller.abort();
+            }, {capture: true, passive: true, signal: controller.signal});
+            return function(read) {
+                clearTimeout(timer);
+                controller.abort();
+                return read ? files ?? snapshot() : null;
+            };
+        }"#,
+    })).await?;
+    Ok(field(&reply["result"], "objectId")?.to_owned())
+}
+
+async fn take_file_capture(cdp: &mut Cdp, page: &Page, capture: &str, read: bool) -> Result<Value> {
+    cdp.call(Some(&page.session), "Runtime.callFunctionOn", json!({
+        "objectId": capture, "objectGroup": READBACK_GROUP,
+        "functionDeclaration": "function(read) { return this(read); }",
+        "arguments": [{"value": read}],
+    })).await
+}
+
+async fn release_file_capture(cdp: &mut Cdp, page: &Page, capture: Option<&str>) {
+    if let Some(capture) = capture {
+        let _ = take_file_capture(cdp, page, capture, false).await;
+    }
     let _ = cdp
         .call(
             Some(&page.session),
             "Runtime.releaseObjectGroup",
-            json!({"objectGroup": GROUP}),
+            json!({"objectGroup": READBACK_GROUP}),
         )
         .await;
-    verified
+}
+
+async fn read_files(
+    cdp: &mut Cdp,
+    page: &Page,
+    capture: &str,
+    expected: &[StagedFile],
+) -> Result<Vec<Value>> {
+    let snapshot = take_file_capture(cdp, page, capture, true).await?;
+    let snapshot = field(&snapshot["result"], "objectId")?;
+    let properties = cdp.call(Some(&page.session), "Runtime.getProperties", json!({
+        "objectId": snapshot, "ownProperties": true,
+    })).await?;
+    let properties = properties["result"].as_array().ok_or("cdp_invalid_reply")?;
+    if properties.len() != expected.len() + 1
+        || !properties.iter().any(|property| property["name"] == "length" && property["value"]["value"] == expected.len())
+    {
+        return Err("script_upload_unconfirmed");
+    }
+    for (index, file) in expected.iter().enumerate() {
+        let index = index.to_string();
+        let property = properties.iter().find(|property| property["name"] == index)
+            .ok_or("cdp_invalid_reply")?;
+        let id = field(&property["value"], "objectId")?;
+        let info = cdp.call(Some(&page.session), "DOM.getFileInfo", json!({"objectId": id})).await?;
+        if info["path"].as_str() != file.path.to_str() {
+            return Err("script_upload_unconfirmed");
+        }
+    }
+    Ok(expected.iter().map(|file| json!({"name": file.name, "size": file.size})).collect())
 }
