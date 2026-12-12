@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertCircle, ArrowUpRight, CheckCircle2, ChevronRight, Loader2 } from "lucide-react";
-import type { TaskPlan, ToolCall, WorkerJob, WorkTimelineEntry } from "../../lib/types";
+import type { AnsweredQuestionGroup, TaskPlan, ToolCall, WorkerJob, WorkTimelineEntry } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
+import { AnsweredQuestionsCard } from "./QuestionCard";
 import { TaskPlanCard } from "./TaskPlanCard";
 import { ToolList } from "./ToolPill";
 import { Markdown } from "./Markdown";
@@ -220,10 +221,10 @@ function StepNote({ text, repeat, sessionId }: { text: string; repeat: number; s
 }
 
 export const WorkProgressBlock = memo(function WorkProgressBlock({
-  mode, plan, tools, reasoning, timeline, hasLiveAnswer = false, workers, durationSec, startedAt, activityLabel, sessionId, children, failed = false, showPlanInline = false,
+  mode, plan, tools, reasoning, timeline, answeredQuestions, hasLiveAnswer = false, workers, durationSec, startedAt, activityLabel, sessionId, children, failed = false, showPlanInline = false,
 }: {
   mode: "live" | "completed"; plan?: TaskPlan | null; tools: ToolCall[]; reasoning?: string;
-  timeline?: WorkTimelineEntry[]; hasLiveAnswer?: boolean;
+  timeline?: WorkTimelineEntry[]; answeredQuestions?: AnsweredQuestionGroup[]; hasLiveAnswer?: boolean;
   workers?: WorkerJob[]; durationSec?: number; startedAt?: number; activityLabel?: string | null; sessionId?: string | null;
   children?: ReactNode; failed?: boolean; showPlanInline?: boolean;
 }) {
@@ -263,27 +264,34 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
   const inlinePlan = Boolean(plan && (isLive || showPlanInline));
   const hasDetails = Boolean((plan && !inlinePlan) || visibleTools.length || hasReasoning || hasTimelineNotes || delegatedTasks.length || children);
   const showLiveIntent = Boolean(isLive && !open && latestNote && !hasLiveAnswer);
+  const hasAnsweredQuestions = Boolean(answeredQuestions && answeredQuestions.length > 0);
+  const showToggleRow = isLive || hasDetails || hasIssues || !hasAnsweredQuestions;
 
   return (
     <div className="mb-2 space-y-2" data-testid="work-progress-block">
+      {isLive && hasAnsweredQuestions && answeredQuestions!.map((group) => (
+        <AnsweredQuestionsCard key={group.id} group={group} />
+      ))}
       {inlinePlan && plan && <TaskPlanCard plan={plan} streaming={isLive} />}
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        disabled={!hasDetails}
-        aria-expanded={hasDetails ? open : undefined}
-        className="group inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1 -ml-2 text-left text-[13px] text-[var(--text-muted)] transition enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--text-secondary)]"
-      >
-        {!isLive && hasIssues && (
-          <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
-        )}
-        <span className="min-w-0 truncate">
-          {isLive
-            ? <LiveWorkingLabel durationSec={durationSec} plan={plan} tools={tools} startedAt={startedAt} activity={activity} />
-            : completedLabel}
-        </span>
-        {hasDetails && <ChevronRight className={`h-3.5 w-3.5 shrink-0 opacity-65 transition-transform duration-150 group-hover:opacity-100 ${open ? "rotate-90" : ""}`} />}
-      </button>
+      {showToggleRow && (
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          disabled={!hasDetails}
+          aria-expanded={hasDetails ? open : undefined}
+          className="group inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1 -ml-2 text-left text-[13px] text-[var(--text-muted)] transition enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--text-secondary)]"
+        >
+          {!isLive && hasIssues && (
+            <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
+          )}
+          <span className="min-w-0 truncate">
+            {isLive
+              ? <LiveWorkingLabel durationSec={durationSec} plan={plan} tools={tools} startedAt={startedAt} activity={activity} />
+              : completedLabel}
+          </span>
+          {hasDetails && <ChevronRight className={`h-3.5 w-3.5 shrink-0 opacity-65 transition-transform duration-150 group-hover:opacity-100 ${open ? "rotate-90" : ""}`} />}
+        </button>
+      )}
       {showLiveIntent && latestNote && (
         <button
           type="button"
@@ -330,6 +338,9 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
           {children}
         </div>
       ) : null}
+      {!isLive && hasAnsweredQuestions && answeredQuestions!.map((group) => (
+        <AnsweredQuestionsCard key={group.id} group={group} />
+      ))}
     </div>
   );
 });

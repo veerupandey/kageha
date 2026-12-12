@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { TaskPlanCard } from "./TaskPlanCard";
-import { QuestionCard } from "./QuestionCard";
+import { AnsweredQuestionsCard, QuestionCard } from "./QuestionCard";
 import { PreviewInspector } from "../inspector/PreviewInspector";
 import { useAppStore } from "../../store/appStore";
 
@@ -161,6 +161,39 @@ describe("QuestionCard", () => {
     expect(screen.queryByLabelText("Other")).toBeNull();
   });
 
+  it("renders numbered option badges, question count header, and filled AnsweredQuestionsCard", () => {
+    const { container, rerender } = render(
+      <QuestionCard
+        sessionId="sess-num"
+        question={{
+          approval_id: "q-num", action: "ask_human", detail: "Git history", question: "Git history",
+          fields: [
+            { id: "when", type: "radio", label: "When to squash?", required: true, options: [{ value: "plan", label: "(Recommended) After plan" }, { value: "now", label: "Now" }] },
+            { id: "push", type: "radio", label: "Force-push?", required: true, options: [{ value: "yes", label: "Yes" }] },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("2 questions")).toBeTruthy();
+    expect([...container.querySelectorAll("[data-index]")].map((el) => el.getAttribute("data-index"))).toEqual(["1", "2", "3", "1", "2"]);
+
+    rerender(
+      <AnsweredQuestionsCard
+        group={{
+          id: "q-summary-1", turn_id: "t1",
+          items: [
+            { question: "When should we squash?", answer: "(Recommended) After plan" },
+            { question: "Force-push main?", answer: "#1 and delete branches", write_in: true },
+            { question: "Run benchmarks?", answer: null, skipped: true },
+          ],
+        }}
+      />,
+    );
+    expect(screen.getByText("3 questions")).toBeTruthy();
+    expect(screen.getByText("(Recommended) After plan")).toBeTruthy();
+    expect(screen.getByText("(write-in)")).toBeTruthy();
+    expect(screen.getByText("Skipped")).toBeTruthy();
+  });
 });
 
 describe("PreviewInspector", () => {

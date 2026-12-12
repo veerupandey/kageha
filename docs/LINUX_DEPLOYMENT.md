@@ -4,7 +4,7 @@ The Linux x64 bundle can run in the foreground with `./start` or as a single-own
 
 ## Install the service
 
-Create a dedicated `kageha` system user and group with home `/var/lib/kageha`. Extract the matching release under `/opt/kageha/releases/<version>` and make `/opt/kageha/current` point to that directory. Keep the bundle and service unit owned by the administrator. Install `share/kageha/linux/kageha.service` under `/etc/systemd/system/` and run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now kageha`.
+Create a dedicated `kageha` system user and group with home `/var/lib/kageha`. Install `bubblewrap` for sandboxed shell execution (on Ubuntu 24.04+, allow `bwrap` unprivileged user namespaces via AppArmor or `kernel.apparmor_restrict_unprivileged_userns=0`, and verify with `./start doctor`). Extract the matching release under `/opt/kageha/releases/<version>` and make `/opt/kageha/current` point to that directory. Keep the bundle and service unit owned by the administrator. Install `share/kageha/linux/kageha.service` under `/etc/systemd/system/` and run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now kageha`.
 
 The launcher binds the WebUI to `127.0.0.1:8788`. Put `share/kageha/linux/kageha.nginx.conf` in nginx's `http` configuration, substitute the hostname and certificate paths, and run `sudo nginx -t` before reloading the proxy. Configure your model in Settings after signing in. Retrieve the initial sign-in token on the server with `sudo -u kageha env KAGEHA_DATA_DIR=/var/lib/kageha /opt/kageha/current/start token`. Keep the backend port and browser services private.
 

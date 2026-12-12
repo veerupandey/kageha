@@ -223,8 +223,6 @@ export interface AnsweredQuestionItem {
 export interface AnsweredQuestionGroup {
   id: string;
   turn_id?: string;
-  title?: string;
-  skipped?: boolean;
   items: AnsweredQuestionItem[];
 }
 

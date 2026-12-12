@@ -1,6 +1,6 @@
 import { broadcastLogout } from "./composerDraftStorage";
 import type {
-  AgentPersona, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, ModelTestResult, ModelsCatalog,
+  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, ModelTestResult, ModelsCatalog,
   NotificationItem, PermissionsState, SessionDetail, SessionEnvironmentState, SessionFileEntry,
   SessionPreview, SessionSummary, WorkInboxSnapshot,
 } from "./types";
@@ -124,6 +124,7 @@ export const api = {
     return post<{
       event_stream?: string; session_id?: string; turn_id?: string; after_sequence?: number;
       ok?: boolean; answered_question?: string; resumed_live?: boolean;
+      summary?: AnsweredQuestionGroup | null;
     }>("/api/chat/stream", {
       session_id: payload.session_id,
       client_request_id: payload.client_request_id || makeClientRequestId(),
@@ -158,7 +159,7 @@ export const api = {
     sessionId: string,
     questionId: string,
     payload: { answer?: string; custom_answer?: string; custom?: boolean; answers?: Record<string, unknown>; skip?: boolean },
-  ) => post<{ ok: boolean; resumed_live?: boolean; turn_id?: string }>(sp(sessionId, `/questions/${enc(questionId)}`), payload),
+  ) => post<{ ok: boolean; resumed_live?: boolean; turn_id?: string; summary?: AnsweredQuestionGroup | null }>(sp(sessionId, `/questions/${enc(questionId)}`), payload),
   getPermissions: (sessionId?: string | null) =>
     request<PermissionsState>(sessionId ? `/api/permissions?session_id=${enc(sessionId)}` : "/api/permissions"),
   setPermissions: (body: { mode?: string; profile?: string; session_id?: string; confirm_full?: boolean }) =>

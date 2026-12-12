@@ -5,7 +5,7 @@ import {
   FileArchive, FileAudio, FileCode2, FileImage, FileText, FileVideo,
   Globe, Maximize2, Pencil, RotateCw,
 } from "lucide-react";
-import type { ApprovalRequest, Attachment, ChatMessage, SessionRun, TaskPlan, ToolCall, TurnTrace } from "../../lib/types";
+import type { AnsweredQuestionGroup, ApprovalRequest, Attachment, ChatMessage, SessionRun, TaskPlan, ToolCall, TurnTrace } from "../../lib/types";
 import { classifyMediaKind, sessionFileUrl, type MediaKind } from "../../lib/sessionFiles";
 import { useAppStore } from "../../store/appStore";
 import { useCopyState } from "../inspector/canvasShared";
@@ -23,6 +23,17 @@ const InlineWidgetStrip = lazy(() =>
 );
 const EMPTY_APPROVALS: ApprovalRequest[] = [];
 const EMPTY_TOOLS: ToolCall[] = [];
+
+function mergeAnsweredQuestions(...sources: Array<AnsweredQuestionGroup[] | undefined>): AnsweredQuestionGroup[] | undefined {
+  const merged: AnsweredQuestionGroup[] = [];
+  const seen = new Set<string>();
+  for (const list of sources) {
+    for (const group of list ?? []) {
+      if (!seen.has(group.id)) { seen.add(group.id); merged.push(group); }
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
+}
 
 const ACTION_CHIP_CLS =
   "inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]";
@@ -316,11 +327,11 @@ const UserMessageRow = memo(function UserMessageRow({
 });
 
 const MessageRow = memo(function MessageRow({
-  message, sessionId, trace, isLastMessage, hasPendingQuestion, taskPlan, live, computerHandoff, events, retryMessage,
+  message, sessionId, trace, isLastMessage, hasPendingQuestion, taskPlan, answeredQuestions, live, computerHandoff, events, retryMessage,
 }: {
   message: ChatMessage; sessionId: string | null; trace?: TurnTrace; isLastMessage: boolean;
-  hasPendingQuestion: boolean; taskPlan?: TurnTrace["taskPlan"]; live?: LiveRowContext;
-  computerHandoff?: Record<string, unknown> | null; events: ChatMessage[]; retryMessage?: ChatMessage;
+  hasPendingQuestion: boolean; taskPlan?: TurnTrace["taskPlan"]; answeredQuestions?: AnsweredQuestionGroup[];
+  live?: LiveRowContext; computerHandoff?: Record<string, unknown> | null; events: ChatMessage[]; retryMessage?: ChatMessage;
 }) {
   const openFile = useCallback((path: string) => useAppStore.getState().openFileInInspector(path), []);
 
@@ -355,6 +366,7 @@ const MessageRow = memo(function MessageRow({
         tools={tools}
         reasoning={live?.run.liveThinking || combinedTrace?.reasoning}
         timeline={live?.run.timeline?.length ? live.run.timeline : combinedTrace?.timeline}
+        answeredQuestions={answeredQuestions}
         hasLiveAnswer={Boolean(isLiveWork && bodyText.trim())}
         workers={live?.run.workers}
         startedAt={isLiveWork ? live?.run.startedAt : undefined}
@@ -459,6 +471,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
   const storeRun = useAppStore((s) => (sessionId ? s.runsById[sessionId] : undefined));
   const run = runProp ?? storeRun;
   const tracesBySession = useAppStore((s) => (sessionId ? s.tracesBySession[sessionId] : undefined));
+  const detailAnsweredByTurn = useAppStore((s) => (sessionId ? s.detailsById[sessionId]?.answered_questions : undefined));
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
   const userScrolledUpRef = useRef(false);
@@ -472,7 +485,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
   const activeHandoff = isActiveBrowserHandoff(run?.browserHandoff) ? run?.browserHandoff ?? null : null;
   const activeComputerHandoff = isActiveBrowserHandoff(run?.computerHandoff) ? run?.computerHandoff ?? null : null;
   const activePlan = run?.turnId && run.taskPlan?.turn_id === run.turnId && run.status !== "idle" ? run.taskPlan : null;
-  const hasLiveTail = Boolean(run && (run.status !== "idle" || run.liveText || run.liveThinking || approvals.length || activeHandoff));
+  const hasLiveTail = Boolean(run && (run.status !== "idle" || run.liveText || run.liveThinking || approvals.length || activeHandoff || (run.answeredQuestions?.length ?? 0) > 0));
   const liveTurnId = run?.turnId ?? approvals[0]?.turn_id;
 
   const rows = useMemo(() => {
@@ -578,6 +591,11 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
             const liveContext: LiveRowContext | undefined =
               row.attachLive && run ? { run, tools: liveTools, activePlan, approvals, questionDrafts: questionDrafts.current } : undefined;
             const msgTrace = row.message.turn_id ? tracesBySession?.[row.message.turn_id] : undefined;
+            const rowAnsweredQuestions = mergeAnsweredQuestions(
+              row.message.answered_questions,
+              row.message.turn_id ? detailAnsweredByTurn?.[row.message.turn_id] : undefined,
+              liveContext?.run.answeredQuestions,
+            );
             const isLastRow = vRow.index === rows.length - 1;
             const rowComputerHandoff = activeComputerHandoff && row.message.role === "assistant" && (row.attachLive || isLastRow)
               ? activeComputerHandoff
@@ -589,6 +607,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
                   sessionId={sessionId}
                   trace={msgTrace}
                   taskPlan={row.message.turn_id === run?.taskPlan?.turn_id ? run?.taskPlan ?? undefined : msgTrace?.taskPlan}
+                  answeredQuestions={rowAnsweredQuestions}
                   isLastMessage={isLastRow && !["streaming", "waiting_approval"].includes(run?.status ?? "")}
                   hasPendingQuestion={isLastRow && approvals.some((a) => a.action === "ask_human" && (!a.turn_id || a.turn_id === row.message.turn_id))}
                   events={row.events}

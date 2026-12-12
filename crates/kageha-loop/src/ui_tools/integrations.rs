@@ -418,9 +418,18 @@ pub(super) fn apply_workspace_change(
             let content = args["content"].as_str().ok_or_else(|| invalid("content must be a string"))?;
             ensure_disk_space(db, chat, turn, relative, free)?;
             if args["format"] == "markdown-report" {
-                workspace.resolve(relative).map_err(workspace_failure)?;
-                let bytes = crate::gmail_send::render_report(relative, content)?;
-                workspace.write(relative, &bytes)
+                let raw_md = !inline_report
+                    && Path::new(relative)
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
+                if raw_md {
+                    workspace.write(relative, content.as_bytes())
+                } else {
+                    workspace.resolve(relative).map_err(workspace_failure)?;
+                    let bytes = crate::gmail_send::render_report(relative, content)?;
+                    workspace.write(relative, &bytes)
+                }
             } else {
                 workspace.write(relative, content.as_bytes())
             }

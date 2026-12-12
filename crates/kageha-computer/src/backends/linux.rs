@@ -59,6 +59,9 @@ pub fn is_wayland_session() -> bool {
 
 /// Normalize Kageha cross-platform key names into X11 keysyms understood by `xdotool`.
 pub fn map_linux_key(key: &str) -> String {
+    if key == "+" {
+        return "plus".into();
+    }
     key.split('+')
         .map(|k| match k {
             "cmd" | "super" | "meta" => "ctrl",
@@ -79,6 +82,12 @@ pub fn map_linux_key(key: &str) -> String {
             "pagedown" => "Next",
             "home" => "Home",
             "end" => "End",
+            "-" => "minus",
+            "*" => "asterisk",
+            "/" => "slash",
+            "=" => "equal",
+            "." => "period",
+            "," => "comma",
             other => other,
         })
         .collect::<Vec<_>>()
@@ -166,14 +175,15 @@ pub fn xdotool_args_for_action(
         "key" | "press_key" => {
             let key = args["key"]
                 .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .map(map_linux_key)
                 .filter(|s| {
                     !s.is_empty()
-                        && s.len() <= 64
                         && s.bytes()
                             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'_'))
                 })
                 .ok_or_else(|| invalid("malformed key name"))?;
-            words.extend(["key".into(), "--clearmodifiers".into(), map_linux_key(key)]);
+            words.extend(["key".into(), "--clearmodifiers".into(), key]);
         }
         "key_down" | "key_up" => {
             let key = args["key"].as_str().filter(|s| !s.is_empty() && s.len() <= 64)
@@ -798,6 +808,10 @@ mod tests {
             ("key_down", json!({"key":"cmd"}), vec!["keydown","ctrl"]),
             ("key_up", json!({"key":"cmd"}), vec!["keyup","ctrl"]),
             ("press_key", json!({"key":"cmd+enter"}), vec!["key","--clearmodifiers","ctrl+Return"]),
+            ("press_key", json!({"key":"*"}), vec!["key","--clearmodifiers","asterisk"]),
+            ("press_key", json!({"key":"+"}), vec!["key","--clearmodifiers","plus"]),
+            ("press_key", json!({"key":"-"}), vec!["key","--clearmodifiers","minus"]),
+            ("press_key", json!({"key":"="}), vec!["key","--clearmodifiers","equal"]),
             ("drag_handle", json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4}), vec!["mousemove","1","2","mousedown","1","mousemove","3","4","mouseup","1"]),
         ] {
             assert_eq!(xdotool_args_for_action(method, &args, 1440, 900).unwrap(), expected);

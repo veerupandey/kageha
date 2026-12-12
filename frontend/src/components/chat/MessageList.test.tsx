@@ -385,3 +385,41 @@ it("renders direct macOS permission dialog buttons when computer permissions are
   fireEvent.click(screen.getByRole("button", { name: "Allow Accessibility" }));
   await screen.findByText(/Already switched on in System Settings/i);
 });
+
+it("renders AnsweredQuestionsCard inline during live turns above TaskPlanCard and persists after completion without chat bubbles", () => {
+  const summary = {
+    id: "q-squash", turn_id: "t-squash",
+    items: [
+      { question: "When should we squash?", answer: "(Recommended) After release plan" },
+      { question: "Force-push main?", answer: "#1 and delete branches", write_in: true },
+    ],
+  };
+  const tools = [
+    { id: "c1", name: "shell", status: "done", args_preview: '{"command":"git log"}' },
+    { id: "c2", name: "ask_human", status: "done" },
+  ];
+  const userMessage = { role: "user" as const, text: "please squash all commits", turn_id: "t-squash" };
+  const liveRun: SessionRun = {
+    ...idleRun, status: "streaming", turnId: "t-squash", startedAt: Date.now() - 4000,
+    activityLabel: "Purging remaining references", answeredQuestions: [summary],
+    taskPlan: { turn_id: "t-squash", revision: 1, done: 0, total: 2, steps: [{ id: "s1", label: "Purge references", status: "in_progress" }, { id: "s2", label: "Squash history", status: "pending" }] },
+    tools: { c1: tools[0], c2: tools[1] }, toolOrder: ["c1", "c2"],
+  };
+
+  const { container, rerender } = render(<MessageList sessionId="s1" messages={[userMessage]} run={liveRun} />);
+  expect(screen.getByTestId("answered-questions-card").compareDocumentPosition(screen.getByTestId("task-plan-card")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByText("2 questions")).toBeTruthy();
+  expect(screen.getByText("(write-in)")).toBeTruthy();
+
+  rerender(
+    <MessageList
+      sessionId="s1"
+      messages={[userMessage, { role: "assistant", turn_id: "t-squash", text: "All done.", result_status: "completed", answered_questions: [summary], tools }]}
+      run={{ ...idleRun, turnId: "t-squash", answeredQuestions: [] }}
+    />,
+  );
+  expect(screen.getAllByTestId("answered-questions-card")).toHaveLength(1);
+  expect(screen.getByText("All done.")).toBeTruthy();
+  expect(container.querySelectorAll("article")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Ran command" })).toBeTruthy();
+});

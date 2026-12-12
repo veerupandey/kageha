@@ -8,7 +8,7 @@ import {
 import { globalEventBus } from "../lib/eventBus";
 import { SessionStream } from "../lib/sessionStream";
 import type {
-  AgentPersona, AgentSurface, ApprovalRequest, Attachment, ChatMessage, GlobalEventEnvelope,
+  AgentPersona, AgentSurface, AnsweredQuestionGroup, ApprovalRequest, Attachment, ChatMessage, GlobalEventEnvelope,
   InspectorMode, InspectorTab, LiveMode, MetaInfo, ModelsCatalog, NotificationItem, PermissionsState,
   SecondaryView, SessionDetail, SessionPreview, SessionRun, SessionSummary, SlashCatalog, StageTabId,
   TaskPlan, ThemeMode, ToastItem, ToolCall, TurnMeter, TurnTrace, UiCommand, WorkerJob, WorkInboxSnapshot, WorkTimelineEntry,
@@ -267,8 +267,33 @@ function buildTracesFromEvents(events: Array<Record<string, unknown>>): Record<s
 const emptyRun = (sessionId: string): SessionRun => ({
   sessionId, status: "idle", turnId: null, cursor: 0, liveText: "", liveThinking: "",
   activityLabel: null, tools: {}, toolOrder: [], timeline: [], workers: [], taskPlan: null,
-  pendingApproval: null, browserHandoff: null, computerHandoff: null, error: null,
+  answeredQuestions: [], pendingApproval: null, browserHandoff: null, computerHandoff: null, error: null,
 });
+
+function upsertAnsweredQuestion(
+  existing: AnsweredQuestionGroup[] | undefined,
+  group: AnsweredQuestionGroup,
+): AnsweredQuestionGroup[] {
+  const list = existing ?? [];
+  const idx = list.findIndex((item) => item.id === group.id);
+  return idx >= 0 ? list.map((item, i) => (i === idx ? group : item)) : [...list, group];
+}
+
+function recordAnsweredInDetail(
+  s: AppState,
+  sessionId: string,
+  turnId: string | undefined,
+  summary: AnsweredQuestionGroup | null | undefined,
+): Partial<AppState> {
+  if (!summary || !turnId) return {};
+  return updateDetail(s, sessionId, (detail) => ({
+    ...detail,
+    answered_questions: { ...(detail.answered_questions ?? {}), [turnId]: upsertAnsweredQuestion(detail.answered_questions?.[turnId], summary) },
+    messages: detail.messages.map((m) =>
+      isMainAssistantTurnMsg(m, turnId) ? { ...m, answered_questions: upsertAnsweredQuestion(m.answered_questions, summary) } : m,
+    ),
+  }));
+}
 
 const approvalsFor = (run: SessionRun) => run.pendingApprovals ?? (run.pendingApproval ? [run.pendingApproval] : []);
 
@@ -302,6 +327,7 @@ function runFromDetail(run: SessionRun, detail: SessionDetail) {
     computerHandoff: turnId && !sameTurn ? null : (run.computerHandoff ?? null),
     taskPlan: detail.task_plan ?? run.taskPlan,
     inlineWidgets: turnId ? (detail.inline_widgets?.[turnId] ?? (sameTurn ? run.inlineWidgets : null)) : null,
+    answeredQuestions: turnId ? (detail.answered_questions?.[turnId] ?? (sameTurn ? (run.answeredQuestions ?? []) : [])) : [],
     error: null, failure_code: null, failure_detail: null,
   }, approvals);
 }
@@ -745,7 +771,20 @@ function attachSessionStream(
       updateRun((r) => (r.taskPlan && r.taskPlan.turn_id === plan.turn_id && plan.revision < r.taskPlan.revision ? r : { ...r, taskPlan: plan }));
     },
     onApproval: (approval) => updateRun((r) => addApproval(r, approval)),
-    onApprovalResolved: (id) => updateRun((r) => resolveApproval(r, id)),
+    onApprovalResolved: (id, summary, turnId) => {
+      if (!current()) return;
+      set((s) => {
+        const nextRun = resolveApproval(s.runsById[sessionId] ?? emptyRun(sessionId), id);
+        const resolvedTurnId = summary?.turn_id || turnId || nextRun.turnId || undefined;
+        const withSummary = summary && (!nextRun.turnId || !resolvedTurnId || nextRun.turnId === resolvedTurnId)
+          ? { ...nextRun, answeredQuestions: upsertAnsweredQuestion(nextRun.answeredQuestions, summary) }
+          : nextRun;
+        return {
+          runsById: { ...s.runsById, [sessionId]: withSummary },
+          ...recordAnsweredInDetail(s, sessionId, resolvedTurnId, summary),
+        };
+      });
+    },
     onApprovalsReplayed: (changes) => updateRun((run) => {
       for (const [id, approval] of changes) run = approval ? addApproval(run, approval) : resolveApproval(run, id);
       return run;
@@ -856,18 +895,22 @@ function attachSessionStream(
       set((s) => {
         const prevRun = s.runsById[sessionId] ?? emptyRun(sessionId);
         const committedWidgets = prevRun.inlineWidgets ?? undefined;
+        const prevDetail = s.detailsById[sessionId];
+        const committedQuestions = prevRun.answeredQuestions?.length
+          ? prevRun.answeredQuestions
+          : prevDetail?.answered_questions?.[turnId];
         const nextRun: SessionRun = {
           ...prevRun, ...failure, status: hasBlockingApproval ? "waiting_approval" : "idle",
           activityLabel: null, startedAt: undefined, liveText: "", liveThinking: "",
-          inlineWidgets: null, tools: {}, toolOrder: [], timeline: [],
+          inlineWidgets: null, answeredQuestions: [], tools: {}, toolOrder: [], timeline: [],
         };
 
-        const prevDetail = s.detailsById[sessionId];
         let nextDetailsById = s.detailsById;
-        if (prevDetail && (finalText || optimisticTrace || committedWidgets || failure.failure_code || failure.failure_detail || ["cancelled", "error", "failed", "interrupted"].includes(resultStatus))) {
+        if (prevDetail && (finalText || optimisticTrace || committedWidgets || committedQuestions?.length || failure.failure_code || failure.failure_detail || ["cancelled", "error", "failed", "interrupted"].includes(resultStatus))) {
           const persona = s.agents.find((a) => a.id === s.selectedPersonaId);
           const existingIdx = prevDetail.messages.findLastIndex((m) => isMainAssistantTurnMsg(m, turnId));
           const existingMsg = existingIdx >= 0 ? prevDetail.messages[existingIdx] : undefined;
+          const mergedQuestions = committedQuestions?.length ? committedQuestions : existingMsg?.answered_questions;
           const optimisticMsg: ChatMessage = {
             ...existingMsg,
             role: "assistant",
@@ -878,6 +921,7 @@ function attachSessionStream(
             speaker: existingMsg?.speaker ?? (persona ? { id: persona.id, name: persona.name, avatar: persona.avatar } : undefined),
             attachments: payloadAttachments ?? existingMsg?.attachments ?? [],
             ...(committedWidgets ?? existingMsg?.widgets ? { widgets: committedWidgets ?? existingMsg?.widgets } : {}),
+            ...(mergedQuestions?.length ? { answered_questions: mergedQuestions } : {}),
           };
           const nextMessages = existingIdx >= 0
             ? prevDetail.messages.map((m, i) => (i === existingIdx ? optimisticMsg : m))
@@ -1718,32 +1762,29 @@ export const useAppStore = create<AppState>((set, get) => ({
         const asked = previous.pendingApproval?.approval_id === qid
           ? previous.pendingApproval
           : (previous.pendingApprovals ?? []).find((a) => a.approval_id === qid) ?? null;
-        const askedText = (asked?.question || asked?.detail || "").trim();
         const resolved = asked ? resolveApproval(previous, qid) : previous;
+        const turnId = res.turn_id || resolved.turnId || undefined;
+        const summary = res.summary ?? (message.trim() ? {
+          id: qid, turn_id: turnId,
+          items: [{ question: (asked?.question || asked?.detail || "Question").trim(), answer: message.trim(), write_in: true }],
+        } : null);
         set((s) => {
           const detail = s.detailsById[sid] ?? { session_id: sid, updated_at: Date.now() / 1000, messages: [] };
-          const askId = `q-ask-${qid}`;
-          const baseMessages = askedText && !detail.messages.some((m) => m.id === askId)
-            ? [...detail.messages, { id: askId, role: "assistant" as const, text: askedText, turn_id: res.turn_id || resolved.turnId || undefined }]
-            : detail.messages;
+          const cleaned = {
+            ...detail,
+            messages: detail.messages.filter((m) => m.id !== optimisticId),
+            ...(summary && turnId ? { answered_questions: { ...(detail.answered_questions ?? {}), [turnId]: upsertAnsweredQuestion(detail.answered_questions?.[turnId], summary) } } : {}),
+          };
           return {
             composerDrafts: clearAcceptedDraft(s.composerDrafts),
-            detailsById: {
-              ...s.detailsById,
-              [sid]: {
-                ...detail,
-                messages: reconcileOptimisticUser(baseMessages, {
-                  id: `q-reply-${qid}-${requestId}`, role: "user",
-                  text: message, attachments: opts?.attachments, turn_id: res.turn_id || resolved.turnId || undefined, created_at: optimisticCreatedAt,
-                }),
-              },
-            },
+            detailsById: { ...s.detailsById, [sid]: cleaned },
             runsById: {
               ...s.runsById,
               [sid]: {
                 ...resolved,
                 status: res.resumed_live ? "streaming" : (resolved.status === "streaming" ? "idle" : resolved.status),
-                turnId: res.turn_id || resolved.turnId,
+                turnId: turnId ?? null,
+                answeredQuestions: summary ? upsertAnsweredQuestion(resolved.answeredQuestions, summary) : resolved.answeredQuestions,
                 ...(res.resumed_live ? { activityLabel: "Continuing with your input…", startedAt: resolved.startedAt ?? Date.now() } : {}),
               },
             },
@@ -1770,7 +1811,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               }),
             },
           },
-          runsById: { ...s.runsById, [sid]: { ...(s.runsById[sid] ?? emptyRun(sid)), turnId, cursor } },
+          runsById: { ...s.runsById, [sid]: { ...(s.runsById[sid] ?? emptyRun(sid)), turnId, cursor, answeredQuestions: [] } },
         };
       });
       persistComposerDrafts(get().composerDrafts);
@@ -1894,61 +1935,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       const asked = run.pendingApproval?.approval_id === questionId
         ? run.pendingApproval
         : (run.pendingApprovals ?? []).find((a) => a.approval_id === questionId) ?? null;
-      const askedText = (asked?.question || asked?.detail || "").trim();
-      const fields = Array.isArray(asked?.fields) ? asked.fields : [];
-      const formatFieldAnswer = (key: string, val: unknown): string => {
-        const field = fields.find((f) => f.id === key);
-        const label = field?.label?.trim() || key;
-        const optLabel = (raw: string): string => {
-          const match = field?.options?.find((o) =>
-            typeof o === "string" ? o === raw : o.value === raw || o.label === raw,
-          );
-          if (!match) return raw;
-          return typeof match === "string" ? match : (match.label || match.value || raw);
-        };
-        const display = Array.isArray(val)
-          ? val.map((item) => optLabel(String(item))).join(", ")
-          : typeof val === "boolean"
-            ? (val ? "Yes" : "No")
-            : optLabel(String(val));
-        return `${label}: ${display}`;
-      };
-      const summaryText = payload.skip
-        ? null
-        : payload.custom_answer?.trim() || payload.answer?.trim() || (payload.answers
-            ? [
-                ...fields.filter((f) => f.id in payload.answers!).map((f) => formatFieldAnswer(f.id, payload.answers![f.id])),
-                ...Object.entries(payload.answers)
-                  .filter(([k]) => !fields.some((f) => f.id === k))
-                  .map(([k, v]) => formatFieldAnswer(k, v)),
-              ].join("\n")
-            : null);
       const nextRun = resolveApproval(run, questionId);
-      const turnId = res.turn_id || run.turnId || undefined;
+      const turnId = res.turn_id || run.turnId || asked?.turn_id || undefined;
+      const summary = res.summary ?? null;
       return {
         runsById: {
           ...s.runsById,
           [sessionId]: {
             ...nextRun,
             status: nextRun.status === "waiting_approval" ? nextRun.status : "streaming",
-            turnId: res.turn_id || nextRun.turnId,
+            turnId: turnId ?? nextRun.turnId,
+            answeredQuestions: summary ? upsertAnsweredQuestion(nextRun.answeredQuestions, summary) : nextRun.answeredQuestions,
             activityLabel: payload.skip ? "Continuing without answer…" : "Continuing with your input…",
             startedAt: nextRun.startedAt ?? Date.now(),
           },
         },
-        ...(summaryText ? updateDetail(s, sessionId, (detail) => {
-          const existing = detail.messages ?? [];
-          const askId = `q-ask-${questionId}`;
-          const replyId = `q-reply-${questionId}`;
-          const nextMessages = [...existing];
-          if (askedText && !nextMessages.some((m) => m.id === askId)) {
-            nextMessages.push({ id: askId, role: "assistant", text: askedText, turn_id: turnId });
-          }
-          if (!nextMessages.some((m) => m.id === replyId)) {
-            nextMessages.push({ id: replyId, role: "user", text: summaryText, turn_id: turnId });
-          }
-          return { ...detail, messages: nextMessages };
-        }) : {}),
+        ...recordAnsweredInDetail(s, sessionId, turnId, summary),
       };
     });
   },

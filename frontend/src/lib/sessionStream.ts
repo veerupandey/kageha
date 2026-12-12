@@ -440,7 +440,8 @@ export class SessionStream {
         if (typeof inner.approval_id === "string") {
           const summary = asAnsweredQuestionGroup(inner.summary);
           if (live) this.replayedApprovals.set(inner.approval_id, null);
-          else this.callbacks.onApprovalResolved?.(inner.approval_id, summary, turnId);
+          else if (summary) this.callbacks.onApprovalResolved?.(inner.approval_id, summary, turnId);
+          else this.callbacks.onApprovalResolved?.(inner.approval_id);
         }
         break;
       }

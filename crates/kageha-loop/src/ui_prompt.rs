@@ -65,7 +65,7 @@ fn environment(tools: &[Value], profile: crate::ui_prompt_budget::Profile) -> Op
         lines.push(browser);
     }
     if has("computer") {
-        let mut desktop = String::from("Desktop: `computer` lists installed/running apps (`action=status, op=apps`), launches, observes (with live screenshot), and drives any native or Electron app directly (foreground + auto-focus by default on macOS).");
+        let mut desktop = String::from("Desktop: `computer` lists apps (`action=status, op=apps`), launches, observes (with screenshot), and drives native or Electron apps directly.");
         if shell { desktop.push_str(" `kageha computer` is available in `shell`."); }
         lines.push(desktop);
     }

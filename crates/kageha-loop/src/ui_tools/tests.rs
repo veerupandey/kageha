@@ -243,6 +243,10 @@
             assert_eq!(read_workspace_file(&db, "chat", "workspace/outputs/report.md", None).unwrap(), "# Final report\n");
             assert_eq!(read_workspace_file(&db, "chat", "outputs/report.md", None).unwrap(), "# Final report\n");
             assert_eq!(read_workspace_file(&db, "chat", "outputs/missing.md", None).unwrap_err().kind(), io::ErrorKind::NotFound);
+            // Passing format="markdown-report" on a .md path writes raw Markdown instead of failing.
+            let md = apply(&db, "write_file", json!({"path":"outputs/notes.md","content":"# Notes\n","format":"markdown-report"}), PLENTY).unwrap();
+            assert_eq!(md["artifact_path"], "workspace/outputs/notes.md");
+            assert_eq!(read_workspace_file(&db, "chat", "outputs/notes.md", None).unwrap(), "# Notes\n");
         }
 
         #[test]

@@ -14,6 +14,7 @@ export const QUIET_READ_TOOLS = new Set([
 const INTERNAL_HIDDEN_TOOLS = new Set([
   "task_plan",
   "ui",
+  "ask_human",
   "agent_wait",
   "agent_wait_any",
   "agent_wait_all",

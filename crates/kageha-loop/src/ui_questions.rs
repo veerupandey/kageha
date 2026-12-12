@@ -618,183 +618,85 @@ pub(crate) fn history(
     rows.collect()
 }
 
-fn match_field_option_label(field: Option<&Value>, raw: &str) -> Option<String> {
-    field
-        .and_then(|f| f["options"].as_array())
-        .and_then(|opts| {
-            opts.iter().find_map(|o| {
-                if let Some(s) = o.as_str() {
-                    (s == raw).then(|| s.to_owned())
-                } else {
-                    (o["value"].as_str() == Some(raw) || o["label"].as_str() == Some(raw))
-                        .then(|| o["label"].as_str().or(o["value"].as_str()).unwrap_or(raw).to_owned())
-                }
-            })
-        })
+fn match_option_label(field: Option<&Value>, raw: &str) -> Option<String> {
+    field?.get("options")?.as_array()?.iter().find_map(|o| match o.as_str() {
+        Some(s) => (s == raw).then(|| s.to_owned()),
+        None => (o["value"].as_str() == Some(raw) || o["label"].as_str() == Some(raw))
+            .then(|| o["label"].as_str().or(o["value"].as_str()).unwrap_or(raw).to_owned()),
+    })
 }
 
 pub(crate) fn format_summary(
-    id: &str,
-    turn: &str,
-    question: &str,
-    options_json: &str,
-    fields_json: Option<&str>,
-    response_json: &str,
+    id: &str, turn: &str, question: &str, options_json: &str, fields_json: Option<&str>, response_json: &str,
 ) -> Option<Value> {
     let parsed: Value = serde_json::from_str(response_json).ok()?;
-    let question_trimmed = question.trim();
+    let title = question.trim();
     match parsed["status"].as_str()? {
-        "skipped" => {
-            if question_trimmed.is_empty() {
-                return None;
-            }
-            Some(json!({
-                "id": id,
-                "turn_id": turn,
-                "title": question_trimmed,
-                "skipped": true,
-                "items": [{
-                    "question": question_trimmed,
-                    "answer": Value::Null,
-                    "write_in": false,
-                    "skipped": true,
-                }]
-            }))
-        }
+        "skipped" => (!title.is_empty()).then(|| json!({
+            "id": id, "turn_id": turn,
+            "items": [{"question": title, "answer": Value::Null, "skipped": true}]
+        })),
         "answered" => {
             let fields = fields_json
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .and_then(|v| v.as_array().cloned())
                 .unwrap_or_default();
-            let options = serde_json::from_str::<Value>(options_json)
-                .ok()
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-
             let mut items = Vec::new();
             if let Some(answers) = parsed.get("answers").and_then(Value::as_object) {
-                let format_field_item = |field_id: &str, val: &Value| -> Value {
-                    let field = fields.iter().find(|f| f["id"].as_str() == Some(field_id));
-                    let label = field
-                        .and_then(|f| f["label"].as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(field_id);
+                let to_item = |fid: &str, val: &Value| {
+                    let field = fields.iter().find(|f| f["id"].as_str() == Some(fid));
+                    let label = field.and_then(|f| f["label"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(fid);
                     let kind = field.and_then(|f| f["type"].as_str()).unwrap_or("");
-                    let (display, write_in) = match val {
-                        Value::String(s) => {
-                            if matches!(kind, "radio" | "select") {
-                                match match_field_option_label(field, s) {
-                                    Some(lbl) => (lbl, false),
-                                    None => (s.clone(), true),
-                                }
-                            } else {
-                                (s.clone(), false)
-                            }
-                        }
-                        Value::Bool(b) => (if *b { "Yes".into() } else { "No".into() }, false),
+                    let (answer, write_in) = match val {
+                        Value::String(s) if matches!(kind, "radio" | "select") =>
+                            match_option_label(field, s).map_or_else(|| (s.clone(), true), |l| (l, false)),
+                        Value::String(s) => (s.clone(), false),
+                        Value::Bool(b) => (if *b { "Yes" } else { "No" }.into(), false),
                         Value::Array(arr) => {
-                            let resolved: Vec<(String, bool)> = arr
-                                .iter()
-                                .map(|item| match item.as_str() {
-                                    Some(s) => match match_field_option_label(field, s) {
-                                        Some(lbl) => (lbl, false),
-                                        None => (s.to_owned(), true),
-                                    },
-                                    None => (item.to_string(), false),
-                                })
-                                .collect();
-                            let all_custom = !resolved.is_empty() && resolved.iter().all(|(_, custom)| *custom);
-                            if all_custom {
-                                (
-                                    resolved.into_iter().map(|(text, _)| text).collect::<Vec<_>>().join(", "),
-                                    true,
-                                )
-                            } else {
-                                (
-                                    resolved
-                                        .into_iter()
-                                        .map(|(text, custom)| if custom { format!("{text} (write-in)") } else { text })
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                    false,
-                                )
-                            }
+                            let resolved: Vec<_> = arr.iter().map(|v| match v.as_str() {
+                                Some(s) => match_option_label(field, s).map_or_else(|| (s.to_owned(), true), |l| (l, false)),
+                                None => (v.to_string(), false),
+                            }).collect();
+                            let all_custom = !resolved.is_empty() && resolved.iter().all(|(_, c)| *c);
+                            let text = resolved.into_iter()
+                                .map(|(t, c)| if !all_custom && c { format!("{t} (write-in)") } else { t })
+                                .collect::<Vec<_>>().join(", ");
+                            (text, all_custom)
                         }
                         other => (other.to_string(), false),
                     };
-                    json!({
-                        "question": label,
-                        "answer": display,
-                        "write_in": write_in,
-                        "skipped": false,
-                    })
+                    json!({"question": label, "answer": answer, "write_in": write_in})
                 };
-
-                for field in &fields {
-                    if let Some(field_id) = field["id"].as_str() {
-                        if let Some(val) = answers.get(field_id) {
-                            items.push(format_field_item(field_id, val));
-                        }
+                for f in &fields {
+                    if let Some((fid, val)) = f["id"].as_str().and_then(|fid| answers.get(fid).map(|v| (fid, v))) {
+                        items.push(to_item(fid, val));
                     }
                 }
-                for (field_id, val) in answers {
-                    if !fields.iter().any(|f| f["id"].as_str() == Some(field_id.as_str())) {
-                        items.push(format_field_item(field_id, val));
+                for (fid, val) in answers {
+                    if !fields.iter().any(|f| f["id"].as_str() == Some(fid.as_str())) {
+                        items.push(to_item(fid, val));
                     }
                 }
             }
-
             if items.is_empty() {
                 let ans = parsed["answer"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-                if question_trimmed.is_empty() {
-                    return None;
-                }
-                let is_custom = parsed["custom"] == true
-                    || (!options.is_empty() && !options.iter().any(|o| o.as_str() == Some(ans)));
-                items.push(json!({
-                    "question": question_trimmed,
-                    "answer": ans,
-                    "write_in": is_custom,
-                    "skipped": false,
-                }));
+                if title.is_empty() { return None; }
+                let options = serde_json::from_str::<Value>(options_json).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                let write_in = parsed["custom"] == true || (!options.is_empty() && !options.iter().any(|o| o.as_str() == Some(ans)));
+                items.push(json!({"question": title, "answer": ans, "write_in": write_in}));
             }
-
-            Some(json!({
-                "id": id,
-                "turn_id": turn,
-                "title": question_trimmed,
-                "skipped": false,
-                "items": items,
-            }))
+            Some(json!({"id": id, "turn_id": turn, "items": items}))
         }
         _ => None,
     }
 }
 
-pub(crate) fn structured_history_for_chat(
-    db: &Connection,
-    chat: &str,
-) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
-    let mut query = db.prepare(
-        "SELECT id,turn,question,options,fields,response FROM ui_questions
-         WHERE chat=? AND response IS NOT NULL
-         ORDER BY rowid",
-    )?;
-    let rows = query.query_map([chat], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, String>(5)?,
-        ))
-    })?;
+pub(crate) fn structured_history_for_chat(db: &Connection, chat: &str) -> rusqlite::Result<HashMap<String, Vec<Value>>> {
+    let mut query = db.prepare("SELECT id,turn,question,options,fields,response FROM ui_questions WHERE chat=? AND response IS NOT NULL ORDER BY rowid")?;
     let mut by_turn: HashMap<String, Vec<Value>> = HashMap::new();
-    for row in rows {
-        let (id, turn, question, options, fields, response) = row?;
-        if let Some(summary) = format_summary(&id, &turn, &question, &options, fields.as_deref(), &response) {
+    for row in query.query_map([chat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?)))? {
+        let (id, turn, q, opts, fields, resp) = row?;
+        if let Some(summary) = format_summary(&id, &turn, &q, &opts, fields.as_deref(), &resp) {
             by_turn.entry(turn).or_default().push(summary);
         }
     }
@@ -802,74 +704,8 @@ pub(crate) fn structured_history_for_chat(
 }
 
 #[cfg(test)]
-fn format_display_answer(response_json: &str, fields_json: Option<&str>) -> String {
-    let parsed: Value = serde_json::from_str(response_json).unwrap_or(Value::Null);
-    if let Some(answers) = parsed.get("answers").and_then(Value::as_object) {
-        let fields = fields_json
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        let format_entry = |id: &str, val: &Value| -> String {
-            let field = fields.iter().find(|f| f["id"].as_str() == Some(id));
-            let label = field
-                .and_then(|f| f["label"].as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(id);
-            let opt_label = |raw: &str| -> String {
-                match_field_option_label(field, raw).unwrap_or_else(|| raw.to_owned())
-            };
-            let display = match val {
-                Value::String(s) => opt_label(s),
-                Value::Bool(b) => if *b { "Yes".into() } else { "No".into() },
-                Value::Array(items) => items
-                    .iter()
-                    .map(|item| item.as_str().map(opt_label).unwrap_or_else(|| item.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                other => other.to_string(),
-            };
-            format!("{label}: {display}")
-        };
-        let mut lines = Vec::new();
-        for field in &fields {
-            if let Some(id) = field["id"].as_str() {
-                if let Some(val) = answers.get(id) {
-                    lines.push(format_entry(id, val));
-                }
-            }
-        }
-        for (id, val) in answers {
-            if !fields.iter().any(|f| f["id"].as_str() == Some(id.as_str())) {
-                lines.push(format_entry(id, val));
-            }
-        }
-        if !lines.is_empty() {
-            return lines.join("\n");
-        }
-    }
-    parsed["answer"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_default()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn display_answer_maps_field_and_option_labels() {
-        let fields = r#"[{"id":"app_meaning","label":"What should \"design an app\" be?","options":[{"label":"A music-learning app","value":"music_app"}]},{"id":"level","label":"Your music background","options":[{"label":"Zero — start from scratch","value":"zero"}]}]"#;
-        let response = r#"{"status":"answered","answer":"{\"app_meaning\":\"music_app\",\"level\":\"zero\"}","answers":{"app_meaning":"music_app","level":"zero"}}"#;
-        let formatted = format_display_answer(response, Some(fields));
-        assert_eq!(
-            formatted,
-            "What should \"design an app\" be?: A music-learning app\nYour music background: Zero — start from scratch"
-        );
-    }
 
     #[test]
     fn questions_may_request_missing_address_but_not_secrets() {
@@ -1253,5 +1089,49 @@ mod tests {
         assert_eq!(cleaned, json!({"style": "Editorial serif", "region": "ca-west-1", "formats": ["pdf", "markdown"]}));
         assert!(validate_structured_answers(&fields, &json!({"style": "   ", "formats": ["pdf"]})).is_err());
         assert!(validate_structured_answers(&fields, &json!({"style": "x".repeat(4097), "formats": ["pdf"]})).is_err());
+    }
+
+    #[test]
+    fn structured_summary_maps_options_detects_write_ins_and_skips() {
+        let (db, turn) = fixture();
+        let ask_id = |call, args| {
+            serde_json::from_str::<Value>(&ask(&db, "chat", &turn, Some(call), &args, &AtomicBool::new(false)).unwrap())
+                .unwrap()["question_id"].as_str().unwrap().to_owned()
+        };
+        let qid = ask_id("multi-q", json!({
+            "fields": [
+                {"id": "when", "type": "radio", "label": "When to squash?", "required": true,
+                 "options": [{"value": "plan", "label": "(Recommended) After plan"}, {"value": "now", "label": "Now"}]},
+                {"id": "push", "type": "radio", "label": "Force-push main?", "required": true,
+                 "options": [{"value": "yes", "label": "Yes"}, {"value": "no", "label": "No"}]},
+                {"id": "extras", "type": "checkbox", "label": "Cleanup", "options": [{"value": "tags", "label": "Prune tags"}]},
+                {"id": "note", "type": "text", "label": "Optional note"}
+            ]
+        }));
+        let ack = answer(&db, "chat", &qid, &json!({
+            "answers": {"when": "plan", "push": "#1 and delete branches", "extras": ["tags", "prune stashes"]}
+        })).unwrap();
+        assert_eq!(ack["summary"]["items"], json!([
+            {"question": "When to squash?", "answer": "(Recommended) After plan", "write_in": false},
+            {"question": "Force-push main?", "answer": "#1 and delete branches", "write_in": true},
+            {"question": "Cleanup", "answer": "Prune tags, prune stashes (write-in)", "write_in": false}
+        ]));
+
+        let skip_id = ask_id("skip-q", json!({"question": "Run benchmarks?", "options": ["Yes", "No"]}));
+        let skip_ack = answer(&db, "chat", &skip_id, &json!({"skip": true})).unwrap();
+        assert_eq!(skip_ack["summary"]["items"][0], json!({"question": "Run benchmarks?", "answer": Value::Null, "skipped": true}));
+
+        let opt_id = ask_id("opt-q", json!({"question": "Target date?", "options": ["3 weeks back", "Today"]}));
+        let opt_ack = answer_from_composer(&db, "chat", &opt_id, "2026-11-21").unwrap();
+        assert_eq!(opt_ack["summary"]["items"][0], json!({"question": "Target date?", "answer": "2026-11-21", "write_in": true}));
+
+        let conn = db.lock().unwrap();
+        let grouped = structured_history_for_chat(&conn, "chat").unwrap();
+        assert_eq!(grouped[&turn].iter().map(|g| g["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![qid.as_str(), skip_id.as_str(), opt_id.as_str()]);
+        let ev: String = conn.query_row(
+            "SELECT payload FROM ui_events WHERE chat_id='chat' AND json_extract(payload,'$.kind')='approval_resolved' AND json_extract(payload,'$.payload.approval_id')=?",
+            [&qid], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap()["payload"]["summary"]["items"].as_array().unwrap().len(), 3);
     }
 }

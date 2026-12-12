@@ -350,6 +350,63 @@ impl Server {
         Ok(())
     }
 
+    /// Best-effort interrupt of an ephemeral turn after `item/tool/call` so Codex flushes
+    /// `thread/tokenUsage/updated` and `turn/completed` (enabling accurate per-step token
+    /// accounting and warm server reuse across tool calls).
+    fn finish_tool_turn(
+        &mut self,
+        thread: &str,
+        turn: &str,
+        usage: &mut Option<kageha_core::contracts::execution::ModelUsage>,
+        control: &Control<'_>,
+    ) -> bool {
+        self.next_id += 1;
+        let id = self.next_id;
+        if self
+            .send(json!({"id": id, "method": "turn/interrupt", "params": {"threadId": thread, "turnId": turn}}))
+            .is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            if control.check().is_err() {
+                return false;
+            }
+            let event = if let Some(ev) = self.pending.pop_front() {
+                ev
+            } else {
+                let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
+                match self.output.recv_timeout(wait) {
+                    Ok(Ok(ev)) => ev,
+                    Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            let params = &event["params"];
+            if params["threadId"] != thread {
+                continue;
+            }
+            match event["method"].as_str() {
+                Some("thread/tokenUsage/updated") if params["turnId"] == turn => {
+                    let last = &params["tokenUsage"]["last"];
+                    *usage = Some(kageha_core::contracts::execution::ModelUsage {
+                        input_tokens: last["inputTokens"].as_u64(),
+                        output_tokens: last["outputTokens"].as_u64(),
+                        cached_tokens: last["cachedInputTokens"].as_u64(),
+                    });
+                }
+                Some("turn/completed") if params["turn"]["id"] == turn => {
+                    completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        completed
+    }
+
     fn call(&mut self, method: &str, params: Value, control: &Control<'_>) -> io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
@@ -1289,13 +1346,14 @@ fn complete_with_server_inner(
                 truncated: false,
             };
             message.validate_envelope()?;
+            let reusable = server.finish_tool_turn(thread, turn, &mut usage, control);
             if let Some(usage) = usage { let _ = kageha_core::contracts::request_budget::record_usage(&usage); }
             if let Some(text) = message.content.as_str() {
                 visible.mark(text);
                 streams.keep_final(&answer_item, text);
             }
             reasoning.complete_reasoning();
-            return Ok((message, None));
+            return Ok((message, reusable.then_some((server, models))));
         }
         server.reject_server_request(&event)?;
         if params["threadId"] != thread {
@@ -1927,6 +1985,71 @@ for line in sys.stdin:
         assert_eq!(logged[0]["input"].as_array().unwrap().len(), 1);
         assert_eq!(logged[1]["input"].as_array().unwrap().len(), 2);
         assert_eq!(logged[1]["input"][1]["type"], "localImage");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_records_token_usage_and_reuses_server_on_tool_calls() {
+        use kageha_core::contracts::request_budget::{self, BudgetPort};
+        use std::os::unix::fs::PermissionsExt;
+        struct Recorder(Mutex<Vec<kageha_core::contracts::execution::ModelUsage>>);
+        impl BudgetPort for Recorder {
+            fn before_model_invocation(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn record_usage(&self, usage: &kageha_core::contracts::execution::ModelUsage) -> io::Result<()> {
+                self.0.lock().unwrap().push(*usage);
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("codex-tool-usage-fixture");
+        let code = r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"ok":True}}), flush=True)
+    elif m == "account/read":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"account":{"type":"chatgpt"}}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"data":[{"model":"gpt-6.1-terra","displayName":"GPT-6.1 Terra"}]}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"model":"gpt-6.1-terra","thread":{"id":"th-u"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"turn":{"id":"tu-u"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":0,"method":"item/tool/call","params":{"threadId":"th-u","turnId":"tu-u","callId":"tc-1","tool":"kageha_dispatch","arguments":{"calls":[{"name":"shell","arguments":{"command":"echo hi"}}]}}}), flush=True)
+    elif m == "turn/interrupt":
+        print(json.dumps({"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{"threadId":"th-u","turnId":"tu-u","tokenUsage":{"last":{"inputTokens":12139,"cachedInputTokens":7296,"outputTokens":48}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"th-u","turn":{"id":"tu-u","status":"interrupted"}}}), flush=True)
+"#;
+        std::fs::write(&script, code).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let control = Control { cancelled: &cancelled, deadline: Some(Instant::now() + Duration::from_secs(5)) };
+        let req = ModelRequest {
+            role: Role::Executor,
+            messages: vec![json!({"role":"user","content":"run echo"})],
+            tools: vec![json!({"function":{"name":"shell"}})],
+        };
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let server = Server::start_with(script, &control).unwrap();
+        let (reply, reusable) = request_budget::scoped(recorder.clone(), || {
+            complete_with_server_inner(server, None, "gpt-6.1-terra", None, &req, None, &control)
+        })
+        .unwrap();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].name, "shell");
+        assert!(reusable.is_some(), "cleanly interrupted tool turn should keep server warm");
+        let recorded = recorder.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].input_tokens, Some(12139));
+        assert_eq!(recorded[0].cached_tokens, Some(7296));
+        assert_eq!(recorded[0].output_tokens, Some(48));
     }
 
     #[test]

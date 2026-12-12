@@ -242,9 +242,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
             .ok()
             .and_then(|r| r.file(Path::new("models.yaml")).ok());
         let ready = executable(&host) && webui.is_some() && models.is_some();
+        let sandbox = match kageha_core::sandbox::probe() {
+            Ok(()) => json!({"ready": true}),
+            Err(error) => json!({"ready": false, "error": error}),
+        };
         println!(
             "{}",
-            json!({"ready":ready,"backend":"rust","python_required":false,"node_required_at_runtime":false,"checks":{"host_executable":executable(&host),"webui":webui.is_some(),"model_catalog":models.is_some()},"optional_components":{"browser":executable(&bin.join("kageha-browser")),"computer":executable(&bin.join("kageha-computer"))},"migration_complete":false})
+            json!({"ready":ready,"backend":"rust","python_required":false,"node_required_at_runtime":false,"checks":{"host_executable":executable(&host),"webui":webui.is_some(),"model_catalog":models.is_some(),"sandbox":sandbox},"optional_components":{"browser":executable(&bin.join("kageha-browser")),"computer":executable(&bin.join("kageha-computer"))},"migration_complete":false})
         );
         if !ready {
             return Err(invalid(
