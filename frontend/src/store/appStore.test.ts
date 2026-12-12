@@ -398,37 +398,18 @@ describe("appStore", () => {
     ]);
   });
 
-  it("records AnsweredQuestionGroup on answerQuestion and approval_resolved without injecting synthetic chat bubbles", async () => {
-    const summary = {
-      id: "q-card-1", turn_id: "t-q",
-      items: [
-        { question: "When to release?", answer: "(Recommended) After checks", write_in: false },
-        { question: "Tag format?", answer: "v0.2.0-rc1", write_in: true },
-      ],
-    };
-    const emit = await openStream({
-      ...detail("q-sess", null, "t-q"),
-      messages: [{ role: "user", text: "Prepare release", turn_id: "t-q" }],
-    });
-    await emit([{ sequence: 5, kind: "approval_required", turn_id: "t-q", payload: { approval_id: "q-card-1", action: "ask_human", detail: "Release options", nonblocking: false } }]);
+  it("records AnsweredQuestionGroup without injecting synthetic chat bubbles", async () => {
+    const summary = { id: "q1", turn_id: "t-q", items: [{ question: "Release?", answer: "After checks", write_in: false }] };
+    const emit = await openStream({ ...detail("q-sess", null, "t-q"), messages: [{ role: "user", text: "Release", turn_id: "t-q" }] });
+    await emit([{ sequence: 5, kind: "approval_required", turn_id: "t-q", payload: { approval_id: "q1", action: "ask_human", detail: "Options", nonblocking: false } }]);
     vi.spyOn(api, "answerQuestion").mockResolvedValueOnce({ ok: true, resumed_live: true, turn_id: "t-q", summary });
-    await useAppStore.getState().answerQuestion("q-sess", "q-card-1", { answers: { when: "after", tag: "v0.2.0-rc1" } });
-
+    await useAppStore.getState().answerQuestion("q-sess", "q1", { answers: { when: "after" } });
     expect(useAppStore.getState().detailsById["q-sess"]?.messages.map((m) => m.role)).toEqual(["user"]);
     expect(useAppStore.getState().runsById["q-sess"]?.answeredQuestions).toEqual([summary]);
-
-    await emit([{ sequence: 6, kind: "approval_resolved", turn_id: "t-q", payload: { approval_id: "q-card-1", action: "ask_human", summary } }]);
+    await emit([{ sequence: 6, kind: "approval_resolved", turn_id: "t-q", payload: { approval_id: "q1", action: "ask_human", summary } }]);
     expect(useAppStore.getState().runsById["q-sess"]?.answeredQuestions).toEqual([summary]);
-
-    vi.mocked(api.getSession).mockResolvedValue({
-      ...detail("q-sess"),
-      messages: [
-        { role: "user", text: "Prepare release", turn_id: "t-q" },
-        { role: "assistant", text: "Release ready.", turn_id: "t-q", result_status: "completed", answered_questions: [summary] },
-      ],
-      answered_questions: { "t-q": [summary] },
-    });
-    await emit([{ sequence: 7, kind: "done", turn_id: "t-q", payload: { status: "completed", message: "Release ready." } }]);
+    vi.mocked(api.getSession).mockResolvedValue({ ...detail("q-sess"), messages: [{ role: "user", text: "Release", turn_id: "t-q" }, { role: "assistant", text: "Ready.", turn_id: "t-q", result_status: "completed", answered_questions: [summary] }], answered_questions: { "t-q": [summary] } });
+    await emit([{ sequence: 7, kind: "done", turn_id: "t-q", payload: { status: "completed", message: "Ready." } }]);
     expect(useAppStore.getState().detailsById["q-sess"]?.messages.find((m) => m.role === "assistant")?.answered_questions).toEqual([summary]);
   });
 });

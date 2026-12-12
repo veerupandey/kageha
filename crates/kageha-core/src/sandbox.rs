@@ -71,11 +71,7 @@ pub fn available() -> bool {
 pub fn probe() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if Path::new("/usr/bin/sandbox-exec").is_file() {
-            Ok(())
-        } else {
-            Err("/usr/bin/sandbox-exec not found".into())
-        }
+        Path::new("/usr/bin/sandbox-exec").is_file().then_some(()).ok_or_else(|| "/usr/bin/sandbox-exec not found".into())
     }
     #[cfg(target_os = "linux")]
     {
@@ -83,25 +79,17 @@ pub fn probe() -> Result<(), String> {
         let sh = executable("sh").unwrap_or_else(|_| PathBuf::from("/bin/sh"));
         let out = Command::new(&bwrap)
             .args(["--unshare-all", "--die-with-parent", "--ro-bind", "/", "/", "--"])
-            .arg(&sh)
-            .args(["-c", ":"])
-            .output()
-            .map_err(|e| format!("bwrap failed to start: {e}"))?;
-        if out.status.success() {
-            return Ok(());
-        }
+            .arg(&sh).args(["-c", ":"])
+            .output().map_err(|e| format!("bwrap failed to start: {e}"))?;
+        if out.status.success() { return Ok(()); }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        if stderr.contains("uid map") || stderr.contains("Permission denied") || stderr.contains("Operation not permitted") {
-            return Err(format!(
-                "bwrap user namespace denied ({stderr}); on Ubuntu 24.04+, allow bwrap in AppArmor or set kernel.apparmor_restrict_unprivileged_userns=0"
-            ));
+        if ["uid map", "Permission denied", "Operation not permitted"].iter().any(|s| stderr.contains(s)) {
+            return Err(format!("bwrap user namespace denied ({stderr}); on Ubuntu 24.04+, allow bwrap in AppArmor or set kernel.apparmor_restrict_unprivileged_userns=0"));
         }
         Err(if stderr.is_empty() { format!("bwrap exited with {}", out.status) } else { stderr })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err("Process sandbox unsupported on this OS".into())
-    }
+    { Err("Process sandbox unsupported on this OS".into()) }
 }
 /// The fixed part of the macOS Seatbelt profile: what the shell, ordinary command-line
 /// tools and the system frameworks they load need, independent of the roots.

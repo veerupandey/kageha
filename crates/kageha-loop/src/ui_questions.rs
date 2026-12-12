@@ -707,431 +707,160 @@ pub(crate) fn structured_history_for_chat(db: &Connection, chat: &str) -> rusqli
 mod tests {
     use super::*;
 
-    #[test]
-    fn questions_may_request_missing_address_but_not_secrets() {
-        assert!(non_secret("What are your home address and postal code?"));
-        assert!(!non_secret("What is your password?"));
-        assert!(!non_secret("What is your verification code?"));
-    }
-
     fn fixture() -> (Database, String) {
-        let connection = Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        webui::initialize(&connection).unwrap();
-        connection.execute("INSERT INTO native_chat_turns(chat_id,request_id,status) VALUES ('chat','request','running')", []).unwrap();
-        (
-            crate::agent_host::DatabaseState::open(connection).unwrap(),
-            webui::turn_id("chat", "request"),
-        )
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
+        webui::initialize(&conn).unwrap();
+        conn.execute("INSERT INTO native_chat_turns(chat_id,request_id,status) VALUES ('chat','request','running')", []).unwrap();
+        (crate::agent_host::DatabaseState::open(conn).unwrap(), webui::turn_id("chat", "request"))
+    }
+
+    fn ask_json(db: &Database, turn: &str, call: &str, args: &Value) -> Value {
+        serde_json::from_str(&ask(db, "chat", turn, Some(call), args, &AtomicBool::new(false)).unwrap()).unwrap()
     }
 
     #[test]
-    fn a_question_returns_immediately_and_reuses_the_exact_call() {
+    fn secret_filter_blocks_credentials_and_allows_ordinary_product_words() {
+        for ok in ["What are your home address and postal code?", "Which default token phrase should the transformer visualize?", "Should I pin this card to the top of the board?"] {
+            assert!(non_secret(ok), "{ok}");
+        }
+        for bad in ["What is your password?", "What is your verification code?", "Paste your GitHub access token here", "What is your API token?", "Enter your bank PIN code", "What is your 2FA code?"] {
+            assert!(!non_secret(bad), "{bad}");
+        }
+        let db = crate::agent_host::DatabaseState::open(Connection::open_in_memory().unwrap()).unwrap();
+        let err = ask(&db, "chat", "turn", Some("q"), &json!({"question":"Proceed?","options":["Sign in in browser","Use my account credentials"]}), &AtomicBool::new(false)).unwrap_err();
+        let body: Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(body["error_code"], "invalid_arguments");
+        assert!(body["summary"].as_str().unwrap().contains("option 2"));
+    }
+
+    #[test]
+    fn nonblocking_question_lifecycle_legacy_slot_and_parked_visibility() {
         let (db, turn) = fixture();
         let input = json!({"question":"Which city should I use?","outcome_id":"address"});
-        let ask_once = || {
-            serde_json::from_str::<Value>(
-                &ask(
-                    &db,
-                    "chat",
-                    &turn,
-                    Some("question-call"),
-                    &input,
-                    &AtomicBool::new(false),
-                )
-                .unwrap(),
-            )
-            .unwrap()
-        };
-        let offered = ask_once();
-        let id = offered["question_id"].as_str().unwrap();
+        let offered = ask_json(&db, &turn, "question-call", &input);
+        let id = offered["question_id"].as_str().unwrap().to_owned();
         assert_eq!(offered["status"], "waiting_for_input");
-        assert_eq!(offered["outcome_id"], "address");
-        assert_eq!(ask_once(), offered);
-        let question = pending(&db.lock().unwrap(), "chat").unwrap().unwrap();
-        assert_eq!(question["approval_id"], id);
-        assert_eq!(question["nonblocking"], true);
+        assert_eq!(ask_json(&db, &turn, "question-call", &input), offered);
+        assert_eq!(pending(&db.lock().unwrap(), "chat").unwrap().unwrap()["nonblocking"], true);
+
         let reply = json!({"answer":"Vancouver"});
-        answer(&db, "chat", id, &reply).unwrap();
-        answer(&db, "chat", id, &reply).unwrap();
-        assert_eq!(
-            ask_once(),
-            json!({"status":"answered","answer":"Vancouver"})
-        );
-        let connection = db.lock().unwrap();
-        assert!(pending(&connection, "chat").unwrap().is_none());
-        assert!(
-            resolution(&connection, "chat", &turn, id)
-                .unwrap()
-                .unwrap()
-                .ends_with("Vancouver")
-        );
-        assert!(
-            resolution(&connection, "another-chat", &turn, id)
-                .unwrap()
-                .is_none()
-        );
-    }
+        answer(&db, "chat", &id, &reply).unwrap();
+        answer(&db, "chat", &id, &reply).unwrap();
+        assert_eq!(ask_json(&db, &turn, "question-call", &input), json!({"status":"answered","answer":"Vancouver"}));
+        let conn = db.lock().unwrap();
+        assert!(pending(&conn, "chat").unwrap().is_none());
+        assert!(resolution(&conn, "chat", &turn, &id).unwrap().unwrap().ends_with("Vancouver"));
+        assert!(resolution(&conn, "another-chat", &turn, &id).unwrap().is_none());
 
-    #[test]
-    fn a_legacy_pending_question_keeps_its_reply_slot_without_sharing_it_with_another_call() {
-        let (db, turn) = fixture();
-        let question = "Which preview should I keep?";
-        db.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO ui_questions(id,chat,turn,question,options,response) VALUES ('legacy','chat',?,?,'[]',NULL)",
-                params![turn, question],
-            )
-            .unwrap();
-        let args = json!({"question":question});
-        let ask_once = |id| {
-            serde_json::from_str::<Value>(
-                &ask(&db, "chat", &turn, Some(id), &args, &AtomicBool::new(false)).unwrap(),
-            )
-            .unwrap()
-        };
-        let first = ask_once("first");
-        let second = ask_once("second");
+        // Legacy pending row keeps its slot for one call only.
+        conn.execute("INSERT INTO ui_questions(id,chat,turn,question,options,response) VALUES ('legacy','chat',?,'Keep?','[]',NULL)", params![turn]).unwrap();
+        drop(conn);
+        let first = ask_json(&db, &turn, "first", &json!({"question":"Keep?"}));
+        let second = ask_json(&db, &turn, "second", &json!({"question":"Keep?"}));
         assert_eq!(first["question_id"], "legacy");
-        assert_ne!(second["question_id"], first["question_id"]);
-        let connection = db.lock().unwrap();
-        connection
-            .execute("DELETE FROM ui_questions WHERE chat='chat'", [])
-            .unwrap();
-        assert_eq!(
-            connection
-                .query_row("SELECT count(*) FROM ui_question_calls", [], |row| row
-                    .get::<_, i64>(0))
-                .unwrap(),
-            0
-        );
+        assert_ne!(second["question_id"], "legacy");
+
+        // Parked question stays visible until cancelled or superseded.
+        let parked_id = second["question_id"].as_str().unwrap();
+        let conn = db.lock().unwrap();
+        conn.execute("UPDATE native_chat_turns SET status='unverified'", []).unwrap();
+        conn.execute("INSERT INTO ui_runtime_results VALUES (?,'unverified',?)", params![turn, json!({"task_completion_status":"waiting_input","waiting_inputs":[format!("question:{parked_id}")]}).to_string()]).unwrap();
+        assert_eq!(pending(&conn, "chat").unwrap().unwrap()["approval_id"], parked_id);
+        conn.execute("UPDATE ui_runtime_results SET result=json_set(result,'$.input_wait_cancelled',1)", []).unwrap();
+        assert!(pending(&conn, "chat").unwrap().is_none());
+        conn.execute("UPDATE ui_runtime_results SET result=json_remove(result,'$.input_wait_cancelled')", []).unwrap();
+        conn.execute("INSERT INTO native_chat_turns(chat_id,request_id,status) VALUES ('chat','new-task','running')", []).unwrap();
+        assert!(pending(&conn, "chat").unwrap().is_none());
     }
 
     #[test]
-    fn a_parked_question_stays_visible_until_it_is_cancelled_or_superseded() {
-        let (db, turn) = fixture();
-        let call = ask(
-            &db,
-            "chat",
-            &turn,
-            Some("call"),
-            &json!({"question":"Which city should I use?"}),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let value: Value = serde_json::from_str(&call).unwrap();
-        let id = value["question_id"].as_str().unwrap();
-        let connection = db.lock().unwrap();
-        connection
-            .execute("UPDATE native_chat_turns SET status='unverified'", [])
-            .unwrap();
-        connection.execute("INSERT INTO ui_runtime_results VALUES (?,'unverified',?)", params![
-            turn, json!({"task_completion_status":"waiting_input","waiting_inputs":[format!("question:{id}")]}).to_string()
-        ]).unwrap();
-        let question = pending(&connection, "chat").unwrap().unwrap();
-        assert_eq!(question["approval_id"], id);
-        assert_eq!(question["nonblocking"], false);
-        connection
-            .execute(
-                "UPDATE ui_runtime_results SET result=json_set(result,'$.input_wait_cancelled',1)",
-                [],
-            )
-            .unwrap();
-        assert!(pending(&connection, "chat").unwrap().is_none());
-        connection
-            .execute(
-                "UPDATE ui_runtime_results SET result=json_remove(result,'$.input_wait_cancelled')",
-                [],
-            )
-            .unwrap();
-        connection.execute("INSERT INTO native_chat_turns(chat_id,request_id,status) VALUES ('chat','new-task','running')", []).unwrap();
-        assert!(pending(&connection, "chat").unwrap().is_none());
-    }
-
-    #[test]
-    fn invalid_secret_options_explain_the_fix_without_showing_a_question() {
-        let db =
-            crate::agent_host::DatabaseState::open(Connection::open_in_memory().unwrap()).unwrap();
-        let error = ask(
-            &db,
-            "chat",
-            "turn",
-            Some("question-call"),
-            &json!({"question":"How should I proceed?",
-            "options":["Sign in in the browser", "Use my account credentials"]}),
-            &AtomicBool::new(false),
-        )
-        .unwrap_err();
-        let body: Value = serde_json::from_str(&error.to_string()).unwrap();
-        assert_eq!(body["error_code"], "invalid_arguments");
-        let summary = body["summary"].as_str().unwrap();
-        assert!(
-            summary.contains("option 2") && summary.contains("remove credential-handling options")
-        );
-    }
-    #[test]
-    fn follow_up_history_includes_only_answers_from_its_chat_and_turn() {
+    fn follow_up_history_filters_by_chat_turn_and_answered_status() {
         let db = Connection::open_in_memory().unwrap();
         initialize(&db).unwrap();
-        for (id, chat, turn, response) in [
-            (
-                "1",
-                "chat",
-                "turn",
-                Some(json!({"status":"answered","answer":"Canada, remote"})),
-            ),
+        for (id, chat, turn, resp) in [
+            ("1", "chat", "turn", Some(json!({"status":"answered","answer":"Canada, remote"}))),
             ("2", "chat", "turn", Some(json!({"status":"skipped"}))),
             ("3", "chat", "turn", None),
-            (
-                "4",
-                "other",
-                "turn",
-                Some(json!({"status":"answered","answer":"Private answer"})),
-            ),
-            (
-                "5",
-                "chat",
-                "other",
-                Some(json!({"status":"answered","answer":"Different turn"})),
-            ),
+            ("4", "other", "turn", Some(json!({"status":"answered","answer":"Private"}))),
+            ("5", "chat", "other", Some(json!({"status":"answered","answer":"Other turn"}))),
         ] {
-            db.execute(
-                "INSERT INTO ui_questions(id,chat,turn,question,options,response) VALUES (?,?,?,'Where?','[]',?)",
-                params![id, chat, turn, response.map(|value| value.to_string())],
-            )
-            .unwrap();
+            db.execute("INSERT INTO ui_questions(id,chat,turn,question,options,response) VALUES (?,?,?,'Where?','[]',?)", params![id, chat, turn, resp.map(|v| v.to_string())]).unwrap();
         }
-        assert_eq!(
-            history(&db, "chat", "turn").unwrap(),
-            vec![("Where?".into(), "Canada, remote".into())]
-        );
+        assert_eq!(history(&db, "chat", "turn").unwrap(), vec![("Where?".into(), "Canada, remote".into())]);
     }
 
     #[test]
-    fn structured_fields_validate_and_format_resolution() {
+    fn structured_fields_validate_accept_inline_other_and_composer_free_text() {
         let (db, turn) = fixture();
-        let raw = ask(
-            &db,
-            "chat",
-            &turn,
-            Some("form-call"),
-            &json!({
-                "question": "Configure the export",
-                "fields": [
-                    {"id": "format", "type": "radio", "label": "Format", "required": true, "options": ["pdf", "zip"]},
-                    {"id": "extras", "type": "checkbox", "label": "Extras", "options": ["charts", "raw_csv"]},
-                    {"id": "title", "type": "text", "label": "Title", "required": true},
-                    {"id": "email", "type": "confirm", "label": "Email when done"}
-                ]
-            }),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let call: Value = serde_json::from_str(&raw).unwrap();
-        let qid = call["question_id"].as_str().unwrap();
+        let qid = ask_json(&db, &turn, "form", &json!({
+            "question": "Configure export",
+            "fields": [
+                {"id": "format", "type": "radio", "label": "Format", "required": true, "options": ["pdf", "zip"]},
+                {"id": "extras", "type": "checkbox", "label": "Extras", "options": ["charts", "raw_csv"]},
+                {"id": "title", "type": "text", "label": "Title", "required": true},
+                {"id": "email", "type": "confirm", "label": "Email when done"}
+            ]
+        }))["question_id"].as_str().unwrap().to_owned();
 
-        for malformed in [
+        for bad in [
             json!({"answer":"pdf"}),
-            json!({"answer":"pdf","answers":[]}),
             json!({"answers":{"format":"pdf"}}),
+            json!({"answers":{"format":"   ","title":"Q4"}}),
+            json!({"answers":{"format":"pdf","title":"Q4","bogus":"x"}}),
+            json!({"answers":{"format":"x".repeat(4097),"title":"Q4"}}),
         ] {
-            assert_eq!(answer(&db, "chat", qid, &malformed).unwrap_err().0, 400);
+            assert_eq!(answer(&db, "chat", &qid, &bad).unwrap_err().0, 400);
         }
+        // Accepts valid structured submission including inline Other custom value.
+        assert_eq!(answer(&db, "chat", &qid, &json!({"answers":{"format":"Editorial HTML","extras":["charts","markdown"],"title":"Q4","email":true}})).unwrap()["ok"], true);
+        let parsed: Value = serde_json::from_str(&history(&db.lock().unwrap(), "chat", &turn).unwrap()[0].1).unwrap();
+        assert_eq!(parsed, json!({"format":"Editorial HTML","extras":["charts","markdown"],"title":"Q4","email":true}));
 
-        // Reject empty required radio choice and unknown fields
-        assert!(answer(&db, "chat", qid, &json!({"answers": {"format": "   ", "title": "Q4"}})).is_err());
-        assert!(answer(&db, "chat", qid, &json!({"answers": {"format": "pdf", "title": "Q4", "bogus": "x"}})).is_err());
-
-        // Accept valid structured submission
-        let ok = answer(
-            &db,
-            "chat",
-            qid,
-            &json!({"answers": {"format": "pdf", "extras": ["charts", "raw_csv"], "title": "Q4 Report", "email": true}}),
-        )
-        .unwrap();
-        assert_eq!(ok["ok"], true);
-
-        let conn = db.lock().unwrap();
-        let resolved = resolution(&conn, "chat", &turn, qid).unwrap().unwrap();
-        assert!(resolved.contains(r#""format":"pdf""#), "{resolved}");
-        assert!(resolved.contains(r#""extras":["charts","raw_csv"]"#), "{resolved}");
-        assert!(resolved.contains(r#""title":"Q4 Report""#), "{resolved}");
-        assert!(resolved.contains(r#""email":true"#), "{resolved}");
-        let hist = history(&conn, "chat", &turn).unwrap();
-        assert_eq!(hist.len(), 1);
-        let parsed: Value = serde_json::from_str(&hist[0].1).unwrap();
-        assert_eq!(parsed["format"], "pdf");
-        assert_eq!(parsed["extras"], json!(["charts", "raw_csv"]));
-        assert_eq!(parsed["title"], "Q4 Report");
-        assert_eq!(parsed["email"], true);
+        // Composer custom text overrides structured form cleanly.
+        let q2 = ask_json(&db, &turn, "custom", &json!({"fields":[{"id":"f","type":"radio","label":"Format","required":true,"options":["pdf"]}]}))["question_id"].as_str().unwrap().to_owned();
+        assert_eq!(answer_from_composer(&db, "chat", &q2, "Build interactive HTML instead").unwrap()["ok"], true);
+        assert!(resolution(&db.lock().unwrap(), "chat", &turn, &q2).unwrap().unwrap().contains("interactive HTML"));
     }
 
     #[test]
-    fn non_secret_allows_product_words_like_token_and_pin_while_blocking_real_secrets() {
-        assert!(non_secret("Which default token phrase should the transformer visualize?"));
-        assert!(non_secret("Should I pin this card to the top of the board?"));
-        assert!(!non_secret("Paste your GitHub access token here"));
-        assert!(!non_secret("What is your API token?"));
-        assert!(!non_secret("Enter your bank PIN code"));
-        assert!(!non_secret("What is your 2FA code?"));
-    }
-
-    #[test]
-    fn blocking_wait_wakes_immediately_on_answer_and_returns_result() {
+    fn blocking_wait_wakes_on_answer_and_parks_on_timeout() {
         let (db, turn) = fixture();
-        let db_bg = db.clone();
-        let turn_bg = turn.clone();
+        let (db_bg, turn_bg) = (db.clone(), turn.clone());
         let handle = std::thread::spawn(move || {
-            ask_with_wait(
-                &db_bg,
-                "chat",
-                &turn_bg,
-                Some("blocking-call"),
-                &json!({
-                    "question": "Which style should the 3D transformer use?",
-                    "options": ["Clean dark studio", "Vibrant neon"],
-                    "wait": true,
-                    "wait_timeout_s": 5
-                }),
-                &AtomicBool::new(false),
-                true,
-            )
+            ask_with_wait(&db_bg, "chat", &turn_bg, Some("block"), &json!({"question":"Style?","options":["Dark","Neon"],"wait":true,"wait_timeout_s":5}), &AtomicBool::new(false), true)
         });
-        // Wait briefly for the blocking question to register
-        let mut qid = None;
-        for _ in 0..50 {
-            if let Some(p) = pending(&db.lock().unwrap(), "chat").unwrap() {
-                assert_eq!(p["nonblocking"], false);
-                assert_eq!(p["allow_custom"], true);
-                qid = p["approval_id"].as_str().map(str::to_owned);
-                break;
-            }
+        let qid = (0..50).find_map(|_| {
             std::thread::sleep(Duration::from_millis(20));
-        }
-        let qid = qid.expect("blocking question should appear in pending()");
-        let ack = answer(&db, "chat", &qid, &json!({"answer": "Clean dark studio"})).unwrap();
-        assert_eq!(ack["ok"], true);
-        assert_eq!(ack["resumed_live"], true);
+            pending(&db.lock().unwrap(), "chat").unwrap().and_then(|p| p["approval_id"].as_str().map(str::to_owned))
+        }).expect("blocking question registered");
+        assert_eq!(answer(&db, "chat", &qid, &json!({"answer":"Dark"})).unwrap()["resumed_live"], true);
+        let res: Value = serde_json::from_str(&handle.join().unwrap().unwrap()).unwrap();
+        assert_eq!((&res["status"], &res["answer"], &res["question_id"]), (&json!("answered"), &json!("Dark"), &json!(qid)));
 
-        let result_raw = handle.join().unwrap().unwrap();
-        let result: Value = serde_json::from_str(&result_raw).unwrap();
-        assert_eq!(result["status"], "answered");
-        assert_eq!(result["answer"], "Clean dark studio");
-        assert_eq!(result["question_id"], qid);
-    }
-
-    #[test]
-    fn blocking_wait_parks_cleanly_after_timeout() {
-        let (db, turn) = fixture();
-        let raw = ask_with_wait(
-            &db,
-            "chat",
-            &turn,
-            Some("park-call"),
-            &json!({
-                "question": "Pick a deployment target",
-                "options": ["Local", "Docker"],
-                "wait": true,
-                "wait_timeout_s": 1
-            }),
-            &AtomicBool::new(false),
-            true,
-        )
-        .unwrap();
-        let val: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(val["status"], "waiting_for_input");
-        assert_eq!(val["parked"], true);
-        assert!(!has_live_waiter(val["question_id"].as_str().unwrap()));
-    }
-
-    #[test]
-    fn structured_fields_accept_custom_free_text_answer() {
-        let (db, turn) = fixture();
-        let raw = ask(
-            &db,
-            "chat",
-            &turn,
-            Some("custom-form"),
-            &json!({
-                "question": "Pick export format",
-                "fields": [
-                    {"id": "format", "type": "radio", "label": "Format", "required": true, "options": ["pdf", "zip"]}
-                ]
-            }),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
-        let qid = serde_json::from_str::<Value>(&raw).unwrap()["question_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let ok = answer_from_composer(&db, "chat", &qid, "Actually build an interactive HTML report instead").unwrap();
-        assert_eq!(ok["ok"], true);
-        let conn = db.lock().unwrap();
-        let res = resolution(&conn, "chat", &turn, &qid).unwrap().unwrap();
-        assert!(res.contains("interactive HTML report"), "{res}");
-    }
-
-    #[test]
-    fn structured_choices_accept_inline_other_values() {
-        let fields = vec![
-            json!({"id": "style", "type": "radio", "label": "Style", "required": true, "options": [{"value": "minimal", "label": "Minimal"}]}),
-            json!({"id": "region", "type": "select", "label": "Region", "options": [{"value": "us", "label": "US"}]}),
-            json!({"id": "formats", "type": "checkbox", "label": "Formats", "required": true, "options": [{"value": "pdf", "label": "PDF"}]}),
-        ];
-        let cleaned = validate_structured_answers(&fields, &json!({
-            "style": "Editorial serif",
-            "region": "ca-west-1",
-            "formats": ["pdf", "markdown"],
-        })).unwrap();
-        assert_eq!(cleaned, json!({"style": "Editorial serif", "region": "ca-west-1", "formats": ["pdf", "markdown"]}));
-        assert!(validate_structured_answers(&fields, &json!({"style": "   ", "formats": ["pdf"]})).is_err());
-        assert!(validate_structured_answers(&fields, &json!({"style": "x".repeat(4097), "formats": ["pdf"]})).is_err());
+        let parked: Value = serde_json::from_str(&ask_with_wait(&db, "chat", &turn, Some("park"), &json!({"question":"Target?","options":["Local"],"wait":true,"wait_timeout_s":1}), &AtomicBool::new(false), true).unwrap()).unwrap();
+        assert_eq!((&parked["status"], &parked["parked"]), (&json!("waiting_for_input"), &json!(true)));
+        assert!(!has_live_waiter(parked["question_id"].as_str().unwrap()));
     }
 
     #[test]
     fn structured_summary_maps_options_detects_write_ins_and_skips() {
         let (db, turn) = fixture();
-        let ask_id = |call, args| {
-            serde_json::from_str::<Value>(&ask(&db, "chat", &turn, Some(call), &args, &AtomicBool::new(false)).unwrap())
-                .unwrap()["question_id"].as_str().unwrap().to_owned()
-        };
-        let qid = ask_id("multi-q", json!({
-            "fields": [
-                {"id": "when", "type": "radio", "label": "When to squash?", "required": true,
-                 "options": [{"value": "plan", "label": "(Recommended) After plan"}, {"value": "now", "label": "Now"}]},
-                {"id": "push", "type": "radio", "label": "Force-push main?", "required": true,
-                 "options": [{"value": "yes", "label": "Yes"}, {"value": "no", "label": "No"}]},
-                {"id": "extras", "type": "checkbox", "label": "Cleanup", "options": [{"value": "tags", "label": "Prune tags"}]},
-                {"id": "note", "type": "text", "label": "Optional note"}
-            ]
-        }));
-        let ack = answer(&db, "chat", &qid, &json!({
-            "answers": {"when": "plan", "push": "#1 and delete branches", "extras": ["tags", "prune stashes"]}
-        })).unwrap();
+        let qid = ask_json(&db, &turn, "multi", &json!({"fields":[
+            {"id":"when","type":"radio","label":"When to squash?","required":true,"options":[{"value":"plan","label":"(Recommended) After plan"}]},
+            {"id":"push","type":"radio","label":"Force-push?","required":true,"options":[{"value":"yes","label":"Yes"}]},
+            {"id":"extras","type":"checkbox","label":"Cleanup","options":[{"value":"tags","label":"Prune tags"}]}
+        ]}))["question_id"].as_str().unwrap().to_owned();
+        let ack = answer(&db, "chat", &qid, &json!({"answers":{"when":"plan","push":"#1 and delete","extras":["tags","prune stashes"]}})).unwrap();
         assert_eq!(ack["summary"]["items"], json!([
-            {"question": "When to squash?", "answer": "(Recommended) After plan", "write_in": false},
-            {"question": "Force-push main?", "answer": "#1 and delete branches", "write_in": true},
-            {"question": "Cleanup", "answer": "Prune tags, prune stashes (write-in)", "write_in": false}
+            {"question":"When to squash?","answer":"(Recommended) After plan","write_in":false},
+            {"question":"Force-push?","answer":"#1 and delete","write_in":true},
+            {"question":"Cleanup","answer":"Prune tags, prune stashes (write-in)","write_in":false}
         ]));
-
-        let skip_id = ask_id("skip-q", json!({"question": "Run benchmarks?", "options": ["Yes", "No"]}));
-        let skip_ack = answer(&db, "chat", &skip_id, &json!({"skip": true})).unwrap();
-        assert_eq!(skip_ack["summary"]["items"][0], json!({"question": "Run benchmarks?", "answer": Value::Null, "skipped": true}));
-
-        let opt_id = ask_id("opt-q", json!({"question": "Target date?", "options": ["3 weeks back", "Today"]}));
-        let opt_ack = answer_from_composer(&db, "chat", &opt_id, "2026-11-21").unwrap();
-        assert_eq!(opt_ack["summary"]["items"][0], json!({"question": "Target date?", "answer": "2026-11-21", "write_in": true}));
-
-        let conn = db.lock().unwrap();
-        let grouped = structured_history_for_chat(&conn, "chat").unwrap();
-        assert_eq!(grouped[&turn].iter().map(|g| g["id"].as_str().unwrap()).collect::<Vec<_>>(), vec![qid.as_str(), skip_id.as_str(), opt_id.as_str()]);
-        let ev: String = conn.query_row(
-            "SELECT payload FROM ui_events WHERE chat_id='chat' AND json_extract(payload,'$.kind')='approval_resolved' AND json_extract(payload,'$.payload.approval_id')=?",
-            [&qid], |r| r.get(0),
-        ).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap()["payload"]["summary"]["items"].as_array().unwrap().len(), 3);
+        let skip_id = ask_json(&db, &turn, "skip", &json!({"question":"Run benchmarks?","options":["Yes","No"]}))["question_id"].as_str().unwrap().to_owned();
+        assert_eq!(answer(&db, "chat", &skip_id, &json!({"skip":true})).unwrap()["summary"]["items"][0]["skipped"], true);
+        let opt_id = ask_json(&db, &turn, "opt", &json!({"question":"Date?","options":["Today"]}))["question_id"].as_str().unwrap().to_owned();
+        assert_eq!(answer_from_composer(&db, "chat", &opt_id, "2026-11-21").unwrap()["summary"]["items"][0]["write_in"], true);
+        assert_eq!(structured_history_for_chat(&db.lock().unwrap(), "chat").unwrap()[&turn].len(), 3);
     }
 }

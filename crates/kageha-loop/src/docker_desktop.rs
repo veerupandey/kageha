@@ -216,7 +216,7 @@ fn action(d: &Desktop, args: &Value, width: u32, height: u32, epoch: &str, cance
     Ok(words)
 }
 
-fn input(db: &Database, chat: &str, d: &Desktop, owner: &str, frame: &str, args: &Value, cancel: &AtomicBool) -> io::Result<Value> {
+fn consume_frame(db: &Database, chat: &str, d: &Desktop, owner: &str, frame: &str, cancel: &AtomicBool) -> io::Result<(u32, u32, String)> {
     let panel = owner == "panel";
     if panel != d.user || (!panel && !d.access) {
         return Err(io::Error::other("Control belongs to another driver or agent access is disabled"));
@@ -231,9 +231,13 @@ fn input(db: &Database, chat: &str, d: &Desktop, owner: &str, frame: &str, args:
     let pred = if panel { "EXISTS(SELECT 1 FROM json_each(user_frame) WHERE value=?)" } else { "agent_frame=?" };
     let n = database(db).execute(&format!("UPDATE ui_x11_desktops SET user_frame=NULL,agent_frame=NULL WHERE chat=? AND name=? AND {pred}"), params![chat, d.name, frame]).map_err(io::Error::other)?;
     if n != 1 { return Err(io::Error::other("The desktop frame changed or was already used. Observe again.")); }
-    let (width, height) = (parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0));
-    let command = action(d, args, width, height, parts[5], cancel)?;
-    if !panel { record_pointer(chat, parts[5], width, height, args, &command); }
+    Ok((parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0), parts[5].to_owned()))
+}
+
+fn input(db: &Database, chat: &str, d: &Desktop, owner: &str, frame: &str, args: &Value, cancel: &AtomicBool) -> io::Result<Value> {
+    let (width, height, epoch) = consume_frame(db, chat, d, owner, frame, cancel)?;
+    let command = action(d, args, width, height, &epoch, cancel)?;
+    if owner != "panel" { record_pointer(chat, &epoch, width, height, args, &command); }
     Ok(json!({"status": "ok", "provider": d.provider()}))
 }
 
@@ -324,61 +328,54 @@ pub(crate) fn remove(c: &Connection, chat: &str) -> io::Result<()> {
 }
 
 fn normalize_desktop_step(method: &str, raw_args: &Value, fallback: &Value) -> io::Result<Value> {
-    let mut out = match raw_args.as_object() {
-        Some(obj) => Value::Object(obj.clone()),
-        None => {
-            let mut m = serde_json::Map::new();
-            if let Some(obj) = fallback.as_object() {
-                for (k, v) in obj {
-                    if !matches!(k.as_str(), "action" | "op" | "method" | "args" | "steps" | "observation_id" | "reason" | "mode") {
-                        m.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-            Value::Object(m)
-        }
-    };
+    let mut out = raw_args.as_object().cloned().unwrap_or_else(|| {
+        fallback.as_object().map(|o| o.iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "action" | "op" | "method" | "args" | "steps" | "observation_id" | "reason" | "mode"))
+            .map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default()
+    });
     let mapped = match method.trim() {
         "click" | "mouse_click" | "left_click" => "click",
-        "double_click" => {
-            out["count"] = json!(2);
-            "click"
-        }
-        "right_click" => {
-            out["button"] = json!("right");
-            "click"
-        }
+        "double_click" => { out.insert("count".into(), json!(2)); "click" }
+        "right_click" => { out.insert("button".into(), json!("right")); "click" }
         "move" | "mouse_move" => "move",
         "drag" | "mouse_drag" => "drag",
-        "drag_handle" => "drag_handle",
-        "scroll" => "scroll",
+        "drag_handle" | "scroll" | "key_down" | "key_up" | "terminal" => method.trim(),
         "type" | "type_text" => "type",
         "key" | "press_key" | "hotkey" => "key",
-        "key_down" => "key_down",
-        "key_up" => "key_up",
         "launch" | "launch_app" => "launch",
-        "terminal" => "terminal",
-        other => {
-            return Err(io::Error::other(format!(
-                "Unsupported Linux desktop method '{other}'. Supported methods: click, double_click, right_click, move, drag, scroll, type_text, press_key, key_down, key_up, launch."
-            )));
-        }
+        other => return Err(io::Error::other(format!(
+            "Unsupported Linux desktop method '{other}'. Supported: click, double_click, right_click, move, drag, scroll, type_text, press_key, key_down, key_up, launch."
+        ))),
     };
-    out["action"] = json!(mapped);
-    Ok(out)
+    out.insert("action".into(), json!(mapped));
+    Ok(Value::Object(out))
+}
+
+fn approved_desktop_op<F>(
+    host: &crate::ui_tools::Tools<'_>, call: &Value, d: &Desktop, guard: std::sync::MutexGuard<'static, ()>,
+    action_name: &str, label: &str, scope: &Value, run: F,
+) -> io::Result<Value>
+where F: FnOnce(&Desktop) -> io::Result<Value> {
+    if d.user || !d.access {
+        return Err(io::Error::other("Agent control is disabled on this Linux desktop; use the Computer panel to enable it or return control."));
+    }
+    drop(guard);
+    if !crate::ui_approvals::require(host.db, host.chat, host.turn, action_name, label, scope, host.cancel)? {
+        return Err(io::Error::other("Linux desktop action declined"));
+    }
+    let _guard = lock(host.chat);
+    let latest = linux_desktop(host.db, host.chat, &host.remote, true)?.ok_or_else(|| io::Error::other("Linux desktop is unavailable"))?;
+    crate::ui_effects::run(host.db, host.turn, call, scope, || run(&latest))
 }
 
 pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Result<String> {
     let (db, chat, turn) = (host.db, host.chat, host.turn);
     let guard = lock(chat);
-    let workstation = || linux_desktop(db, chat, &host.remote, true)?.ok_or_else(|| io::Error::other("Linux desktop is unavailable"));
-    let d = workstation()?;
+    let d = linux_desktop(db, chat, &host.remote, true)?.ok_or_else(|| io::Error::other("Linux desktop is unavailable"))?;
     let args = &call["arguments"];
+    let frame = args["observation_id"].as_str().unwrap_or("");
     let result = match call["name"].as_str() {
-        Some("computer_info" | "computer_permissions") => {
-            let _ = d.session.running(true, host.cancel);
-            d.state(chat)
-        }
+        Some("computer_info" | "computer_permissions") => { let _ = d.session.running(true, host.cancel); d.state(chat) }
         Some("computer_observe" | "computer_inspect") => {
             let mut v = capture(db, chat, &d, turn, host.cancel)?;
             let image = v["result"].as_object_mut().unwrap().remove("image").unwrap();
@@ -389,81 +386,38 @@ pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Resul
             v
         }
         Some("computer_launch_app") => {
-            if d.user || !d.access {
-                return Err(io::Error::other("Agent control is disabled on this Linux desktop; use the Computer panel to enable it or return control."));
-            }
             let app = args["app"].as_str().or_else(|| args["bundle_id"].as_str()).map(str::trim)
-                .filter(|n| !n.is_empty() && n.len() <= 80
-                    && n.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                .filter(|n| !n.is_empty() && n.len() <= 80 && n.as_bytes()[0].is_ascii_alphabetic()
                     && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
                 .ok_or_else(|| io::Error::other("Provide a Linux application command name in `app` (e.g. 'galculator', 'mousepad', 'xterm')."))?;
             let scope = json!({"provider": d.provider(), "session": d.name, "action": "launch", "app": app});
-            drop(guard);
-            if !crate::ui_approvals::require(db, chat, turn, "computer_launch_app", &format!("Launch {app} on the Linux desktop"), &scope, host.cancel)? {
-                return Err(io::Error::other("Linux desktop launch declined"));
-            }
-            let _guard = lock(chat);
-            let latest = workstation()?;
-            crate::ui_effects::run(db, turn, call, &scope, || {
+            approved_desktop_op(host, call, &d, guard, "computer_launch_app", &format!("Launch {app} on the Linux desktop"), &scope, |latest| {
                 let epoch = latest.session.running(true, host.cancel)?.epoch;
                 latest.session.operation("launch", &epoch, &[app], host.cancel, 4096)?;
                 Ok(json!({"status":"ok","provider":latest.provider(),"app":app,"service_epoch":epoch}))
             })?
         }
         Some("computer_execute") => {
-            if d.user || !d.access {
-                return Err(io::Error::other("Agent control is disabled on this Linux desktop; use the Computer panel to enable it or return control."));
-            }
-            let frame = args["observation_id"].as_str().unwrap_or("");
-            let method = args["method"].as_str().unwrap_or("");
-            let action_args = normalize_desktop_step(method, &args["args"], args)?;
-            let scope = json!({"provider": d.provider(), "session": d.name, "observation_id": frame, "action": action_args});
-            drop(guard);
-            if !crate::ui_approvals::require(db, chat, turn, "computer_execute", "Send input to the observed Linux desktop", &scope, host.cancel)? {
-                return Err(io::Error::other("Linux desktop input declined"));
-            }
-            let _guard = lock(chat);
-            let latest = workstation()?;
-            crate::ui_effects::run(db, turn, call, &scope, || {
-                let mut result = input(db, chat, &latest, turn, frame, &action_args, host.cancel)?;
-                result["receipt"] = json!({"state":"verified","request_id":call["id"],"action":"computer_input","provider":latest.provider(),"target":latest.name,"observation_id":frame});
-                Ok(result)
+            let step = normalize_desktop_step(args["method"].as_str().unwrap_or(""), &args["args"], args)?;
+            let scope = json!({"provider": d.provider(), "session": d.name, "observation_id": frame, "action": step});
+            approved_desktop_op(host, call, &d, guard, "computer_execute", "Send input to the observed Linux desktop", &scope, |latest| {
+                let mut r = input(db, chat, latest, turn, frame, &step, host.cancel)?;
+                r["receipt"] = json!({"state":"verified","request_id":call["id"],"action":"computer_input","provider":latest.provider(),"target":latest.name,"observation_id":frame});
+                Ok(r)
             })?
         }
         Some("computer_execute_batch") => {
-            if d.user || !d.access {
-                return Err(io::Error::other("Agent control is disabled on this Linux desktop; use the Computer panel to enable it or return control."));
-            }
-            let frame = args["observation_id"].as_str().unwrap_or("");
-            let steps = args["steps"].as_array().filter(|s| !s.is_empty() && s.len() <= 20)
-                .ok_or_else(|| io::Error::other("steps must be a non-empty array of up to 20 actions"))?;
-            let normalized: Vec<Value> = steps
-                .iter()
-                .map(|step| normalize_desktop_step(step["method"].as_str().unwrap_or(""), &step["args"], step))
-                .collect::<io::Result<Vec<_>>>()?;
-            let scope = json!({"provider": d.provider(), "session": d.name, "observation_id": frame, "steps": normalized});
-            drop(guard);
-            if !crate::ui_approvals::require(db, chat, turn, "computer_execute_batch", "Send input batch to the observed Linux desktop", &scope, host.cancel)? {
-                return Err(io::Error::other("Linux desktop input declined"));
-            }
-            let _guard = lock(chat);
-            let latest = workstation()?;
-            crate::ui_effects::run(db, turn, call, &scope, || {
-                let parts: Vec<_> = frame.splitn(6, ':').collect();
-                if parts.len() != 6 || parts[4] != turn
-                    || (crate::ui_store::now() as u64).saturating_sub(parts[1].parse().unwrap_or(0)) > 30
-                    || parts[5] != latest.generation(host.cancel)?
-                {
-                    return Err(io::Error::other("Observe the Linux desktop again before input"));
+            let steps: Vec<Value> = args["steps"].as_array().filter(|s| !s.is_empty() && s.len() <= 20)
+                .ok_or_else(|| io::Error::other("steps must be a non-empty array of up to 20 actions"))?
+                .iter().map(|s| normalize_desktop_step(s["method"].as_str().unwrap_or(""), &s["args"], s)).collect::<io::Result<_>>()?;
+            let scope = json!({"provider": d.provider(), "session": d.name, "observation_id": frame, "steps": steps});
+            approved_desktop_op(host, call, &d, guard, "computer_execute_batch", "Send input batch to the observed Linux desktop", &scope, |latest| {
+                let (width, height, epoch) = consume_frame(db, chat, latest, turn, frame, host.cancel)?;
+                for step in &steps {
+                    let cmd = action(latest, step, width, height, &epoch, host.cancel)?;
+                    record_pointer(chat, &epoch, width, height, step, &cmd);
                 }
-                let n = database(db).execute("UPDATE ui_x11_desktops SET user_frame=NULL,agent_frame=NULL WHERE chat=? AND name=? AND agent_frame=?", params![chat, latest.name, frame]).map_err(io::Error::other)?;
-                if n != 1 { return Err(io::Error::other("The desktop frame changed or was already used. Observe again.")); }
-                let (width, height) = (parts[2].parse().unwrap_or(0), parts[3].parse().unwrap_or(0));
-                for step_args in &normalized {
-                    let cmd = action(&latest, step_args, width, height, parts[5], host.cancel)?;
-                    record_pointer(chat, parts[5], width, height, step_args, &cmd);
-                }
-                Ok(json!({"status":"ok","provider":latest.provider(),"steps_executed":normalized.len(),"receipt":{"state":"verified","request_id":call["id"],"action":"computer_input_batch","provider":latest.provider(),"target":latest.name,"observation_id":frame}}))
+                Ok(json!({"status":"ok","provider":latest.provider(),"steps_executed":steps.len(),"receipt":{"state":"verified","request_id":call["id"],"action":"computer_input_batch","provider":latest.provider(),"target":latest.name,"observation_id":frame}}))
             })?
         }
         _ => return Err(io::Error::other("The Computer panel is using the Linux desktop. Use computer_observe, computer_launch_app, or computer_execute.")),

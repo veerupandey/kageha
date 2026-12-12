@@ -1130,14 +1130,12 @@ fn linux_espeak_wav(text: &str, voice: &str) -> io::Result<Vec<u8>> {
     let wav = dir.path().join("speech.wav");
     for bin in ["espeak-ng", "espeak"] {
         let mut cmd = std::process::Command::new(bin);
-        if !voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'_') {
+        if !voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_')) {
             cmd.arg("-v").arg(voice);
         }
-        if cmd.arg("-w").arg(&wav).arg("--").arg(text).status().is_ok_and(|st| st.success()) {
+        if cmd.arg("-w").arg(&wav).arg("--").arg(text).status().is_ok_and(|s| s.success()) {
             let bytes = std::fs::read(&wav)?;
-            if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-                return Ok(bytes);
-            }
+            if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" { return Ok(bytes); }
         }
     }
     Err(io::Error::other("Linux espeak-ng/espeak unavailable"))

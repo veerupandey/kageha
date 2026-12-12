@@ -11,8 +11,8 @@ const hasOtherOption = (opts?: { value: string; label: string }[]) =>
   Boolean(opts?.some((o) => /^other\b|^something else/i.test(o.label.trim())));
 
 const CARD_SHELL = "rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/40";
-const INPUT_CLS =
-  "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-ring)] focus:outline-none";
+const INPUT_CLS = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-ring)] focus:outline-none";
+const PRIMARY_BTN = "inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] transition hover:bg-[var(--accent-strong)] disabled:opacity-50";
 
 const choiceRowClass = (active: boolean, base: string) =>
   `${base} border text-[13px] transition ${
@@ -202,6 +202,9 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
               const baseOpts = field.options ?? [];
               const choiceOpts = allowCustom && !hasOtherOption(baseOpts) ? [...baseOpts, { value: OTHER_VALUE, label: "Other" }] : baseOpts;
               const otherSelected = allowCustom && ((field.type === "radio" || field.type === "select") ? val === OTHER_VALUE : Array.isArray(val) && val.includes(OTHER_VALUE));
+              const otherInput = otherSelected && (
+                <input type="text" autoFocus value={otherText[field.id] ?? ""} onChange={(e) => updateOtherText(field.id, e.target.value)} placeholder="Type something else…" aria-label={`Other for ${field.label}`} className={INPUT_CLS} />
+              );
               return (
                 <div key={field.id} className="space-y-2 px-4 py-3">
                   {field.type === "radio" || field.type === "checkbox" ? (
@@ -212,32 +215,21 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
                           const checked = field.type === "radio" ? val === opt.value : Array.isArray(val) && val.includes(opt.value);
                           return (
                             <label key={opt.value} className={optionRowClass(checked)}>
-                              <input
-                                type={field.type}
-                                name={inputId}
-                                value={opt.value}
-                                checked={checked}
-                                onChange={() => (field.type === "radio" ? setField(field.id, opt.value) : toggleCheckbox(field.id, opt.value))}
-                                className="mt-0.5 shrink-0 accent-[var(--accent)]"
-                              />
+                              <input type={field.type} name={inputId} value={opt.value} checked={checked} onChange={() => (field.type === "radio" ? setField(field.id, opt.value) : toggleCheckbox(field.id, opt.value))} className="mt-0.5 shrink-0 accent-[var(--accent)]" />
                               <OptionNumber index={idx + 1} active={checked} />
                               <span className="min-w-0 flex-1">{opt.label}</span>
                             </label>
                           );
                         })}
                       </div>
-                      {otherSelected && (
-                        <input type="text" autoFocus value={otherText[field.id] ?? ""} onChange={(e) => updateOtherText(field.id, e.target.value)} placeholder="Type something else…" aria-label={`Other for ${field.label}`} className={INPUT_CLS} />
-                      )}
+                      {otherInput}
                     </fieldset>
                   ) : field.type === "confirm" ? (
                     <div className="space-y-2">
                       <FieldLabel as="span" label={field.label} required={field.required} />
                       <div className="flex gap-2">
                         {([["Yes", true], ["No", false]] as const).map(([label, value]) => (
-                          <button key={label} type="button" aria-pressed={val === value} onClick={() => setField(field.id, value)} className={choiceRowClass(val === value, "rounded-lg px-3.5 py-1.5 font-medium")}>
-                            {label}
-                          </button>
+                          <button key={label} type="button" aria-pressed={val === value} onClick={() => setField(field.id, value)} className={choiceRowClass(val === value, "rounded-lg px-3.5 py-1.5 font-medium")}>{label}</button>
                         ))}
                       </div>
                     </div>
@@ -253,9 +245,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
                             {baseOpts.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                             {allowCustom && !hasOtherOption(baseOpts) && <option value={OTHER_VALUE}>Other…</option>}
                           </select>
-                          {otherSelected && (
-                            <input type="text" autoFocus value={otherText[field.id] ?? ""} onChange={(e) => updateOtherText(field.id, e.target.value)} placeholder="Type something else…" aria-label={`Other for ${field.label}`} className={INPUT_CLS} />
-                          )}
+                          {otherInput}
                         </div>
                       ) : (
                         <input id={inputId} type="text" value={typeof val === "string" ? val : ""} onChange={(e) => setField(field.id, e.target.value)} placeholder={field.placeholder || "Type your response…"} className={INPUT_CLS} />
@@ -270,7 +260,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
               {error && <p role="alert" className="text-xs text-[var(--danger)]">{error}</p>}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <button type="submit" disabled={busy} className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] transition hover:bg-[var(--accent-strong)] disabled:opacity-50">
+                  <button type="submit" disabled={busy} className={PRIMARY_BTN}>
                     {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
                     {busy ? "Submitting…" : "Submit"}
                   </button>
@@ -327,7 +317,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
             ) : legacyOtherOpen ? (
               <form onSubmit={(e) => { e.preventDefault(); void submitPlain(freeText, true); }} className="flex items-center gap-2">
                 <input type="text" autoFocus value={freeText} onChange={(e) => updateFreeText(e.target.value)} placeholder="Type something else…" aria-label="Other answer" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
-                <button type="submit" disabled={busy || !freeText.trim()} className="inline-flex items-center gap-1 rounded-md bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] disabled:opacity-50">
+                <button type="submit" disabled={busy || !freeText.trim()} className={PRIMARY_BTN}>
                   <Send className="h-3 w-3" /> Send
                 </button>
               </form>
