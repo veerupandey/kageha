@@ -57,14 +57,12 @@ fn validate(mut value: Value) -> ApiResult<Value> {
     }
     if let Some(raw) = value["identity"].as_str().filter(|v| !v.is_empty()) {
         let expanded = raw.strip_prefix("~/")
-            .and_then(|rest| std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| format!("{h}/{rest}")));
+            .and_then(|r| std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| format!("{h}/{r}")));
         let path = expanded.as_deref().unwrap_or(raw);
         if !std::path::Path::new(path).is_absolute() {
             return Err((400, "Identity must be an absolute or ~/ private-key path".into()));
         }
-        if let Some(p) = expanded {
-            value["identity"] = json!(p);
-        }
+        if let Some(p) = expanded { value["identity"] = json!(p); }
     }
     value["id"] = json!(id);
     value["port"] = json!(port);
@@ -376,27 +374,19 @@ fn operation(
     payload["known_hosts"] = json!(known_hosts);
     if path == "/api/remote/scan-key" {
         if method != &Method::Post { return Err((405, "POST required".into())); }
-        let host = store::text(&payload, "host", 253)?;
-        let port = payload["port"].as_u64().unwrap_or(22);
-        if !token(host) || !(1..=65535).contains(&port) {
-            return Err((400, "Enter a valid SSH host and port".into()));
-        }
+        let (host, port) = (store::text(&payload, "host", 253)?, payload["port"].as_u64().unwrap_or(22));
+        if !token(host) || !(1..=65535).contains(&port) { return Err((400, "Enter a valid SSH host and port".into())); }
         let out = std::process::Command::new("ssh-keyscan")
-            .args(["-T", "5", "-t", "ed25519", "-p", &port.to_string(), "--", host])
-            .output()
+            .args(["-T", "5", "-t", "ed25519", "-p", &port.to_string(), "--", host]).output()
             .map_err(|_| (500, "ssh-keyscan is unavailable on this machine".into()))?;
-        let key_line = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|line| {
-                let mut parts = line.split_ascii_whitespace();
-                let (_h, kind, b64) = (parts.next()?, parts.next()?, parts.next()?);
-                (kind == "ssh-ed25519").then(|| format!("{kind} {b64}"))
-            })
-            .ok_or_else(|| (502, "Could not fetch an ssh-ed25519 host key from that address".into()))?;
-        let probe = json!({"host": host, "port": port, "host_public_key": key_line});
-        let (_, fingerprint) = supplied_host_key(&probe)?
+        let key_line = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+            let mut p = l.split_ascii_whitespace();
+            let (_, kind, b64) = (p.next()?, p.next()?, p.next()?);
+            (kind == "ssh-ed25519").then(|| format!("{kind} {b64}"))
+        }).ok_or_else(|| (502, "Could not fetch an ssh-ed25519 host key from that address".into()))?;
+        let (_, fp) = supplied_host_key(&json!({"host": host, "port": port, "host_public_key": key_line}))?
             .ok_or_else(|| (502, "Invalid ssh-ed25519 host key returned".into()))?;
-        return Ok(json!({"ok": true, "host_public_key": key_line, "host_fingerprint": fingerprint}));
+        return Ok(json!({"ok": true, "host_public_key": key_line, "host_fingerprint": fp}));
     }
     if path == "/api/remote/test" {
         if method != &Method::Post { return Err((405, "POST required".into())); }

@@ -4,25 +4,12 @@ import type { RemoteHost, RemoteTestReport } from "../../../lib/types";
 import { Button, ConfirmButton, Field, ResourceSection, Status, Toggle } from "./shared";
 import { inputClass, useAction, useResource } from "./settingsState";
 
-interface HostForm {
-  id: string;
-  label: string;
-  host: string;
-  user: string;
-  port: string;
-  identity: string;
-  workdir: string;
-  host_public_key: string;
-  host_fingerprint: string;
-  enable_desktop: boolean;
-  enable_browser: boolean;
-  enable_jobs: boolean;
-}
-
-const EMPTY: HostForm = {
+const EMPTY = {
   id: "", label: "", host: "", user: "", port: "22", identity: "", workdir: "",
   host_public_key: "", host_fingerprint: "", enable_desktop: true, enable_browser: true, enable_jobs: true,
 };
+type HostForm = typeof EMPTY;
+type CapKey = "enable_desktop" | "enable_browser" | "enable_jobs";
 
 const FIELDS: Array<[keyof HostForm, string, string, string?]> = [
   ["label", "Name (optional)", "Ubuntu Dev VM"],
@@ -32,25 +19,14 @@ const FIELDS: Array<[keyof HostForm, string, string, string?]> = [
   ["identity", "Local SSH private key path", "~/.ssh/id_ed25519"],
   ["workdir", "Remote workspace (optional)", "$HOME/.kageha/work"],
 ];
-
-const CAPS: Array<["enable_desktop" | "enable_browser" | "enable_jobs", string, string]> = [
+const CAPS: Array<[CapKey, string, string]> = [
   ["enable_desktop", "Desktop", "X11 GUI & live panel"],
   ["enable_browser", "Browser", "Chromium over SSH"],
   ["enable_jobs", "Jobs", "Background SSH jobs"],
 ];
-
 const SECONDARY_BTN = "border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text)]";
-
-const notifyRemoteChanged = () => {
-  if (typeof window !== "undefined") window.dispatchEvent(new Event("kageha-remote-changed"));
-};
-
-function CapBadge({ name, state }: { name: string; state?: string }) {
-  const ready = state === "available";
-  const warn = state === "setup required";
-  const tone = ready ? "text-[var(--success)]" : warn ? "text-[var(--warning)]" : "text-[var(--text-muted)]";
-  return <span className={tone}>{name}: <strong>{ready ? "ready" : state || "off"}</strong></span>;
-}
+const notifyChanged = () => { if (typeof window !== "undefined") window.dispatchEvent(new Event("kageha-remote-changed")); };
+const capTone = (s?: string) => (s === "available" ? "text-[var(--success)]" : s === "setup required" ? "text-[var(--warning)]" : "text-[var(--text-muted)]");
 
 export function RemoteHostsTab() {
   const load = useCallback(() => api.getRemote(), []);
@@ -62,19 +38,18 @@ export function RemoteHostsTab() {
   const [reports, setReports] = useState<Record<string, RemoteTestReport>>({});
   const hosts = resource.data?.hosts ?? [];
 
-  const openAdd = () => { setConfirmDelete(null); setForm(EMPTY); setEditing(true); };
-  const openEdit = (h: RemoteHost) => {
+  const openEdit = (h?: RemoteHost) => {
     setConfirmDelete(null);
-    setForm({
+    setForm(h ? {
       id: h.id, label: h.label || "", host: h.host, user: h.user || "", port: String(h.port || 22),
       identity: h.identity || "", workdir: h.workdir || "", host_public_key: "",
       host_fingerprint: h.host_fingerprint || "", enable_desktop: Boolean(h.enable_desktop),
       enable_browser: Boolean(h.enable_browser), enable_jobs: Boolean(h.enable_jobs),
-    });
+    } : EMPTY);
     setEditing(true);
   };
 
-  const fetchHostKey = () => void action.run(async () => {
+  const fetchKey = () => void action.run(async () => {
     const res = await api.scanRemoteHostKey(form.host.trim(), Number(form.port) || 22);
     setForm((f) => ({ ...f, host_public_key: res.host_public_key, host_fingerprint: res.host_fingerprint }));
   }, "Host key fetched. Verify the fingerprint before saving.");
@@ -82,26 +57,20 @@ export function RemoteHostsTab() {
   const save = () => void action.run(async () => {
     await api.saveRemoteHost({
       ...(form.id ? { id: form.id } : {}),
-      label: form.label.trim() || undefined,
-      host: form.host.trim(),
-      user: form.user.trim(),
-      port: Number(form.port) || 22,
-      identity: form.identity.trim(),
-      workdir: form.workdir.trim(),
+      label: form.label.trim() || undefined, host: form.host.trim(), user: form.user.trim(),
+      port: Number(form.port) || 22, identity: form.identity.trim(), workdir: form.workdir.trim(),
       ...(form.host_public_key.trim() ? { host_public_key: form.host_public_key.trim() } : {}),
-      enable_desktop: form.enable_desktop,
-      enable_browser: form.enable_browser || form.enable_desktop,
-      enable_jobs: form.enable_jobs,
+      enable_desktop: form.enable_desktop, enable_browser: form.enable_browser || form.enable_desktop, enable_jobs: form.enable_jobs,
     });
     setEditing(false);
     setForm(EMPTY);
     await resource.refresh();
-    notifyRemoteChanged();
+    notifyChanged();
   }, "Remote VM saved.");
 
   const testHost = (id: string) => void action.run(async () => {
     const res = await api.testRemoteHost({ host_id: id });
-    setReports((prev) => ({ ...prev, [id]: res.report }));
+    setReports((p) => ({ ...p, [id]: res.report }));
     if (!res.ok) throw new Error(res.report.error || "Connection test failed");
   }, "Remote VM connected.");
 
@@ -109,7 +78,7 @@ export function RemoteHostsTab() {
     await api.deleteRemoteHost(id);
     setConfirmDelete(null);
     await resource.refresh();
-    notifyRemoteChanged();
+    notifyChanged();
   }, "Remote VM removed.");
 
   return (
@@ -117,10 +86,9 @@ export function RemoteHostsTab() {
       <ResourceSection
         title="Saved VMs"
         description="Connect Linux machines over SSH for shell, jobs, browser, and GUI desktop control. Pick any saved VM in the thread header."
-        resource={resource}
-        action={action}
+        resource={resource} action={action}
         empty={!hosts.length && !editing ? "No remote VMs configured yet. Add an SSH Linux host below, or ask Kageha in chat to prepare a fresh Ubuntu VM." : undefined}
-        footer={!editing && <Button variant="primary" onClick={openAdd} disabled={action.busy}>Add remote VM</Button>}
+        footer={!editing && <Button variant="primary" onClick={() => openEdit()} disabled={action.busy}>Add remote VM</Button>}
       >
         {hosts.length > 0 && (
           <ul className="divide-y divide-[var(--border)]">
@@ -142,18 +110,15 @@ export function RemoteHostsTab() {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button className={SECONDARY_BTN} disabled={action.busy} onClick={() => testHost(h.id)}>Test</Button>
                       <Button disabled={action.busy} onClick={() => openEdit(h)}>Edit</Button>
-                      <ConfirmButton
-                        active={confirmDelete === h.id} disabled={action.busy}
-                        label="Remove" confirmLabel="Confirm remove"
-                        onConfirm={() => removeHost(h.id)} onStart={() => setConfirmDelete(h.id)} onCancel={() => setConfirmDelete(null)}
-                      />
+                      <ConfirmButton active={confirmDelete === h.id} disabled={action.busy} label="Remove" confirmLabel="Confirm remove"
+                        onConfirm={() => removeHost(h.id)} onStart={() => setConfirmDelete(h.id)} onCancel={() => setConfirmDelete(null)} />
                     </div>
                   </div>
                   {rep && (
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-[var(--bg-subtle)] px-3 py-1.5 text-meta">
-                      <CapBadge name="Jobs" state={rep.jobs} />
-                      <CapBadge name="Browser" state={rep.browser} />
-                      <CapBadge name="Desktop" state={rep.desktop} />
+                      {([["Jobs", rep.jobs], ["Browser", rep.browser], ["Desktop", rep.desktop]] as const).map(([n, s]) => (
+                        <span key={n} className={capTone(s)}>{n}: <strong>{s === "available" ? "ready" : s || "off"}</strong></span>
+                      ))}
                       {rep.error && <span className="text-[var(--danger)]">{rep.error}</span>}
                     </div>
                   )}
@@ -162,33 +127,21 @@ export function RemoteHostsTab() {
             })}
           </ul>
         )}
-
         {editing && (
           <div className="space-y-4 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-4">
             <div className="grid gap-3 sm:grid-cols-2">
               {FIELDS.map(([key, label, placeholder, type]) => (
                 <Field key={key} label={label}>
-                  <input
-                    className={inputClass}
-                    type={type}
-                    min={type === "number" ? 1 : undefined}
-                    max={type === "number" ? 65535 : undefined}
-                    placeholder={placeholder}
-                    value={String(form[key])}
-                    onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-                  />
+                  <input className={inputClass} type={type} min={type === "number" ? 1 : undefined} max={type === "number" ? 65535 : undefined}
+                    placeholder={placeholder} value={String(form[key])} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />
                 </Field>
               ))}
             </div>
             <Field label="Trusted SSH host key (ssh-ed25519)">
               <div className="flex gap-2">
-                <input
-                  className={inputClass}
-                  placeholder={form.id && form.host_fingerprint ? "Leave blank to keep pinned key" : "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..."}
-                  value={form.host_public_key}
-                  onChange={(e) => setForm({ ...form, host_public_key: e.target.value })}
-                />
-                <Button className={SECONDARY_BTN} disabled={action.busy || !form.host.trim()} onClick={fetchHostKey}>Fetch key</Button>
+                <input className={inputClass} value={form.host_public_key} onChange={(e) => setForm({ ...form, host_public_key: e.target.value })}
+                  placeholder={form.id && form.host_fingerprint ? "Leave blank to keep pinned key" : "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..."} />
+                <Button className={SECONDARY_BTN} disabled={action.busy || !form.host.trim()} onClick={fetchKey}>Fetch key</Button>
               </div>
               {form.host_fingerprint && <span className="font-mono text-meta text-[var(--text-muted)]">Fingerprint: {form.host_fingerprint}</span>}
             </Field>
@@ -199,15 +152,8 @@ export function RemoteHostsTab() {
                     <span className="block truncate text-control font-medium text-[var(--text)]">{title}</span>
                     <span className="block truncate text-meta text-[var(--text-muted)]">{desc}</span>
                   </div>
-                  <Toggle
-                    checked={form[key]}
-                    disabled={action.busy}
-                    label={title}
-                    onChange={() => setForm((f) => {
-                      const next = !f[key];
-                      return { ...f, [key]: next, ...(key === "enable_desktop" && next ? { enable_browser: true } : {}) };
-                    })}
-                  />
+                  <Toggle checked={form[key]} disabled={action.busy} label={title}
+                    onChange={() => setForm((f) => ({ ...f, [key]: !f[key], ...(key === "enable_desktop" && !f[key] ? { enable_browser: true } : {}) }))} />
                 </div>
               ))}
             </div>

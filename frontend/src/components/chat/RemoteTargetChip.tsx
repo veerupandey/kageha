@@ -4,6 +4,8 @@ import { api } from "../../lib/api";
 import type { RemoteHost } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 
+const ITEM_CLS = "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--surface-hover)]";
+
 export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
   const [hosts, setHosts] = useState<RemoteHost[]>([]);
   const [open, setOpen] = useState(false);
@@ -14,16 +16,12 @@ export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
   const detail = useAppStore((s) => (sessionId ? s.detailsById[sessionId] : undefined));
   const summary = useAppStore((s) => (sessionId ? s.sessionsById[sessionId] : undefined));
   const isStreaming = useAppStore((s) => (sessionId ? s.runsById[sessionId]?.status === "streaming" : false));
-  const activeRemoteId = (detail?.remote_active ?? summary?.remote_active) ? (detail?.remote_host_id ?? summary?.remote_host_id ?? "") : "";
-  const activeHost = hosts.find((h) => h.id === activeRemoteId) ?? null;
+  const activeId = (detail?.remote_active ?? summary?.remote_active) ? (detail?.remote_host_id ?? summary?.remote_host_id ?? "") : "";
+  const activeHost = hosts.find((h) => h.id === activeId) ?? null;
 
   useEffect(() => {
     let alive = true;
-    const load = () => {
-      void api.getRemote(sessionId).then((res) => {
-        if (alive && Array.isArray(res?.hosts)) setHosts(res.hosts);
-      }).catch(() => {});
-    };
+    const load = () => void api.getRemote(sessionId).then((r) => { if (alive && Array.isArray(r?.hosts)) setHosts(r.hosts); }).catch(() => {});
     load();
     window.addEventListener("kageha-remote-changed", load);
     return () => { alive = false; window.removeEventListener("kageha-remote-changed", load); };
@@ -43,16 +41,16 @@ export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
     setBusy(true);
     setError("");
     try {
-      let sid = sessionId;
-      if (!sid) sid = await useAppStore.getState().createSession({ carryComposerDraft: true });
+      const sid = sessionId || await useAppStore.getState().createSession({ carryComposerDraft: true });
       if (!sid) throw new Error("Could not create thread");
       await api.activateRemoteHost(sid, Boolean(hostId), hostId ?? "");
-      const chosen = hosts.find((h) => h.id === hostId);
+      const patch = { remote_active: Boolean(hostId), remote_host_id: hostId };
+      const desktop = hosts.find((h) => h.id === hostId)?.enable_desktop;
       useAppStore.setState((s) => ({
-        sessionsById: s.sessionsById[sid!] ? { ...s.sessionsById, [sid!]: { ...s.sessionsById[sid!], remote_active: Boolean(hostId), remote_host_id: hostId } } : s.sessionsById,
-        detailsById: s.detailsById[sid!] ? { ...s.detailsById, [sid!]: { ...s.detailsById[sid!], remote_active: Boolean(hostId), remote_host_id: hostId } } : s.detailsById,
+        sessionsById: s.sessionsById[sid] ? { ...s.sessionsById, [sid]: { ...s.sessionsById[sid], ...patch } } : s.sessionsById,
+        detailsById: s.detailsById[sid] ? { ...s.detailsById, [sid]: { ...s.detailsById[sid], ...patch } } : s.detailsById,
         liveVersion: s.liveVersion + 1,
-        liveMode: chosen?.enable_desktop ? "docker" : (s.liveMode === "docker" ? "computer" : s.liveMode),
+        liveMode: desktop ? "docker" : (s.liveMode === "docker" ? "computer" : s.liveMode),
       }));
       setOpen(false);
     } catch (e) {
@@ -64,42 +62,26 @@ export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
 
   return (
     <div ref={ref} className="relative">
-      <button
-        type="button"
-        disabled={busy || isStreaming}
-        onClick={() => { setError(""); setOpen((v) => !v); }}
+      <button type="button" disabled={busy || isStreaming} onClick={() => { setError(""); setOpen((v) => !v); }}
         title={isStreaming ? "Stop the current turn to change execution target" : "Switch execution target"}
-        aria-label="Execution target"
-        aria-expanded={open}
-        className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] transition disabled:opacity-50 ${
-          activeHost
-            ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]"
-            : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-        }`}
-      >
+        aria-label="Execution target" aria-expanded={open}
+        className={`flex h-7 items-center gap-1.5 rounded-md border px-2 text-[12px] transition disabled:opacity-50 ${activeHost
+          ? "border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]"
+          : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"}`}>
         {activeHost ? <Server className="h-3.5 w-3.5 shrink-0" /> : <Laptop className="h-3.5 w-3.5 shrink-0" />}
         <span className="max-w-[140px] truncate">{activeHost ? (activeHost.label || activeHost.host) : "This host"}</span>
         <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
       </button>
-
       {open && (
         <div role="menu" className="absolute right-0 z-40 mt-1.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] p-1 shadow-xl">
-          <button
-            type="button" role="menuitem" disabled={busy}
-            onClick={() => void choose(null)}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
-          >
+          <button type="button" role="menuitem" disabled={busy} onClick={() => void choose(null)} className={`${ITEM_CLS} text-[var(--text)]`}>
             <Laptop className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
             <span className="flex-1 truncate">This host (Local)</span>
             {!activeHost && <Check className="h-3.5 w-3.5 text-[var(--accent)]" />}
           </button>
           <div className="my-1 border-t border-[var(--border)]" />
           {hosts.map((h) => (
-            <button
-              key={h.id} type="button" role="menuitem" disabled={busy}
-              onClick={() => void choose(h.id)}
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)]"
-            >
+            <button key={h.id} type="button" role="menuitem" disabled={busy} onClick={() => void choose(h.id)} className={`${ITEM_CLS} text-[var(--text)]`}>
               <Server className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium">{h.label || h.host}</span>
@@ -110,13 +92,9 @@ export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
           ))}
           {error && <p className="px-2.5 py-1 text-[11px] text-[var(--danger)]">{error}</p>}
           <div className="mt-1 border-t border-[var(--border)] pt-1">
-            <button
-              type="button" role="menuitem"
-              onClick={() => { setOpen(false); void import("../views/SettingsDialog").then((m) => m.openSettingsTab("remote")); }}
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-            >
-              <Settings className="h-3.5 w-3.5 shrink-0" />
-              <span>Manage remote VMs…</span>
+            <button type="button" role="menuitem" className={`${ITEM_CLS} text-[var(--text-secondary)] hover:text-[var(--text)]`}
+              onClick={() => { setOpen(false); void import("../views/SettingsDialog").then((m) => m.openSettingsTab("remote")); }}>
+              <Settings className="h-3.5 w-3.5 shrink-0" /><span>Manage remote VMs…</span>
             </button>
           </div>
         </div>

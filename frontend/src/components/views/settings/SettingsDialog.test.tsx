@@ -356,33 +356,26 @@ it("adds, fetches key, tests a remote VM, and switches chat target via RemoteTar
   const hosts: Array<Record<string, unknown>> = [];
   let activated: Record<string, unknown> | null = null;
   fetchMock.mockImplementation(async (input, init) => {
-    const url = String(input);
-    const method = init?.method || "GET";
-    const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+    const [url, method, body] = [String(input), init?.method || "GET", typeof init?.body === "string" ? JSON.parse(init.body) : {}];
     const ok = (v: unknown) => new Response(JSON.stringify(v), { headers: { "content-type": "application/json" } });
     if (url.startsWith("/api/remote") && method === "GET") return ok({ ok: true, hosts });
     if (url === "/api/remote/scan-key") return ok({ ok: true, host_public_key: "ssh-ed25519 AAAA", host_fingerprint: "SHA256:abc123" });
-    if (url === "/api/remote/hosts" && method === "POST") {
-      hosts.push({ id: "vm1", host_fingerprint: "SHA256:abc123", ...body });
-      return ok({ ok: true, hosts });
-    }
+    if (url === "/api/remote/hosts" && method === "POST") { hosts.push({ id: "vm1", host_fingerprint: "SHA256:abc123", ...body }); return ok({ ok: true, hosts }); }
     if (url === "/api/remote/test") return ok({ ok: true, report: { ok: true, uname: "Linux", hostname: "u24", jobs: "available", browser: "available", desktop: "available" } });
     if (url === "/api/remote/activate") { activated = body; return ok({ ok: true, ...body }); }
     return ok({});
   });
-
   render(<RemoteHostsTab />);
   fireEvent.click(await screen.findByRole("button", { name: "Add remote VM" }));
-  fireEvent.change(screen.getByPlaceholderText("Ubuntu Dev VM"), { target: { value: "GCP U24" } });
-  fireEvent.change(screen.getByPlaceholderText("34.41.19.55"), { target: { value: "10.0.0.5" } });
-  fireEvent.change(screen.getByPlaceholderText("ubuntu"), { target: { value: "rakesh" } });
+  fireEvent.change(screen.getByLabelText("Name (optional)"), { target: { value: "GCP U24" } });
+  fireEvent.change(screen.getByLabelText("Host or IP"), { target: { value: "10.0.0.5" } });
+  fireEvent.change(screen.getByLabelText("SSH user"), { target: { value: "rakesh" } });
   fireEvent.click(screen.getByRole("button", { name: "Fetch key" }));
   expect(await screen.findByText(/SHA256:abc123/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Save VM" }));
   expect(await screen.findByText("GCP U24")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Test" }));
   expect(await screen.findByText(/Linux · u24/)).toBeTruthy();
-
   render(<RemoteTargetChip sessionId="s1" />);
   fireEvent.click(await screen.findByRole("button", { name: "Execution target" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: /GCP U24/ }));

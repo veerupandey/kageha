@@ -2853,8 +2853,9 @@ impl Browsers {
         params: &Value,
         loose_binding: bool,
     ) -> Result<(String, &'a mut Browser)> {
-        let machine_active = MachineAdapter::load(&self.root, workspace).is_some();
-        if let Some(machine) = MachineAdapter::load(&self.root, workspace) {
+        let machine = MachineAdapter::load(&self.root, workspace);
+        let machine_active = machine.is_some();
+        if let Some(machine) = machine {
             if ws.active != "machine"
                 || !ws.selected().is_some_and(|b| machine.endpoint == format!("ws://127.0.0.1:{}{}", b.port, b.path))
             {
