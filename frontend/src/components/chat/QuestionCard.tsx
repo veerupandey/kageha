@@ -171,6 +171,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
       if (f.type === "confirm" && typeof v !== "boolean") return setError(`Please select Yes or No for "${f.label}".`);
       if (f.type !== "checkbox" && f.type !== "confirm" && (typeof v !== "string" || !v.trim())) return setError(`Please complete "${f.label}".`);
     }
+    if (!Object.keys(resolved).length) return setError("Please answer at least one question or click Skip.");
     await sendAnswer({ answers: resolved }, "Could not submit your response.");
   };
 

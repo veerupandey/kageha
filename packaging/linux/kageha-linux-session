@@ -148,16 +148,23 @@ case "$op" in
         browser_status
         [[ ${1:-} == "$epoch" ]] || exit 3
         desktop_environment
-        cd -- "$(<"$state/workspace")"
+        workspace=$(<"$state/workspace")
+        cd -- "$workspace"
         if [[ $op == terminal ]]; then
-            nohup xterm -T 'Kageha Terminal' </dev/null >/dev/null 2>&1 &
+            program=$(command -v xterm)
+            systemd-run --user --quiet --collect --service-type=exec \
+                --setenv="DISPLAY=$DISPLAY" --setenv="XAUTHORITY=$XAUTHORITY" \
+                --working-directory="$workspace" "$program" -T 'Kageha Terminal'
         else
             app=${2:-}
             [[ $app =~ ^[a-zA-Z][a-zA-Z0-9_.-]{0,79}$ ]] || exit 2
             program=$(command -v -- "$app")
             [[ $program == /* && -x $program ]] || exit 3
-            nohup "$program" </dev/null >/dev/null 2>&1 &
+            systemd-run --user --quiet --collect --service-type=exec \
+                --setenv="DISPLAY=$DISPLAY" --setenv="XAUTHORITY=$XAUTHORITY" \
+                --working-directory="$workspace" "$program"
         fi
+        sleep 0.35
         ;;
     stop)
         if active; then systemctl --user stop "$unit"; fi
