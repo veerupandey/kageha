@@ -1109,17 +1109,17 @@ impl ImageEditProvider {
 #[cfg(target_os = "macos")]
 fn macos_say_wav(text: &str, voice: &str) -> io::Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
-    let aiff = dir.path().join("speech.aiff");
-    let wav = dir.path().join("speech.wav");
-    let mut cmd = std::process::Command::new("/usr/bin/say");
-    if !voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-') {
-        cmd.arg("-v").arg(voice);
+    let (aiff, wav) = (dir.path().join("speech.aiff"), dir.path().join("speech.wav"));
+    let voice = (!voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')).then_some(voice);
+    let mut ok = false;
+    for v in [voice, None] {
+        let mut cmd = std::process::Command::new("/usr/bin/say");
+        if let Some(v) = v { cmd.arg("-v").arg(v); }
+        if cmd.arg("-o").arg(&aiff).arg("--").arg(text).status().is_ok_and(|s| s.success()) { ok = true; break; }
+        if v.is_none() { break; }
     }
-    let st = cmd.arg("-o").arg(&aiff).arg("--").arg(text).status()?;
-    if !st.success() { return Err(io::Error::other("macOS say failed")); }
-    let st = std::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", "WAVE", "-d", "LEI16"])
-        .arg(&aiff).arg(&wav).status()?;
+    if !ok { return Err(io::Error::other("macOS say failed")); }
+    let st = std::process::Command::new("/usr/bin/afconvert").args(["-f", "WAVE", "-d", "LEI16"]).arg(&aiff).arg(&wav).status()?;
     if !st.success() { return Err(io::Error::other("macOS afconvert failed")); }
     std::fs::read(&wav)
 }
@@ -1128,14 +1128,16 @@ fn macos_say_wav(text: &str, voice: &str) -> io::Result<Vec<u8>> {
 fn linux_espeak_wav(text: &str, voice: &str) -> io::Result<Vec<u8>> {
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("speech.wav");
+    let voice = (!voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_'))).then_some(voice);
     for bin in ["espeak-ng", "espeak"] {
-        let mut cmd = std::process::Command::new(bin);
-        if !voice.is_empty() && voice.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'_')) {
-            cmd.arg("-v").arg(voice);
-        }
-        if cmd.arg("-w").arg(&wav).arg("--").arg(text).status().is_ok_and(|s| s.success()) {
-            let bytes = std::fs::read(&wav)?;
-            if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" { return Ok(bytes); }
+        for v in [voice, None] {
+            let mut cmd = std::process::Command::new(bin);
+            if let Some(v) = v { cmd.arg("-v").arg(v); }
+            if cmd.arg("-w").arg(&wav).arg("--").arg(text).status().is_ok_and(|s| s.success()) {
+                let bytes = std::fs::read(&wav)?;
+                if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" { return Ok(bytes); }
+            }
+            if v.is_none() { break; }
         }
     }
     Err(io::Error::other("Linux espeak-ng/espeak unavailable"))
