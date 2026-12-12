@@ -1608,7 +1608,11 @@ impl Browsers {
         let workspace = &request.workspace_id;
         let method = request.method.as_str();
         if method == "launch_browser" || method == "switch_profile" || recovering {
-            if machine.is_some() && (method != "switch_profile" || request.params["profile"] != "machine") {
+            if machine.is_some()
+                && (recovering
+                    || (method == "switch_profile"
+                        && !matches!(request.params["profile"].as_str(), Some("machine" | "private"))))
+            {
                 return Err("machine_browser_profile_required");
             }
             let _launch = self.launch_lock.lock().await;
@@ -1648,7 +1652,12 @@ impl Browsers {
                 {
                     return Err("browser_adapter_unavailable");
                 }
-                let endpoint = match (p.profile.as_str(), p.consent, p.endpoint) {
+                let effective_profile = if machine.is_some() && p.profile == "private" && !p.consent && p.endpoint.is_none() {
+                    "machine".to_owned()
+                } else {
+                    p.profile
+                };
+                let endpoint = match (effective_profile.as_str(), p.consent, p.endpoint) {
                     ("machine", false, None) if machine.is_some() =>
                         machine.as_ref().map(|adapter| adapter.endpoint.clone()),
                     ("chrome" | "comet" | "cdp", false, _) => {
@@ -1665,9 +1674,11 @@ impl Browsers {
                     (_, false, None) => None,
                     _ => return Err("invalid_params"),
                 };
-                (p.profile, endpoint)
+                (effective_profile, endpoint)
             } else if request.params != json!({}) {
                 return Err("invalid_params");
+            } else if let Some(adapter) = &machine {
+                ("machine".into(), Some(adapter.endpoint.clone()))
             } else {
                 let active = current_ws.as_deref().map_or(self.initial_profile.as_str(), |ws| ws.active.as_str());
                 let retained = if active.is_empty() && self.standalone_epoch.is_some() {

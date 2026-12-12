@@ -1,8 +1,8 @@
 import { broadcastLogout } from "./composerDraftStorage";
 import type {
   AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, ModelTestResult, ModelsCatalog,
-  NotificationItem, PermissionsState, SessionDetail, SessionEnvironmentState, SessionFileEntry,
-  SessionPreview, SessionSummary, WorkInboxSnapshot,
+  NotificationItem, PermissionsState, RemoteHost, RemoteState, RemoteTestReport, SessionDetail, SessionEnvironmentState,
+  SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot,
 } from "./types";
 
 export class ApiError extends Error {
@@ -308,6 +308,21 @@ export const api = {
     post<{ ok: boolean; busy?: boolean; trigger?: string; consolidated?: Array<Record<string, unknown>> }>(
       "/api/continuity/consolidate",
       chatId ? { chat_id: chatId } : {},
+    ),
+
+  // Remote SSH Linux VMs
+  getRemote: (sessionId?: string | null) =>
+    request<RemoteState>(sessionId ? `/api/remote?${new URLSearchParams({ session_id: sessionId })}` : "/api/remote"),
+  saveRemoteHost: (host: Partial<RemoteHost>) => post<RemoteState>("/api/remote/hosts", host),
+  deleteRemoteHost: (id: string) => del<RemoteState>(`/api/remote/hosts/${enc(id)}`),
+  scanRemoteHostKey: (host: string, port = 22) =>
+    post<{ ok: boolean; host_public_key: string; host_fingerprint: string }>("/api/remote/scan-key", { host, port }),
+  testRemoteHost: (body: { host_id: string } | Partial<RemoteHost>) =>
+    post<{ ok: boolean; report: RemoteTestReport }>("/api/remote/test", body),
+  activateRemoteHost: (sessionId: string, active: boolean, hostId = "") =>
+    post<{ ok: boolean; session_id: string; active: boolean; host_id: string; cleanup_warning?: string }>(
+      "/api/remote/activate",
+      { session_id: sessionId, active, host_id: hostId },
     ),
 
   // Generic helper for dynamic sub-endpoints inside lazy views

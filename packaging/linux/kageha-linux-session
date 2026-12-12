@@ -11,12 +11,18 @@ fi
 op=${1:-}
 shift || true
 
+find_chromium() {
+    for bin in "${KAGEHA_LINUX_CHROMIUM:-}" chromium chromium-browser google-chrome-stable google-chrome; do
+        if [[ -n $bin ]] && command -v "$bin" >/dev/null 2>&1; then command -v "$bin"; return 0; fi
+    done
+    return 1
+}
+
 if [[ $op == probe ]]; then
     for utility in systemctl systemd-run flock; do command -v "$utility" >/dev/null; done
     systemctl --user show-environment >/dev/null
     printf 'jobs\n'
-    if command -v socat >/dev/null && command -v curl >/dev/null &&
-       command -v "${KAGEHA_LINUX_CHROMIUM:-chromium}" >/dev/null; then
+    if command -v socat >/dev/null && command -v curl >/dev/null && find_chromium >/dev/null; then
         printf 'browser\n'
         if command -v Xvfb >/dev/null && command -v xauth >/dev/null && command -v openbox >/dev/null &&
            command -v xdotool >/dev/null && command -v scrot >/dev/null && command -v xterm >/dev/null &&
@@ -55,7 +61,7 @@ case "$op" in
         [[ $mode == headless || $mode == desktop ]] || exit 2
         workspace=$(pwd -P)
         [[ $workspace != *[$'\001'-$'\037'$'\177']* ]] || exit 2
-        chromium=$(command -v "${KAGEHA_LINUX_CHROMIUM:-chromium}")
+        chromium=$(find_chromium)
         mkdir -p "$state" "$workspace/outputs"
         transfer="$workspace/.kageha-browser-transfer"
         if [[ -d $transfer && ! -L $transfer ]]; then

@@ -545,3 +545,38 @@ export interface TurnMeter {
   activeMs?: number;
   updatedAt: number;
 }
+
+export interface RemoteHost {
+  id: string;
+  label?: string;
+  host: string;
+  user?: string;
+  port?: number;
+  identity?: string;
+  workdir?: string;
+  host_fingerprint?: string;
+  host_public_key?: string;
+  enable_browser?: boolean;
+  enable_desktop?: boolean;
+  enable_jobs?: boolean;
+}
+
+export interface RemoteState {
+  ok?: boolean;
+  hosts: RemoteHost[];
+  default_host_id?: string;
+  active?: boolean;
+  host_id?: string;
+}
+
+export interface RemoteTestReport {
+  ok: boolean;
+  connect?: string;
+  uname?: string;
+  hostname?: string;
+  host_fingerprint?: string;
+  browser?: string;
+  desktop?: string;
+  jobs?: string;
+  error?: string;
+}

@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { Blocks, Cpu, Plug, Settings, ShieldCheck, X } from "lucide-react";
+import { Blocks, Cpu, Plug, Server, Settings, ShieldCheck, X } from "lucide-react";
 import { ModelsTab } from "./settings/ModelsTab";
 import { PermissionsTab } from "./settings/PermissionsTab";
 import { McpIntegrationsTab } from "./settings/McpIntegrationsTab";
+import { RemoteHostsTab } from "./settings/RemoteHostsTab";
 import { useAppStore } from "../../store/appStore";
 import { Button } from "./viewPrimitives";
 import { Section } from "./settings/shared";
@@ -24,6 +25,7 @@ const tabs = [
   { id: "models", label: "Models", description: "Models and provider connections", icon: Cpu, content: ModelsTab },
   { id: "permissions", label: "Permissions", description: "Autonomy and approvals", icon: ShieldCheck, content: PermissionsTab },
   { id: "integrations", label: "MCP & integrations", description: "Tools and connected services", icon: Plug, content: McpIntegrationsTab },
+  { id: "remote", label: "Remote VMs", description: "SSH Linux machines, browser, and desktop", icon: Server, content: RemoteHostsTab },
   { id: "extensions", label: "Extensions", description: "Skills, plugins, hooks, and personas", icon: Blocks, content: ExtensionsTab },
 ] as const;
 

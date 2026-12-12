@@ -52,6 +52,8 @@ install -m 644 docs/{AGENTS,ARCHITECTURE,BROWSER,CAPABILITY_DISCOVERY,CHANNELS,C
 if [[ "$os" == Darwin ]]; then
   cp "$root/start" "$root/Start Kageha.command"
   cp "$root/start" "$root/Sign in.command"
+  mkdir -p "$root/share/kageha/linux"
+  install -m 755 packaging/linux/kageha-linux-session "$root/share/kageha/linux/"
 else
   mkdir -p "$root/share/kageha/linux"
   install -m 644 packaging/linux/kageha.service packaging/linux/kageha.nginx.conf "$root/share/kageha/linux/"

@@ -369,6 +369,30 @@ fn operation(
             .to_string()
     };
     payload["known_hosts"] = json!(known_hosts);
+    if path == "/api/remote/scan-key" {
+        if method != &Method::Post { return Err((405, "POST required".into())); }
+        let host = store::text(&payload, "host", 253)?;
+        let port = payload["port"].as_u64().unwrap_or(22);
+        if !token(host) || !(1..=65535).contains(&port) {
+            return Err((400, "Enter a valid SSH host and port".into()));
+        }
+        let out = std::process::Command::new("ssh-keyscan")
+            .args(["-T", "5", "-t", "ed25519", "-p", &port.to_string(), "--", host])
+            .output()
+            .map_err(|_| (500, "ssh-keyscan is unavailable on this machine".into()))?;
+        let key_line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.split_ascii_whitespace();
+                let (_h, kind, b64) = (parts.next()?, parts.next()?, parts.next()?);
+                (kind == "ssh-ed25519").then(|| format!("{kind} {b64}"))
+            })
+            .ok_or_else(|| (502, "Could not fetch an ssh-ed25519 host key from that address".into()))?;
+        let probe = json!({"host": host, "port": port, "host_public_key": key_line});
+        let (_, fingerprint) = supplied_host_key(&probe)?
+            .ok_or_else(|| (502, "Invalid ssh-ed25519 host key returned".into()))?;
+        return Ok(json!({"ok": true, "host_public_key": key_line, "host_fingerprint": fingerprint}));
+    }
     if path == "/api/remote/test" {
         if method != &Method::Post { return Err((405, "POST required".into())); }
         let mut host = if let Some(id) = payload["host_id"].as_str() {

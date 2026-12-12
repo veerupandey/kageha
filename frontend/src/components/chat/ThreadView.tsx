@@ -4,6 +4,7 @@ import { useAppStore } from "../../store/appStore";
 import { MessageList } from "./MessageList";
 import { Composer } from "./Composer";
 import { MeterChip } from "./MeterChip";
+import { RemoteTargetChip } from "./RemoteTargetChip";
 
 const STARTER_PROMPTS = [
   ["Summarize my work", "Summarize my recent work and open items"],
@@ -106,6 +107,7 @@ export function ThreadView() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
+          <RemoteTargetChip sessionId={activeSessionId} />
           <MeterChip sessionId={activeSessionId} />
           <button
             type="button"
