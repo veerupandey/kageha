@@ -44,12 +44,15 @@ export function RemoteTargetChip({ sessionId }: { sessionId: string | null }) {
     setError("");
     try {
       let sid = sessionId;
-      if (!sid) sid = await useAppStore.getState().createSession();
+      if (!sid) sid = await useAppStore.getState().createSession({ carryComposerDraft: true });
       if (!sid) throw new Error("Could not create thread");
       await api.activateRemoteHost(sid, Boolean(hostId), hostId ?? "");
+      const chosen = hosts.find((h) => h.id === hostId);
       useAppStore.setState((s) => ({
         sessionsById: s.sessionsById[sid!] ? { ...s.sessionsById, [sid!]: { ...s.sessionsById[sid!], remote_active: Boolean(hostId), remote_host_id: hostId } } : s.sessionsById,
         detailsById: s.detailsById[sid!] ? { ...s.detailsById, [sid!]: { ...s.detailsById[sid!], remote_active: Boolean(hostId), remote_host_id: hostId } } : s.detailsById,
+        liveVersion: s.liveVersion + 1,
+        liveMode: chosen?.enable_desktop ? "docker" : (s.liveMode === "docker" ? "computer" : s.liveMode),
       }));
       setOpen(false);
     } catch (e) {

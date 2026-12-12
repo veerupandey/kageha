@@ -55,11 +55,16 @@ fn validate(mut value: Value) -> ApiResult<Value> {
             return Err((400, format!("Invalid {key}")));
         }
     }
-    if value["identity"]
-        .as_str()
-        .is_some_and(|v| !v.is_empty() && !std::path::Path::new(v).is_absolute())
-    {
-        return Err((400, "Identity must be an absolute private-key path".into()));
+    if let Some(raw) = value["identity"].as_str().filter(|v| !v.is_empty()) {
+        let expanded = raw.strip_prefix("~/")
+            .and_then(|rest| std::env::var("HOME").ok().filter(|h| !h.is_empty()).map(|h| format!("{h}/{rest}")));
+        let path = expanded.as_deref().unwrap_or(raw);
+        if !std::path::Path::new(path).is_absolute() {
+            return Err((400, "Identity must be an absolute or ~/ private-key path".into()));
+        }
+        if let Some(p) = expanded {
+            value["identity"] = json!(p);
+        }
     }
     value["id"] = json!(id);
     value["port"] = json!(port);

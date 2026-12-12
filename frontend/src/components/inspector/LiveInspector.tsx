@@ -1959,6 +1959,7 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
     : [];
   const agentControlling =
     providerMatchesMode &&
+    connected &&
     !taken &&
     agentAccess &&
     (state.lockedBy === "agent" || state.agentBound === true || agentActiveSurface === mode);
@@ -2124,13 +2125,18 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
 
   function selectProvider(targetProvider: "local_mac" | "docker_desktop") {
     return runCommand(async () => {
-      const next = await api.computerOp(sessionId, "provider", { provider: targetProvider });
+      const serverProvider = typeof state.provider === "string" ? state.provider : undefined;
+      const next =
+        targetProvider === "docker_desktop" && linuxBackend
+          ? await api.computerOp(sessionId, "refresh", {}, serverProvider)
+          : await api.computerOp(sessionId, "provider", { provider: targetProvider });
       if (!aliveRef.current) return;
       setState(next);
       setFrameSrc("");
       setFrameId("");
       setRefreshTick((t) => t + 1);
-      if (targetProvider === "docker_desktop") void fetchPreviewSnapshot("docker_desktop");
+      const nextProvider = typeof next.provider === "string" ? next.provider : serverProvider;
+      if (targetProvider === "docker_desktop") void fetchPreviewSnapshot(nextProvider);
     });
   }
 

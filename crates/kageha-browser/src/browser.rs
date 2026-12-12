@@ -1545,6 +1545,12 @@ impl Browsers {
             return self.read_page(request).await;
         }
         if request.method == "headless_exec" {
+            if MachineAdapter::load(&self.root, &request.workspace_id).is_some() {
+                if request.params["action"] == "status" {
+                    return Err("machine_browser_profile_required");
+                }
+                return self.direct_exec(request, dispatched).await;
+            }
             let executable = self.executable.as_deref().ok_or("local_chromium_unavailable")?;
             let mut pool = self.headless.lock().await;
             return pool
@@ -2847,6 +2853,7 @@ impl Browsers {
         params: &Value,
         loose_binding: bool,
     ) -> Result<(String, &'a mut Browser)> {
+        let machine_active = MachineAdapter::load(&self.root, workspace).is_some();
         if let Some(machine) = MachineAdapter::load(&self.root, workspace) {
             if ws.active != "machine"
                 || !ws.selected().is_some_and(|b| machine.endpoint == format!("ws://127.0.0.1:{}{}", b.port, b.path))
@@ -2859,7 +2866,11 @@ impl Browsers {
         let binding_bad = params["binding_id"].as_str().is_some_and(|b| {
             if loose_binding { !same_browser_binding(b, &ws.binding()) } else { b != ws.binding() }
         });
-        if params["profile"].as_str().filter(|p| !p.is_empty()).is_some_and(|p| p != ws.active) || binding_bad {
+        let profile_bad = params["profile"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .is_some_and(|p| p != ws.active && !(machine_active && ws.active == "machine" && p == "private"));
+        if profile_bad || binding_bad {
             return Err("browser_binding_changed");
         }
         let profile = ws.active.clone();

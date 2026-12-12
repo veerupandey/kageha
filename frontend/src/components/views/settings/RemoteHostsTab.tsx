@@ -19,29 +19,52 @@ interface HostForm {
   enable_jobs: boolean;
 }
 
-const EMPTY_FORM: HostForm = {
+const EMPTY: HostForm = {
   id: "", label: "", host: "", user: "", port: "22", identity: "", workdir: "",
   host_public_key: "", host_fingerprint: "", enable_desktop: true, enable_browser: true, enable_jobs: true,
 };
+
+const FIELDS: Array<[keyof HostForm, string, string, string?]> = [
+  ["label", "Name (optional)", "Ubuntu Dev VM"],
+  ["host", "Host or IP", "34.41.19.55"],
+  ["user", "SSH user", "ubuntu"],
+  ["port", "SSH port", "22", "number"],
+  ["identity", "Local SSH private key path", "~/.ssh/id_ed25519"],
+  ["workdir", "Remote workspace (optional)", "$HOME/.kageha/work"],
+];
+
+const CAPS: Array<["enable_desktop" | "enable_browser" | "enable_jobs", string, string]> = [
+  ["enable_desktop", "Desktop", "X11 GUI & live panel"],
+  ["enable_browser", "Browser", "Chromium over SSH"],
+  ["enable_jobs", "Jobs", "Background SSH jobs"],
+];
+
+const SECONDARY_BTN = "border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text)]";
 
 const notifyRemoteChanged = () => {
   if (typeof window !== "undefined") window.dispatchEvent(new Event("kageha-remote-changed"));
 };
 
-const capLabel = (state?: string) => (state === "available" ? "ready" : state || "off");
+function CapBadge({ name, state }: { name: string; state?: string }) {
+  const ready = state === "available";
+  const warn = state === "setup required";
+  const tone = ready ? "text-[var(--success)]" : warn ? "text-[var(--warning)]" : "text-[var(--text-muted)]";
+  return <span className={tone}>{name}: <strong>{ready ? "ready" : state || "off"}</strong></span>;
+}
 
 export function RemoteHostsTab() {
   const load = useCallback(() => api.getRemote(), []);
   const resource = useResource(load);
   const action = useAction();
   const [editing, setEditing] = useState(false);
-  const [form, setForm] = useState<HostForm>(EMPTY_FORM);
+  const [form, setForm] = useState<HostForm>(EMPTY);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [reports, setReports] = useState<Record<string, RemoteTestReport>>({});
   const hosts = resource.data?.hosts ?? [];
 
-  const openAdd = () => { setForm(EMPTY_FORM); setEditing(true); };
+  const openAdd = () => { setConfirmDelete(null); setForm(EMPTY); setEditing(true); };
   const openEdit = (h: RemoteHost) => {
+    setConfirmDelete(null);
     setForm({
       id: h.id, label: h.label || "", host: h.host, user: h.user || "", port: String(h.port || 22),
       identity: h.identity || "", workdir: h.workdir || "", host_public_key: "",
@@ -52,8 +75,7 @@ export function RemoteHostsTab() {
   };
 
   const fetchHostKey = () => void action.run(async () => {
-    const port = Number(form.port) || 22;
-    const res = await api.scanRemoteHostKey(form.host.trim(), port);
+    const res = await api.scanRemoteHostKey(form.host.trim(), Number(form.port) || 22);
     setForm((f) => ({ ...f, host_public_key: res.host_public_key, host_fingerprint: res.host_fingerprint }));
   }, "Host key fetched. Verify the fingerprint before saving.");
 
@@ -72,7 +94,7 @@ export function RemoteHostsTab() {
       enable_jobs: form.enable_jobs,
     });
     setEditing(false);
-    setForm(EMPTY_FORM);
+    setForm(EMPTY);
     await resource.refresh();
     notifyRemoteChanged();
   }, "Remote VM saved.");
@@ -93,12 +115,12 @@ export function RemoteHostsTab() {
   return (
     <div className="space-y-6">
       <ResourceSection
-        title="Remote Linux VMs"
-        description="Connect a remote Linux machine over SSH for shell, background jobs, browser, and live GUI desktop control. Select a saved VM from the thread header."
+        title="Saved VMs"
+        description="Connect Linux machines over SSH for shell, jobs, browser, and GUI desktop control. Pick any saved VM in the thread header."
         resource={resource}
         action={action}
         empty={!hosts.length && !editing ? "No remote VMs configured yet. Add an SSH Linux host below, or ask Kageha in chat to prepare a fresh Ubuntu VM." : undefined}
-        footer={!editing && <Button onClick={openAdd} disabled={action.busy}>Add remote VM</Button>}
+        footer={!editing && <Button variant="primary" onClick={openAdd} disabled={action.busy}>Add remote VM</Button>}
       >
         {hosts.length > 0 && (
           <ul className="divide-y divide-[var(--border)]">
@@ -118,7 +140,7 @@ export function RemoteHostsTab() {
                       {h.host_fingerprint && <p className="truncate font-mono text-meta text-[var(--text-muted)]">{h.host_fingerprint}</p>}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Button disabled={action.busy} onClick={() => testHost(h.id)}>Test</Button>
+                      <Button className={SECONDARY_BTN} disabled={action.busy} onClick={() => testHost(h.id)}>Test</Button>
                       <Button disabled={action.busy} onClick={() => openEdit(h)}>Edit</Button>
                       <ConfirmButton
                         active={confirmDelete === h.id} disabled={action.busy}
@@ -128,10 +150,12 @@ export function RemoteHostsTab() {
                     </div>
                   </div>
                   {rep && (
-                    <p className="rounded-md bg-[var(--bg-subtle)] px-3 py-1.5 text-meta text-[var(--text-secondary)]">
-                      Jobs: <strong>{capLabel(rep.jobs)}</strong> · Browser: <strong>{capLabel(rep.browser)}</strong> · Desktop: <strong>{capLabel(rep.desktop)}</strong>
-                      {rep.error ? ` — ${rep.error}` : ""}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md bg-[var(--bg-subtle)] px-3 py-1.5 text-meta">
+                      <CapBadge name="Jobs" state={rep.jobs} />
+                      <CapBadge name="Browser" state={rep.browser} />
+                      <CapBadge name="Desktop" state={rep.desktop} />
+                      {rep.error && <span className="text-[var(--danger)]">{rep.error}</span>}
+                    </div>
                   )}
                 </li>
               );
@@ -142,63 +166,62 @@ export function RemoteHostsTab() {
         {editing && (
           <div className="space-y-4 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-4">
             <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Name (optional)">
-                <input className={inputClass} placeholder="Ubuntu Dev VM" value={form.label} onChange={(e) => setForm({ ...form, label: e.target.value })} />
-              </Field>
-              <Field label="Host or IP">
-                <input className={inputClass} placeholder="34.41.19.55" value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} />
-              </Field>
-              <Field label="SSH user">
-                <input className={inputClass} placeholder="ubuntu" value={form.user} onChange={(e) => setForm({ ...form, user: e.target.value })} />
-              </Field>
-              <Field label="SSH port">
-                <input className={inputClass} type="number" min={1} max={65535} value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} />
-              </Field>
-              <Field label="Local SSH private key path">
-                <input className={inputClass} placeholder="/Users/you/.ssh/id_ed25519" value={form.identity} onChange={(e) => setForm({ ...form, identity: e.target.value })} />
-              </Field>
-              <Field label="Remote workspace (optional)">
-                <input className={inputClass} placeholder="$HOME/.kageha/work" value={form.workdir} onChange={(e) => setForm({ ...form, workdir: e.target.value })} />
-              </Field>
+              {FIELDS.map(([key, label, placeholder, type]) => (
+                <Field key={key} label={label}>
+                  <input
+                    className={inputClass}
+                    type={type}
+                    min={type === "number" ? 1 : undefined}
+                    max={type === "number" ? 65535 : undefined}
+                    placeholder={placeholder}
+                    value={String(form[key])}
+                    onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+                  />
+                </Field>
+              ))}
             </div>
             <Field label="Trusted SSH host key (ssh-ed25519)">
               <div className="flex gap-2">
                 <input
                   className={inputClass}
-                  placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..."
+                  placeholder={form.id && form.host_fingerprint ? "Leave blank to keep pinned key" : "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA..."}
                   value={form.host_public_key}
                   onChange={(e) => setForm({ ...form, host_public_key: e.target.value })}
                 />
-                <Button disabled={action.busy || !form.host.trim()} onClick={fetchHostKey}>Fetch key</Button>
+                <Button className={SECONDARY_BTN} disabled={action.busy || !form.host.trim()} onClick={fetchHostKey}>Fetch key</Button>
               </div>
               {form.host_fingerprint && <span className="font-mono text-meta text-[var(--text-muted)]">Fingerprint: {form.host_fingerprint}</span>}
             </Field>
-            <div className="grid gap-2 sm:grid-cols-3">
-              {([
-                ["enable_desktop", "Remote desktop", "X11 GUI + live panel"],
-                ["enable_browser", "Remote browser", "Chromium over SSH"],
-                ["enable_jobs", "Background jobs", "Persistent SSH jobs"],
-              ] as const).map(([key, title, desc]) => (
+            <div className="grid gap-2 lg:grid-cols-3">
+              {CAPS.map(([key, title, desc]) => (
                 <div key={key} className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2">
                   <div className="min-w-0">
-                    <span className="block text-control font-medium text-[var(--text)]">{title}</span>
-                    <span className="block text-meta text-[var(--text-muted)]">{desc}</span>
+                    <span className="block truncate text-control font-medium text-[var(--text)]">{title}</span>
+                    <span className="block truncate text-meta text-[var(--text-muted)]">{desc}</span>
                   </div>
-                  <Toggle checked={form[key]} disabled={action.busy} label={title} onChange={() => setForm((f) => ({ ...f, [key]: !f[key] }))} />
+                  <Toggle
+                    checked={form[key]}
+                    disabled={action.busy}
+                    label={title}
+                    onChange={() => setForm((f) => {
+                      const next = !f[key];
+                      return { ...f, [key]: next, ...(key === "enable_desktop" && next ? { enable_browser: true } : {}) };
+                    })}
+                  />
                 </div>
               ))}
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button disabled={action.busy || !form.host.trim()} onClick={save}>Save VM</Button>
-              <Button disabled={action.busy} onClick={() => { setEditing(false); setForm(EMPTY_FORM); }}>Cancel</Button>
+              <Button variant="primary" disabled={action.busy || !form.host.trim()} onClick={save}>{form.id ? "Update VM" : "Save VM"}</Button>
+              <Button disabled={action.busy} onClick={() => { setEditing(false); setForm(EMPTY); }}>Cancel</Button>
             </div>
           </div>
         )}
       </ResourceSection>
       <p className="text-meta leading-relaxed text-[var(--text-muted)]">
-        Tip: On a fresh Ubuntu/Debian VM, just tell Kageha in a local chat{" "}
+        Tip: On a fresh Ubuntu/Debian VM, tell Kageha in a local chat{" "}
         <code className="rounded bg-[var(--surface)] px-1 py-0.5 text-[var(--text-secondary)]">Prepare my Ubuntu VM at &lt;IP&gt; for Kageha remote desktop</code>{" "}
-        with your SSH user and key path — Kageha will install the helper and return the host key to paste above.
+        with your SSH user and key path — Kageha will install the helper and return the host key.
       </p>
     </div>
   );

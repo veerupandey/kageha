@@ -631,6 +631,7 @@ fn connect_routed(
         if selection["profile"] != "machine" || selection["browser_id"].as_str().is_none_or(str::is_empty) {
             client.call("switch_profile", json!({"profile":"machine","binding_id":selection["binding_id"]}), None)
                 .map_err(|error| io::Error::other(format!("Linux Chromium is unavailable. Reconnect the selected environment and retry. {error}")))?;
+            invalidate_selection_cache(chat);
         }
     }
     Ok((client, false))
