@@ -1546,10 +1546,7 @@ impl Browsers {
         }
         if request.method == "headless_exec" {
             if MachineAdapter::load(&self.root, &request.workspace_id).is_some() {
-                if request.params["action"] == "status" {
-                    return Err("machine_browser_profile_required");
-                }
-                return self.direct_exec(request, dispatched).await;
+                return if request.params["action"] == "status" { Err("machine_browser_profile_required") } else { self.direct_exec(request, dispatched).await };
             }
             let executable = self.executable.as_deref().ok_or("local_chromium_unavailable")?;
             let mut pool = self.headless.lock().await;
@@ -1614,11 +1611,7 @@ impl Browsers {
         let workspace = &request.workspace_id;
         let method = request.method.as_str();
         if method == "launch_browser" || method == "switch_profile" || recovering {
-            if machine.is_some()
-                && (recovering
-                    || (method == "switch_profile"
-                        && !matches!(request.params["profile"].as_str(), Some("machine" | "private"))))
-            {
+            if machine.is_some() && (recovering || (method == "switch_profile" && !matches!(request.params["profile"].as_str(), Some("machine" | "private")))) {
                 return Err("machine_browser_profile_required");
             }
             let _launch = self.launch_lock.lock().await;
@@ -1658,12 +1651,8 @@ impl Browsers {
                 {
                     return Err("browser_adapter_unavailable");
                 }
-                let effective_profile = if machine.is_some() && p.profile == "private" && !p.consent && p.endpoint.is_none() {
-                    "machine".to_owned()
-                } else {
-                    p.profile
-                };
-                let endpoint = match (effective_profile.as_str(), p.consent, p.endpoint) {
+                let profile = if machine.is_some() && p.profile == "private" && !p.consent && p.endpoint.is_none() { "machine".into() } else { p.profile };
+                let endpoint = match (profile.as_str(), p.consent, p.endpoint) {
                     ("machine", false, None) if machine.is_some() =>
                         machine.as_ref().map(|adapter| adapter.endpoint.clone()),
                     ("chrome" | "comet" | "cdp", false, _) => {
@@ -1680,7 +1669,7 @@ impl Browsers {
                     (_, false, None) => None,
                     _ => return Err("invalid_params"),
                 };
-                (effective_profile, endpoint)
+                (profile, endpoint)
             } else if request.params != json!({}) {
                 return Err("invalid_params");
             } else if let Some(adapter) = &machine {

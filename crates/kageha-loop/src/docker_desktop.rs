@@ -375,7 +375,11 @@ pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Resul
     let args = &call["arguments"];
     let frame = args["observation_id"].as_str().unwrap_or("");
     let result = match call["name"].as_str() {
-        Some("computer_info" | "computer_permissions") => { let _ = d.session.running(true, host.cancel); d.state(chat) }
+        Some("computer_info" | "computer_permissions" | "computer_apps" | "computer_windows" | "computer_activity") => {
+            let _ = d.session.running(true, host.cancel);
+            d.state(chat)
+        }
+        Some("computer_release") => json!({"status": "ok", "provider": d.provider()}),
         Some("computer_observe" | "computer_inspect") => {
             let mut v = capture(db, chat, &d, turn, host.cancel)?;
             let image = v["result"].as_object_mut().unwrap().remove("image").unwrap();
@@ -420,7 +424,7 @@ pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Resul
                 Ok(json!({"status":"ok","provider":latest.provider(),"steps_executed":steps.len(),"receipt":{"state":"verified","request_id":call["id"],"action":"computer_input_batch","provider":latest.provider(),"target":latest.name,"observation_id":frame}}))
             })?
         }
-        _ => return Err(io::Error::other("The Computer panel is using the Linux desktop. Use computer_observe, computer_launch_app, or computer_execute.")),
+        _ => return Err(io::Error::other("Unsupported Linux desktop action; use status, observe, launch_app, execute, or execute_batch.")),
     };
     Ok(result.to_string())
 }
