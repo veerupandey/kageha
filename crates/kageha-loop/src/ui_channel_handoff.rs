@@ -93,13 +93,6 @@ pub(crate) fn query_rows<T>(
         .map_err(db_error)?.collect::<rusqlite::Result<_>>().map_err(db_error)
 }
 
-/// Keep the last character whose starting byte is below the channel's limit.
-pub(crate) fn text_prefix(text: &str, limit: usize) -> &str {
-    let end = text.char_indices().take_while(|(offset, _)| *offset < limit)
-        .last().map(|(offset, ch)| offset + ch.len_utf8()).unwrap_or(0);
-    &text[..end]
-}
-
 /// Identifiers and declarations come from module-owned schema definitions.
 /// The caller owns the transaction and any backfill required by a new column.
 pub(crate) fn ensure_column(

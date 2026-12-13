@@ -359,6 +359,8 @@ const fixture = https.createServer(
         else if (req.url.endsWith("/sendMessage")) {
           sent.push(body);
           res.end(JSON.stringify({ ok: true, result: { message_id: 88 } }));
+        } else if (req.url.endsWith("/sendChatAction")) {
+          res.end(JSON.stringify({ ok: true, result: true }));
         } else throw Error(req.url);
         return;
       }
