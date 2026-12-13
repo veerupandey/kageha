@@ -854,23 +854,20 @@ fn build_telegram_multipart(boundary: &str, chat_id: &str, field: &str, filename
     body
 }
 
-fn send_telegram_file(cfg: &Value, to: &str, kind: ArtifactKind, filename: &str, mime: &str, bytes: &[u8]) -> ApiResult<Value> {
+fn send_telegram_file(cfg: &Value, to: &str, kind: ArtifactKind, filename: &str, mime: &str, bytes: &[u8], cancel: &AtomicBool) -> ApiResult<Value> {
     let secret = cfg["secret"].as_str().unwrap_or("");
     if secret.is_empty() { return Err((403, "Channel credential is revoked or unavailable".into())); }
     let (method, field) = kind.telegram_route();
     let url = format!("{}/bot{secret}/{method}", telegram_base_url(cfg));
     if !url.starts_with("https://") { return Err((400, "Channel credentials require HTTPS".into())); }
     let boundary = format!("kageha-tg-{}", uuid::Uuid::new_v4().simple());
-    let resp = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build()
-        .map_err(|e| (500, e.to_string()))?
-        .post(&url)
-        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .body(build_telegram_multipart(&boundary, to, field, filename, mime, bytes))
-        .send().map_err(|e| (502, format!("Telegram {method} failed: {e}")))?;
-    let status = resp.status();
-    let val: Value = resp.json().unwrap_or(Value::Null);
-    if !status.is_success() || val["ok"] == false {
-        return Err((502, format!("Telegram {method} rejected attachment ({status})")));
+    let headers = vec![("Content-Type".into(), format!("multipart/form-data; boundary={boundary}"))];
+    let body = build_telegram_multipart(&boundary, to, field, filename, mime, bytes);
+    let resp = native_io::http(&url, "POST", &headers, body, cancel, Duration::from_secs(60), 256 * 1024)
+        .map_err(|e| (502, format!("Telegram {method} failed: {e}")))?;
+    let val: Value = serde_json::from_slice(&resp.bytes).unwrap_or(Value::Null);
+    if !(200..300).contains(&resp.status) || val["ok"] == false {
+        return Err((502, format!("Telegram {method} rejected attachment ({})", resp.status)));
     }
     Ok(val)
 }
@@ -897,7 +894,7 @@ fn deliver_channel_artifacts(db: &Database, cfg: &Value, run: &kageha_runtime::l
             if is_tg {
                 let bytes = std::fs::read(&disk_path)?;
                 if bytes.is_empty() || bytes.len() > MAX_BYTES as usize { return Err(io::Error::other("Empty or oversized attachment")); }
-                send_telegram_file(cfg, destination, kind, &filename, &mime, &bytes).map_err(|(_, e)| io::Error::other(e))
+                send_telegram_file(cfg, destination, kind, &filename, &mime, &bytes, cancel).map_err(|(_, e)| io::Error::other(e))
             } else {
                 call(cfg, "send", &json!({"to": destination, "attachment": {"kind": kind.as_str(), "filename": filename, "mime": mime, "path": disk_path}}), cancel)
                     .map_err(|(_, e)| io::Error::other(e))
@@ -930,18 +927,14 @@ fn download_telegram_inbound_media(db: &Database, cfg: &Value, chat: &str, messa
     }
     let (secret, base) = (cfg["secret"].as_str().unwrap_or(""), telegram_base_url(cfg));
     if specs.is_empty() || secret.is_empty() || !base.starts_with("https://") { return Vec::new(); }
-    let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build() else { return Vec::new() };
     let (cancel, mut saved) = (AtomicBool::new(false), Vec::new());
     for (fid, fb_name) in specs.into_iter().take(4) {
         let Ok(info) = call(cfg, "getFile", &json!({"file_id": fid}), &cancel) else { continue };
         let Some(rpath) = info["result"]["file_path"].as_str().filter(|s| !s.is_empty()) else { continue };
         let name = if fb_name.starts_with("telegram-") { rpath.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&fb_name) } else { &fb_name };
-        let Ok(resp) = client.get(format!("{base}/file/bot{secret}/{rpath}")).send() else { continue };
-        if !resp.status().is_success() { continue; }
-        let mut bytes = Vec::new();
-        use std::io::Read as _;
-        if resp.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_ok() && !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
-            if let Ok(path) = crate::ui_uploads::email_input(db, chat, name, &bytes) { saved.push(path); }
+        let Ok(resp) = native_io::http(&format!("{base}/file/bot{secret}/{rpath}"), "GET", &[], vec![], &cancel, Duration::from_secs(20), 16 * 1024 * 1024) else { continue };
+        if (200..300).contains(&resp.status) && !resp.bytes.is_empty() {
+            if let Ok(path) = crate::ui_uploads::email_input(db, chat, name, &resp.bytes) { saved.push(path); }
         }
     }
     saved
