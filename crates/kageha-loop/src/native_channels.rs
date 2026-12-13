@@ -7,6 +7,9 @@ use crate::{
     ui_store::{self as store, db_error, ApiResult},
     webui::{self, Database},
 };
+use kageha_channels::channel_format::{
+    classify_artifact, render_chunks, ArtifactKind, ChannelStyle, CHANNEL_MAX_CHARS,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -802,46 +805,25 @@ fn telegram_receipt_parent(receipt: &Value, destination: &str) -> Option<u64> {
 }
 
 fn telegram_base_url(cfg: &Value) -> &str {
-    cfg["base_url"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("https://api.telegram.org")
-        .trim_end_matches('/')
+    cfg["base_url"].as_str().filter(|s| !s.is_empty()).unwrap_or("https://api.telegram.org").trim_end_matches('/')
 }
 
 fn telegram_payload(to: &str, text: &str, html: bool, reply_markup: Option<&Value>) -> Value {
-    let mut payload = json!({
-        "chat_id": to,
-        "text": text,
-        "link_preview_options": {"is_disabled": true},
-    });
-    if html {
-        payload["parse_mode"] = json!("HTML");
-    }
-    if let Some(markup) = reply_markup {
-        payload["reply_markup"] = markup.clone();
-    }
-    payload
+    let mut p = json!({"chat_id": to, "text": text, "link_preview_options": {"is_disabled": true}});
+    if html { p["parse_mode"] = json!("HTML"); }
+    if let Some(m) = reply_markup { p["reply_markup"] = m.clone(); }
+    p
 }
 
-fn send_telegram_chunks(
-    cfg: &Value,
-    to: &str,
-    markdown: &str,
-    reply_markup: Option<&Value>,
-    cancel: &AtomicBool,
-) -> ApiResult<Value> {
-    let chunks = kageha_channels::telegram_format::render_chunks(
-        markdown,
-        kageha_channels::telegram_format::TELEGRAM_MAX_CHARS,
-    );
+fn send_telegram_chunks(cfg: &Value, to: &str, text: &str, reply_markup: Option<&Value>, cancel: &AtomicBool) -> ApiResult<Value> {
+    let chunks = render_chunks(text, ChannelStyle::TelegramHtml, CHANNEL_MAX_CHARS);
     if chunks.is_empty() {
-        return call(cfg, "sendMessage", &telegram_payload(to, markdown, false, reply_markup), cancel);
+        return call(cfg, "sendMessage", &telegram_payload(to, text, false, reply_markup), cancel);
     }
-    let last_idx = chunks.len() - 1;
+    let last = chunks.len() - 1;
     let mut receipt = Value::Null;
     for (idx, (html, plain)) in chunks.iter().enumerate() {
-        let markup = (idx == last_idx).then_some(reply_markup).flatten();
+        let markup = (idx == last).then_some(reply_markup).flatten();
         receipt = match call(cfg, "sendMessage", &telegram_payload(to, html, true, markup), cancel) {
             Ok(v) => v,
             Err((400, _)) => call(cfg, "sendMessage", &telegram_payload(to, plain, false, markup), cancel)?,
@@ -853,86 +835,38 @@ fn send_telegram_chunks(
 
 fn telegram_notice(body: &str, instruction: &str, link_label: &str, link: &str) -> String {
     let mut out = body.trim_end().to_owned();
-    if !instruction.is_empty() {
-        out.push_str(&format!("\n\n{instruction}"));
-    }
-    if !link.is_empty() {
-        out.push_str(&format!("\n\n{link_label}\n{link}"));
-    }
+    if !instruction.is_empty() { out.push_str(&format!("\n\n{instruction}")); }
+    if !link.is_empty() { out.push_str(&format!("\n\n{link_label}\n{link}")); }
     out
 }
 
-fn telegram_artifact_route(filename: &str, mime: &str) -> Option<(&'static str, &'static str)> {
-    let lower = filename.to_ascii_lowercase();
-    if mime == "image/gif" || lower.ends_with(".gif") {
-        Some(("sendAnimation", "animation"))
-    } else if mime.starts_with("image/") || [".png", ".jpg", ".jpeg", ".webp"].iter().any(|e| lower.ends_with(e)) {
-        Some(("sendPhoto", "photo"))
-    } else if mime.starts_with("video/") || [".mp4", ".mov", ".m4v", ".webm"].iter().any(|e| lower.ends_with(e)) {
-        Some(("sendVideo", "video"))
-    } else if mime.starts_with("audio/") || [".mp3", ".wav", ".ogg", ".m4a"].iter().any(|e| lower.ends_with(e)) {
-        Some(("sendAudio", "audio"))
-    } else if [".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".zip"].iter().any(|e| lower.ends_with(e)) {
-        Some(("sendDocument", "document"))
-    } else {
-        None
-    }
-}
-
-fn build_telegram_multipart(
-    boundary: &str,
-    chat_id: &str,
-    field: &str,
-    filename: &str,
-    mime: &str,
-    bytes: &[u8],
-) -> Vec<u8> {
-    let safe_name = filename.replace(['"', '\r', '\n', '\\'], "_");
-    let content_type = if mime.is_empty() || mime.contains(['\r', '\n']) {
-        "application/octet-stream"
-    } else {
-        mime
-    };
+fn build_telegram_multipart(boundary: &str, chat_id: &str, field: &str, filename: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
+    let name = filename.replace(['"', '\r', '\n', '\\'], "_");
+    let ct = if mime.is_empty() || mime.contains(['\r', '\n']) { "application/octet-stream" } else { mime };
     let mut body = Vec::with_capacity(bytes.len() + 256);
     body.extend_from_slice(format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n\
-         --{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{safe_name}\"\r\n\
-         Content-Type: {content_type}\r\n\r\n"
+         --{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\n\
+         Content-Type: {ct}\r\n\r\n"
     ).as_bytes());
     body.extend_from_slice(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     body
 }
 
-fn send_telegram_file(
-    cfg: &Value,
-    to: &str,
-    method: &str,
-    field: &str,
-    filename: &str,
-    mime: &str,
-    bytes: &[u8],
-) -> ApiResult<Value> {
+fn send_telegram_file(cfg: &Value, to: &str, kind: ArtifactKind, filename: &str, mime: &str, bytes: &[u8]) -> ApiResult<Value> {
     let secret = cfg["secret"].as_str().unwrap_or("");
-    if secret.is_empty() {
-        return Err((403, "Channel credential is revoked or unavailable".into()));
-    }
+    if secret.is_empty() { return Err((403, "Channel credential is revoked or unavailable".into())); }
+    let (method, field) = kind.telegram_route();
     let url = format!("{}/bot{secret}/{method}", telegram_base_url(cfg));
-    if !url.starts_with("https://") {
-        return Err((400, "Channel credentials require HTTPS".into()));
-    }
+    if !url.starts_with("https://") { return Err((400, "Channel credentials require HTTPS".into())); }
     let boundary = format!("kageha-tg-{}", uuid::Uuid::new_v4().simple());
-    let body = build_telegram_multipart(&boundary, to, field, filename, mime, bytes);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| (500, e.to_string()))?;
-    let resp = client
+    let resp = reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build()
+        .map_err(|e| (500, e.to_string()))?
         .post(&url)
         .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
-        .body(body)
-        .send()
-        .map_err(|e| (502, format!("Telegram {method} failed: {e}")))?;
+        .body(build_telegram_multipart(&boundary, to, field, filename, mime, bytes))
+        .send().map_err(|e| (502, format!("Telegram {method} failed: {e}")))?;
     let status = resp.status();
     let val: Value = resp.json().unwrap_or(Value::Null);
     if !status.is_success() || val["ok"] == false {
@@ -941,156 +875,73 @@ fn send_telegram_file(
     Ok(val)
 }
 
-fn deliver_telegram_artifacts(
-    db: &Database,
-    cfg: &Value,
-    run: &kageha_runtime::lifecycle::RunSpec,
-    destination: &str,
-    revision: &Value,
-) {
-    const MAX_TELEGRAM_FILE_BYTES: i64 = 45 * 1024 * 1024;
-    let artifacts: Vec<(String, String, String)> = {
-        let Ok(c) = db.lock() else { return };
-        let Ok(mut stmt) = c.prepare(
+fn deliver_channel_artifacts(db: &Database, cfg: &Value, run: &kageha_runtime::lifecycle::RunSpec, destination: &str, revision: &Value, cancel: &AtomicBool) {
+    const MAX_BYTES: i64 = 45 * 1024 * 1024;
+    let rows: Vec<(String, String, String)> = db.lock().ok().and_then(|c| {
+        let mut q = c.prepare(
             "SELECT a.path, u.filename, u.mime FROM ui_turn_artifacts a
              JOIN ui_uploads u ON u.chat_id = a.chat_id AND u.path = a.path
              WHERE a.chat_id = ?1 AND a.turn_id = ?2 AND u.size > 0 AND u.size <= ?3
              ORDER BY a.rowid ASC LIMIT 5",
-        ) else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map(params![run.session, run.turn, MAX_TELEGRAM_FILE_BYTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        }) else {
-            return;
-        };
-        rows.filter_map(Result::ok).collect()
-    };
-    for (idx, (path, filename, mime)) in artifacts.into_iter().enumerate() {
-        let Some((method, field)) = telegram_artifact_route(&filename, &mime) else {
-            continue;
-        };
-        let Ok((disk_path, _)) = crate::ui_uploads::pinned(db, &run.session, &path) else {
-            continue;
-        };
-        let Ok(bytes) = std::fs::read(&disk_path) else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_TELEGRAM_FILE_BYTES as usize {
-            continue;
-        }
-        let descriptor = json!({
-            "id": format!("channel-media-{idx}"),
-            "name": "channel_media",
-            "arguments": {"to": destination, "path": path, "method": method}
-        });
-        let _ = crate::ui_effects::run(
-            db,
-            &run.turn,
-            &descriptor,
-            &json!({"channel": "telegram", "revision": revision}),
-            || {
-                send_telegram_file(cfg, destination, method, field, &filename, &mime, &bytes)
+        ).ok()?;
+        let items = q.query_map(params![run.session, run.turn, MAX_BYTES], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
+        Some(items.filter_map(Result::ok).collect())
+    }).unwrap_or_default();
+
+    let is_tg = native_telegram(cfg);
+    for (idx, (path, filename, mime)) in rows.into_iter().enumerate() {
+        let Some(kind) = classify_artifact(&filename, &mime) else { continue };
+        let Ok((disk_path, _)) = crate::ui_uploads::pinned(db, &run.session, &path) else { continue };
+        let desc = json!({"id": format!("channel-media-{idx}"), "name": "channel_media", "arguments": {"to": destination, "path": path, "kind": kind.as_str()}});
+        let _ = crate::ui_effects::run(db, &run.turn, &desc, &json!({"channel": cfg["id"], "revision": revision}), || {
+            if is_tg {
+                let bytes = std::fs::read(&disk_path)?;
+                if bytes.is_empty() || bytes.len() > MAX_BYTES as usize { return Err(io::Error::other("Empty or oversized attachment")); }
+                send_telegram_file(cfg, destination, kind, &filename, &mime, &bytes).map_err(|(_, e)| io::Error::other(e))
+            } else {
+                call(cfg, "send", &json!({"to": destination, "attachment": {"kind": kind.as_str(), "filename": filename, "mime": mime, "path": disk_path}}), cancel)
                     .map_err(|(_, e)| io::Error::other(e))
-            },
-        );
+            }
+        });
     }
 }
 
 fn spawn_telegram_typing(db: Database, cfg: Value, destination: String, chat: String, request: String) {
     std::thread::spawn(move || {
-        let payload = json!({"chat_id": destination, "action": "typing"});
-        let cancel = AtomicBool::new(false);
+        let (payload, cancel) = (json!({"chat_id": destination, "action": "typing"}), AtomicBool::new(false));
         for _ in 0..150 {
-            if call(&cfg, "sendChatAction", &payload, &cancel).is_err() {
-                break;
-            }
+            if call(&cfg, "sendChatAction", &payload, &cancel).is_err() { break; }
             std::thread::sleep(Duration::from_secs(4));
-            let still_running = db
-                .lock()
-                .ok()
-                .and_then(|c| {
-                    c.query_row(
-                        "SELECT status='running' FROM native_chat_turns WHERE chat_id=? AND request_id=?",
-                        params![chat, request],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .ok()
-                })
-                .unwrap_or(false);
-            if !still_running {
-                break;
-            }
+            let running = db.lock().ok().and_then(|c| {
+                c.query_row("SELECT status='running' FROM native_chat_turns WHERE chat_id=? AND request_id=?", params![chat, request], |r| r.get::<_, bool>(0)).ok()
+            }).unwrap_or(false);
+            if !running { break; }
         }
     });
 }
 
 fn download_telegram_inbound_media(db: &Database, cfg: &Value, chat: &str, message: &Value) -> Vec<String> {
-    let mut specs: Vec<(&str, String)> = Vec::new();
-    if let Some(fid) = message["photo"]
-        .as_array()
-        .and_then(|arr| arr.last())
-        .and_then(|p| p["file_id"].as_str())
-    {
-        specs.push((fid, "telegram-photo.jpg".into()));
-    }
-    for (key, fallback) in [
-        ("document", "telegram-file"),
-        ("video", "telegram-video.mp4"),
-        ("audio", "telegram-audio.mp3"),
-        ("voice", "telegram-voice.ogg"),
-    ] {
-        if let Some(fid) = message[key]["file_id"].as_str() {
-            let name = message[key]["file_name"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(fallback)
-                .to_owned();
-            specs.push((fid, name));
+    let mut specs: Vec<(&str, String)> = message["photo"].as_array().and_then(|a| a.last())
+        .and_then(|p| p["file_id"].as_str()).map(|fid| (fid, "telegram-photo.jpg".into())).into_iter().collect();
+    for (k, fb) in [("document", "telegram-file"), ("video", "telegram-video.mp4"), ("audio", "telegram-audio.mp3"), ("voice", "telegram-voice.ogg")] {
+        if let Some(fid) = message[k]["file_id"].as_str() {
+            specs.push((fid, message[k]["file_name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(fb).to_owned()));
         }
     }
-    if specs.is_empty() {
-        return Vec::new();
-    }
-    let secret = cfg["secret"].as_str().unwrap_or("");
-    let base = telegram_base_url(cfg);
-    if secret.is_empty() || !base.starts_with("https://") {
-        return Vec::new();
-    }
-    let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build() else {
-        return Vec::new();
-    };
-    let cancel = AtomicBool::new(false);
-    let mut saved = Vec::new();
-    for (file_id, fallback_name) in specs.into_iter().take(4) {
-        let Ok(info) = call(cfg, "getFile", &json!({"file_id": file_id}), &cancel) else {
-            continue;
-        };
-        let Some(remote_path) = info["result"]["file_path"].as_str().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let filename = if fallback_name.starts_with("telegram-") {
-            remote_path.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&fallback_name).to_owned()
-        } else {
-            fallback_name
-        };
-        let file_url = format!("{base}/file/bot{secret}/{remote_path}");
-        let Ok(resp) = client.get(&file_url).send() else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
+    let (secret, base) = (cfg["secret"].as_str().unwrap_or(""), telegram_base_url(cfg));
+    if specs.is_empty() || secret.is_empty() || !base.starts_with("https://") { return Vec::new(); }
+    let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)).build() else { return Vec::new() };
+    let (cancel, mut saved) = (AtomicBool::new(false), Vec::new());
+    for (fid, fb_name) in specs.into_iter().take(4) {
+        let Ok(info) = call(cfg, "getFile", &json!({"file_id": fid}), &cancel) else { continue };
+        let Some(rpath) = info["result"]["file_path"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let name = if fb_name.starts_with("telegram-") { rpath.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&fb_name) } else { &fb_name };
+        let Ok(resp) = client.get(format!("{base}/file/bot{secret}/{rpath}")).send() else { continue };
+        if !resp.status().is_success() { continue; }
         let mut bytes = Vec::new();
         use std::io::Read as _;
-        if resp.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_err()
-            || bytes.is_empty()
-            || bytes.len() > 16 * 1024 * 1024
-        {
-            continue;
-        }
-        if let Ok(path) = crate::ui_uploads::email_input(db, chat, &filename, &bytes) {
-            saved.push(path);
+        if resp.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).is_ok() && !bytes.is_empty() && bytes.len() <= 16 * 1024 * 1024 {
+            if let Ok(path) = crate::ui_uploads::email_input(db, chat, name, &bytes) { saved.push(path); }
         }
     }
     saved
@@ -1101,10 +952,18 @@ fn send(cfg: &Value, to: &str, text: &str, cancel: &AtomicBool) -> ApiResult<Val
         return Err((400, "Invalid channel destination or message".into()));
     }
     if native_telegram(cfg) {
-        send_telegram_chunks(cfg, to, text, None, cancel)
-    } else {
-        call(cfg, "send", &json!({"to":to,"text":text}), cancel)
+        return send_telegram_chunks(cfg, to, text, None, cancel);
     }
+    let style = ChannelStyle::for_channel(cfg["id"].as_str().unwrap_or(""));
+    let chunks = render_chunks(text, style, CHANNEL_MAX_CHARS);
+    if chunks.is_empty() {
+        return call(cfg, "send", &json!({"to": to, "text": text}), cancel);
+    }
+    let mut receipt = Value::Null;
+    for (formatted, _) in chunks {
+        receipt = call(cfg, "send", &json!({"to": to, "text": formatted}), cancel)?;
+    }
+    Ok(receipt)
 }
 
 pub(crate) fn handle(mut request: Request, db: &Database) -> io::Result<()> {
@@ -1615,9 +1474,7 @@ pub(crate) fn deliver_run(
         },
     )
     .map_err(|e| (500, e.to_string()))?;
-    if native_telegram(&cfg) {
-        deliver_telegram_artifacts(db, &cfg, run, destination, &delivery["revision"]);
-    }
+    deliver_channel_artifacts(db, &cfg, run, destination, &delivery["revision"], cancel);
     Ok(())
 }
 
@@ -1711,14 +1568,7 @@ mod tests {
     }
 
     #[test]
-    fn telegram_media_routing_and_multipart_encoding() {
-        assert_eq!(telegram_artifact_route("clip.mp4", "video/mp4"), Some(("sendVideo", "video")));
-        assert_eq!(telegram_artifact_route("art.png", "image/png"), Some(("sendPhoto", "photo")));
-        assert_eq!(telegram_artifact_route("loop.gif", "image/gif"), Some(("sendAnimation", "animation")));
-        assert_eq!(telegram_artifact_route("voice.wav", "audio/wav"), Some(("sendAudio", "audio")));
-        assert_eq!(telegram_artifact_route("brief.pdf", "application/pdf"), Some(("sendDocument", "document")));
-        assert_eq!(telegram_artifact_route("script.py", "text/x-python"), None);
-
+    fn telegram_multipart_encoding_includes_chat_id_and_media_headers() {
         let body = build_telegram_multipart("b1", "12345", "video", "clip.mp4", "video/mp4", b"MP4DATA");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("name=\"chat_id\"\r\n\r\n12345"));
