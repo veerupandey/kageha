@@ -71,16 +71,35 @@ impl Default for ClientOptions {
         }
     }
 }
+enum Transport {
+    Child {
+        child: Child,
+        input: ChildStdin,
+        output: BufReader<ChildStdout>,
+    },
+    #[cfg(unix)]
+    Socket {
+        writer: std::os::unix::net::UnixStream,
+        reader: BufReader<std::os::unix::net::UnixStream>,
+    },
+}
+
 pub struct ComputerClient {
-    child: Option<Child>,
-    input: Option<ChildStdin>,
-    output: Option<BufReader<ChildStdout>>,
+    transport: Option<Transport>,
+    shared: bool,
+    allow_input: bool,
     next_id: u64,
     workspace_id: String,
     client_id: String,
     epoch: String,
     info: Value,
     request_timeout: Duration,
+}
+
+#[cfg(unix)]
+fn is_private_owned(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 == 0
 }
 
 fn valid_identifier(value: &str) -> bool {
@@ -131,13 +150,13 @@ impl ComputerClient {
         )
     }
 
-    pub fn launch_with_options(
+    fn validate_args(
         binary: &Path,
         journal: &Path,
         workspace_id: &str,
         client_id: &str,
         options: ClientOptions,
-    ) -> Result<Self, ClientError> {
+    ) -> Result<(), ClientError> {
         if options.request_timeout.is_zero() || options.request_timeout > Duration::from_secs(120) {
             return Err(ClientError::InvalidArgument(
                 "request timeout must be greater than zero and at most 120 seconds",
@@ -160,58 +179,21 @@ impl ComputerClient {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let metadata =
-                std::fs::symlink_metadata(journal.parent().unwrap()).map_err(ClientError::Start)?;
-            if !metadata.is_dir()
-                || metadata.permissions().mode() & 0o077 != 0
-                || metadata.uid() != unsafe { libc::geteuid() }
-            {
-                return Err(ClientError::InvalidArgument(
-                    "journal parent must be an owned private directory",
-                ));
+            let metadata = std::fs::symlink_metadata(journal.parent().unwrap()).map_err(ClientError::Start)?;
+            if !metadata.is_dir() || !is_private_owned(&metadata) {
+                return Err(ClientError::InvalidArgument("journal parent must be an owned private directory"));
             }
         }
-        let mut command = Command::new(binary);
-        command.arg("control").arg("--journal").arg(journal);
-        if options.resume_control {
-            command.arg("--resume-control");
-        }
-        if options.allow_input {
-            command.arg("--allow-input");
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(ClientError::Start)?;
-        let input = child.stdin.take().expect("piped stdin");
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut client = Self {
-            child: Some(child),
-            input: Some(input),
-            output: Some(output),
-            next_id: 1,
-            workspace_id: workspace_id.to_owned(),
-            client_id: client_id.to_owned(),
-            epoch: String::new(),
-            info: Value::Null,
-            request_timeout: options.request_timeout,
-        };
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            for fd in [
-                client.input.as_ref().unwrap().as_raw_fd(),
-                client.output.as_ref().unwrap().get_ref().as_raw_fd(),
-            ] {
-                nonblocking(fd).map_err(ClientError::Start)?;
-            }
-        }
-        let info = client
-            .exchange(json!({"protocol":2,"workspace_id":workspace_id,"client_id":client_id,
-            "request_id":"connect","operation":"info","args":{}}))
+        Ok(())
+    }
+
+    fn handshake(mut self, resume_control: bool) -> Result<Self, ClientError> {
+        let info = self
+            .exchange_with_host(
+                json!({"protocol":2,"workspace_id":self.workspace_id,"client_id":self.client_id,
+                "request_id":"connect","operation":"info","args":{}}),
+                resume_control,
+            )
             .map_err(|error| match error {
                 // No desktop action can be in flight during the initial info handshake.
                 ClientError::OutcomeUnknown(message) => {
@@ -229,20 +211,210 @@ impl ComputerClient {
         {
             return Err(ClientError::IncompatibleProtocol);
         }
-        client.epoch = info["service_epoch"].as_str().unwrap().to_owned();
-        client.info = info;
-        Ok(client)
+        self.epoch = info["service_epoch"].as_str().unwrap().to_owned();
+        self.info = info;
+        Ok(self)
+    }
+
+    #[cfg(unix)]
+    pub fn shared_socket_path(journal: &Path) -> Result<std::path::PathBuf, ClientError> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::DirBuilderExt;
+        let file_name = journal.file_name().ok_or(ClientError::InvalidArgument("journal file name required"))?.to_string_lossy();
+        let sibling = journal.with_file_name(format!("{file_name}.sock"));
+        if sibling.as_os_str().len() <= 92 { return Ok(sibling); }
+        let dir = Path::new("/tmp").join(format!("kg-comp-{}", unsafe { libc::geteuid() }));
+        if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            if err.kind() != io::ErrorKind::AlreadyExists { return Err(ClientError::Start(err)); }
+        }
+        let meta = std::fs::symlink_metadata(&dir).map_err(ClientError::Start)?;
+        if !meta.is_dir() || !is_private_owned(&meta) {
+            return Err(ClientError::InvalidArgument("shared computer socket directory must be owned and private"));
+        }
+        let digest = format!("{:x}", Sha256::digest(journal.to_string_lossy().as_bytes()));
+        Ok(dir.join(format!("{}.sock", &digest[..16])))
+    }
+
+    /// Connect to a shared per-journal `kageha-computer` daemon, spawning it on demand.
+    /// Falls back to owned child launch for older helpers without `--shared-socket`.
+    pub fn connect_or_launch_shared(
+        binary: &Path,
+        journal: &Path,
+        workspace_id: &str,
+        client_id: &str,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
+        Self::validate_args(binary, journal, workspace_id, client_id, options)?;
+        #[cfg(not(unix))]
+        return Self::launch_with_options(binary, journal, workspace_id, client_id, options);
+        #[cfg(unix)]
+        {
+            use fs2::FileExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file_name = journal.file_name().ok_or(ClientError::InvalidArgument("journal file name required"))?.to_string_lossy();
+            let socket_path = Self::shared_socket_path(journal)?;
+            if let Some(client) = Self::try_connect_shared(&socket_path, workspace_id, client_id, options)? {
+                return Ok(client);
+            }
+            let lock_file = std::fs::OpenOptions::new()
+                .read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+                .open(journal.with_file_name(format!("{file_name}.daemon.lock")))
+                .map_err(ClientError::Start)?;
+            let lock_meta = lock_file.metadata().map_err(ClientError::Start)?;
+            if !lock_meta.is_file() || !is_private_owned(&lock_meta) || lock_meta.nlink() != 1 {
+                return Err(ClientError::InvalidArgument("daemon startup lock must be an owned private regular file"));
+            }
+            lock_file.lock_exclusive().map_err(ClientError::Start)?;
+            if let Some(client) = Self::try_connect_shared(&socket_path, workspace_id, client_id, options)? {
+                return Ok(client);
+            }
+            let startup_err_path = std::path::PathBuf::from(format!("{}.startup-error", socket_path.to_string_lossy()));
+            let _ = std::fs::remove_file(&startup_err_path);
+            let mut command = Command::new(binary);
+            command.arg("control").arg("--journal").arg(journal).arg("--allow-input").arg("--shared-socket").arg(&socket_path);
+            if options.resume_control { command.arg("--resume-control"); }
+            let mut spawned = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().map_err(ClientError::Start)?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Some(client) = Self::try_connect_shared(&socket_path, workspace_id, client_id, options)? {
+                    return Ok(client);
+                }
+                if let Ok(msg) = std::fs::read_to_string(&startup_err_path) {
+                    let _ = std::fs::remove_file(&startup_err_path);
+                    if !msg.trim().is_empty() {
+                        return Err(ClientError::Server(json!({"code": "startup_failed", "message": msg.trim()})));
+                    }
+                }
+                if spawned.try_wait().ok().flatten().is_some_and(|s| !s.success()) {
+                    drop(lock_file);
+                    return Self::launch_with_options(binary, journal, workspace_id, client_id, options);
+                }
+                if Instant::now() >= deadline {
+                    return Err(ClientError::Start(io::Error::new(io::ErrorKind::TimedOut, "shared computer daemon did not accept connections in time")));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_connect_shared(
+        socket_path: &Path,
+        workspace_id: &str,
+        client_id: &str,
+        options: ClientOptions,
+    ) -> Result<Option<Self>, ClientError> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let meta = match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(ClientError::Start(err)),
+        };
+        if !is_private_owned(&meta) {
+            return Err(ClientError::InvalidArgument("shared computer socket must be owned and private"));
+        }
+        let writer = match UnixStream::connect(socket_path) {
+            Ok(stream) => stream,
+            Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) => return Ok(None),
+            Err(err) => return Err(ClientError::Start(err)),
+        };
+        let reader_stream = writer.try_clone().map_err(ClientError::Start)?;
+        nonblocking(writer.as_raw_fd()).map_err(ClientError::Start)?;
+        nonblocking(reader_stream.as_raw_fd()).map_err(ClientError::Start)?;
+        Self {
+            transport: Some(Transport::Socket { writer, reader: BufReader::new(reader_stream) }),
+            shared: true, allow_input: options.allow_input, next_id: 1,
+            workspace_id: workspace_id.to_owned(), client_id: client_id.to_owned(),
+            epoch: String::new(), info: Value::Null, request_timeout: options.request_timeout,
+        }.handshake(options.resume_control).map(Some)
+    }
+
+    pub fn launch_with_options(
+        binary: &Path,
+        journal: &Path,
+        workspace_id: &str,
+        client_id: &str,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
+        Self::validate_args(binary, journal, workspace_id, client_id, options)?;
+        let mut command = Command::new(binary);
+        command.arg("control").arg("--journal").arg(journal);
+        if options.resume_control {
+            command.arg("--resume-control");
+        }
+        if options.allow_input {
+            command.arg("--allow-input");
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(ClientError::Start)?;
+        let input = child.stdin.take().expect("piped stdin");
+        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            for fd in [input.as_raw_fd(), output.get_ref().as_raw_fd()] {
+                nonblocking(fd).map_err(ClientError::Start)?;
+            }
+        }
+        let client = Self {
+            transport: Some(Transport::Child {
+                child,
+                input,
+                output,
+            }),
+            shared: false,
+            allow_input: options.allow_input,
+            next_id: 1,
+            workspace_id: workspace_id.to_owned(),
+            client_id: client_id.to_owned(),
+            epoch: String::new(),
+            info: Value::Null,
+            request_timeout: options.request_timeout,
+        };
+        client.handshake(false)
     }
 
     pub fn is_closed(&self) -> bool {
-        self.child.is_none()
+        self.transport.is_none()
     }
     /// Whether the helper process has exited, without sending a request. An exited helper
     /// is closed, so [`ComputerClient::is_closed`] is true afterwards.
     pub fn exited(&mut self) -> bool {
-        let gone = match self.child.as_mut() {
+        let gone = match self.transport.as_mut() {
             None => return true,
-            Some(child) => !matches!(child.try_wait(), Ok(None)),
+            Some(Transport::Child { child, .. }) => !matches!(child.try_wait(), Ok(None)),
+            #[cfg(unix)]
+            Some(Transport::Socket { reader, .. }) => {
+                use std::os::fd::AsRawFd;
+                let fd = reader.get_ref().as_raw_fd();
+                let mut item = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                    revents: 0,
+                };
+                let polled = unsafe { libc::poll(&mut item, 1, 0) };
+                if polled > 0 && (item.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    true
+                } else if polled > 0 && (item.revents & libc::POLLIN) != 0 && reader.buffer().is_empty() {
+                    let mut byte = [0u8; 1];
+                    let n = unsafe {
+                        libc::recv(
+                            fd,
+                            byte.as_mut_ptr() as *mut libc::c_void,
+                            1,
+                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                        )
+                    };
+                    n == 0
+                } else {
+                    false
+                }
+            }
         };
         if gone {
             self.close();
@@ -291,7 +463,15 @@ impl ComputerClient {
     }
 
     fn exchange(&mut self, request: Value) -> Result<Value, ClientError> {
-        if self.child.is_none() {
+        self.exchange_with_host(request, false)
+    }
+
+    fn exchange_with_host(
+        &mut self,
+        request: Value,
+        resume_control: bool,
+    ) -> Result<Value, ClientError> {
+        if self.transport.is_none() {
             return Err(ClientError::Closed);
         }
         let id = self.next_id;
@@ -301,7 +481,14 @@ impl ComputerClient {
             .ok_or(ClientError::NotDispatched(
                 "transport request IDs exhausted",
             ))?;
-        let mut frame = serde_json::to_vec(&json!({"id":id,"method":"control","args":request}))
+        let mut envelope = json!({"id":id,"method":"control","args":request});
+        if self.shared {
+            envelope["allow_input"] = json!(self.allow_input);
+            if resume_control {
+                envelope["resume_control"] = json!(true);
+            }
+        }
+        let mut frame = serde_json::to_vec(&envelope)
             .map_err(|_| ClientError::NotDispatched("request could not be encoded"))?;
         frame.push(b'\n');
         if frame.len() > FRAME_LIMIT {
@@ -309,18 +496,26 @@ impl ComputerClient {
         }
         // Once write_all starts, even an error may follow a partial/full write.
         let deadline = Instant::now() + self.request_timeout;
-        let write = write_frame(self.input.as_mut().unwrap(), &frame, deadline);
+        let write = match self.transport.as_mut().unwrap() {
+            Transport::Child { input, .. } => write_frame(input, &frame, deadline),
+            #[cfg(unix)]
+            Transport::Socket { writer, .. } => write_frame(writer, &frame, deadline),
+        };
         if write.is_err() {
             self.close();
             return Err(ClientError::OutcomeUnknown(
                 "helper transport failed or its deadline expired while sending a request",
             ));
         }
-        let reply =
-            read_frame_deadline(self.output.as_mut().unwrap(), deadline).and_then(|bytes| {
-                serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|_| io::Error::other("invalid JSON response"))
-            });
+        let reply = match self.transport.as_mut().unwrap() {
+            Transport::Child { output, .. } => read_frame_deadline(output, deadline),
+            #[cfg(unix)]
+            Transport::Socket { reader, .. } => read_frame_deadline(reader, deadline),
+        }
+        .and_then(|bytes| {
+            serde_json::from_slice::<Value>(&bytes)
+                .map_err(|_| io::Error::other("invalid JSON response"))
+        });
         let reply = match reply {
             Ok(value) => value,
             Err(error) => {
@@ -361,12 +556,18 @@ impl ComputerClient {
         Ok(reply["result"].clone())
     }
 
-    /// Close this owned helper only. No shutdown is sent to another process.
+    /// Close this client's connection (and reap an owned child if not connected
+    /// to a shared daemon). Never shuts down a shared daemon used by other hosts.
     /// An already-dispatched effect remains unknown until receipt inspection.
     pub fn close(&mut self) {
-        self.input.take();
-        self.output.take();
-        if let Some(mut child) = self.child.take() {
+        if let Some(Transport::Child {
+            mut child,
+            input,
+            output,
+        }) = self.transport.take()
+        {
+            drop(input);
+            drop(output);
             if !matches!(child.try_wait(), Ok(Some(_))) {
                 let _ = child.kill();
             }
@@ -428,38 +629,40 @@ fn wait_ready(fd: std::os::fd::RawFd, events: libc::c_short, deadline: Instant) 
         }
     }
 }
-fn write_frame(writer: &mut ChildStdin, mut frame: &[u8], deadline: Instant) -> io::Result<()> {
+fn write_frame<W: Write + MaybeRawFd>(
+    writer: &mut W,
+    mut frame: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !frame.is_empty() {
         if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "computer send deadline expired",
-            ));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "computer send deadline expired"));
         }
         match writer.write(frame) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "computer pipe closed",
-                ))
-            }
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "computer pipe closed")),
             Ok(n) => frame = &frame[n..],
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                #[cfg(unix)]
-                {
-                    use std::os::fd::AsRawFd;
-                    wait_ready(writer.as_raw_fd(), libc::POLLOUT, deadline)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    return Err(error);
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => writer.wait_write(deadline)?,
             Err(error) => return Err(error),
         }
     }
     Ok(())
+}
+
+trait MaybeRawFd {
+    fn wait_write(&self, deadline: Instant) -> io::Result<()>;
+}
+#[cfg(unix)]
+impl<T: std::os::fd::AsRawFd> MaybeRawFd for T {
+    fn wait_write(&self, deadline: Instant) -> io::Result<()> {
+        wait_ready(self.as_raw_fd(), libc::POLLOUT, deadline)
+    }
+}
+#[cfg(not(unix))]
+impl<T> MaybeRawFd for T {
+    fn wait_write(&self, _deadline: Instant) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    }
 }
 
 #[cfg(test)]
@@ -468,22 +671,22 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
         Err(io::Error::from(io::ErrorKind::WouldBlock))
     })
 }
-fn read_frame_deadline(
-    reader: &mut BufReader<ChildStdout>,
+#[cfg(unix)]
+fn read_frame_deadline<S: io::Read + std::os::fd::AsRawFd>(
+    reader: &mut BufReader<S>,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = reader.get_ref().as_raw_fd();
-        read_frame_with(reader, deadline, || wait_ready(fd, libc::POLLIN, deadline))
-    }
-    #[cfg(not(unix))]
-    {
-        read_frame_with(reader, deadline, || {
-            Err(io::Error::from(io::ErrorKind::WouldBlock))
-        })
-    }
+    let fd = reader.get_ref().as_raw_fd();
+    read_frame_with(reader, deadline, || wait_ready(fd, libc::POLLIN, deadline))
+}
+#[cfg(not(unix))]
+fn read_frame_deadline<S: io::Read>(
+    reader: &mut BufReader<S>,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
+    read_frame_with(reader, deadline, || {
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
+    })
 }
 fn read_frame_with<R: BufRead>(
     reader: &mut R,
@@ -783,5 +986,115 @@ mod tests {
         assert!(msg.contains("startup_failed"), "{msg}");
         assert!(msg.contains("journal already has a live controller"), "{msg}");
         assert!(!msg.contains("recover the receipt"), "{msg}");
+    }
+
+    #[test]
+    fn shared_socket_serves_multiple_clients_and_closing_one_keeps_daemon_alive() {
+        use std::os::unix::net::UnixListener;
+        let fixture = Fixture::new("exit 1");
+        let journal = fixture.root.join("actions.sqlite");
+        let sock = ComputerClient::shared_socket_path(&journal).unwrap();
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                handles.push(std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let op = req["args"]["operation"].as_str().unwrap_or("");
+                        let cid = req["args"]["client_id"].as_str().unwrap_or("");
+                        let result = if op == "info" {
+                            json!({"status":"ok","protocol":2,"service_epoch":"shared-epoch-1","operations":["info","list_apps"]})
+                        } else {
+                            json!({"status":"ok","result":{"caller":cid,"allow_input":req["allow_input"]}})
+                        };
+                        let encoded = serde_json::to_vec(&json!({"id":id,"result":result})).unwrap();
+                        writer.write_all(&encoded).unwrap();
+                        writer.write_all(b"\n").unwrap();
+                        writer.flush().unwrap();
+                        line.clear();
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        let mut c1 = ComputerClient::connect_or_launch_shared(
+            &fixture.executable,
+            &journal,
+            "workspace",
+            "host-1",
+            ClientOptions {
+                allow_input: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut c2 = ComputerClient::connect_or_launch_shared(
+            &fixture.executable,
+            &journal,
+            "workspace",
+            "host-2",
+            ClientOptions {
+                allow_input: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(c1.service_epoch(), "shared-epoch-1");
+        assert_eq!(c2.service_epoch(), "shared-epoch-1");
+        let r1 = c1.call("list_apps", json!({}), "r1").unwrap();
+        assert_eq!(r1["result"]["caller"], "host-1");
+        assert_eq!(r1["result"]["allow_input"], true);
+
+        // Closing c1 must NOT terminate the shared server; c2 continues working.
+        c1.close();
+        assert!(c1.is_closed());
+        assert!(!c2.exited());
+        let r2 = c2.call("list_apps", json!({}), "r2").unwrap();
+        assert_eq!(r2["result"]["caller"], "host-2");
+        assert_eq!(r2["result"]["allow_input"], false);
+
+        c2.close();
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn shared_connect_falls_back_to_owned_child_for_legacy_helper() {
+        // Fixture ignores --shared-socket if we make it exit 1 on --shared-socket and succeed on stdio.
+        let fixture = Fixture::new("exit 0");
+        fs::write(
+            &fixture.executable,
+            concat!(
+                "#!/bin/sh\n",
+                "for arg in \"$@\"; do [ \"$arg\" = \"--shared-socket\" ] && exit 2; done\n",
+                "IFS= read -r request\n",
+                "printf '%s\\n' '{\"id\":1,\"result\":{\"status\":\"ok\",\"protocol\":2,\"service_epoch\":\"legacy-ep\",\"operations\":[\"info\"]}}'\n",
+                "sleep 2\n",
+            ),
+        )
+        .unwrap();
+        let mut client = ComputerClient::connect_or_launch_shared(
+            &fixture.executable,
+            &fixture.root.join("actions.sqlite"),
+            "workspace",
+            "host-legacy",
+            ClientOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(client.service_epoch(), "legacy-ep");
+        client.close();
     }
 }

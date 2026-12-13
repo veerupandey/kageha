@@ -153,11 +153,12 @@ fn launch_desktop(resume: bool, selected: Option<(String, Value, Value)>, input_
         "kageha-{:x}",
         Sha256::digest(root.to_string_lossy().as_bytes())
     );
-    let client = ComputerClient::launch_with_options(
+    let client_id = format!("rust-host-{}", std::process::id());
+    let client = ComputerClient::connect_or_launch_shared(
         &binary,
         &root.join("actions.sqlite"),
         &workspace,
-        "rust-host",
+        &client_id,
         ClientOptions {
             allow_input: input_enabled() || input_turn.is_some(),
             resume_control: resume,

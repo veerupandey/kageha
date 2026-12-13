@@ -1170,6 +1170,14 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
     return runCommand(async () => {
       const result = await send();
       if (mounted.current) apply(result);
+      if (endpoint === "lease" && (body.action === "return" || body.action === "defer-handoff")) {
+        useAppStore.setState((s) => {
+          const existing = s.runsById[sessionId];
+          return existing?.browserHandoff
+            ? { runsById: { ...s.runsById, [sessionId]: { ...existing, browserHandoff: null } } }
+            : {};
+        });
+      }
     }, true, async (reason) => {
       const errText = message(reason);
       if (recoverControl && /take control before sending input/i.test(errText) && !isBrowserStepActive) {

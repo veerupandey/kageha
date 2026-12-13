@@ -582,6 +582,27 @@ impl<B: DesktopBackend> Controller<B> {
         self.authorize = Some(Box::new(authorize));
     }
 
+    pub fn clear_authorizer(&mut self) {
+        self.authorize = None;
+    }
+
+    /// Release any active lease or preview grant owned by `owner` (used when a
+    /// shared-daemon client disconnects without calling `release`).
+    pub fn release_owner_if_held(&mut self, owner: &str) {
+        if self.lease.as_ref().is_some_and(|lease| lease.owner == owner) {
+            self.take_control();
+        }
+        if self.preview.as_ref().is_some_and(|preview| preview.owner == owner) {
+            self.preview = None;
+        }
+    }
+
+    pub fn has_live_lease(&self) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|lease| Instant::now() < lease.expires)
+    }
+
     /// Host-only takeover, deliberately absent from the agent operation catalog.
     /// It prevents later input; an OS call already entered cannot be cancelled.
     pub fn take_control(&mut self) {

@@ -324,6 +324,9 @@ function runFromDetail(run: SessionRun, detail: SessionDetail) {
     tools: turnId && sameTurn ? run.tools : {},
     toolOrder: turnId && sameTurn ? run.toolOrder : [],
     timeline: turnId && sameTurn ? (run.timeline ?? []) : [],
+    browserHandoff: turnId && !sameTurn
+      ? (run.browserHandoff?.turn_id === turnId ? run.browserHandoff : null)
+      : (run.browserHandoff ?? null),
     computerHandoff: turnId && !sameTurn ? null : (run.computerHandoff ?? null),
     taskPlan: detail.task_plan ?? run.taskPlan,
     inlineWidgets: turnId ? (detail.inline_widgets?.[turnId] ?? (sameTurn ? run.inlineWidgets : null)) : null,
@@ -430,6 +433,12 @@ let bootInFlight: Promise<void> | null = null;
 let runtimeController: AbortController | null = null;
 let runtimeGeneration = 0;
 const pendingReads = new Map<string, Promise<unknown>>();
+const envSyncEpochs = new Map<string, number>();
+const bumpEnvSyncEpoch = (sid: string) => {
+  const next = (envSyncEpochs.get(sid) ?? 0) + 1;
+  envSyncEpochs.set(sid, next);
+  return next;
+};
 const recentDetails = new Map<string, { detail: SessionDetail; fetchedAt: number }>();
 const traceRequests = new Map<string, symbol>();
 const traceCursors = new Map<string, number>();
@@ -495,6 +504,7 @@ export function retainAppRuntime() {
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       refreshTimer = null;
       pendingReads.clear();
+      envSyncEpochs.clear();
       recentDetails.clear();
       traceRequests.clear();
       traceCursors.clear();
@@ -605,7 +615,7 @@ export interface AppState {
   loadMoreSessions: () => Promise<void>;
   refreshConfig: () => Promise<void>;
   loadSessionTraces: (sessionId: string) => Promise<void>;
-  syncSessionEnvironment: (sessionId: string, opts?: { autoOpen?: boolean }) => Promise<void>;
+  syncSessionEnvironment: (sessionId: string, opts?: { autoOpen?: boolean; force?: boolean }) => Promise<void>;
   openSession: (sessionId: string) => Promise<void>;
   createSession: (opts?: { personaId?: string; project?: string | null; carryComposerDraft?: boolean }) => Promise<string | null>;
   renameSession: (sessionId: string, title: string) => Promise<void>;
@@ -683,7 +693,7 @@ function attachSessionStream(
       const prev = t.isNewTurn ? "" : r[field];
       return withApprovals({
         ...r, status: "streaming", turnId: t.turnId, startedAt: t.startedAt,
-        ...(t.isNewTurn ? { timeline: [], tools: {}, toolOrder: [], computerHandoff: null } : {}),
+        ...(t.isNewTurn ? { timeline: [], tools: {}, toolOrder: [], browserHandoff: null, computerHandoff: null } : {}),
         [field]: prev + chunk,
         ...(field === "liveText" ? { error: null, failure_code: null, failure_detail: null } : {}),
       }, approvalsFor(r));
@@ -719,7 +729,7 @@ function attachSessionStream(
           status: "streaming",
           turnId: t.turnId,
           startedAt: t.startedAt,
-          ...(t.isNewTurn ? { tools: {}, toolOrder: [], computerHandoff: null } : {}),
+          ...(t.isNewTurn ? { tools: {}, toolOrder: [], browserHandoff: null, computerHandoff: null } : {}),
           liveText: "",
           timeline: appendTimelineNote(baseTimeline, text, step),
         }, approvalsFor(r));
@@ -753,6 +763,7 @@ function attachSessionStream(
           startedAt: t.startedAt,
           liveText: t.isNewTurn || r.liveText.trim() ? "" : r.liveText,
           timeline: nextTimeline,
+          browserHandoff: t.isNewTurn ? null : r.browserHandoff,
           computerHandoff: isComputerDone || t.isNewTurn ? null : r.computerHandoff,
           tools: { ...baseTools, [card.id]: { ...baseTools[card.id], ...card } },
           toolOrder: isNewCard ? [...baseOrder, card.id] : baseOrder,
@@ -903,6 +914,7 @@ function attachSessionStream(
           ...prevRun, ...failure, status: hasBlockingApproval ? "waiting_approval" : "idle",
           activityLabel: null, startedAt: undefined, liveText: "", liveThinking: "",
           inlineWidgets: null, answeredQuestions: [], tools: {}, toolOrder: [], timeline: [],
+          ...(resultStatus === "cancelled" ? { browserHandoff: null } : {}),
         };
 
         let nextDetailsById = s.detailsById;
@@ -1246,9 +1258,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   async syncSessionEnvironment(sessionId, opts) {
     const generation = sessionGeneration;
+    const epoch = opts?.force ? bumpEnvSyncEpoch(sessionId) : (envSyncEpochs.get(sessionId) ?? 0);
     await runAction(get, null, async () => {
-      const env = await sharedRead(`environment:${sessionId}:${generation}`, () => api.getSessionState(sessionId));
-      if (generation !== sessionGeneration || get().activeSessionId !== sessionId) return;
+      const read = () => api.getSessionState(sessionId);
+      const env = opts?.force
+        ? await read()
+        : await sharedRead(`environment:${sessionId}:${generation}:${epoch}`, read);
+      if (generation !== sessionGeneration || (envSyncEpochs.get(sessionId) ?? 0) !== epoch || get().activeSessionId !== sessionId) return;
       const mode = resolveLiveModeFromSurface(env.live_surface, env.selected_target);
       const openHandoff = Array.isArray(env.open_handoffs) ? (env.open_handoffs[0] ?? null) : null;
       const isActive = Boolean(
@@ -1695,6 +1711,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       detachSessionStream();
+      bumpEnvSyncEpoch(sid);
       const previous = get().runsById[sid] ?? prior;
       const optimisticId = `optimistic-req-${requestId}`;
       const optimisticCreatedAt = Date.now() / 1000;
@@ -1714,7 +1731,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ...s.runsById,
             [sid]: {
               ...previous, status: "streaming", turnId: null, liveText: "", liveThinking: "",
-              inlineWidgets: null, activityLabel: "Starting…", tools: {}, toolOrder: [], timeline: [], computerHandoff: null, error: null, failure_code: null, failure_detail: null,
+              inlineWidgets: null, activityLabel: "Starting…", tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null,
             },
           },
         };
@@ -1797,6 +1814,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       const cursor = res.after_sequence ?? previous.cursor;
       const turnId = res.turn_id!;
+      bumpEnvSyncEpoch(sid);
       set((s) => {
         const detail = s.detailsById[sid] ?? { session_id: sid, updated_at: Date.now() / 1000, messages: [] };
         return {
@@ -1811,7 +1829,13 @@ export const useAppStore = create<AppState>((set, get) => ({
               }),
             },
           },
-          runsById: { ...s.runsById, [sid]: { ...(s.runsById[sid] ?? emptyRun(sid)), turnId, cursor, answeredQuestions: [] } },
+          runsById: {
+            ...s.runsById,
+            [sid]: {
+              ...(s.runsById[sid] ?? emptyRun(sid)),
+              turnId, cursor, answeredQuestions: [], browserHandoff: null, computerHandoff: null,
+            },
+          },
         };
       });
       persistComposerDrafts(get().composerDrafts);

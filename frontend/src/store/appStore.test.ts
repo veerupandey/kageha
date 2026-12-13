@@ -412,4 +412,46 @@ describe("appStore", () => {
     await emit([{ sequence: 7, kind: "done", turn_id: "t-q", payload: { status: "completed", message: "Ready." } }]);
     expect(useAppStore.getState().detailsById["q-sess"]?.messages.find((m) => m.role === "assistant")?.answered_questions).toEqual([summary]);
   });
+
+  it("clears previous browserHandoff on new message, ignores stale in-flight environment syncs, and clears on cancel", async () => {
+    const emit = await openStream({ ...detail("handoff-s", null, "t-old"), messages: [{ role: "user", text: "deploy", turn_id: "t-old" }] });
+    vi.mocked(api.getSessionState).mockResolvedValueOnce({
+      open_handoffs: [{ id: "h-old", turn_id: "t-old", state: "waiting", reason: "Sign in to Netlify" }],
+    });
+    await emit([{ sequence: 5, kind: "browser_manual_handoff", turn_id: "t-old", payload: { kind: "session" } }]);
+    await vi.waitFor(() => expect(useAppStore.getState().runsById["handoff-s"]?.browserHandoff).toMatchObject({ id: "h-old" }));
+
+    // Cancelled turn clears the active browser handoff.
+    vi.mocked(api.getSession).mockResolvedValueOnce({ ...detail("handoff-s"), messages: [{ role: "user", text: "deploy", turn_id: "t-old" }] });
+    vi.mocked(api.getSessionState).mockResolvedValueOnce({ open_handoffs: [] });
+    await emit([{ sequence: 6, kind: "done", turn_id: "t-old", payload: { status: "cancelled", message: "" } }]);
+    expect(useAppStore.getState().runsById["handoff-s"]?.browserHandoff).toBeNull();
+
+    // Even if a prior handoff is still present when idle (e.g. parked session handoff) and an earlier
+    // syncSessionEnvironment resolves late, sending a new message clears browserHandoff and keeps it cleared.
+    useAppStore.setState((s) => ({
+      runsById: {
+        ...s.runsById,
+        "handoff-s": {
+          ...(s.runsById["handoff-s"] ?? { sessionId: "handoff-s", status: "idle", turnId: "t-old", cursor: 6, liveText: "", liveThinking: "", activityLabel: null, tools: {}, toolOrder: [], workers: [], pendingApproval: null, browserHandoff: null, taskPlan: null, error: null }),
+          status: "idle",
+          turnId: "t-old",
+          browserHandoff: { id: "h-old", turn_id: "t-old", state: "waiting", reason: "Sign in to Netlify" },
+        },
+      },
+    }));
+    let resolveStaleEnv!: (value: Record<string, unknown>) => void;
+    vi.mocked(api.getSessionState).mockImplementationOnce(() => new Promise((r) => { resolveStaleEnv = r; }));
+    const staleSync = useAppStore.getState().syncSessionEnvironment("handoff-s");
+    vi.spyOn(api, "startTurn").mockResolvedValueOnce({ ok: true, session_id: "handoff-s", turn_id: "t-new", after_sequence: 6 });
+
+    const sent = await useAppStore.getState().sendMessage("Edit the video to 1.5x", { sessionId: "handoff-s" });
+    expect(sent).toBe(true);
+    expect(useAppStore.getState().runsById["handoff-s"]?.turnId).toBe("t-new");
+    expect(useAppStore.getState().runsById["handoff-s"]?.browserHandoff).toBeNull();
+
+    resolveStaleEnv({ open_handoffs: [{ id: "h-old", turn_id: "t-old", state: "waiting", reason: "Sign in to Netlify" }] });
+    await staleSync;
+    expect(useAppStore.getState().runsById["handoff-s"]?.browserHandoff).toBeNull();
+  });
 });

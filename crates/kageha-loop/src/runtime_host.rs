@@ -671,9 +671,15 @@ impl RunExecutor for Executor {
             }
             crate::ui_approvals::cancel_turn(&tx, &run.spec.session, &run.spec.turn)
                 .map_err(runtime_error)?;
+            let deferred_handoffs = if matches!(run.state, RunState::Cancelled) {
+                crate::web_browser::defer_open_handoffs(&tx, &run.spec.session, Some(&run.spec.turn))
+                    .map_err(runtime_error)?
+            } else {
+                Vec::new()
+            };
             publish_done(&tx, &run.spec.session, &run.spec.turn, native, &detail)
                 .map_err(runtime_error)?;
-            Some(native)
+            Some((native, deferred_handoffs))
         } else { None };
         if run.state.terminal() && exists_session {
             if !run.cancel_requested && result.as_ref().is_some_and(|result| result["task_completion_status"] == "waiting_input") {
@@ -687,7 +693,8 @@ impl RunExecutor for Executor {
         .map_err(runtime_error)?;
         tx.commit().map_err(runtime_error)?;
         drop(db);
-        if let Some(native) = native {
+        if let Some((native, deferred_handoffs)) = native {
+            crate::web_browser::wake_deferred_handoffs(&deferred_handoffs);
             webui::publish_global_event(&run.spec.session, &run.spec.turn, "done");
             crate::ui_storage_hygiene::prune_finished_turn(
                 &self.db,

@@ -38,6 +38,16 @@ fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
         }
     }
 }
+fn write_json_frame<W: Write>(writer: &mut W, response: &Value, oversize_msg: &str) -> io::Result<()> {
+    let mut encoded = serde_json::to_vec(response)?;
+    if encoded.len() >= LIMIT {
+        encoded = serde_json::to_vec(&json!({"id": response["id"], "error": {"code": "response_too_large", "message": oversize_msg}}))?;
+    }
+    writer.write_all(&encoded)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
 fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
     let mut generation = 0;
     while let Some(frame) = read_frame(&mut reader)? {
@@ -45,15 +55,7 @@ fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
             Ok(v) => dispatch(v, &mut generation),
             Err(e) => json!({"id":null,"error":{"code":"invalid_json","message":e.to_string()}}),
         };
-        let mut encoded = serde_json::to_vec(&response)?;
-        if encoded.len() >= LIMIT {
-            encoded = serde_json::to_vec(
-                &json!({"id":response["id"],"error":{"code":"response_too_large","message":"native response exceeds 8 MiB; request fewer elements"}}),
-            )?;
-        }
-        writer.write_all(&encoded)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        write_json_frame(&mut writer, &response, "native response exceeds 8 MiB; request fewer elements")?;
     }
     Ok(())
 }
@@ -132,16 +134,155 @@ fn serve_control(
                 json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}})
             }
         };
-        let mut encoded = serde_json::to_vec(&response)?;
-        if encoded.len() >= LIMIT {
-            encoded = serde_json::to_vec(
-                &json!({"id":response["id"],"error":{"code":"response_too_large","message":"reduce observation scope; do not replay input"}}),
-            )?;
-        }
-        writer.write_all(&encoded)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        write_json_frame(&mut writer, &response, "reduce observation scope; do not replay input")?;
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+enum DaemonMsg {
+    Request { conn_id: u64, frame: Value, reply: std::sync::mpsc::Sender<Value> },
+    Disconnect { conn_id: u64 },
+}
+
+#[cfg(unix)]
+fn handle_shared_client(
+    conn_id: u64,
+    stream: std::os::unix::net::UnixStream,
+    tx: &std::sync::mpsc::Sender<DaemonMsg>,
+) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    let mut reader = io::BufReader::new(stream);
+    while let Ok(Some(bytes)) = read_frame(&mut reader) {
+        let response = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(frame) => {
+                let (reply, rx) = std::sync::mpsc::channel();
+                if tx.send(DaemonMsg::Request { conn_id, frame, reply }).is_err() { break; }
+                match rx.recv() { Ok(resp) => resp, Err(_) => break }
+            }
+            Err(_) => json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}}),
+        };
+        if write_json_frame(&mut writer, &response, "reduce observation scope; do not replay input").is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn serve_shared_control(
+    path: &str,
+    daemon_allow_input: bool,
+    resume_control: bool,
+    socket_path: &str,
+) -> io::Result<()> {
+    use kageha_computer::{backends::default_backend, control::Controller};
+    use std::collections::HashMap;
+    use std::os::unix::{fs::{MetadataExt, PermissionsExt}, net::{UnixListener, UnixStream}};
+    use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let (journal_path, sock) = (std::path::Path::new(path), std::path::Path::new(socket_path));
+    if !journal_path.is_absolute() || !sock.is_absolute() {
+        return Err(io::Error::other("journal and shared socket paths must be absolute"));
+    }
+    let parent = sock.parent().ok_or_else(|| io::Error::other("socket parent required"))?;
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if !parent_meta.is_dir() || parent_meta.permissions().mode() & 0o077 != 0 || parent_meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("socket directory must be owned and private"));
+    }
+
+    let err_path = std::path::PathBuf::from(format!("{socket_path}.startup-error"));
+    let _ = std::fs::remove_file(&err_path);
+    let mut controller = Controller::open(default_backend(), journal_path)
+        .and_then(|mut c| {
+            if daemon_allow_input { c.set_authorizer(|_, _, _| Ok(())); }
+            if resume_control { c.resume_control()?; }
+            Ok(c)
+        })
+        .map_err(|message| {
+            let _ = std::fs::write(&err_path, &message);
+            let _ = std::fs::set_permissions(&err_path, std::fs::Permissions::from_mode(0o600));
+            io::Error::other(message)
+        })?;
+
+    let _ = std::fs::remove_file(sock);
+    let listener = UnixListener::bind(sock)?;
+    std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+    struct SocketCleanup(std::path::PathBuf);
+    impl Drop for SocketCleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+    let _cleanup = SocketCleanup(sock.to_path_buf());
+
+    let (tx, rx) = mpsc::channel::<DaemonMsg>();
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let next_conn_id = Arc::new(AtomicU64::new(1));
+    {
+        let (tx, active, ids) = (tx.clone(), Arc::clone(&active_clients), Arc::clone(&next_conn_id));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let conn_id = ids.fetch_add(1, Ordering::Relaxed);
+                active.fetch_add(1, Ordering::SeqCst);
+                let (conn_tx, conn_active) = (tx.clone(), Arc::clone(&active));
+                std::thread::spawn(move || {
+                    handle_shared_client(conn_id, stream, &conn_tx);
+                    conn_active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = conn_tx.send(DaemonMsg::Disconnect { conn_id });
+                });
+            }
+        });
+    }
+
+    let idle_timeout = Duration::from_secs(
+        std::env::var("KAGEHA_COMPUTER_DAEMON_IDLE_SECS").ok()
+            .and_then(|v| v.parse::<u64>().ok()).filter(|s| (1..=3600).contains(s)).unwrap_or(60),
+    );
+    let mut idle_since: Option<Instant> = Some(Instant::now());
+    let mut conn_owners: HashMap<u64, String> = HashMap::new();
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(DaemonMsg::Request { conn_id, frame, reply }) => {
+                idle_since = None;
+                let valid_envelope = frame["id"].is_u64() && frame["method"] == "control" && frame["args"].is_object()
+                    && frame.as_object().is_some_and(|m| m.keys().all(|k| ["id", "method", "args", "allow_input", "resume_control"].contains(&k.as_str())));
+                let response = if !valid_envelope {
+                    json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}})
+                } else {
+                    let req_allow = frame.get("allow_input").and_then(Value::as_bool).unwrap_or(daemon_allow_input);
+                    let req_resume = frame.get("resume_control").and_then(Value::as_bool).unwrap_or(false);
+                    if req_allow && !daemon_allow_input {
+                        json!({"id": frame["id"], "error": {"code": "input_disabled", "message": "shared computer daemon was started without input authority"}})
+                    } else if let Err(msg) = if req_resume { controller.resume_control() } else { Ok(()) } {
+                        json!({"id": frame["id"], "error": {"code": "resume_failed", "message": msg}})
+                    } else {
+                        if daemon_allow_input && req_allow { controller.set_authorizer(|_, _, _| Ok(())); } else { controller.clear_authorizer(); }
+                        let args = frame["args"].clone();
+                        if let (Some(ws), Some(cid)) = (args["workspace_id"].as_str(), args["client_id"].as_str()) {
+                            conn_owners.insert(conn_id, json!([ws, cid]).to_string());
+                        }
+                        json!({"id": frame["id"], "result": controller.handle(args)})
+                    }
+                };
+                let _ = reply.send(response);
+            }
+            Ok(DaemonMsg::Disconnect { conn_id }) => {
+                if let Some(owner) = conn_owners.remove(&conn_id) {
+                    controller.release_owner_if_held(&owner);
+                }
+                if active_clients.load(Ordering::SeqCst) == 0 && !controller.has_live_lease() {
+                    idle_since = Some(Instant::now());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if active_clients.load(Ordering::SeqCst) == 0 && !controller.has_live_lease() {
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() >= idle_timeout { break; }
+                } else {
+                    idle_since = None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = UnixStream::connect(sock);
     Ok(())
 }
 
@@ -229,28 +370,47 @@ fn proxy_app(args: &[String], app: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+fn take_flag_value(args: &mut Vec<String>, flag: &str) -> io::Result<Option<String>> {
+    let Some(i) = args.iter().position(|s| s == flag) else { return Ok(None) };
+    if i + 1 >= args.len() {
+        return Err(io::Error::other(format!("{flag} path required")));
+    }
+    let value = args.remove(i + 1);
+    args.remove(i);
+    Ok(Some(value))
+}
+
+#[cfg(target_os = "macos")]
+fn enclosing_app_bundle() -> io::Result<Option<std::path::PathBuf>> {
+    let exe = std::env::current_exe()?;
+    Ok(exe
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .filter(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(std::path::Path::to_path_buf))
+}
+
 fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let socket = if let Some(i) = args.iter().position(|s| s == "--socket") {
-        if i + 1 >= args.len() {
-            return Err(io::Error::other("socket path required"));
-        }
-        let path = args.remove(i + 1);
-        args.remove(i);
-        Some(path)
-    } else {
-        None
-    };
+    let socket = take_flag_value(&mut args, "--socket")?;
+    let shared_socket = take_flag_value(&mut args, "--shared-socket")?;
+    let daemon_ready = args.iter().position(|s| s == "--daemon-ready").map(|i| { args.remove(i); }).is_some();
+    if socket.is_some() && shared_socket.is_some() {
+        return Err(io::Error::other("cannot combine --socket and --shared-socket"));
+    }
     #[cfg(target_os = "macos")]
-    if socket.is_none() {
-        let exe = std::env::current_exe()?;
-        if let Some(app) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .filter(|p| p.extension().is_some_and(|e| e == "app"))
-        {
-            return proxy_app(&args, app);
+    if let Some(app) = enclosing_app_bundle()? {
+        if let Some(ref shared) = shared_socket {
+            if !daemon_ready {
+                let opened = std::process::Command::new("/usr/bin/open")
+                    .args(["-n", "-g", "-a"]).arg(&app).arg("--args").args(&args)
+                    .args(["--shared-socket", shared, "--daemon-ready"])
+                    .status()?;
+                return opened.success().then_some(()).ok_or_else(|| io::Error::other("LaunchServices refused the shared computer daemon"));
+            }
+        } else if socket.is_none() {
+            return proxy_app(&args, &app);
         }
     }
     if (args.len() == 2 || (args.len() == 3 && args[2] == "--open-settings"))
@@ -284,6 +444,12 @@ fn main() -> io::Result<()> {
                 _ => return Err(io::Error::other("invalid or duplicate control argument")),
             }
             at += 1;
+        }
+        if let Some(shared) = shared_socket.as_deref() {
+            #[cfg(unix)]
+            return serve_shared_control(&args[2], input, resume_control, shared);
+            #[cfg(not(unix))]
+            return Err(io::Error::other("shared socket daemon requires unix"));
         }
         return serve_control(&args[2], input, resume_control, socket.as_deref());
     }

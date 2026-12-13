@@ -102,7 +102,14 @@ export function BrowserHandoffCard({ sessionId, handoff }: { sessionId: string; 
       await api.browserCommand(sessionId, "lease", body);
       clearRunHandoff(sessionId, "browserHandoff");
     } catch (err) {
-      setError(err instanceof Error ? err.message : fallbackError);
+      const message = err instanceof Error ? err.message : fallbackError;
+      if (/handoff changed/i.test(message)) {
+        await useAppStore.getState().syncSessionEnvironment(sessionId, { force: true });
+        const current = useAppStore.getState().runsById[sessionId]?.browserHandoff;
+        const currentId = typeof current?.id === "string" ? current.id : typeof current?.handoff_id === "string" ? current.handoff_id : "";
+        if (!current || (handoffId && currentId !== handoffId)) return;
+      }
+      setError(message);
     } finally {
       setBusy(null);
     }

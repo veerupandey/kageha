@@ -1451,8 +1451,11 @@ pub(crate) fn handle(
         } else {
             None
         };
-        let mut spec = json!({"interactive":true,"agent_id":persona_id,"persona":persona,"agent_mode":mode,"model":model,"reasoning_effort":reasoning_effort,"harness_mode":harness_mode,
+        let mut spec = json!({"interactive":true,"headless_ui":payload["personal_context"].is_object(),"agent_id":persona_id,"persona":persona,"agent_mode":mode,"model":model,"reasoning_effort":reasoning_effort,"harness_mode":harness_mode,
             "project_hooks":project_hooks,"project_instructions":project_instructions,"knowledge_scope":knowledge_scope,"knowledge_request":knowledge_request,"workflow":workflow,"browser_constraints":browser_constraints,"capability_preferences":payload["capability_preferences"],"media_model":payload["media_model"],"remote":remote,"planner_model":planner_model,"model_chains":model_chains,"team":team,"depth":0});
+        if payload["personal_context"].is_object() {
+            spec["personal_context"] = payload["personal_context"].clone();
+        }
         if let Some(source) = revision_source {
             spec["revision_source_turn_id"] = json!(source);
         }
@@ -1701,24 +1704,31 @@ pub(crate) fn handle(
                             .to_string()
                     ],
                 )?;
-                let mut workers=connection.prepare("SELECT result FROM ui_jobs WHERE parent_chat=? AND state='succeeded' ORDER BY created DESC LIMIT 8")?;
+                let mut workers=connection.prepare("SELECT id, result FROM ui_jobs WHERE parent_chat=? AND state='succeeded' ORDER BY created DESC LIMIT 8")?;
                 let reports = workers
-                    .query_map([&chat], |r| r.get::<_, String>(0))?
+                    .query_map([&chat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
-                for report in reports.into_iter().rev() {
+                for (job_id, report) in reports.into_iter().rev() {
                     if let Ok(result) = serde_json::from_str::<Value>(&report) {
-                        messages.push(json!({"role":"assistant","content":format!("Background specialist report (requires verification): {}",result["message"].as_str().unwrap_or(""))}));
+                        let msg = result["message"].as_str().unwrap_or("").trim();
+                        let already_seen = messages.iter().any(|m| {
+                            m["content"].as_str().is_some_and(|c| c.contains(&job_id) || (!msg.is_empty() && c.contains(msg)))
+                        });
+                        if !msg.is_empty() && !already_seen {
+                            messages.push(json!({"role":"assistant","content":format!("Background specialist report ({job_id}, requires verification): {msg}")}));
+                        }
                     }
                 }
                 drop(workers);
                 messages.push(json!({"role":"user","content":message}));
                 start = true;
             }
+            let mut deferred_handoffs = Vec::new();
             if start {
                 let _ = crate::web_browser::release_user_control(&connection, &chat);
                 crate::computer_host::release_user_control();
                 // A new user message hands any waiting tab back to the agent.
-                let _ = connection.execute("UPDATE ui_browser_handoffs SET state='deferred' WHERE chat=? AND state IN ('waiting','taken')", [&chat]);
+                deferred_handoffs = crate::web_browser::defer_open_handoffs(&connection, &chat, None).unwrap_or_default();
                 let mut run = crate::runtime_host::spec(
                     workspace,
                     &chat,
@@ -1754,6 +1764,7 @@ pub(crate) fn handle(
             connection.commit()?;
             drop(storage);
             drop(target_guard);
+            crate::web_browser::wake_deferred_handoffs(&deferred_handoffs);
             let runtime = crate::runtime_host::get(&db).map_err(|(_, e)| io::Error::other(e))?;
             let prepared: bool = db.lock().map_err(|_| "database unavailable")?.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ui_runtime_runs WHERE id=?)",

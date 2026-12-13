@@ -521,6 +521,25 @@ fn mark_handoff_returned(db: &Database, chat: &str, handoff: &Value, generation:
     Ok(())
 }
 
+pub(crate) fn defer_open_handoffs(connection: &rusqlite::Connection, chat: &str, turn: Option<&str>) -> io::Result<Vec<String>> {
+    connection
+        .prepare(
+            "UPDATE ui_browser_handoffs SET state='deferred'
+             WHERE chat=?1 AND state IN ('waiting','taken')
+               AND (?2 IS NULL OR turn=?2 OR json_extract(target,'$.offered_turn')=?2)
+             RETURNING id",
+        )
+        .map_err(io::Error::other)?
+        .query_map(params![chat, turn], |row| row.get(0))
+        .map_err(io::Error::other)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)
+}
+
+pub(crate) fn wake_deferred_handoffs(ids: &[String]) {
+    for id in ids { notify_handoff_waiter(id, "deferred", None); }
+}
+
 /// Binding recovery for a chat whose selected profile has no running browser (first use,
 /// or after the browser service restarted): relaunches the selected managed profile with
 /// `switch_profile`, which reopens it with its saved state. Sends no page input. Returns
@@ -728,8 +747,9 @@ fn renew_user_lease(
 }
 
 pub(crate) fn release(db: &Database, chat: &str, actor: &str, authority: &Value) -> io::Result<()> {
-    let mut client = connect(db, chat, actor)?;
-    client.call("release_control", json!({}), Some(authority))?;
+    if let Ok(mut client) = connect(db, chat, actor) {
+        let _ = client.call("release_control", json!({}), Some(authority));
+    }
     database(db)?
         .execute(
             "DELETE FROM ui_browser_control WHERE chat_id=? AND owner=? AND authority=?",
@@ -1560,16 +1580,20 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         let id = payload["handoffId"].as_str().unwrap_or_default();
         let pending = pending_handoff_for(db, chat, HandoffLookup::Id(id))?
             .ok_or_else(|| io::Error::other("Browser handoff changed"))?;
-        database(db)?.execute(
-            "UPDATE ui_browser_handoffs SET state='deferred'
-             WHERE chat=? AND id=? AND state IN ('waiting','taken')",
-            params![chat,pending["id"].as_str()],
-        ).map_err(io::Error::other)?;
+        {
+            let connection = database(db)?;
+            connection.execute(
+                "UPDATE ui_browser_handoffs SET state='deferred'
+                 WHERE chat=? AND id=? AND state IN ('waiting','taken')",
+                params![chat,pending["id"].as_str()],
+            ).map_err(io::Error::other)?;
+            let _ = release_user_control(&connection, chat);
+        }
         if let Some(pending_id) = pending["id"].as_str() {
             notify_handoff_waiter(pending_id, "deferred", None);
         }
         crate::ui_session_events::notify();
-        return Ok(json!({"deferred":true}));
+        return Ok(json!({"deferred":true,"handoff":Value::Null,"lockedBy":Value::Null,"controlGeneration":Value::Null}));
     }
     let action = payload["action"].as_str().unwrap_or("");
     let routed_name = if name == "command" {
@@ -1629,7 +1653,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
     // Returning/renewing an existing lease is fenced by owner, epoch and
     // generation below. A navigation may change the page binding meanwhile;
     // it must not prevent its owner from relinquishing control.
-    let relaxed_binding = (name == "lease" && matches!(payload["action"].as_str(), Some("return" | "renew")))
+    let relaxed_binding = (name == "lease" && matches!(payload["action"].as_str(), Some("take" | "return" | "renew")))
         || (name == "connect" && selected["profile"] == "machine")
         || (payload["bindingId"].is_null()
             && (name == "promote"
@@ -1715,9 +1739,25 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
             let action = payload["action"].as_str().unwrap_or("take");
             let handoff = lease_handoff(db, chat, action, payload, &selected, &client.epoch)?;
             if let Some(handoff) = &handoff {
-                if payload["handoffId"].is_string()
-                    && (handoff["id"] != payload["handoffId"]
-                        || handoff["target"] != handoff_target(&selected))
+                if payload["handoffId"].is_string() && handoff["id"] != payload["handoffId"] {
+                    return Err(io::Error::other("Return to the original browser handoff tab"));
+                }
+                // Automatically focus/claim the handoff tab when another tab in the same browser/profile is active.
+                if matches!(action, "take" | "return")
+                    && handoff["target"] != handoff_target(&selected)
+                    && handoff["target"]["browser"] == selected["browser_id"]
+                    && handoff["target"]["profile"] == selected["profile"]
+                {
+                    if let Some(tab_handle) = handoff["tab_handle"].as_str().filter(|s| !s.is_empty()) {
+                        let params = json!({"binding_id": selected["binding_id"], "browser_id": selected["browser_id"], "target_id": tab_handle});
+                        if client.call("select_tab", params, None).is_ok() {
+                            if let Ok(refreshed) = client.selection() { selected = refreshed; }
+                        }
+                    }
+                }
+                if action == "take"
+                    && payload["handoffId"].is_string()
+                    && handoff["target"] != handoff_target(&selected)
                 {
                     return Err(io::Error::other("Return to the original browser handoff tab"));
                 }
@@ -1767,11 +1807,17 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 )?;
                 renew_user_lease(db, chat, &mut client, &authority)?;
             } else if action == "return" {
-                if control(db, chat, &client.epoch)?.is_some() {
-                    let authority = require_user_control(
-                        db, chat, &client.epoch, &payload["controlGeneration"], true,
-                        "Browser control expired", "Browser control changed",
-                    )?;
+                let user_lease = control(db, chat, &client.epoch)?
+                    .and_then(|(owner, authority)| (owner == "user").then_some(authority));
+                if let Some(authority) = user_lease {
+                    // Only require matching generation when no explicit handoffId is returned,
+                    // so returning a handoff never leaves the user trapped holding control.
+                    if payload["handoffId"].is_null()
+                        && !payload["controlGeneration"].is_null()
+                        && payload["controlGeneration"] != authority["generation"]
+                    {
+                        return Err(io::Error::other("Browser control changed"));
+                    }
                     release(db, chat, "user", &authority)?;
                     if let Some(handoff) = &handoff {
                         mark_handoff_returned(db, chat, handoff, &authority["generation"])?;
@@ -3182,5 +3228,90 @@ mod preview_tests {
         let outcome = waiter.join().unwrap().unwrap().unwrap();
         assert_eq!(outcome.0, "returned");
         assert_eq!(outcome.1, Some(json!(12)));
+    }
+
+    #[test]
+    fn defer_open_handoffs_scopes_by_turn_and_wakes_live_waiters() {
+        let connection = test_connection(false);
+        let t1_target = json!({"identity":{"browser":"b","profile":"chrome","tab":"t1"},"kind":"session","offered_turn":"turn-1"});
+        let t2_target = json!({"identity":{"browser":"b","profile":"chrome","tab":"t2"},"kind":"session","offered_turn":"turn-2"});
+        connection
+            .execute(
+                "INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES ('chat','root-1','session:t1','h-1',?,'waiting')",
+                [t1_target.to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state) VALUES ('chat','root-2','session:t2','h-2',?,'taken')",
+                [t2_target.to_string()],
+            )
+            .unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let db_bg = db.clone();
+        let cancel_bg = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel_bg);
+        let waiter = std::thread::spawn(move || {
+            wait_for_handoff(&db_bg, "chat", "h-1", &cancel_thread, Duration::from_secs(5))
+        });
+        for _ in 0..50 {
+            if has_live_handoff_waiter("h-1") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(has_live_handoff_waiter("h-1"));
+
+        let deferred = {
+            let conn = database(&db).unwrap();
+            defer_open_handoffs(&conn, "chat", Some("turn-1")).unwrap()
+        };
+        assert_eq!(deferred, vec!["h-1".to_owned()]);
+        wake_deferred_handoffs(&deferred);
+
+        let outcome = waiter.join().unwrap().unwrap().unwrap();
+        assert_eq!(outcome.0, "deferred");
+        let conn = database(&db).unwrap();
+        let states: Vec<(String, String)> = conn
+            .prepare("SELECT id, state FROM ui_browser_handoffs WHERE chat='chat' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(states, vec![("h-1".into(), "deferred".into()), ("h-2".into(), "taken".into())]);
+    }
+
+    #[test]
+    fn defer_handoff_releases_user_control_and_clears_handoff_state() {
+        let connection = test_connection(false);
+        let future_ms = browser_client::milliseconds() + 60_000;
+        let auth = json!({"generation": 5, "grant_id": "g5"});
+        connection
+            .execute(
+                "INSERT INTO ui_browser_control(chat_id,epoch,owner,authority,expires_ms) VALUES ('chat','ep','user',?,?)",
+                params![auth.to_string(), future_ms],
+            )
+            .unwrap();
+        let target = json!({"identity":{"browser":"b","profile":"chrome","tab":"t1"},"kind":"session","offered_turn":"turn-1"});
+        connection
+            .execute(
+                "INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state,generation) VALUES ('chat','turn-1','session:t1','h-defer',?,'taken','5')",
+                [target.to_string()],
+            )
+            .unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+
+        let res = operation(&db, "chat", "lease", &json!({"action": "defer-handoff", "handoffId": "h-defer"})).unwrap();
+        assert_eq!(res["deferred"], json!(true));
+        assert!(res["lockedBy"].is_null());
+        assert!(res["handoff"].is_null());
+
+        let conn = database(&db).unwrap();
+        assert!(control_record(&conn, "chat").unwrap().is_none());
+        let state: String = conn
+            .query_row("SELECT state FROM ui_browser_handoffs WHERE id='h-defer'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "deferred");
     }
 }

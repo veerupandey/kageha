@@ -312,6 +312,29 @@ it("renders an interactive browser handoff card in chat so the user can hand con
   expect(useAppStore.getState().runsById.s1?.browserHandoff).toBeNull();
 });
 
+it("resyncs and dismisses a stale browser handoff card when the server reports Browser handoff changed", async () => {
+  const { api } = await import("../../lib/api");
+  vi.spyOn(api, "browserCommand").mockRejectedValueOnce(new Error("Browser handoff changed"));
+  const getSessionState = vi.spyOn(api, "getSessionState").mockResolvedValueOnce({ open_handoffs: [] });
+  const run: SessionRun = {
+    ...idleRun,
+    status: "streaming",
+    turnId: "t-new",
+    browserHandoff: { id: "h-stale", state: "waiting", reason: "Old Netlify login handoff" },
+  };
+  useAppStore.setState({ activeSessionId: "s1", runsById: { s1: run } });
+
+  render(<MessageList sessionId="s1" messages={[{ role: "user", turn_id: "t-new", text: "edit video" }]} />);
+  expect(screen.getByTestId("browser-handoff-card")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "I've released control — continue" }));
+  await vi.waitFor(() => {
+    expect(getSessionState).toHaveBeenCalledWith("s1");
+    expect(useAppStore.getState().runsById.s1?.browserHandoff).toBeNull();
+  });
+  expect(screen.queryByTestId("browser-handoff-card")).toBeNull();
+});
+
 it("renders an inline computer handoff card after an idle paused turn and hands back control + resumes in one click", async () => {
   const { api } = await import("../../lib/api");
   const computerOp = vi.spyOn(api, "computerOp").mockResolvedValue({ ok: true });
