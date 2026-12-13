@@ -13,7 +13,7 @@ type CapKey = "enable_desktop" | "enable_browser" | "enable_jobs";
 
 const FIELDS: Array<[keyof HostForm, string, string, string?]> = [
   ["label", "Name (optional)", "Ubuntu Dev VM"],
-  ["host", "Host or IP", "34.41.19.55"],
+  ["host", "Host or IP", "203.0.113.10"],
   ["user", "SSH user", "ubuntu"],
   ["port", "SSH port", "22", "number"],
   ["identity", "Local SSH private key path", "~/.ssh/id_ed25519"],

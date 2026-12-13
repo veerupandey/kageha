@@ -44,7 +44,7 @@ install -m 755 packaging/start "$root/start"
 install -m 644 LICENSE README.md SECURITY.md "$root/"
 install -m 644 crates/kageha-loop/assets/carousel/OFL-Source*.txt "$root/"
 mkdir -p "$root/docs/assets"
-install -m 644 docs/assets/{kageha-browser-demo.png,kageha-system-map.excalidraw,kageha-system-map.svg} "$root/docs/assets/"
+install -m 644 docs/assets/{kageha-system-map.excalidraw,kageha-system-map.svg} "$root/docs/assets/"
 for media in docs/assets/kageha-demo.gif docs/assets/kageha-demo.mp4 docs/assets/kageha-hero.png docs/assets/kageha-demo-question.png docs/assets/kageha-demo-verify.png; do
   if [[ -f "$media" ]]; then install -m 644 "$media" "$root/docs/assets/"; fi
 done

@@ -48,9 +48,11 @@ See [docs/SETUP.md](docs/SETUP.md) for checksum verification, headless setup, an
 Requires stable **Rust** (`cargo`), **Node.js 24** (`npm`), **Git**, and **OpenSSL** (plus Xcode Command Line Tools on macOS for native Computer Use).
 
 ```sh
-# 1. Build native binaries (include --features computer on macOS)
+# 1. Build native binaries (include --features computer on macOS; on Linux also build kageha-computer)
 cargo build --locked --release -p kageha-loop --features computer --bin kageha --bin kageha-loop
 cargo build --locked --release -p kageha-browser --bin kageha-browser
+# Linux desktop only:
+# cargo build --locked --release -p kageha-computer --bin kageha-computer
 
 # 2. Build the Web UI
 npm --prefix frontend ci
@@ -77,7 +79,7 @@ The workspace listens on `http://127.0.0.1:8788` and writes its sign-in token to
 | **Autonomous agent loop** | Executes multi-step tasks in Rust (`kageha-loop` + `kageha-runtime`), tracks live task plans, recovers from routine failures, and pauses only at real human boundaries. |
 | **Parallel multi-tab browser** | Runs `headless`, `private`, or discovered signed-in browsers (Chrome, Comet, Brave, Arc, Safari, Edge) via `kageha-browser`. Subagents claim independent tabs with live streaming, per-tab **Take Over**, and automatic LRU idle cleanup. |
 | **Native Computer Use** | Controls macOS apps (Accessibility, Screen Recording, Input Monitoring) or Linux X11/Xvfb windows with live streaming and instant user takeover. |
-| **Remote OpenSSH execution** | Connects to pinned Linux or macOS hosts with Ed25519 host-key verification for shell commands, file uploads, downloads, and artifact retrieval. |
+| **Remote Linux VMs (SSH)** | 1-click setup in **Settings → Remote VMs** (**Fetch key** to pin Ed25519 host keys, **Test**, and switch VMs in the thread header) for remote shell, background jobs, remote Chromium browser, and live X11 GUI desktop control. |
 | **Interactive Preview & Canvas** | Opens generated HTML apps, SVG charts, Markdown briefs, and rich interactive boards right beside the chat thread. |
 | **Image & media generation** | Built-in `generate_image` supporting **Gemini Nano Banana 3.0** (`gemini-nano-banana-3`), OpenAI Image, and Codex Image with automatic provider failover, plus `text_to_speech` and `transcribe_audio`. |
 | **Cross-thread continuity** | Maintains bounded global and per-session memory (`Knowledge → Memory`) with background consolidation and automatic context compaction. |
