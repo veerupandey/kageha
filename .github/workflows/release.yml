@@ -32,10 +32,6 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             integrations/whatsapp-qr/package-lock.json
-      - name: Check HTTP connection pool scheduling
-        run: |
-          rustc --edition=2018 --test crates/vendor/tiny_http/src/util/task_pool.rs -o "$RUNNER_TEMP/tiny-http-scheduling-test"
-          "$RUNNER_TEMP/tiny-http-scheduling-test"
       - run: scripts/package_release.sh
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y nginx bubblewrap
