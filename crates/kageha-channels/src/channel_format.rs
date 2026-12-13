@@ -277,15 +277,21 @@ fn split_blocks(input: &str) -> Vec<String> {
     blocks
 }
 
-fn slice_text(text: &str, max_chars: usize) -> Vec<String> {
+fn slice_text(text: &str, max_chars: usize, escape_for_html: bool) -> Vec<String> {
     let limit = max_chars.max(64);
+    let char_cost = |ch: char| if !escape_for_html { 1 } else { match ch { '&' => 5, '<' | '>' => 4, _ => 1 } };
     let (mut out, mut rest) = (Vec::new(), text.trim());
     while !rest.is_empty() {
-        if rest.chars().count() <= limit {
+        let (mut cost, mut hard) = (0usize, rest.len());
+        for (idx, ch) in rest.char_indices() {
+            let next = cost + char_cost(ch);
+            if next > limit { hard = idx; break; }
+            cost = next;
+        }
+        if hard == rest.len() {
             out.push(rest.to_owned());
             break;
         }
-        let hard = rest.char_indices().nth(limit).map_or(rest.len(), |(b, _)| b);
         let at = rest[..hard].rfind('\n').or_else(|| rest[..hard].rfind(char::is_whitespace))
             .filter(|&p| p > 0).unwrap_or(hard);
         let head = rest[..at].trim_end();
@@ -316,7 +322,7 @@ pub fn render_chunks(input: &str, style: ChannelStyle, max_chars: usize) -> Vec<
         if formatted.chars().count() <= limit {
             out.push((formatted, plain));
         } else {
-            for slice in slice_text(&plain, limit) {
+            for slice in slice_text(&plain, limit, style == ChannelStyle::TelegramHtml) {
                 let mut primary = slice.clone();
                 if style == ChannelStyle::TelegramHtml {
                     primary.clear();
@@ -406,9 +412,47 @@ mod tests {
             ("app.html", "text/html", Some(ArtifactKind::Document)),
             ("data.json", "application/json", Some(ArtifactKind::Document)),
             ("table.csv", "text/csv", Some(ArtifactKind::Document)),
+            ("notes.md", "text/markdown", Some(ArtifactKind::Document)),
+            ("bundle.zip", "application/zip", Some(ArtifactKind::Document)),
             ("script.py", "text/x-python", None),
         ] {
             assert_eq!(classify_artifact(name, mime), expected, "for {name}");
+        }
+    }
+
+    #[test]
+    fn handles_xss_links_nested_task_lists_zwj_emojis_json_arrays_and_oversized_blocks() {
+        let md = "1. First 👨‍👩‍👧‍👦\n   - [x] Done 🇺🇸\n   - [ ] Pending [bad](javascript:alert(1)) & [mail](mailto:hi@example.com)\n2. Second `<script>x</script>`\n\n```json\n{\"a\":1,\"b\":\"<x>\"}\n```";
+        let tg = format_message(md, ChannelStyle::TelegramHtml);
+        assert!(tg.contains("1. First 👨‍👩‍👧‍👦"), "got: {tg}");
+        assert!(tg.contains("  • ☑ Done 🇺🇸"), "got: {tg}");
+        assert!(tg.contains("  • ☐ Pending bad &amp; <a href=\"mailto:hi@example.com\">mail</a>"), "got: {tg}");
+        assert!(!tg.contains("javascript:"), "XSS url leaked: {tg}");
+        assert!(tg.contains("<code>&lt;script&gt;x&lt;/script&gt;</code>"), "got: {tg}");
+        assert!(tg.contains("<pre><code class=\"language-json\">{\"a\":1,\"b\":\"&lt;x&gt;\"}</code></pre>"), "got: {tg}");
+
+        let wa = format_message(md, ChannelStyle::WhatsApp);
+        assert!(wa.contains("1. First 👨‍👩‍👧‍👦") && wa.contains("• ☑ Done 🇺🇸") && !wa.contains("javascript:"));
+        assert!(wa.contains("mail (mailto:hi@example.com)") && wa.contains("`<script>x</script>`"));
+
+        let im = format_message(md, ChannelStyle::Plain);
+        assert!(im.contains("1. First 👨‍👩‍👧‍👦") && im.contains("• ☑ Done 🇺🇸") && !im.contains("javascript:"));
+
+        // Raw JSON array formatting
+        assert!(format_message(r#"[1,{"ok":true}]"#, ChannelStyle::Plain).contains("\"ok\": true"));
+
+        // Oversized single line with emojis and HTML characters splits cleanly without panicking or breaking UTF-8
+        let giant = format!("🚀 <tag> {}", "🔥hello & <world> ".repeat(80));
+        for style in [ChannelStyle::TelegramHtml, ChannelStyle::WhatsApp, ChannelStyle::Plain] {
+            let chunks = render_chunks(&giant, style, 200);
+            assert!(chunks.len() >= 5);
+            for (primary, plain) in &chunks {
+                assert!(primary.chars().count() <= 200, "exceeded 200 chars: {}", primary.chars().count());
+                assert!(!plain.is_empty());
+                if style == ChannelStyle::TelegramHtml {
+                    assert!(!primary.contains("<tag>"));
+                }
+            }
         }
     }
 }

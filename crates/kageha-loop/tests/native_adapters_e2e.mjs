@@ -489,6 +489,8 @@ const fixture = https.createServer(
             body.messages.some((m) => m.content === "Native channel reply"),
           );
           message.content = "Channel history preserved";
+        } else if (text === "markdown test") {
+          message.content = "**Status:** *live* & [docs](https://example.com) 🚀";
         }
         res.end(JSON.stringify({ choices: [{ message }] }));
         return;
@@ -1570,6 +1572,13 @@ try {
   });
   await until(() => sent.length === 2);
   assert.equal(sent[1].text, "Channel history preserved");
+  updates.push({
+    update_id: 4,
+    message: { from: { id: 123 }, chat: { id: 123 }, text: "markdown test" },
+  });
+  await until(() => sent.length === 3);
+  assert.equal(sent[2].parse_mode, "HTML");
+  assert.equal(sent[2].text, '<b>Status:</b> <i>live</i> &amp; <a href="https://example.com">docs</a> 🚀');
   assert.equal((await ok("/api/channels/telegram")).connected, true);
   assert(!JSON.stringify(await ok("/api/channels")).includes("fixture-bot"));
   await ok(
