@@ -21,50 +21,27 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 fn roots(values: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    if values.len() > 32 {
-        return Err(invalid("Sandbox root limit exceeded"));
-    }
-    values
-        .iter()
-        .map(|p| {
-            let p = p.canonicalize()?;
-            if p == Path::new("/")
-                || p.to_str()
-                    .is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control))
-            {
-                return Err(invalid("Invalid sandbox root"));
-            }
-            Ok(p)
-        })
-        .collect()
+    if values.len() > 32 { return Err(invalid("Sandbox root limit exceeded")); }
+    values.iter().map(|p| {
+        let p = p.canonicalize()?;
+        if p == Path::new("/") || p.to_str().is_none_or(|s| s.len() > 4096 || s.chars().any(char::is_control)) {
+            return Err(invalid("Invalid sandbox root"));
+        }
+        Ok(p)
+    }).collect()
 }
 fn executable(program: &str) -> io::Result<PathBuf> {
     let p = Path::new(program);
-    if p.is_absolute() {
-        return p.canonicalize();
-    }
-    if p.components().count() != 1 {
-        return Err(invalid("Use an absolute sandbox executable path"));
-    }
+    if p.is_absolute() { return p.canonicalize(); }
+    if p.components().count() != 1 { return Err(invalid("Use an absolute sandbox executable path")); }
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join(p))
-        .find(|p| p.is_file())
-        .ok_or_else(|| invalid("Sandbox executable not found"))?
-        .canonicalize()
+        .map(|dir| dir.join(p)).find(|p| p.is_file())
+        .ok_or_else(|| invalid("Sandbox executable not found"))?.canonicalize()
 }
 pub fn available() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        Path::new("/usr/bin/sandbox-exec").is_file()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        executable("bwrap").is_ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        false
-    }
+    #[cfg(target_os = "macos")] { Path::new("/usr/bin/sandbox-exec").is_file() }
+    #[cfg(target_os = "linux")] { executable("bwrap").is_ok() }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))] { false }
 }
 
 /// Verify that the OS sandbox executable is installed and permitted to run.

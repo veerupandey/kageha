@@ -283,8 +283,9 @@ Python subprocess:
 - SSH host settings, connectivity checks, per-chat activation, remote workspace
   reads, approved command execution and hash-verified file uploads. Hosts are
   pinned per turn and cannot be switched while that chat or its workers run.
-  OpenSSH uses a private state-directory known-hosts file. Chat uploads, MCP and
-  browser control remain local; SSH browser/desktop tunnelling is not implemented.
+  OpenSSH uses a private state-directory known-hosts file. Chat uploads and MCP
+  remain local; optional remote Linux browser (CDP), X11 desktop, and background
+  jobs tunnel over OpenSSH via `kageha-linux-session`.
   Cancelling SSH stops the local transport; a remote side effect may remain
   uncertain. Dispatched actions are journaled and are never automatically replayed.
 - OAuth authorization-code flow with PKCE, single-use state, refresh and

@@ -28,30 +28,16 @@ fn token(value: &str) -> bool {
 }
 fn validate(mut value: Value) -> ApiResult<Value> {
     let host = store::text(&value, "host", 253)?;
-    if !token(host) {
-        return Err((400, "Invalid SSH host".into()));
-    }
+    if !token(host) { return Err((400, "Invalid SSH host".into())); }
     let user = value["user"].as_str().unwrap_or("");
-    if !user.is_empty() && !token(user) {
-        return Err((400, "Invalid SSH user".into()));
-    }
+    if !user.is_empty() && !token(user) { return Err((400, "Invalid SSH user".into())); }
     let port = value["port"].as_u64().unwrap_or(22);
-    if !(1..=65535).contains(&port) {
-        return Err((400, "Invalid SSH port".into()));
-    }
-    let id = value["id"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+    if !(1..=65535).contains(&port) { return Err((400, "Invalid SSH port".into())); }
+    let id = value["id"].as_str().filter(|v| !v.is_empty()).map(str::to_owned)
         .unwrap_or_else(|| webui::turn_id(host, &format!("{user}:{port}"))[..16].to_owned());
-    if !server::identifier(&id) {
-        return Err((400, "Invalid host identity".into()));
-    }
+    if !server::identifier(&id) { return Err((400, "Invalid host identity".into())); }
     for key in ["identity", "workdir", "init"] {
-        if value[key]
-            .as_str()
-            .is_some_and(|v| v.len() > 4096 || v.chars().any(char::is_control))
-        {
+        if value[key].as_str().is_some_and(|v| v.len() > 4096 || v.chars().any(char::is_control)) {
             return Err((400, format!("Invalid {key}")));
         }
     }
@@ -67,9 +53,7 @@ fn validate(mut value: Value) -> ApiResult<Value> {
     value["id"] = json!(id);
     value["port"] = json!(port);
     value["runtime_available"] = json!(true);
-    if !matches!(value["risk_tier"].as_str(), Some("normal" | "production")) {
-        value["risk_tier"] = json!("normal");
-    }
+    if !matches!(value["risk_tier"].as_str(), Some("normal" | "production")) { value["risk_tier"] = json!("normal"); }
     kageha_execution::remote::Config::from_legacy(&value).map_err(|e| (400, e.to_string()))?;
     Ok(value)
 }
@@ -117,25 +101,14 @@ fn pinned_path(dir: &Path, contents: &str) -> io::Result<std::path::PathBuf> {
 }
 pub(crate) fn selection(db: &Database, chat: &str) -> ApiResult<Value> {
     let db = db.lock().map_err(db_error)?;
-    let selected = store::get(&db, "remote-session", chat)
-        .map_err(db_error)?
-        .unwrap_or(json!({"active":false}));
-    if selected["active"] != true {
-        return Ok(Value::Null);
-    }
-    store::get(&db, HOSTS, selected["host_id"].as_str().unwrap_or(""))
-        .map_err(db_error)?
+    let selected = store::get(&db, "remote-session", chat).map_err(db_error)?.unwrap_or(json!({"active":false}));
+    if selected["active"] != true { return Ok(Value::Null); }
+    store::get(&db, HOSTS, selected["host_id"].as_str().unwrap_or("")).map_err(db_error)?
         .ok_or((409, "Selected remote host was removed".into()))
 }
 pub(crate) fn read(host: &Value, path: &str, cancel: &AtomicBool) -> io::Result<String> {
-    kageha_execution::remote::Remote::new(kageha_execution::remote::Config::from_legacy(host)?)?
-        .read(
-            path,
-            &kageha_core::contracts::execution::Control {
-                cancelled: cancel,
-                deadline: None,
-            },
-        )
+    let control = kageha_core::contracts::execution::Control { cancelled: cancel, deadline: None };
+    kageha_execution::remote::Remote::new(kageha_execution::remote::Config::from_legacy(host)?)?.read(path, &control)
 }
 
 pub(crate) fn start_job(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Result<Value> {
@@ -221,82 +194,32 @@ pub(crate) fn download(db: &Database, chat: &str, turn: &str, host: &Value, path
     artifact["host_id"] = json!(remote.config.id);
     Ok(artifact)
 }
-static JOURNALS: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            std::path::PathBuf,
-            std::sync::Arc<kageha_execution::journal::Journal>,
-        >,
-    >,
-> = std::sync::OnceLock::new();
-pub(crate) fn journal_owned(
-    db: &rusqlite::Connection,
-) -> io::Result<std::sync::Arc<kageha_execution::journal::Journal>> {
-    let path = std::path::Path::new(
-        db.path()
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| io::Error::other("Persistent execution state required"))?,
-    )
-    .parent()
-    .ok_or_else(|| io::Error::other("State directory unavailable"))?
-    .join("components/execution.sqlite");
-    let mut journals = JOURNALS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| io::Error::other("Execution journal unavailable"))?;
-    if let Some(journal) = journals.get(&path) {
-        return Ok(journal.clone());
-    }
+static JOURNALS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<kageha_execution::journal::Journal>>>> = std::sync::OnceLock::new();
+pub(crate) fn journal_owned(db: &rusqlite::Connection) -> io::Result<std::sync::Arc<kageha_execution::journal::Journal>> {
+    let path = std::path::Path::new(db.path().filter(|p| !p.is_empty()).ok_or_else(|| io::Error::other("Persistent execution state required"))?)
+        .parent().ok_or_else(|| io::Error::other("State directory unavailable"))?.join("components/execution.sqlite");
+    let mut journals = JOURNALS.get_or_init(Default::default).lock().map_err(|_| io::Error::other("Execution journal unavailable"))?;
+    if let Some(j) = journals.get(&path) { return Ok(j.clone()); }
     let journal = std::sync::Arc::new(kageha_execution::journal::Journal::open(&path)?);
     journals.insert(path, journal.clone());
     Ok(journal)
 }
 pub(crate) fn receipts(db: &Database, session: &str) -> io::Result<Value> {
-    let journal = {
-        let db = db
-            .lock()
-            .map_err(|_| io::Error::other("Database unavailable"))?;
-        journal_owned(&db)?
-    };
+    let journal = journal_owned(&*db.lock().map_err(|_| io::Error::other("Database unavailable"))?)?;
     Ok(json!(journal.receipts(Some(session))?))
 }
-pub(crate) fn tool(
-    db: &Database,
-    session: &str,
-    turn: &str,
-    host: &Value,
-    call: &Value,
-    upload: Option<kageha_execution::PreparedUpload>,
-    cancel: &AtomicBool,
-) -> io::Result<Value> {
-    use kageha_core::contracts::execution::ToolPort;
-    let journal = {
-        let db = db
-            .lock()
-            .map_err(|_| io::Error::other("Database unavailable"))?;
-        journal_owned(&db)?
+pub(crate) fn tool(db: &Database, session: &str, turn: &str, host: &Value, call: &Value, upload: Option<kageha_execution::PreparedUpload>, cancel: &AtomicBool) -> io::Result<Value> {
+    use kageha_core::contracts::execution::{Control, ToolContext, ToolPort};
+    let journal = journal_owned(&*db.lock().map_err(|_| io::Error::other("Database unavailable"))?)?;
+    let source: std::sync::Arc<dyn kageha_execution::UploadSource> = match upload {
+        Some(u) => std::sync::Arc::new(u),
+        None => std::sync::Arc::new(()),
     };
-    let source: std::sync::Arc<dyn kageha_execution::UploadSource> = if let Some(upload) = upload {
-        std::sync::Arc::new(upload)
-    } else {
-        std::sync::Arc::new(())
-    };
-    let tools = kageha_execution::Tools::new(
-        kageha_execution::remote::Config::from_legacy(host)?,
-        source,
-        journal,
-    )?;
-    let call = serde_json::from_value(call.clone())?;
+    let tools = kageha_execution::Tools::new(kageha_execution::remote::Config::from_legacy(host)?, source, journal)?;
     let reply = tools.execute_in(
-        &kageha_core::contracts::execution::ToolContext {
-            session: session.into(),
-            turn: turn.into(),
-        },
-        &call,
-        &kageha_core::contracts::execution::Control {
-            cancelled: cancel,
-            deadline: None,
-        },
+        &ToolContext { session: session.into(), turn: turn.into() },
+        &serde_json::from_value(call.clone())?,
+        &Control { cancelled: cancel, deadline: None },
     )?;
     serde_json::from_str(&reply.content).map_err(io::Error::other)
 }
@@ -316,60 +239,28 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> io::Result<()> {
     }
     Ok(())
 }
-fn operation(
-    db: &Database,
-    path: &str,
-    url: &str,
-    method: &Method,
-    mut payload: Value,
-) -> ApiResult<Value> {
+fn operation(db: &Database, path: &str, url: &str, method: &Method, mut payload: Value) -> ApiResult<Value> {
     if path == "/api/remote/receipts" && method == &Method::Get {
         let session = webui::query(url, "session_id");
-        let journal = {
-            let db = db.lock().map_err(db_error)?;
-            journal_owned(&db).map_err(db_error)?
-        };
-        return Ok(
-            json!({"receipts":journal.receipts(if session.is_empty(){None}else{Some(&session)}).map_err(db_error)?}),
-        );
+        let journal = journal_owned(&*db.lock().map_err(db_error)?).map_err(db_error)?;
+        return Ok(json!({"receipts": journal.receipts(if session.is_empty() { None } else { Some(&session) }).map_err(db_error)?}));
     }
-    if let Some(id) = path
-        .strip_prefix("/api/remote/receipts/")
-        .and_then(|v| v.strip_suffix("/acknowledge"))
-    {
-        if method != &Method::Post {
-            return Err((405, "POST required".into()));
-        }
-        if payload.as_object().is_none_or(|v| {
-            v.keys()
-                .any(|key| !matches!(key.as_str(), "target" | "allow_continuation_without_replay"))
-        }) {
+    if let Some(id) = path.strip_prefix("/api/remote/receipts/").and_then(|v| v.strip_suffix("/acknowledge")) {
+        if method != &Method::Post { return Err((405, "POST required".into())); }
+        if payload.as_object().is_none_or(|v| v.keys().any(|k| !matches!(k.as_str(), "target" | "allow_continuation_without_replay"))) {
             return Err((400, "Unexpected continuation decision field".into()));
         }
         if payload["allow_continuation_without_replay"] != true {
-            return Err((
-                403,
-                "Explicit continuation without replay decision required".into(),
-            ));
+            return Err((403, "Explicit continuation without replay decision required".into()));
         }
         let target = store::text(&payload, "target", 64)?;
-        let journal = {
-            let db = db.lock().map_err(db_error)?;
-            journal_owned(&db).map_err(db_error)?
-        };
-        journal
-            .acknowledge(id, target)
-            .map_err(|e| (409, e.to_string()))?;
+        let journal = journal_owned(&*db.lock().map_err(db_error)?).map_err(db_error)?;
+        journal.acknowledge(id, target).map_err(|e| (409, e.to_string()))?;
         return Ok(json!({"acknowledged":true,"historical_outcome":"unknown","replayed":false}));
     }
     let known_hosts = {
         let c = db.lock().map_err(db_error)?;
-        std::path::Path::new(c.path().unwrap_or("."))
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .join("ssh_known_hosts")
-            .to_string_lossy()
-            .to_string()
+        Path::new(c.path().unwrap_or(".")).parent().unwrap_or(Path::new(".")).join("ssh_known_hosts").to_string_lossy().into_owned()
     };
     payload["known_hosts"] = json!(known_hosts);
     if path == "/api/remote/scan-key" {
@@ -391,70 +282,56 @@ fn operation(
     if path == "/api/remote/test" {
         if method != &Method::Post { return Err((405, "POST required".into())); }
         let mut host = if let Some(id) = payload["host_id"].as_str() {
-            store::get(&*db.lock().map_err(db_error)?, HOSTS, id)
-                .map_err(db_error)?
-                .ok_or((404, "Host not found".into()))?
-        } else {
-            validate(payload)?
-        };
-        let key = supplied_host_key(&host)?;
+            store::get(&*db.lock().map_err(db_error)?, HOSTS, id).map_err(db_error)?.ok_or((404, "Host not found".into()))?
+        } else { validate(payload)? };
         let mut temporary = None;
-        if let Some((contents, fingerprint)) = key {
+        if let Some((contents, fingerprint)) = supplied_host_key(&host)? {
             let mut file = tempfile::NamedTempFile::new().map_err(db_error)?;
             file.write_all(contents.as_bytes()).map_err(db_error)?;
             host["known_hosts"] = json!(file.path());
             host["host_fingerprint"] = json!(fingerprint);
             temporary = Some(file);
         } else if let Some(id) = host["id"].as_str() {
-            let stored = store::get(&*db.lock().map_err(db_error)?, HOSTS, id).map_err(db_error)?;
-            if let Some(stored) = stored.filter(|stored| stored["host"] == host["host"] && stored["port"] == host["port"]) {
-                host["known_hosts"] = stored["known_hosts"].clone();
-                host["host_fingerprint"] = stored["host_fingerprint"].clone();
+            if let Some(s) = store::get(&*db.lock().map_err(db_error)?, HOSTS, id).map_err(db_error)?
+                .filter(|s| s["host"] == host["host"] && s["port"] == host["port"]) {
+                host["known_hosts"] = s["known_hosts"].clone();
+                host["host_fingerprint"] = s["host_fingerprint"].clone();
             }
         }
-        let transport = kageha_execution::remote::Config::from_legacy(&host)
-            .and_then(kageha_execution::remote::Remote::new);
         let cancel = AtomicBool::new(false);
-        let probe = transport.and_then(|remote| remote.probe(&kageha_core::contracts::execution::Control {cancelled:&cancel,deadline:None}));
+        let probe = kageha_execution::remote::Config::from_legacy(&host)
+            .and_then(kageha_execution::remote::Remote::new)
+            .and_then(|r| r.probe(&kageha_core::contracts::execution::Control { cancelled: &cancel, deadline: None }));
         let mut report = match probe {
-            Ok(value) => value,
+            Ok(v) => v,
             Err(_) => return Ok(json!({"ok":false,"report":{"ok":false,"connect":"Failed","error":"SSH connection failed. Verify the server's host key, SSH user and client key on the Kageha host.","workdir_writable":null}})),
         };
         let ok = matches!(report["uname"].as_str(), Some("Linux" | "Darwin")) && matches!(report["workdir_state"].as_str(), Some("can-create" | "writable"));
+        let wants_helper = crate::linux_session::mode(&host).is_some() || host["enable_jobs"] == true;
+        let caps = if wants_helper { crate::linux_session::remote_endpoint(&host).and_then(|e| e.capabilities()).unwrap_or_default() } else { vec![] };
+        drop(temporary);
+        let enabled = |flag: bool, cap: &str| if !flag { "disabled" } else if caps.iter().any(|v| v == cap) { "available" } else { "setup required" };
         report["ok"] = json!(ok);
         report["connect"] = json!("Connected");
         report["host_fingerprint"] = host["host_fingerprint"].clone();
-        let wants_helper = crate::linux_session::mode(&host).is_some() || host["enable_jobs"] == true;
-        let capabilities = if wants_helper { crate::linux_session::remote_endpoint(&host).and_then(|endpoint| endpoint.capabilities()).unwrap_or_default() }
-            else { vec![] };
-        drop(temporary);
-        let enabled = |flag: bool, capability: &str| {
-            if !flag { "disabled" } else if capabilities.iter().any(|v| v == capability) { "available" } else { "setup required" }
-        };
         report["browser"] = json!(enabled(crate::linux_session::mode(&host).is_some(), "browser"));
         report["desktop"] = json!(enabled(host["enable_desktop"] == true, "desktop"));
         report["jobs"] = json!(enabled(host["enable_jobs"] == true, "jobs"));
         report["error"] = json!(if ok { "" } else { "The SSH destination needs a Linux or macOS host and a writable workspace" });
         return Ok(json!({"ok":ok,"report":report}));
     }
-    let _target_guard = if path == "/api/remote/activate" && method == &Method::Post {
-        Some(crate::docker_desktop::lock(store::text(&payload, "session_id", 64)?))
-    } else {
-        None
-    };
+    let _target_guard = (path == "/api/remote/activate" && method == &Method::Post)
+        .then(|| store::text(&payload, "session_id", 64).map(crate::docker_desktop::lock)).transpose()?;
     let mut connection = db.lock().map_err(db_error)?;
     let tx = connection.transaction().map_err(db_error)?;
     if path == "/api/remote/hosts" && method == &Method::Post {
         let mut host = validate(payload)?;
         let id = host["id"].as_str().unwrap().to_owned();
-        if host_in_use(&tx, &id)? {
-            return Err((409, "Deactivate this host in its chats before editing it".into()));
-        }
+        if host_in_use(&tx, &id)? { return Err((409, "Deactivate this host in its chats before editing it".into())); }
         host.as_object_mut().unwrap().remove("host_fingerprint");
         if let Some((contents, fingerprint)) = supplied_host_key(&host)? {
-            let parent = Path::new(&known_hosts).parent().unwrap_or_else(|| Path::new("."));
-            let path = pinned_path(&parent.join("ssh-host-keys"), &contents).map_err(db_error)?;
-            host["known_hosts"] = json!(path);
+            let parent = Path::new(&known_hosts).parent().unwrap_or(Path::new("."));
+            host["known_hosts"] = json!(pinned_path(&parent.join("ssh-host-keys"), &contents).map_err(db_error)?);
             host["host_fingerprint"] = json!(fingerprint);
         } else if let Some(old) = store::get(&tx, HOSTS, &id).map_err(db_error)?
             .filter(|old| old["host"] == host["host"] && old["port"] == host["port"]) {
@@ -463,75 +340,39 @@ fn operation(
         }
         host.as_object_mut().unwrap().remove("host_public_key");
         store::put(&tx, HOSTS, &id, host).map_err(db_error)?;
-    } else if let Some(id) = path
-        .strip_prefix("/api/remote/hosts/")
-        .filter(|_| method == &Method::Delete)
-    {
-        if host_in_use(&tx, id)? {
-            return Err((
-                409,
-                "Deactivate this host in its chats before removing it".into(),
-            ));
-        }
-        tx.execute(
-            "DELETE FROM ui_documents WHERE kind=? AND id=?",
-            params![HOSTS, id],
-        )
-        .map_err(db_error)?;
+    } else if let Some(id) = path.strip_prefix("/api/remote/hosts/").filter(|_| method == &Method::Delete) {
+        if host_in_use(&tx, id)? { return Err((409, "Deactivate this host in its chats before removing it".into())); }
+        tx.execute("DELETE FROM ui_documents WHERE kind=? AND id=?", params![HOSTS, id]).map_err(db_error)?;
     } else if path == "/api/remote/default" && method == &Method::Post {
         let id = store::text(&payload, "host_id", 64)?;
-        if store::get(&tx, HOSTS, id).map_err(db_error)?.is_none() {
-            return Err((404, "Host not found".into()));
-        }
+        if store::get(&tx, HOSTS, id).map_err(db_error)?.is_none() { return Err((404, "Host not found".into())); }
         store::put(&tx, "setting", "remote-default", json!({"id":id})).map_err(db_error)?;
     } else if path == "/api/remote/activate" && method == &Method::Post {
         let chat = store::text(&payload, "session_id", 64)?;
-        let exists: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
-                [chat],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if !exists {
-            return Err((404, "Chat not found".into()));
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)", [chat], |r| r.get(0)).map_err(db_error)?;
+        if !exists { return Err((404, "Chat not found".into())); }
+        if crate::docker_desktop::busy(&tx, chat).map_err(db_error)? {
+            return Err((409, "Stop the chat and specialist workers before changing the execution target".into()));
         }
-        let busy = crate::docker_desktop::busy(&tx, &chat).map_err(db_error)?;
-        if busy {
-            return Err((
-                409,
-                "Stop the chat and specialist workers before changing the execution target".into(),
-            ));
-        }
-        let active = payload["active"] == true;
-
-        let id = payload["host_id"].as_str().unwrap_or("");
-        if active && store::get(&tx, HOSTS, id).map_err(db_error)?.is_none() {
-            return Err((404, "Host not found".into()));
-        }
-        let prior = store::get(&tx,"remote-session",chat).map_err(db_error)?;
-        if active && prior.as_ref().is_some_and(|prior| prior["active"]==true && prior["host_id"]==id) {
+        let (active, id) = (payload["active"] == true, payload["host_id"].as_str().unwrap_or(""));
+        if active && store::get(&tx, HOSTS, id).map_err(db_error)?.is_none() { return Err((404, "Host not found".into())); }
+        let prior = store::get(&tx, "remote-session", chat).map_err(db_error)?;
+        if active && prior.as_ref().is_some_and(|p| p["active"] == true && p["host_id"] == id) {
             return Ok(json!({"ok":true,"session_id":chat,"active":true,"host_id":id}));
         }
-        let previous_host = match prior.as_ref().filter(|prior| prior["active"]==true).and_then(|prior|prior["host_id"].as_str()) {
-            Some(previous) => saved_host(&tx,previous).map_err(db_error)?,
+        let previous_host = match prior.as_ref().filter(|p| p["active"] == true).and_then(|p| p["host_id"].as_str()) {
+            Some(prev) => saved_host(&tx, prev).map_err(db_error)?,
             None => None,
         };
         crate::web_browser::clear_control(&tx, chat).map_err(db_error)?;
         crate::machine_io::unregister(chat).map_err(db_error)?;
         tx.execute("DELETE FROM ui_x11_desktops WHERE chat=?", [chat]).map_err(db_error)?;
-        store::put(
-            &tx,
-            "remote-session",
-            chat,
-            json!({"active":active,"host_id":id}),
-        )
-        .map_err(db_error)?;
+        store::put(&tx, "remote-session", chat, json!({"active":active,"host_id":id})).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         drop(connection);
         let mut result = json!({"ok":true,"session_id":chat,"active":active,"host_id":id});
-        if let Some(previous) = previous_host.filter(|host| crate::linux_session::mode(host).is_some()) {
-            if crate::linux_session::for_chat(db,chat,&previous,false).and_then(|session| session.map_or(Ok(()),|session|session.stop())).is_err() {
+        if let Some(prev) = previous_host.filter(|h| crate::linux_session::mode(h).is_some()) {
+            if crate::linux_session::for_chat(db, chat, &prev, false).and_then(|s| s.map_or(Ok(()), |s| s.stop())).is_err() {
                 result["cleanup_warning"] = json!("The previous Linux session could not be reached to stop it. It will expire on the SSH host.");
             }
         }
@@ -540,13 +381,9 @@ fn operation(
         return Err((404, "Unknown remote operation".into()));
     }
     let hosts = store::list(&tx, HOSTS).map_err(db_error)?;
-    let default = store::get(&tx, "setting", "remote-default")
-        .map_err(db_error)?
-        .unwrap_or(json!({}));
+    let default = store::get(&tx, "setting", "remote-default").map_err(db_error)?.unwrap_or(json!({}));
     let chat = webui::query(url, "session_id");
-    let selected = store::get(&tx, "remote-session", &chat)
-        .map_err(db_error)?
-        .unwrap_or(json!({}));
+    let selected = store::get(&tx, "remote-session", &chat).map_err(db_error)?.unwrap_or(json!({}));
     let result = json!({"ok":true,"enabled":true,"runtime_available":true,"hosts":hosts,"default_host_id":default["id"].as_str().unwrap_or(""),"active":selected["active"]==true,"host_id":selected["host_id"].as_str().unwrap_or("")});
     tx.commit().map_err(db_error)?;
     Ok(result)

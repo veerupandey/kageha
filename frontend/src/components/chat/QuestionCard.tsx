@@ -7,22 +7,19 @@ type Answers = Record<string, string | string[] | boolean>;
 export type QuestionDraft = { text: string; answers: Answers; other?: Record<string, string> };
 
 const OTHER_VALUE = "__other__";
-const hasOtherOption = (opts?: { value: string; label: string }[]) =>
-  Boolean(opts?.some((o) => /^other\b|^something else/i.test(o.label.trim())));
+const isOtherLabel = (label: string) => /^other\b|^something else/i.test(label.trim());
+const hasOtherOption = (opts?: { value: string; label: string }[]) => Boolean(opts?.some((o) => isOtherLabel(o.label)));
 
 const CARD_SHELL = "rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/40";
 const INPUT_CLS = "w-full rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[13px] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-ring)] focus:outline-none";
 const PRIMARY_BTN = "inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-[13px] font-medium text-[var(--bg)] transition hover:bg-[var(--accent-strong)] disabled:opacity-50";
+const SKIP_BTN = "rounded-md px-3 py-1.5 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50";
 
 const choiceRowClass = (active: boolean, base: string) =>
-  `${base} border text-[13px] transition ${
-    active
-      ? "border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--text)]"
-      : "border-[var(--border)] bg-[var(--bg)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-  }`;
-
-const optionRowClass = (active: boolean) =>
-  choiceRowClass(active, "flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 text-left leading-snug");
+  `${base} border text-[13px] transition ${active
+    ? "border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--text)]"
+    : "border-[var(--border)] bg-[var(--bg)]/50 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"}`;
+const optionRowClass = (active: boolean) => choiceRowClass(active, "flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 text-left leading-snug");
 
 function QuestionCardHeader({ count, right }: { count: number; right?: ReactNode }) {
   return (
@@ -42,36 +39,22 @@ function QuestionCardHeader({ count, right }: { count: number; right?: ReactNode
 
 function OptionNumber({ index, active }: { index: number; active: boolean }) {
   return (
-    <span
-      aria-hidden="true"
-      data-index={index}
-      className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[11px] font-medium tabular-nums before:content-[attr(data-index)] ${
-        active ? "bg-[var(--accent)]/20 text-[var(--accent)]" : "bg-[var(--surface)] text-[var(--text-muted)]"
-      }`}
-    />
+    <span aria-hidden="true" data-index={index} className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[11px] font-medium tabular-nums before:content-[attr(data-index)] ${
+      active ? "bg-[var(--accent)]/20 text-[var(--accent)]" : "bg-[var(--surface)] text-[var(--text-muted)]"
+    }`} />
   );
 }
 
-function FieldLabel({ label, required, hint, htmlFor, as = "label" }: {
+function FieldLabel({ label, required, hint, htmlFor, as: Tag = "label" }: {
   label: string; required?: boolean; hint?: string; htmlFor?: string; as?: "label" | "legend" | "span";
 }) {
-  const Tag = as;
   return (
     <div className="flex flex-wrap items-baseline justify-between gap-2">
-      <Tag htmlFor={as === "label" ? htmlFor : undefined} className="block text-[13px] font-medium leading-snug text-[var(--text)]">
-        {label}
-        {required && <span className="ml-0.5 text-[var(--danger)]">*</span>}
+      <Tag htmlFor={Tag === "label" ? htmlFor : undefined} className="block text-[13px] font-medium leading-snug text-[var(--text)]">
+        {label}{required && <span className="ml-0.5 text-[var(--danger)]">*</span>}
       </Tag>
       {hint && <span className="text-[11px] text-[var(--text-muted)]">{hint}</span>}
     </div>
-  );
-}
-
-function SkipButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
-  return (
-    <button type="button" disabled={disabled} onClick={onClick} className="rounded-md px-3 py-1.5 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50">
-      Skip
-    </button>
   );
 }
 
@@ -84,14 +67,9 @@ export function AnsweredQuestionsCard({ group }: { group: AnsweredQuestionGroup 
         {group.items.map((item, idx) => (
           <div key={`${group.id}-${idx}`} className="space-y-1 px-4 py-3 text-[13px] leading-snug">
             <p className="font-medium text-[var(--text)]">{item.question}</p>
-            {item.skipped ? (
-              <p className="italic text-[var(--text-muted)]">Skipped</p>
-            ) : (
-              <p className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">
-                {item.answer}
-                {item.write_in && <span className="text-[var(--text-muted)]"> (write-in)</span>}
-              </p>
-            )}
+            {item.skipped
+              ? <p className="italic text-[var(--text-muted)]">Skipped</p>
+              : <p className="whitespace-pre-wrap break-words text-[var(--text-secondary)]">{item.answer}{item.write_in && <span className="text-[var(--text-muted)]"> (write-in)</span>}</p>}
           </div>
         ))}
       </div>
@@ -111,25 +89,23 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [freeText, setFreeText] = useState(() => drafts?.get(draftKey)?.text ?? "");
-  const [values, setValues] = useState<Answers>(() => drafts?.get(draftKey)?.answers ?? {});
-  const [otherText, setOtherText] = useState<Record<string, string>>(() => drafts?.get(draftKey)?.other ?? {});
+  const [draft, setDraft] = useState<QuestionDraft>(() => drafts?.get(draftKey) ?? { text: "", answers: {}, other: {} });
   const [legacyOtherOpen, setLegacyOtherOpen] = useState(() => Boolean(drafts?.get(draftKey)?.text));
 
-  const saveDraft = (text: string, answers: Answers, other: Record<string, string>) => drafts?.set(draftKey, { text, answers, other });
-  const updateAnswers = (answers: Answers) => { setValues(answers); saveDraft(freeText, answers, otherText); };
-  const updateFreeText = (next: string) => { setError(null); setFreeText(next); saveDraft(next, values, otherText); };
-  const updateOtherText = (id: string, next: string) => {
+  const { text: freeText, answers: values } = draft;
+  const otherText = draft.other ?? {};
+  const patchDraft = (patch: Partial<QuestionDraft>) => {
     setError(null);
-    const updated = { ...otherText, [id]: next };
-    setOtherText(updated);
-    saveDraft(freeText, values, updated);
+    setDraft((prev) => {
+      const next = { ...prev, ...patch };
+      drafts?.set(draftKey, next);
+      return next;
+    });
   };
-  const setField = (id: string, val: string | string[] | boolean) => { setError(null); updateAnswers({ ...values, [id]: val }); };
+  const setField = (id: string, val: string | string[] | boolean) => patchDraft({ answers: { ...values, [id]: val } });
   const toggleCheckbox = (id: string, opt: string) => {
-    setError(null);
     const cur = Array.isArray(values[id]) ? (values[id] as string[]) : [];
-    updateAnswers({ ...values, [id]: cur.includes(opt) ? cur.filter((v) => v !== opt) : [...cur, opt] });
+    setField(id, cur.includes(opt) ? cur.filter((v) => v !== opt) : [...cur, opt]);
   };
 
   const sendAnswer = async (payload: { answer?: string; custom_answer?: string; answers?: Answers; skip?: boolean }, fallbackError: string) => {
@@ -190,7 +166,6 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
         count={isStructured ? fields.length : 1}
         right={<span className="text-[11px]">{question.nonblocking ? "Agent continues in background" : "Waiting for your input"}</span>}
       />
-
       {showIntro && <p className="border-b border-[var(--border)] px-4 py-2.5 text-[13px] leading-snug text-[var(--text-secondary)]">{promptText}</p>}
 
       {isStructured ? (
@@ -203,7 +178,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
               const choiceOpts = allowCustom && !hasOtherOption(baseOpts) ? [...baseOpts, { value: OTHER_VALUE, label: "Other" }] : baseOpts;
               const otherSelected = allowCustom && ((field.type === "radio" || field.type === "select") ? val === OTHER_VALUE : Array.isArray(val) && val.includes(OTHER_VALUE));
               const otherInput = otherSelected && (
-                <input type="text" autoFocus value={otherText[field.id] ?? ""} onChange={(e) => updateOtherText(field.id, e.target.value)} placeholder="Type something else…" aria-label={`Other for ${field.label}`} className={INPUT_CLS} />
+                <input type="text" autoFocus value={otherText[field.id] ?? ""} onChange={(e) => patchDraft({ other: { ...otherText, [field.id]: e.target.value } })} placeholder="Type something else…" aria-label={`Other for ${field.label}`} className={INPUT_CLS} />
               );
               return (
                 <div key={field.id} className="space-y-2 px-4 py-3">
@@ -264,22 +239,15 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
                     {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />}
                     {busy ? "Submitting…" : "Submit"}
                   </button>
-                  <SkipButton disabled={busy} onClick={submitSkip} />
+                  <button type="button" disabled={busy} onClick={submitSkip} className={SKIP_BTN}>Skip</button>
                 </div>
                 <span className="text-[11px] text-[var(--text-muted)]">{footerHint}</span>
               </div>
-
               {question.nonblocking === true && allowCustom && (
                 <div className="flex items-center gap-2 border-t border-[var(--border)] pt-2.5">
-                  <input
-                    type="text"
-                    value={freeText}
-                    onChange={(e) => updateFreeText(e.target.value)}
+                  <input type="text" value={freeText} onChange={(e) => patchDraft({ text: e.target.value })}
                     onKeyDown={(e) => { if (e.key === "Enter" && freeText.trim()) { e.preventDefault(); void submitPlain(freeText, true); } }}
-                    placeholder="Or specify a custom response in text…"
-                    aria-label="Or specify a custom response in text"
-                    className={`min-w-0 flex-1 ${INPUT_CLS}`}
-                  />
+                    placeholder="Or specify a custom response in text…" aria-label="Or specify a custom response in text" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
                   <button type="button" disabled={busy || !freeText.trim()} onClick={() => void submitPlain(freeText, true)} className="inline-flex items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-[13px] font-medium text-[var(--text)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40">
                     <Send className="h-3 w-3" /> Send text
                   </button>
@@ -296,38 +264,33 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
               <div className="space-y-1.5">
                 {legacyOptions.map((opt, idx) => (
                   <button key={opt} type="button" disabled={busy} onClick={() => void submitPlain(opt)} className={`${optionRowClass(false)} disabled:opacity-50`}>
-                    <OptionNumber index={idx + 1} active={false} />
-                    <span className="min-w-0 flex-1">{opt}</span>
+                    <OptionNumber index={idx + 1} active={false} /><span className="min-w-0 flex-1">{opt}</span>
                   </button>
                 ))}
-                {allowCustom && !question.nonblocking && !legacyOptions.some((o) => /^other\b|^something else/i.test(o.trim())) && (
+                {allowCustom && !question.nonblocking && !legacyOptions.some(isOtherLabel) && (
                   <button type="button" disabled={busy} aria-expanded={legacyOtherOpen} onClick={() => setLegacyOtherOpen((v) => !v)} className={`${optionRowClass(legacyOtherOpen)} disabled:opacity-50`}>
-                    <OptionNumber index={legacyOptions.length + 1} active={legacyOtherOpen} />
-                    <span className="min-w-0 flex-1">Other…</span>
+                    <OptionNumber index={legacyOptions.length + 1} active={legacyOtherOpen} /><span className="min-w-0 flex-1">Other…</span>
                   </button>
                 )}
               </div>
             )}
             {question.nonblocking === true ? (
               <form onSubmit={(e) => { e.preventDefault(); void submitPlain(freeText); }} className="flex items-center gap-2">
-                <input type="text" value={freeText} onChange={(e) => updateFreeText(e.target.value)} placeholder="Type your answer…" aria-label="Your answer" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
+                <input type="text" value={freeText} onChange={(e) => patchDraft({ text: e.target.value })} placeholder="Type your answer…" aria-label="Your answer" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
                 <button type="submit" disabled={busy || !freeText.trim()} className="rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent)] disabled:opacity-50">Reply</button>
-                <SkipButton disabled={busy} onClick={submitSkip} />
+                <button type="button" disabled={busy} onClick={submitSkip} className={SKIP_BTN}>Skip</button>
               </form>
             ) : legacyOtherOpen ? (
               <form onSubmit={(e) => { e.preventDefault(); void submitPlain(freeText, true); }} className="flex items-center gap-2">
-                <input type="text" autoFocus value={freeText} onChange={(e) => updateFreeText(e.target.value)} placeholder="Type something else…" aria-label="Other answer" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
-                <button type="submit" disabled={busy || !freeText.trim()} className={PRIMARY_BTN}>
-                  <Send className="h-3 w-3" /> Send
-                </button>
+                <input type="text" autoFocus value={freeText} onChange={(e) => patchDraft({ text: e.target.value })} placeholder="Type something else…" aria-label="Other answer" className={`min-w-0 flex-1 ${INPUT_CLS}`} />
+                <button type="submit" disabled={busy || !freeText.trim()} className={PRIMARY_BTN}><Send className="h-3 w-3" /> Send</button>
               </form>
             ) : null}
           </div>
-
           <div className="space-y-1.5 border-t border-[var(--border)] px-4 py-2">
             {error && <p role="alert" className="text-xs text-[var(--danger)]">{error}</p>}
             <div className="flex flex-wrap items-center justify-between gap-2">
-              {!question.nonblocking ? <SkipButton disabled={busy} onClick={submitSkip} /> : <span />}
+              {!question.nonblocking ? <button type="button" disabled={busy} onClick={submitSkip} className={SKIP_BTN}>Skip</button> : <span />}
               <span className="text-[11px] text-[var(--text-muted)]">{footerHint}</span>
             </div>
           </div>

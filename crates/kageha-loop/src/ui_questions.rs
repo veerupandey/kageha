@@ -83,52 +83,24 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn payload(
-    id: &str,
-    chat: &str,
-    turn: &str,
-    question: &str,
-    options: Value,
-    fields: Value,
-    nonblocking: bool,
-    allow_custom: bool,
-) -> Value {
-    let mut out = json!({"approval_id":id,"action":"ask_human","risk_class":"hitl",
-        "session_id":chat,"turn_id":turn,"question":question,"detail":question,"options":options,
-        "nonblocking":nonblocking,"allow_custom":allow_custom});
-    if fields.as_array().is_some_and(|a| !a.is_empty()) {
-        out["fields"] = fields;
-    }
+fn payload(id: &str, chat: &str, turn: &str, question: &str, options: Value, fields: Value, nonblocking: bool, allow_custom: bool) -> Value {
+    let mut out = json!({"approval_id":id,"action":"ask_human","risk_class":"hitl","session_id":chat,"turn_id":turn,
+        "question":question,"detail":question,"options":options,"nonblocking":nonblocking,"allow_custom":allow_custom});
+    if fields.as_array().is_some_and(|a| !a.is_empty()) { out["fields"] = fields; }
     out
 }
 
 pub(crate) fn pending(db: &Connection, chat: &str) -> rusqlite::Result<Option<Value>> {
-    let mut query = db.prepare_cached(
-        "SELECT id,turn,question,options,fields,blocking FROM ui_questions
-         WHERE chat=? AND response IS NULL ORDER BY rowid",
-    )?;
-    let rows = query.query_map([chat], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, i64>(5).unwrap_or(0) != 0,
-        ))
-    })?;
+    let mut query = db.prepare_cached("SELECT id,turn,question,options,fields,blocking FROM ui_questions WHERE chat=? AND response IS NULL ORDER BY rowid")?;
+    let rows = query.query_map([chat], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+        r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, i64>(5).unwrap_or(0) != 0,
+    )))?;
     for row in rows {
         let (id, turn, question, options, fields, blocking) = row?;
         if let Some(nonblocking) = question_state(db, chat, &turn, &id, blocking)? {
-            let parsed_fields = fields
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .unwrap_or(Value::Null);
-            return Ok(Some(payload(
-                &id, chat, &turn, &question,
-                serde_json::from_str(&options).unwrap_or(json!([])),
-                parsed_fields, nonblocking, true,
-            )));
+            let parsed_fields = fields.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok()).unwrap_or(Value::Null);
+            return Ok(Some(payload(&id, chat, &turn, &question, serde_json::from_str(&options).unwrap_or(json!([])), parsed_fields, nonblocking, true)));
         }
     }
     Ok(None)

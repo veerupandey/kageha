@@ -100,11 +100,7 @@ pub(crate) fn busy(db: &Connection, chat: &str) -> rusqlite::Result<bool> {
 pub(crate) fn private_directory(db: &Database, chat: &str, child: &str) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let path = crate::ui_uploads::root(db, chat)?.join(child);
-    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
     crate::browser_client::private(&path)?;
     if !std::fs::symlink_metadata(&path)?.is_dir() {
         return Err(io::Error::other("Invalid workspace directory"));
@@ -199,14 +195,18 @@ fn capture(db: &Database, chat: &str, d: &Desktop, owner: &str, cancel: &AtomicB
         "result":{"width":width,"height":height,"image":{"mime_type":"image/jpeg","data":data_encoding::BASE64.encode(&bytes)}}}))
 }
 
+fn valid_linux_app(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|n| {
+        !n.is_empty() && n.len() <= 80 && n.as_bytes()[0].is_ascii_alphabetic()
+            && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
+}
+
 fn action(d: &Desktop, args: &Value, width: u32, height: u32, epoch: &str, cancel: &AtomicBool) -> io::Result<Vec<String>> {
     let act = args["action"].as_str().unwrap_or("");
     if matches!(act, "terminal" | "launch") {
         let app = if act == "terminal" { None } else {
-            Some(args["app"].as_str().filter(|n| n.len() <= 80
-                && n.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
-                .ok_or_else(|| io::Error::other("Invalid Linux desktop action or arguments"))?)
+            Some(valid_linux_app(args["app"].as_str()).ok_or_else(|| io::Error::other("Invalid Linux desktop action or arguments"))?)
         };
         return d.session.operation(act, epoch, &app.into_iter().collect::<Vec<_>>(), cancel, 4096).map(|_| Vec::new());
     }
@@ -390,9 +390,7 @@ pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Resul
             v
         }
         Some("computer_launch_app") => {
-            let app = args["app"].as_str().or_else(|| args["bundle_id"].as_str()).map(str::trim)
-                .filter(|n| !n.is_empty() && n.len() <= 80 && n.as_bytes()[0].is_ascii_alphabetic()
-                    && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+            let app = valid_linux_app(args["app"].as_str().or_else(|| args["bundle_id"].as_str()))
                 .ok_or_else(|| io::Error::other("Provide a Linux application command name in `app` (e.g. 'galculator', 'mousepad', 'xterm')."))?;
             let scope = json!({"provider": d.provider(), "session": d.name, "action": "launch", "app": app});
             approved_desktop_op(host, call, &d, guard, "computer_launch_app", &format!("Launch {app} on the Linux desktop"), &scope, |latest| {
