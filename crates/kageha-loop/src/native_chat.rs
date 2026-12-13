@@ -35,6 +35,10 @@ pub(crate) trait ToolHost: Sync {
     fn chain_patience(&self) -> Option<Duration> {
         None
     }
+    /// Optional host-shared route health cooldown cache for cross-turn fast failover.
+    fn route_health(&self) -> Option<std::sync::Arc<kageha_models::RouteHealth>> {
+        None
+    }
     fn before_tool(&self,_call:&ToolCall,_control:&Control<'_>)->io::Result<()>{Ok(())}
     fn recovery_revision(&self,_call:&ToolCall)->io::Result<Option<String>> {Ok(None)}
     /// How the read cache handles this call (Requirement 12). Asked after `before_tool`;
@@ -148,10 +152,14 @@ pub(crate) fn converse_hosted(
     };
     let search_routes = std::sync::Arc::new(kageha_models::native_search::Routes::default());
     let patience = host.and_then(ToolHost::chain_patience);
+    let route_health = host.and_then(ToolHost::route_health);
     let build_model = |providers: Vec<crate::ui_settings::Provider>| -> io::Result<kageha_models::HttpModel> {
-        let model = crate::ui_credentials::model(providers)?
+        let mut model = crate::ui_credentials::model(providers)?
             .with_activity(activity.clone())
             .with_native_search_routes(search_routes.clone());
+        if let Some(health) = &route_health {
+            model = model.with_route_health(health.clone()).with_fast_failover(true);
+        }
         Ok(match patience {
             Some(limit) => model.with_chain_patience(limit),
             None => model,
@@ -277,7 +285,7 @@ impl ModelPort for BrowserModel<'_>{
                 context_edit_error = ctx.sync_and_reload(&mut request.messages);
             }
         }
-        prune_old_inline_images(&mut request.messages, 3);
+        prune_old_inline_images_over(&mut request.messages, 8, 3);
         if has_discovery {
             let active = ui_prompt_budget::active_tools(&request.messages);
             request.tools.retain(|tool| {
@@ -379,33 +387,29 @@ impl ModelPort for BrowserModel<'_>{
     }
 }
 
-/// Keep only the `keep_recent` newest inline data-URL images so long desktop/browser threads
-/// don't accumulate hundreds of kilobytes of stale screenshots in every model call.
-pub(crate) fn prune_old_inline_images(messages: &mut [Value], keep_recent: usize) -> usize {
+/// Batch-watermark inline image pruning: skips pruning while count <= `trigger_over` to preserve KV cache.
+pub(crate) fn prune_old_inline_images_over(messages: &mut [Value], trigger_over: usize, keep_recent: usize) -> usize {
     let mut positions: Vec<(usize, usize)> = Vec::new();
     for (mi, msg) in messages.iter().enumerate() {
-        if let Some(parts) = msg["content"].as_array() {
-            for (pi, part) in parts.iter().enumerate() {
-                if part["type"] == "image_url"
-                    && part["image_url"]["url"]
-                        .as_str()
-                        .is_some_and(|u| u.starts_with("data:image/"))
-                {
-                    positions.push((mi, pi));
-                }
+        for (pi, part) in msg["content"].as_array().into_iter().flatten().enumerate() {
+            if part["type"] == "image_url" && part["image_url"]["url"].as_str().is_some_and(|u| u.starts_with("data:image/")) {
+                positions.push((mi, pi));
             }
         }
     }
+    if positions.len() <= trigger_over { return 0; }
     let drop_count = positions.len().saturating_sub(keep_recent);
     for (mi, pi) in positions.into_iter().take(drop_count) {
         if let Some(parts) = messages[mi]["content"].as_array_mut() {
-            parts[pi] = json!({
-                "type": "text",
-                "text": "[Earlier inline image omitted to save context; call view_image on its saved path if needed.]"
-            });
+            parts[pi] = json!({"type":"text","text":"[Earlier inline image omitted to save context; call view_image on its saved path if needed.]"});
         }
     }
     drop_count
+}
+
+#[cfg(test)]
+pub(crate) fn prune_old_inline_images(messages: &mut [Value], keep_recent: usize) -> usize {
+    prune_old_inline_images_over(messages, keep_recent, keep_recent)
 }
 
 struct HostedTools<'a> {
@@ -822,6 +826,20 @@ mod tool_error_tests {
         assert_eq!(msgs[1]["content"][1]["type"], "text");
         assert_eq!(msgs[2]["content"][1]["type"], "image_url");
         assert_eq!(msgs[4]["content"][1]["type"], "image_url");
+    }
+
+    #[test]
+    fn prune_old_inline_images_batched_preserves_prefix_until_watermark() {
+        let img = |n: usize| json!({"role":"user","content":[
+            {"type":"text","text":format!("shot-{n}.jpg")},
+            {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,AAA{n}")}}
+        ]});
+        let mut msgs: Vec<Value> = (1..=8).map(img).collect();
+        assert_eq!(prune_old_inline_images_over(&mut msgs, 8, 3), 0);
+        msgs.push(img(9));
+        assert_eq!(prune_old_inline_images_over(&mut msgs, 8, 3), 6);
+        assert_eq!(msgs[5]["content"][1]["type"], "text");
+        assert_eq!(msgs[6]["content"][1]["type"], "image_url");
     }
 
     #[test]

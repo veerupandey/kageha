@@ -116,6 +116,7 @@ impl Fixture {
             media_preferences: Value::Null,
             browser_constraints: Value::Null,
             scheduled: false,
+            headless_ui: false,
             unattended_email: false,
             scheduled_team_coordinator: false,
             workflow: Value::Null,

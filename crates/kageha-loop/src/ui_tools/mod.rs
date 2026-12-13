@@ -33,6 +33,7 @@ pub(crate) struct Tools<'a> {
     pub scheduled: bool,
     pub unattended_email: bool,
     pub scheduled_team_coordinator: bool,
+    pub headless_ui: bool,
     pub workflow: Value,
     pub resume_receipts: Vec<Value>,
     /// Full results of spilled calls by call id, until their tool card is published.
@@ -372,6 +373,9 @@ impl native_chat::ToolHost for Tools<'_> {
     fn chain_patience(&self) -> Option<std::time::Duration> {
         (!self.scheduled && !self.unattended_email && self.depth == 0)
             .then_some(kageha_models::retry::INTERACTIVE_CHAIN_PATIENCE)
+    }
+    fn route_health(&self) -> Option<std::sync::Arc<kageha_models::RouteHealth>> {
+        Some(self.db.route_health.clone())
     }
     fn completion_check(&self, candidate:&str, control:&kageha_runtime::execution::Control<'_>)->io::Result<kageha_core::contracts::execution::CompletionCheck>{
         use kageha_core::contracts::execution::{CompletionCheck, CompletionStatus};

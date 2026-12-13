@@ -287,6 +287,10 @@ pub struct HttpModel {
     activity: Option<ModelActivityObserver>,
     search_routes: Option<Arc<native_search::Routes>>,
     routes: std::sync::Mutex<RouteState>,
+    /// Optional process/host-shared route cooldown cache (opt-in via builder).
+    route_health: Option<Arc<RouteHealth>>,
+    /// Skip multi-second same-route 429 retries when an unattempted, uncooled fallback remains.
+    fast_failover: bool,
     /// Smallest `context_window` of the configured chain, in tokens. `None` when unknown.
     context_window: Option<u64>,
 }
@@ -294,6 +298,89 @@ pub struct HttpModel {
 struct RouteState {
     preferred: usize,
     unavailable: std::collections::HashSet<RouteIdentity>,
+}
+
+/// Bounded, monotonic-expiry cooldown cache shared across turns by a host.
+/// Keeps `HttpModel::new()` isolated by default; callers opt in via [`HttpModel::with_route_health`].
+pub struct RouteHealth {
+    cooldowns: std::sync::Mutex<std::collections::HashMap<RouteIdentity, Instant>>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+const MAX_ROUTE_HEALTH_ENTRIES: usize = 256;
+const RATE_LIMIT_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
+const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(300);
+const TRANSIENT_EXHAUSTED_COOLDOWN: Duration = Duration::from_secs(15);
+const AUTH_UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(300);
+
+impl Default for RouteHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RouteHealth {
+    pub fn new() -> Self {
+        Self::with_clock(Arc::new(Instant::now))
+    }
+
+    pub fn with_clock(clock: Arc<dyn Fn() -> Instant + Send + Sync>) -> Self {
+        Self {
+            cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
+            clock,
+        }
+    }
+
+    fn is_cooled(&self, route: &RouteIdentity) -> bool {
+        let now = (self.clock)();
+        let Ok(mut map) = self.cooldowns.lock() else {
+            return false;
+        };
+        match map.get(route).copied() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                map.remove(route);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_success(&self, route: &RouteIdentity) {
+        if let Ok(mut map) = self.cooldowns.lock() {
+            map.remove(route);
+        }
+    }
+
+    fn record_failure(&self, route: RouteIdentity, cause: &str, retry_after: Option<Duration>) {
+        // Never globally cool request-specific 400/422 or invalid_response errors.
+        let ttl = match cause {
+            "rate_limited" => retry_after
+                .unwrap_or(RATE_LIMIT_DEFAULT_COOLDOWN)
+                .clamp(Duration::from_secs(1), RATE_LIMIT_MAX_COOLDOWN),
+            "auth" | "unavailable" => AUTH_UNAVAILABLE_COOLDOWN,
+            "server_error" | "connection" | "timeout" => TRANSIENT_EXHAUSTED_COOLDOWN,
+            _ => return,
+        };
+        let now = (self.clock)();
+        let Some(until) = now.checked_add(ttl) else {
+            return;
+        };
+        let Ok(mut map) = self.cooldowns.lock() else {
+            return;
+        };
+        map.retain(|_, exp| *exp > now);
+        if !map.contains_key(&route) && map.len() >= MAX_ROUTE_HEALTH_ENTRIES {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(route, until);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -397,6 +484,8 @@ impl HttpModel {
             activity: None,
             search_routes: None,
             routes: std::sync::Mutex::new(RouteState::default()),
+            route_health: None,
+            fast_failover: false,
             context_window: None,
         })
     }
@@ -434,6 +523,16 @@ impl HttpModel {
     }
     pub fn with_activity(mut self, activity: Option<ModelActivityObserver>) -> Self {
         self.activity = activity;
+        self
+    }
+
+    pub fn with_route_health(mut self, health: Arc<RouteHealth>) -> Self {
+        self.route_health = Some(health);
+        self
+    }
+
+    pub fn with_fast_failover(mut self, enabled: bool) -> Self {
+        self.fast_failover = enabled;
         self
     }
 
@@ -764,9 +863,18 @@ impl ModelPort for HttpModel {
         let (mut round, mut waited) = (0u32, Duration::ZERO);
         let mut rate_limit_retries = 0usize;
         loop {
+            if let Some(health) = &self.route_health {
+                let preferred = self
+                    .routes
+                    .lock()
+                    .map_err(|_| io::Error::other("Model route state unavailable"))?
+                    .preferred;
+                order.sort_by_key(|(index, route)| (health.is_cooled(route), *index != preferred));
+            }
             // The last failed model, its error and the fallback cause.
             let mut failed: Option<(io::Error, String, &'static str)> = None;
-            for (index, route) in order.iter().cloned() {
+            let round_order = order.clone();
+            for (pos, (index, route)) in round_order.iter().cloned().enumerate() {
                 if round > 0 && self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?.unavailable.contains(&route) {
                     continue;
                 }
@@ -783,6 +891,9 @@ impl ModelPort for HttpModel {
                     let started = Instant::now();
                     let error = match self.call(provider, self.references.get(index).and_then(Option::as_ref), &request, control, Brief::Full) {
                         Ok(reply) => {
+                            if let Some(health) = &self.route_health {
+                                health.record_success(&route);
+                            }
                             self.routes.lock().map_err(|_| io::Error::other("Model route state unavailable"))?.preferred = index;
                             control.check()?;
                             if let Some(routes) = &self.search_routes {
@@ -820,8 +931,25 @@ impl ModelPort for HttpModel {
                         detail: model_failure(&error).filter(|failure| failure.http_status.is_some()).map(|failure| failure.message.clone()),
                     });
                     let rate_limited = cause == "rate_limited";
-                    if next == retry::Next::Retry && retries < retry::MAX_RETRIES
-                        && (!rate_limited || rate_limit_retries < retry::MAX_RETRIES) {
+                    let has_uncooled_alternative = self.fast_failover
+                        && rate_limited
+                        && round_order[pos + 1..].iter().any(|(_, alt)| {
+                            let not_unavail = self
+                                .routes
+                                .lock()
+                                .map(|r| !r.unavailable.contains(alt))
+                                .unwrap_or(true);
+                            let not_cooled = self
+                                .route_health
+                                .as_ref()
+                                .is_none_or(|h| !h.is_cooled(alt));
+                            not_unavail && not_cooled
+                        });
+                    if next == retry::Next::Retry
+                        && !has_uncooled_alternative
+                        && retries < retry::MAX_RETRIES
+                        && (!rate_limited || rate_limit_retries < retry::MAX_RETRIES)
+                    {
                         let backoff = if rate_limited { retries.max(rate_limit_retries) } else { retries };
                         let after = model_failure(&error).and_then(|failure| failure.retry_after_ms).map(Duration::from_millis);
                         let delay = retry::delay(backoff, after, retry::jitter(retry::BACKOFF[backoff] / 4));
@@ -836,6 +964,12 @@ impl ModelPort for HttpModel {
                     }
                     break (error, cause);
                 };
+                if let Some(health) = &self.route_health {
+                    let after = model_failure(&error)
+                        .and_then(|failure| failure.retry_after_ms)
+                        .map(Duration::from_millis);
+                    health.record_failure(route.clone(), cause, after);
+                }
                 failed = Some((error, name(provider), cause));
             }
             let Some((error, _, cause)) = failed else { return Err(io::Error::other("No eligible model adapter")) };
@@ -931,7 +1065,25 @@ fn build_http_body(
         }
     }
     configure_gemini_thinking(&mut body, provider, request, brief);
+    if brief == Brief::Full
+        && matches!(provider.protocol.as_str(), "openai_responses" | "openai_compat")
+        && reqwest::Url::parse(&provider.url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.openai.com"))).unwrap_or(false)
+    {
+        if let Some(key) = openai_prompt_cache_key(&provider.model, &request.messages) {
+            body["prompt_cache_key"] = json!(key);
+        }
+    }
     Ok(body)
+}
+
+fn openai_prompt_cache_key(model: &str, messages: &[Value]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let sys = messages.iter().find(|m| m["role"] == "system" && !m["content"].as_str().is_some_and(|s| s.starts_with("[meter] ") || s.starts_with("Working context error:"))).and_then(|m| m["content"].as_str()).unwrap_or("");
+    let usr = messages.iter().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
+    if sys.is_empty() && usr.is_empty() { return None; }
+    let mut h = Sha256::new();
+    h.update(format!("{model}\0{sys}\0{usr}").as_bytes());
+    Some(format!("kageha:{}", &format!("{:x}", h.finalize())[..32]))
 }
 
 fn configure_gemini_thinking(
@@ -1589,5 +1741,65 @@ mod tests {
         assert!(wire["messages"][0].get("continuation").is_none());
         let other = openai_request("different-model", &"b".repeat(64), &request).unwrap();
         assert!(!other.to_string().contains("opaque"));
+    }
+
+    #[test]
+    fn openai_prompt_cache_key_is_stable_across_turns_and_only_sent_to_openai() {
+        let mk = |url: &str, proto: &str| Provider { url: url.into(), key: String::new(), model: "gpt-6.2-sol".into(), protocol: proto.into(), reasoning_effort: None };
+        let t1 = ModelRequest { messages: vec![json!({"role":"system","content":"Env"}), json!({"role":"user","content":"Hi"})], tools: vec![], role: Default::default() };
+        let t2 = ModelRequest { messages: vec![json!({"role":"system","content":"Env"}), json!({"role":"user","content":"Hi"}), json!({"role":"assistant","content":"Hello"}), json!({"role":"user","content":"Next"})], tools: vec![], role: Default::default() };
+        let b1 = build_http_body(&mk("https://api.openai.com/v1/responses", "openai_responses"), "", &t1, Brief::Full, true).unwrap();
+        let b2 = build_http_body(&mk("https://api.openai.com/v1/responses", "openai_responses"), "", &t2, Brief::Full, true).unwrap();
+        assert_eq!(b1["prompt_cache_key"], b2["prompt_cache_key"]);
+        assert!(b1["prompt_cache_key"].as_str().is_some_and(|k| k.starts_with("kageha:")));
+        assert!(build_http_body(&mk("http://127.0.0.1:11434/v1/chat/completions", "openai_compat"), "", &t1, Brief::Full, true).unwrap().get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn route_health_respects_expiry_bound_ignores_bad_requests_and_clears_on_success() {
+        let base = Instant::now();
+        let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let offset_c = offset.clone();
+        let health = RouteHealth::with_clock(Arc::new(move || {
+            base + Duration::from_secs(offset_c.load(std::sync::atomic::Ordering::SeqCst))
+        }));
+        let mk_route = |name: &str| {
+            RouteIdentity::new(
+                &Provider {
+                    url: "https://api.example.com/v1/chat/completions".into(),
+                    key: "k".into(),
+                    model: name.into(),
+                    protocol: "openai_compat".into(),
+                    reasoning_effort: None,
+                },
+                None,
+            )
+        };
+        let r1 = mk_route("m1");
+        let r2 = mk_route("m2");
+
+        // Request-specific errors never cool globally
+        health.record_failure(r1.clone(), "invalid_response", None);
+        assert!(!health.is_cooled(&r1));
+
+        // 429 cools for default 60s, expires at 60s
+        health.record_failure(r1.clone(), "rate_limited", None);
+        assert!(health.is_cooled(&r1));
+        offset.store(59, std::sync::atomic::Ordering::SeqCst);
+        assert!(health.is_cooled(&r1));
+        offset.store(60, std::sync::atomic::Ordering::SeqCst);
+        assert!(!health.is_cooled(&r1));
+
+        // Success clears active cooldown immediately
+        health.record_failure(r2.clone(), "auth", None);
+        assert!(health.is_cooled(&r2));
+        health.record_success(&r2);
+        assert!(!health.is_cooled(&r2));
+
+        // Bounded at MAX_ROUTE_HEALTH_ENTRIES (256)
+        for i in 0..300 {
+            health.record_failure(mk_route(&format!("cap-{i}")), "rate_limited", Some(Duration::from_secs(10 + (i as u64 % 50))));
+        }
+        assert!(health.cooldowns.lock().unwrap().len() <= MAX_ROUTE_HEALTH_ENTRIES);
     }
 }

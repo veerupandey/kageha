@@ -72,28 +72,57 @@ pub fn tool(
         check_memory_note(call, &crate::ui_secret_scan::VaultSecrets::new(db))?;
     }
     let mailbox = crate::ui_email::memory_scope(db, chat, turn)?;
-    let host = if mailbox.is_some() { host_at(db, "email-memory")? } else { get(db)? };
+    let is_email_scoped = mailbox.is_some();
+    let host = if is_email_scoped { host_at(db, "email-memory")? } else { get(db)? };
     let adapter = kageha_execution::tools::memory::MemoryTools::fixed(
         host.memory.clone(),
         MemoryAccess {
-            actor: if mailbox.is_some() { "kageha-email".into() } else { actor.into() },
+            actor: if is_email_scoped { "kageha-email".into() } else { actor.into() },
             namespace: mailbox.unwrap_or_else(|| kageha_execution::tools::memory::workspace_namespace(workspace)),
         },
     )?;
+    let is_search = call["name"] == "memory_search";
+    let query = call["arguments"]["query"].as_str().unwrap_or("").to_string();
     let call: ToolCall = serde_json::from_value(call.clone())?;
-    adapter
-        .execute_in(
-            &ToolContext {
-                session: actor.into(),
-                turn: turn.into(),
-            },
-            &call,
-            &Control {
-                cancelled: cancel,
-                deadline: None,
-            },
-        )
-        .map(|r| r.content)
+    let mut content = adapter
+        .execute_in(&ToolContext { session: actor.into(), turn: turn.into() }, &call, &Control { cancelled: cancel, deadline: None })
+        .map(|r| r.content)?;
+    if is_search && !is_email_scoped {
+        if let Some(entry) = owner_profile_search_entry(db, &query) {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(&content) {
+                if let Some(arr) = parsed.get_mut("value").and_then(Value::as_array_mut) {
+                    arr.insert(0, entry);
+                    if let Ok(updated) = serde_json::to_string(&parsed) { content = updated; }
+                }
+            }
+        }
+    }
+    Ok(content)
+}
+
+pub(crate) fn format_owner_profile(profile: &Value) -> Vec<String> {
+    let Some(obj) = profile.as_object() else { return Vec::new() };
+    [("name", "Name"), ("timezone", "Timezone"), ("communication", "Communication style"), ("preferences", "Preferences"), ("contacts", "Contacts"), ("notes", "Notes & preferences")]
+        .into_iter()
+        .filter_map(|(k, label)| match obj.get(k)? {
+            Value::String(s) if !s.trim().is_empty() => Some(format!("- {label}: {}", s.trim())),
+            v @ (Value::Object(_) | Value::Array(_)) => Some(format!("- {label}: {v}")),
+            _ => None,
+        })
+        .collect()
+}
+
+fn owner_profile_search_entry(db: &Database, query: &str) -> Option<Value> {
+    let lines = format_owner_profile(&owner_profile_get(db).ok().flatten()?);
+    if lines.is_empty() { return None; }
+    let body = lines.join("\n");
+    let body_lower = body.to_ascii_lowercase();
+    let q_lower = query.to_ascii_lowercase();
+    let mut tokens = q_lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 2).peekable();
+    let matched = tokens.peek().is_none() || tokens.any(|t| {
+        matches!(t, "owner" | "profile" | "preference" | "preferences" | "setting" | "settings" | "about" | "remember") || body_lower.contains(t)
+    });
+    matched.then(|| json!({"id": "owner-profile", "namespace": "owner-profile", "body": body, "read_only": true}))
 }
 
 fn check_memory_note(call: &Value, source: &dyn kageha_workspace::secrets::SecretSource) -> io::Result<()> {
@@ -112,7 +141,7 @@ fn check_memory_note(call: &Value, source: &dyn kageha_workspace::secrets::Secre
     Ok(())
 }
 
-const OWNER_PROFILE_KEYS: &[&str] = &["name", "timezone", "communication", "preferences", "contacts", "notes"];
+const OWNER_PROFILE_KEYS: &[&str] = &["name", "timezone", "communication", "preferences", "contacts", "notes", "private_facts"];
 const OWNER_PROFILE_MAX_BYTES: usize = 4096;
 
 fn check_profile_secrets(value: &Value, source: &dyn kageha_workspace::secrets::SecretSource) -> io::Result<()> {
@@ -148,46 +177,51 @@ pub fn owner_profile_get(db: &Database) -> io::Result<Option<Value>> {
     crate::ui_store::get(&conn, "setting", "owner-profile").map_err(err)
 }
 
+enum ProfilePutError { Conflict { current_revision: i64, current_profile: Value }, Io(io::Error) }
+impl From<io::Error> for ProfilePutError { fn from(e: io::Error) -> Self { Self::Io(e) } }
+
+#[allow(dead_code)]
 pub fn owner_profile_put(db: &Database, payload: &Value) -> io::Result<Value> {
-    owner_profile_put_with_secrets(db, payload, &crate::ui_secret_scan::VaultSecrets::new(db))
+    owner_profile_put_checked(db, payload, &crate::ui_secret_scan::VaultSecrets::new(db)).map_err(|e| match e {
+        ProfilePutError::Conflict { current_revision, .. } => io::Error::new(io::ErrorKind::AlreadyExists, format!("Owner profile revision conflict (current revision {current_revision})")),
+        ProfilePutError::Io(e) => e,
+    })
 }
 
-fn owner_profile_put_with_secrets(
-    db: &Database,
-    payload: &Value,
-    source: &dyn kageha_workspace::secrets::SecretSource,
-) -> io::Result<Value> {
-    let obj = payload
-        .as_object()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Owner profile must be a JSON object"))?;
+fn owner_profile_put_checked(
+    db: &Database, payload: &Value, source: &dyn kageha_workspace::secrets::SecretSource,
+) -> std::result::Result<Value, ProfilePutError> {
+    let obj = payload.as_object().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Owner profile must be a JSON object"))?;
+    let expected_revision = obj.get("expected_revision").and_then(|v| v.as_i64());
     let mut sanitized = serde_json::Map::new();
     for (key, value) in obj {
+        if key == "expected_revision" { continue; }
         if key == "revision" {
-            if let Some(rev) = value.as_i64().filter(|r| *r >= 0) {
-                sanitized.insert("revision".into(), json!(rev));
-            }
+            if let Some(rev) = value.as_i64().filter(|r| *r >= 0) { sanitized.insert("revision".into(), json!(rev)); }
             continue;
         }
         if !OWNER_PROFILE_KEYS.contains(&key.as_str()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Unsupported owner profile field: {key}"),
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Unsupported owner profile field: {key}")).into());
         }
-        if !value.is_null() {
-            sanitized.insert(key.clone(), value.clone());
-        }
+        if !value.is_null() { sanitized.insert(key.clone(), value.clone()); }
     }
-    let clean = Value::Object(sanitized);
-    if clean.to_string().len() > OWNER_PROFILE_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Owner profile exceeds {OWNER_PROFILE_MAX_BYTES} bytes"),
-        ));
+    let provisional = Value::Object(sanitized.clone());
+    if provisional.to_string().len() > OWNER_PROFILE_MAX_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("Owner profile exceeds {OWNER_PROFILE_MAX_BYTES} bytes")).into());
     }
-    check_profile_secrets(&clean, source)?;
+    check_profile_secrets(&provisional, source)?;
     let conn = db.lock().map_err(err)?;
-    crate::ui_store::put(&conn, "setting", "owner-profile", clean).map_err(err)
+    let current = crate::ui_store::get(&conn, "setting", "owner-profile").map_err(err)?;
+    let current_rev = current.as_ref().and_then(|v| v.get("revision").and_then(|r| r.as_i64())).unwrap_or(0);
+    if let Some(exp) = expected_revision {
+        if exp != current_rev {
+            return Err(ProfilePutError::Conflict { current_revision: current_rev, current_profile: current.unwrap_or(Value::Null) });
+        }
+        sanitized.insert("revision".into(), json!(current_rev + 1));
+    } else if !sanitized.contains_key("revision") {
+        sanitized.insert("revision".into(), json!(current_rev + 1));
+    }
+    Ok(crate::ui_store::put(&conn, "setting", "owner-profile", Value::Object(sanitized)).map_err(err)?)
 }
 
 pub fn owner_profile_delete(db: &Database) -> io::Result<()> {
@@ -202,19 +236,48 @@ pub fn owner_profile_delete(db: &Database) -> io::Result<()> {
 
 pub fn handle_owner_profile(mut request: Request, db: &Database) -> io::Result<()> {
     use io::ErrorKind::*;
-    let result = match request.method() {
-        Method::Get => owner_profile_get(db).map(|profile| json!({"profile":profile}))
-            .map_err(|error| (500, error.to_string())),
-        Method::Put | Method::Post => crate::webui::body(&mut request)
-            .map_err(|_| (400, "Invalid JSON request".into()))
-            .and_then(|body| owner_profile_put(db, &body)
-                .map(|profile| json!({"profile":profile}))
-                .map_err(|error| crate::ui_agents::io_api_error(error, &[(PermissionDenied, 403), (InvalidInput, 400)]))),
-        Method::Delete => owner_profile_delete(db).map(|()| json!({"deleted":true}))
-            .map_err(|error| (500, error.to_string())),
-        _ => Err((405, "Method not allowed".into())),
-    };
-    crate::ui_agents::respond_api(request, result.map(|value| (200, value)))
+    match request.method() {
+        Method::Get => {
+            let res = owner_profile_get(db)
+                .map(|profile| (200, json!({"profile":profile})))
+                .map_err(|error| (500, error.to_string()));
+            crate::ui_agents::respond_api(request, res)
+        }
+        Method::Put | Method::Post => {
+            let body = match crate::webui::body(&mut request) {
+                Ok(b) => b,
+                Err(_) => return crate::ui_agents::respond_api(request, Err((400, "Invalid JSON request".into()))),
+            };
+            match owner_profile_put_checked(db, &body, &crate::ui_secret_scan::VaultSecrets::new(db)) {
+                Ok(profile) => crate::ui_agents::respond_api(request, Ok((200, json!({"profile": profile})))),
+                Err(ProfilePutError::Conflict { current_revision, current_profile }) => {
+                    crate::ui_agents::respond_api(
+                        request,
+                        Ok((
+                            409,
+                            json!({
+                                "error": "Your remembered facts were updated on another device. Reloading the latest version before saving.",
+                                "conflict": true,
+                                "current_revision": current_revision,
+                                "current_profile": current_profile,
+                            }),
+                        )),
+                    )
+                }
+                Err(ProfilePutError::Io(error)) => crate::ui_agents::respond_api(
+                    request,
+                    Err(crate::ui_agents::io_api_error(error, &[(PermissionDenied, 403), (InvalidInput, 400)])),
+                ),
+            }
+        }
+        Method::Delete => {
+            let res = owner_profile_delete(db)
+                .map(|()| (200, json!({"deleted":true})))
+                .map_err(|error| (500, error.to_string()));
+            crate::ui_agents::respond_api(request, res)
+        }
+        _ => crate::ui_agents::respond_api(request, Err((405, "Method not allowed".into()))),
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +396,19 @@ mod autonomous_memory_tests {
         })).unwrap();
         assert_eq!(saved["name"], "Rakesh");
         assert_eq!(owner_profile_get(&fixture.db).unwrap().unwrap()["timezone"], "America/Toronto");
+
+        // memory_search surfaces matching owner-profile facts; atomic expected_revision + private_facts disclosure guard
+        let ws = tempfile::tempdir().unwrap();
+        let search_out: Value = serde_json::from_str(&tool(&fixture.db, ws.path(), "ordinary-chat", "main", "t-profile",
+            &json!({"id":"s1","name":"memory_search","arguments":{"query":"owner profile seating"}}), &AtomicBool::new(false)).unwrap()).unwrap();
+        assert!(search_out["value"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == "owner-profile" && x["body"].as_str().unwrap_or("").contains("window"))));
+
+        assert_eq!(owner_profile_put(&fixture.db, &json!({"name": "Rakesh", "expected_revision": 1, "private_facts": ["Dr. Patel oncology follow-up Tuesday 2pm"]})).unwrap()["revision"], 2);
+        assert_eq!(owner_profile_put(&fixture.db, &json!({"name": "Stale", "expected_revision": 1})).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let facts = crate::ui_approvals::owner_profile_private_facts(&fixture.db.lock().unwrap());
+        assert!(facts.iter().any(|f| f.contains("Dr. Patel oncology")));
+        assert!(crate::ui_approvals::compose_scoped_disclosure(&["Tuesday 4pm".into()], &["Tuesday 4pm".into()], &facts, "Dr. Patel oncology follow-up is at 2pm.", &[]).is_err());
+        assert!(crate::ui_approvals::compose_scoped_disclosure(&["Tuesday 4pm".into()], &["Tuesday 4pm".into()], &facts, "Tuesday at 4pm works for our supplier call.", &[]).is_ok());
 
         // Delete removes profile cleanly
         owner_profile_delete(&fixture.db).unwrap();

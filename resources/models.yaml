@@ -319,6 +319,7 @@ models:
     roles: []
     usd_per_1k_input: 0.002
     usd_per_1k_output: 0.01
+    usd_per_1k_cached_input: 0.0002
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [none, low, medium, high, xhigh]}
@@ -330,6 +331,7 @@ models:
     roles: []
     usd_per_1k_input: 0.008
     usd_per_1k_output: 0.04
+    usd_per_1k_cached_input: 0.0008
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [low, medium, high, xhigh]}
@@ -341,6 +343,7 @@ models:
     roles: []
     usd_per_1k_input: 0.01
     usd_per_1k_output: 0.05
+    usd_per_1k_cached_input: 0.001
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [low, medium, high, xhigh]}
@@ -352,6 +355,7 @@ models:
     roles: []
     usd_per_1k_input: 0.002
     usd_per_1k_output: 0.01
+    usd_per_1k_cached_input: 0.0002
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [none, low, medium, high, xhigh]}
@@ -363,6 +367,7 @@ models:
     roles: []
     usd_per_1k_input: 0.001
     usd_per_1k_output: 0.005
+    usd_per_1k_cached_input: 0.0001
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [none, low, medium, high, xhigh]}
@@ -374,6 +379,7 @@ models:
     roles: []
     usd_per_1k_input: 0.002
     usd_per_1k_output: 0.01
+    usd_per_1k_cached_input: 0.0002
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [none, low, medium, high, xhigh]}
@@ -386,6 +392,7 @@ models:
     roles: []
     usd_per_1k_input: 0.0001
     usd_per_1k_output: 0.0004
+    usd_per_1k_cached_input: 0.00001
     context_window: 1050000
     capabilities: [tool_calling, vision, structured_output, reasoning]
     request_capabilities: {reasoning_efforts: [none, low, medium, high, xhigh]}

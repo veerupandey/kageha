@@ -143,7 +143,7 @@ pub(super) const WORKSPACE_PREFIX: &str = "workspace/";
 pub(super) const WORKSPACE_LIST_FILES: usize = 500;
 pub(super) const WORKSPACE_SCAN_ENTRIES: usize = 20_000;
 /// One ranged `read_file` window. Below the spill bound, so a window is never spilled again.
-pub(super) const WORKSPACE_READ_WINDOW: usize = 28 * 1024;
+pub(super) const WORKSPACE_READ_WINDOW: usize = crate::ui_tool_spill::SPILL_BYTES - 1024;
 
 /// Accepts both `outputs/a.md` and the artifact form `workspace/outputs/a.md`.
 pub(crate) fn workspace_relative(path: &str) -> &str {

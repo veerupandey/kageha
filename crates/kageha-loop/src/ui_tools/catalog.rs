@@ -105,36 +105,34 @@ impl Tools<'_> {
                 vec!["op"],
             ));
             tools.push(spec("scheduled_jobs",
-                "Manage scheduled tasks (`kind='task'`, runs an agent turn) and reminders (`kind='reminder'`, direct notification). Use `delay_minutes` for relative alerts, `timing` (24h HH:MM) for schedules, `run_now`/`run_existing` for immediate runs, and `delivery` (`chat`|`email`|`telegram`|`whatsapp`). Fetch `id` and `revision` before mutating.",
+                "Manage scheduled tasks (`kind='task'`) and reminders (`kind='reminder'`). Use `delay_minutes` or `timing` (24h HH:MM), `run_now`/`run_existing`, and `delivery`. Fetch `id`+`revision` before mutating.",
                 json!({
                     "op":{"type":"string","enum":["create","run_now","run_existing","list","status","update","pause","resume","cancel","delete","devices","teams","models","preferences"]},
                     "id":{"type":"string"},"expected_revision":{"type":"integer"},"timezone":{"type":"string"},
                     "job":{"type":"object","additionalProperties":false,"properties":{
                         "name":{"type":"string"},"instruction":{"type":"string"},
-                        "kind":{"type":"string","enum":["task","reminder"],"description":"'task' runs an agent turn (e.g. morning brief); 'reminder' fires an immediate notification at due time."},
-                        "delay_minutes":{"type":"integer","minimum":1,"maximum":525600,"description":"Relative one-time delay in minutes from now (alternative to timing for 'remind me in N minutes')."},
+                        "kind":{"type":"string","enum":["task","reminder"]},
+                        "delay_minutes":{"type":"integer","minimum":1,"maximum":525600,"description":"One-time delay in minutes from now."},
                         "priority":{"type":"string","enum":["routine","normal","important","urgent"]},
                         "delivery":{"type":"string","enum":["chat","email","telegram","whatsapp","imessage","sms"]},
-                        "inline_report":{"type":"boolean","description":"For email, keep the complete report in the body alongside the requested attachments."},
-                        "required_attachments":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Required .html or .pdf files directly under outputs/, in delivery order. Use {date} for the scheduled local YYYY-MM-DD. An empty array restores standard attachment delivery."},
-                        "exact_attachments":{"type":"boolean","description":"Reject additional output files when the scheduled email must contain exactly the listed attachments."},
-                        "media_followup":{"type":"boolean","description":"Enable optional video for an owner Gmail report when the owner requests this behavior. A late clip goes to the same Gmail thread."},
+                        "inline_report":{"type":"boolean"},
+                        "required_attachments":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Required outputs/*.html|pdf paths ({date} for YYYY-MM-DD)."},
+                        "exact_attachments":{"type":"boolean"},
+                        "media_followup":{"type":"boolean"},
                         "email":{"type":["object","null"],"additionalProperties":false,"properties":{
-                            "account":{"type":["string","null"],"description":"Verified Gmail account ID when the owner explicitly selects it. Null uses the primary Gmail connection."},
-                            "to":{"type":["string","null"],"description":"Exact email address the owner asked to send to. Null uses the verified sending mailbox."}
+                            "account":{"type":["string","null"]},"to":{"type":["string","null"]}
                         }},
-                        "team_id":{"type":["string","null"],"description":"Saved team ID from op=teams. For report jobs."},
-                        "model":{"type":["string","null"],"description":"Model ID from op=models for the report coordinator, including its connection when the owner selected an account. Null restores the coordinator's configured model preferences."},
+                        "team_id":{"type":["string","null"]},
+                        "model":{"type":["string","null"]},
                         "capture":{"type":"object","additionalProperties":false,"required":["app_id","devices"],"properties":{
-                            "app_id":{"type":"string"},"devices":{"type":"array","items":{"type":"string"}},
-                            "window_title":{"type":"string","description":"Exact visible window title when more than one window may match."}
+                            "app_id":{"type":"string"},"devices":{"type":"array","items":{"type":"string"}},"window_title":{"type":"string"}
                         }},
                         "knowledge_bases":{"type":"array","items":{"type":"string"}},
                         "timing":{"type":"object","additionalProperties":false,
                             "properties":{
                                 "cadence":{"type":"string","enum":["once","daily","weekdays","weekly","monthly"]},
-                                "timezone":{"type":"string"},"time":{"type":"string","description":"Local 24-hour HH:MM"},
-                                "start_date":{"type":"string","description":"Local YYYY-MM-DD. Required for once, weekly and monthly, and sets the weekday or day of the month on repeating rules."}
+                                "timezone":{"type":"string"},"time":{"type":"string","description":"HH:MM (24h)"},
+                                "start_date":{"type":"string","description":"YYYY-MM-DD"}
                             }}
                     }}
                 }), vec!["op"]));
@@ -159,11 +157,11 @@ impl Tools<'_> {
         }
         if self.remote.is_null() && crate::ui_shell::available() {
             tools.push(spec("shell",
-                "Run a command in this chat's persistent shell (`zsh`/`bash`, starts in task workspace; network on; install tools as needed). Returns exit_code, stdout/stderr (or `stdout_path`/`stderr_path` if large), duration_ms, and files_changed. Set `background=true` for dev servers/long jobs (injects free `$KAGEHA_PREVIEW_PORT` and returns `suggested_port` to avoid clobbering 5173/8788); `shell_job` management is available through `discover_capabilities`.",
+                "Run a command in this chat's persistent shell (workspace cwd, network on). Returns exit_code, stdout/stderr, duration_ms, files_changed. Set `background=true` for servers (`$KAGEHA_PREVIEW_PORT`, `suggested_port`; discover `shell_job` for management).",
                 json!({"command":{"type":"string","minLength":1,"maxLength":65536},
-                    "timeout_s":{"type":"integer","minimum":1,"maximum":86400,"description":"1–86400 seconds; default 600"},
+                    "timeout_s":{"type":"integer","minimum":1,"maximum":86400},
                     "background":{"type":"boolean"},
-                    "escalate":{"type":"boolean","description":"Request once with additional host write roots; supply reason."},
+                    "escalate":{"type":"boolean","description":"Request extra host write roots; pass reason."},
                     "reason":{"type":"string","maxLength":1024}}),
                 vec!["command"]));
             tools.push(spec("shell_job",
@@ -179,28 +177,28 @@ impl Tools<'_> {
         if self.depth == 0 {
             tools.push(spec(
                 "ask_human",
-                "Ask the user clarifying questions or request a non-secret choice/decision. Call this proactively before acting whenever a request is ambiguous, underspecified, or involves high-impact/irreversible decisions (scope, destructive operations, preferences, target choices) instead of guessing or asking numbered questions in plain prose. Batch 2-4 related questions into one call using `fields` (typically `radio` for single-select or `checkbox` for multi-select), with `question` as a short title and each field's `label` as the exact question text. Put the recommended option first prefixed with `(Recommended)` when a clear default exists. Keep options unnumbered and omit 'Other'—the UI appends an inline custom write-in automatically when `allow_custom` is true (default). Skip for trivial yes/no confirmations, and never ask for credentials or verification codes. By default (`wait=true`), pauses this turn in-place until the user responds and returns their answer directly; set `wait=false` to keep working in the background while waiting.",
+                "Ask the user clarifying questions or non-secret decisions (never credentials/OTPs). Batch related questions in `fields` (`radio`/`checkbox`/etc.); put recommended choice first prefixed `(Recommended)`; omit 'Other' (`allow_custom` defaults true). `wait=true` (default) pauses in-turn for the answer.",
                 json!({
-                    "question":{"type":"string","maxLength":1024,"description":"Short prompt title or single question text."},
-                    "options":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256},"description":"Quick unnumbered choices for a single question. Put the recommended choice first prefixed with '(Recommended)'."},
-                    "fields":{"type":"array","minItems":1,"maxItems":12,"description":"Structured multi-question form; prefer batching related clarifying questions here.","items":{
+                    "question":{"type":"string","maxLength":1024},
+                    "options":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":256}},
+                    "fields":{"type":"array","minItems":1,"maxItems":12,"items":{
                         "type":"object","additionalProperties":false,
                         "required":["id","type","label"],
                         "properties":{
                             "id":{"type":"string","minLength":1,"maxLength":64},
                             "type":{"type":"string","enum":["text","textarea","radio","checkbox","select","confirm"]},
-                            "label":{"type":"string","minLength":1,"maxLength":256,"description":"The exact question text shown to the user."},
+                            "label":{"type":"string","minLength":1,"maxLength":256},
                             "placeholder":{"type":"string","maxLength":256},
                             "required":{"type":"boolean"},
-                            "options":{"type":"array","minItems":1,"maxItems":16,"description":"Unnumbered choices (omit 'Other'). Put the recommended option first prefixed with '(Recommended)'.","items":{
+                            "options":{"type":"array","minItems":1,"maxItems":16,"items":{
                                 "type":"object","additionalProperties":false,
                                 "required":["value","label"],
                                 "properties":{"value":{"type":"string","maxLength":128},"label":{"type":"string","maxLength":256}}
                             }}
                         }
                     }},
-                    "wait":{"type":"boolean","description":"Default true: pause this turn in-place and return the user's answer immediately when they reply. Set false to keep working on independent tasks while waiting."},
-                    "allow_custom":{"type":"boolean","description":"Default true: let the user type a custom text reply alongside preset options or form fields."},
+                    "wait":{"type":"boolean"},
+                    "allow_custom":{"type":"boolean"},
                     "outcome_id":{"type":"string"}
                 }),
                 vec!["question"],
@@ -237,13 +235,9 @@ impl Tools<'_> {
         let linux_desktop = crate::linux_session::mode(&self.remote) == Some("desktop");
         if linux_desktop || (self.remote.is_null() && crate::computer_host::configured()) {
             let desc = if linux_desktop {
-                "Control the chat-owned Linux desktop. action=status (op=info); action=observe captures the display; action=act (op=execute) sends one input (observation_id, method, args)."
+                "Control the chat Linux desktop: status (info), observe (display), act (execute: observation_id, method, args)."
             } else {
-                "Control native macOS/X11 desktop apps directly with one unified tool. \
-action=status (op=apps lists all installed & running apps including /Applications; op=windows|permissions|info|activity|receipt; pass app or pid for windows); \
-action=observe (op=observe|inspect|inspect_region; pass app name/bundle_id OR pid+window_id — defaults to foreground mode, returns observation_id + elements + screenshot); \
-action=act (op=execute|execute_batch|launch_app; execute takes observation_id + method [click|double_click|move|type_text|press_key|set_value|scroll|drag|focus_window|paste] + args; type_text/set_value work on both native and Electron/WebView apps and auto-focus the window; execute_batch can chain click + type_text + press_key in one call; launch_app takes bundle_id); \
-action=release frees the lease."
+                "Control native macOS/X11 desktop apps: status (apps|windows|permissions|info|activity|receipt), observe (observe|inspect|inspect_region by app or pid+window_id), act (execute|execute_batch|launch_app with observation_id, method [click|double_click|move|type_text|press_key|set_value|scroll|drag|focus_window|paste], args), release."
             };
             tools.push(json!({
                 "type": "function",
@@ -255,7 +249,7 @@ action=release frees the lease."
                         "properties": {
                             "action": {"type": "string", "enum": ["status", "observe", "act", "release"]},
                             "op": {"type": "string", "enum": ["info", "permissions", "apps", "windows", "activity", "receipt", "observe", "inspect", "inspect_region", "execute", "execute_batch", "request_control", "launch_app"]},
-                            "app": {"type": "string", "description": "App name or bundle ID (e.g. 'Comet', 'Calculator', 'com.apple.Notes') for observe/inspect/windows."},
+                            "app": {"type": "string"},
                             "pid": {"type": "integer", "minimum": 1},
                             "window_id": {"type": "integer", "minimum": 1},
                             "mode": {"type": "string", "enum": ["foreground", "background", "virtual"]},
@@ -276,11 +270,11 @@ action=release frees the lease."
         }
         tools.push(one_arg_spec("web_search"));
         if browser_client::configured() {
-            tools.push(spec("web_fetch", "Fetch a public HTTPS URL without opening a user tab. Use `source_id` + `offset`/`search_phrase` to paginate retained text, or `records` to extract scalar fields from JSON feeds. Use `browser` for interactive or signed-in pages.", json!({"url":{"type":"string","maxLength":2048},"source_id":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"window_chars":{"type":"integer","minimum":1,"maximum":8000},"search_phrase":{"type":"string","minLength":1,"maxLength":200},
+            tools.push(spec("web_fetch", "Fetch a public HTTPS URL (paginate via `source_id`+`offset`/`search_phrase`, or extract JSON via `records`). Use `browser` for interactive/signed-in pages.", json!({"url":{"type":"string","maxLength":2048},"source_id":{"type":"string","maxLength":128},"offset":{"type":"integer","minimum":0},"window_chars":{"type":"integer","minimum":1,"maximum":8000},"search_phrase":{"type":"string","minLength":1,"maxLength":200},
                 "records":{"type":"object","additionalProperties":false,"required":["array_pointer","fields"],"properties":{
-                    "array_pointer":{"type":"string","maxLength":200,"description":"JSON Pointer to the array, or an empty string for a root array."},
-                    "fields":{"type":"object","minProperties":1,"maxProperties":8,"additionalProperties":{"type":"string","maxLength":200},"description":"Output field names and their JSON Pointers relative to each record."},
-                    "contains":{"type":"object","additionalProperties":false,"required":["pointer","text"],"properties":{"pointer":{"type":"string","maxLength":200},"text":{"type":"string","minLength":1,"maxLength":200}},"description":"Optional case-insensitive substring match on a string field."}}}
+                    "array_pointer":{"type":"string","maxLength":200},
+                    "fields":{"type":"object","minProperties":1,"maxProperties":8,"additionalProperties":{"type":"string","maxLength":200}},
+                    "contains":{"type":"object","additionalProperties":false,"required":["pointer","text"],"properties":{"pointer":{"type":"string","maxLength":200},"text":{"type":"string","minLength":1,"maxLength":200}}}}}
             }), vec![]));
             let eligible_mcp = self.mcp_catalog();
             let protected_mailboxes: Vec<String> = crate::ui_mcp::catalog(self.db).unwrap_or_default().iter().filter_map(|row| {
@@ -425,8 +419,7 @@ action=release frees the lease."
         for tool in &mut tools {
             let cacheable = capability(tool["function"]["name"].as_str().unwrap_or("")).cacheable;
             if let Some(properties) = tool["function"]["parameters"]["properties"].as_object_mut().filter(|_| cacheable) {
-                properties.insert("refresh".into(), json!({"type":"boolean",
-                    "description":"Read again instead of reusing the result of an identical earlier call in this request."}));
+                properties.insert("refresh".into(), json!({"type":"boolean","description":"Bypass read cache."}));
             }
         }
         tools.retain(|tool| {
@@ -448,9 +441,9 @@ action=release frees the lease."
         }
         tools
     }
-    /// The canvas board belongs to the user's chat: only the main agent of a local turn draws on it.
+    /// The canvas board belongs to the user's chat: only the main agent of a local WebUI turn draws on it.
     pub(super) fn canvas_allowed(&self) -> bool {
-        self.depth == 0 && self.remote.is_null()
+        self.depth == 0 && self.remote.is_null() && !self.headless_ui
     }
     pub(super) fn scheduled_tool_allowed(&self, name: &str) -> bool {
         !self.scheduled || scheduled_tool(name) || self.scheduled_team_coordinator

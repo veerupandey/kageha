@@ -25,7 +25,15 @@ pub(crate) fn price_next_call(db: &Database, turn: &str, model: Option<&str>) {
         let connection = db.lock().ok()?;
         let row = crate::ui_settings::model_record(&connection, id).ok()??;
         let catalog = ui_store::get(&connection, "catalog-model", id).ok().flatten();
-        Some((task_scope(&connection, turn).ok()?, catalog.filter(|catalog| catalog["model"] == row["model"]).unwrap_or(row)))
+        let mut entry = catalog.filter(|catalog| catalog["model"] == row["model"]).unwrap_or(row);
+        if entry["usd_per_1k_input"].as_f64().is_none()
+            && entry["model"].as_str().is_some_and(|m| m.ends_with(":free"))
+        {
+            entry["usd_per_1k_input"] = json!(0.0);
+            entry["usd_per_1k_output"] = json!(0.0);
+            entry["usd_per_1k_cached_input"] = json!(0.0);
+        }
+        Some((task_scope(&connection, turn).ok()?, entry))
     });
     CALL_PRICES.with(|slot| *slot.borrow_mut() = prices.map(|(scope, prices)| (Arc::downgrade(db), scope, prices)));
 }

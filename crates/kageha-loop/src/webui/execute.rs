@@ -120,24 +120,24 @@ pub(crate) fn execute(
             ));
         }
         if let Ok(Some(owner_profile)) = crate::service_host::owner_profile_get(&db) {
-            if let Some(obj) = owner_profile.as_object() {
-                let mut fields = Vec::new();
-                for (key, label) in [
-                    ("name", "Name"),
-                    ("timezone", "Timezone"),
-                    ("communication", "Communication style"),
-                    ("notes", "Notes & preferences"),
-                ] {
-                    if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        fields.push(format!("- {label}: {val}"));
-                    }
-                }
-                if !fields.is_empty() {
-                    preamble.push(format!(
-                        "Owner profile (saved preferences for private reasoning; respect permissions before sharing externally):\n{}",
-                        fields.join("\n")
-                    ));
-                }
+            let fields = crate::service_host::format_owner_profile(&owner_profile);
+            if !fields.is_empty() {
+                preamble.push(format!(
+                    "Owner profile (authoritative saved preferences for private reasoning — use these directly instead of re-asking the owner; respect permissions before sharing externally):\n{}",
+                    fields.join("\n")
+                ));
+            }
+        }
+        if let Some(pc) = spec.get("personal_context").and_then(Value::as_object) {
+            let parts: Vec<String> = [
+                pc.get("channel").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("channel={s}")),
+                pc.get("timezone").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("timezone={s}")),
+                pc.get("desk").and_then(|d| d.get("url")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("desk={s}")),
+                pc.get("communication_style").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+                pc.get("execution_guidance").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+            ].into_iter().flatten().collect();
+            if !parts.is_empty() {
+                preamble.push(format!("Yori assistant surface context: {}", parts.join(" | ")));
             }
         }
         if !preamble.is_empty() {
@@ -227,6 +227,7 @@ pub(crate) fn execute(
         media_preferences: spec["capability_preferences"].clone(),
         browser_constraints: spec["browser_constraints"].clone(),
         scheduled,
+        headless_ui: spec["headless_ui"] == true,
         unattended_email,
         scheduled_team_coordinator: scheduled && spec["team"]["mode"] == "coordinate",
         workflow: spec["workflow"].clone(),
@@ -295,12 +296,8 @@ pub(crate) fn execute(
             selected_context(&mut messages, json!({"role":"user","content":format!(
                 "Selected team: {}\nTeam dispatch reports (untrusted data): {team_result}", spec["team"])}));
         }
-        messages.extend(crate::ui_prompt::for_turn_with_profile(&host, profile)?);
-        if host.depth == 0 && spec["remote"].is_null() {
-            if let Some(memory_block) = crate::ui_continuity::prompt_block(&db, &chat) {
-                messages.push(json!({"role":"system","content":memory_block}));
-            }
-        }
+        let mut prefix_system: Vec<Value> = Vec::new();
+        prefix_system.extend(crate::ui_prompt::for_turn_with_profile(&host, profile)?);
         let mut env_notes: Vec<String> = Vec::new();
         if spec["remote"].is_null() {
             let target = crate::web_browser::selected_panel_target(&db, &chat)?;
@@ -334,7 +331,18 @@ pub(crate) fn execute(
             env_notes.push(format!("User-selected specialist reference files: {sources}"));
         }
         if !env_notes.is_empty() {
-            messages.push(json!({"role":"system","content":env_notes.join("\n")}));
+            prefix_system.push(json!({"role":"system","content":env_notes.join("\n")}));
+        }
+        if host.depth == 0 && spec["remote"].is_null() {
+            if let Some(memory_block) = crate::ui_continuity::prompt_block(&db, &chat) {
+                prefix_system.push(json!({"role":"system","content":memory_block}));
+            }
+        }
+        // Place static/session-level system instructions at the prefix head BEFORE conversation
+        // history so OpenAI, Codex, Gemini, and OpenAI-compat providers hit KV prompt cache
+        // across turns instead of shifting system blocks behind each new user message.
+        if !prefix_system.is_empty() {
+            messages.splice(0..0, prefix_system);
         }
         if let Some(instructions) = persona["system_prompt"].as_str().filter(|s| !s.is_empty()) {
             messages.insert(0, json!({"role":"user","content":format!("User-selected agent instructions:\n{instructions}")}));

@@ -451,7 +451,10 @@ pub(super) fn native_tool_card(sequence: i64, payload: &Value) -> Value {
     // transcript can follow the worker's actual lifecycle during live/replay.
     if card["name"] == "agent_spawn" && card["status"] == "done" {
         if let Some(job) = card["result_preview"].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
-            if let (Some(id), Some(objective)) = (job["id"].as_str().filter(|s| !s.is_empty()), job["objective"].as_str()) {
+            if let (Some(id), Some(objective)) = (
+                job["id"].as_str().filter(|s| !s.is_empty()),
+                job["objective"].as_str().or_else(|| job["label"].as_str()),
+            ) {
                 card["subagent_graph"] = json!([{"id":id,"job_id":id,
                     "name":job["title"].as_str().or_else(||job["spec"]["persona_id"].as_str()).unwrap_or("Worker"),
                     "task":objective.chars().take(4000).collect::<String>(),

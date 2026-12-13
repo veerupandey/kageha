@@ -132,126 +132,54 @@ pub(crate) fn browser_spec() -> Value {
         "type": "function",
         "function": {
             "name": "browser",
-            "description": "Control the live Browser panel (private), signed-in browsers (Chrome, Comet, Safari, Brave, Arc, Edge), or headless Chromium. Omit mode for the active target (live Browser panel for interactive chats and parallel subagents, each with its own tab; headless for scheduled runs) or pass mode explicitly (private, signed_in, browser id, headless). Primitives: status, tab (open/navigate/select/close/list/back/forward/reload), observe (DOM + optional screenshot/console/network), run (js, cdp, viewport, input, wait, dialog, download_dir), handoff (human login/2FA/CAPTCHA on this tab; wait=true pauses in-turn until returned). `kageha browser` also works in `shell`.",
+            "description": "Control private Browser panel, signed-in browsers (chrome/comet/safari/brave/arc/edge), or headless Chromium (omit mode for default). Actions: status, tab, observe (DOM+optional screenshot/console/network), run (js/cdp/viewport/input/wait/dialog/download_dir), handoff (human login/2FA/CAPTCHA; wait=true pauses in-turn). `kageha browser` also works in `shell`.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "mode": {
-                        "type": "string",
-                        "maxLength": 32,
-                        "description": "Optional browser target (omit to use default live Browser panel in chat): 'private', 'signed_in', a browser id from status (e.g. 'chrome', 'comet', 'safari', 'brave', 'arc', 'edge'), or 'headless'."
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "tab", "observe", "run", "handoff"]
-                    },
-                    "tab_op": {
-                        "type": "string",
-                        "enum": ["open", "navigate", "select", "close", "list", "back", "forward", "reload"],
-                        "description": "Operation for action='tab'."
-                    },
-                    "url": {
-                        "type": "string",
-                        "maxLength": 2048,
-                        "description": "HTTP(S) URL. With tab_op='open', opens a new tab; with observe/run, opens or navigates first."
-                    },
-                    "tab": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "Tab handle from status/tab list (or 'all' when closing headless tabs)."
-                    },
-                    "frame": {
-                        "type": "string",
-                        "maxLength": 128,
-                        "description": "Optional child frame ID from observe.frames to target a cross-origin iframe in observe or run."
-                    },
-                    "screenshot": {
-                        "type": "boolean",
-                        "description": "With action='observe', also save a screenshot artifact for view_image."
-                    },
-                    "screenshot_name": {
-                        "type": "string",
-                        "maxLength": 96,
-                        "description": "Optional filename ending in .jpg or .png for the screenshot artifact."
-                    },
-                    "full_page": {
-                        "type": "boolean",
-                        "description": "With action='observe' and screenshot=true, capture the full scrollable page."
-                    },
+                    "mode": { "type": "string", "maxLength": 32, "description": "private|signed_in|<browser_id>|headless" },
+                    "action": { "type": "string", "enum": ["status", "tab", "observe", "run", "handoff"] },
+                    "tab_op": { "type": "string", "enum": ["open", "navigate", "select", "close", "list", "back", "forward", "reload"] },
+                    "url": { "type": "string", "maxLength": 2048 },
+                    "tab": { "type": "string", "maxLength": 128 },
+                    "frame": { "type": "string", "maxLength": 128 },
+                    "screenshot": { "type": "boolean" },
+                    "screenshot_name": { "type": "string", "maxLength": 96 },
+                    "full_page": { "type": "boolean" },
                     "clip": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["x", "y", "width", "height"],
+                        "type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
                         "properties": {
-                            "x": { "type": "integer", "minimum": 0 },
-                            "y": { "type": "integer", "minimum": 0 },
-                            "width": { "type": "integer", "minimum": 1 },
-                            "height": { "type": "integer", "minimum": 1 }
-                        },
-                        "description": "With action='observe' and screenshot=true, capture a specific pixel region."
+                            "x": { "type": "integer", "minimum": 0 }, "y": { "type": "integer", "minimum": 0 },
+                            "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 }
+                        }
                     },
-                    "console": {
-                        "type": "boolean",
-                        "description": "With action='observe', include recent console warnings/errors."
-                    },
-                    "network": {
-                        "type": "boolean",
-                        "description": "With action='observe', include recent/failed network requests (redacted)."
-                    },
-                    "js": {
-                        "type": "string",
-                        "maxLength": 24576,
-                        "description": "With action='run', JavaScript expression/IIFE evaluated directly in the page (supports await)."
-                    },
+                    "console": { "type": "boolean" },
+                    "network": { "type": "boolean" },
+                    "js": { "type": "string", "maxLength": 24576, "description": "JS expression/IIFE (supports await)." },
                     "cdp": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["method"],
-                        "properties": {
-                            "method": { "type": "string", "maxLength": 128 },
-                            "params": { "type": "object" }
-                        },
-                        "description": "With action='run', page-scoped CDP command on Chromium tabs."
+                        "type": "object", "additionalProperties": false, "required": ["method"],
+                        "properties": { "method": { "type": "string", "maxLength": 128 }, "params": { "type": "object" } }
                     },
                     "viewport": {
-                        "type": "object",
-                        "additionalProperties": false,
+                        "type": "object", "additionalProperties": false,
                         "properties": {
                             "width": { "type": "integer", "minimum": 100, "maximum": 3840 },
                             "height": { "type": "integer", "minimum": 100, "maximum": 3840 },
                             "dpr": { "type": "number", "minimum": 1.0, "maximum": 3.0 },
                             "mobile": { "type": "boolean" },
                             "mode": { "type": "string", "enum": ["panel", "desktop", "mobile"] }
-                        },
-                        "description": "With action='run', persist viewport size/emulation across steps."
+                        }
                     },
                     "input": {
                         "type": "object",
-                        "description": "With action='run', real input: click (selector/ref or {target?,x?,y?,button?,click_count?}), double_click, right_click, hover, drag ({from,to,steps?}), fill ({target,text}), type ({target?,text,clear?,submit?}), select_option ({target,value?,label?,index?}), press (key/chord incl. F1-F12, Insert, Return, cmd/ctrl/opt), scroll ({target?,delta_x?,delta_y?,x?,y?}), upload ({target,path} or {target,paths:[...]})."
+                        "description": "click|double_click|right_click|hover|drag({from,to,steps?})|fill({target,text})|type({target?,text,clear?,submit?})|select_option({target,value?,label?,index?})|press|scroll({target?,delta_x?,delta_y?,x?,y?})|upload({target,path|paths})"
                     },
-                    "wait": {
-                        "description": "With action='run', object {selector?,text?,url?,timeout_ms?} to wait for a page condition. With action='handoff', boolean true to pause in-turn until the user returns browser control (works even when the user already holds control)."
-                    },
+                    "wait": { "description": "run: {selector?,text?,url?,timeout_ms?}; handoff: true to pause until returned." },
                     "dialog": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["accept"],
-                        "properties": {
-                            "accept": { "type": "boolean" },
-                            "prompt_text": { "type": "string", "maxLength": 2048 }
-                        },
-                        "description": "With action='run', accept or dismiss an active JS alert/confirm/prompt dialog."
+                        "type": "object", "additionalProperties": false, "required": ["accept"],
+                        "properties": { "accept": { "type": "boolean" }, "prompt_text": { "type": "string", "maxLength": 2048 } }
                     },
-                    "download_dir": {
-                        "type": "string",
-                        "maxLength": 256,
-                        "description": "With action='run', optional relative subdir under outputs/downloads for workspace-confined downloads."
-                    },
-                    "reason": {
-                        "type": "string",
-                        "maxLength": 200,
-                        "description": "With action='handoff', what the user should complete on the tab."
-                    }
+                    "download_dir": { "type": "string", "maxLength": 256 },
+                    "reason": { "type": "string", "maxLength": 200 }
                 },
                 "required": ["action"]
             }

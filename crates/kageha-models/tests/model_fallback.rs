@@ -295,3 +295,49 @@ fn interactive_chain_patience_bounds_retries_and_emits_non_secret_route() {
     assert_eq!(routes.len(), 7);
     assert!(routes.iter().all(|r| r.starts_with("openai_compat@127.0.0.1#")));
 }
+
+#[test]
+fn shared_route_health_fast_failover_skips_429_retries_and_demotes_across_turns() {
+    let health = Arc::new(kageha_models::RouteHealth::new());
+    let (url, server) = serve(vec![
+        // Turn 1: primary 429 -> fast failover directly to backup (0 retries on primary) -> backup OK
+        error("429 Too Many Requests", "Retry-After: 60\r\n"),
+        ok("turn-1-backup"),
+        // Turn 2 (fresh HttpModel sharing RouteHealth): backup tried FIRST -> 1 call OK
+        ok("turn-2-backup"),
+        // Turn 3 (both cooled): backup gets 429; since primary is ALSO cooled, backup retains retries (1+3) then falls back to primary
+        error("429 Too Many Requests", "Retry-After: 60\r\n"),
+        error("429 Too Many Requests", "Retry-After: 60\r\n"),
+        error("429 Too Many Requests", "Retry-After: 60\r\n"),
+        error("429 Too Many Requests", "Retry-After: 60\r\n"),
+        ok("turn-3-recovered"),
+    ]);
+
+    let turn1 = chain(&url, &["primary", "backup"], true);
+    let m1 = turn1.model.with_route_health(health.clone()).with_fast_failover(true);
+    let r1 = ask(&m1, Role::Executor, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r1, "turn-1-backup");
+
+    let turn2 = chain(&url, &["primary", "backup"], true);
+    let m2 = turn2.model.with_route_health(health.clone()).with_fast_failover(true);
+    let r2 = ask(&m2, Role::Executor, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r2, "turn-2-backup");
+
+    // Turn 3: backup gets 429 -> primary is also cooled, so backup does NOT skip to empty; falls back to primary and succeeds
+    let turn3 = chain(&url, &["primary", "backup"], true);
+    let m3 = turn3
+        .model
+        .with_route_health(health.clone())
+        .with_fast_failover(true)
+        .with_chain_patience(Duration::ZERO);
+    let r3 = ask(&m3, Role::Executor, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r3, "turn-3-recovered");
+
+    let seen = models(server.join().unwrap());
+    // Turn 1: [primary, backup], Turn 2: [backup], Turn 3: [backup, primary] (backup failed -> primary succeeded)
+    assert_eq!(seen[0], "primary");
+    assert_eq!(seen[1], "backup");
+    assert_eq!(seen[2], "backup");
+    assert_eq!(seen[3], "backup");
+    assert_eq!(*seen.last().unwrap(), "primary");
+}

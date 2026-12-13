@@ -368,7 +368,7 @@ impl Server {
         {
             return false;
         }
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(600);
         let mut completed = false;
         while Instant::now() < deadline {
             if control.check().is_err() {
@@ -381,7 +381,12 @@ impl Server {
                 match self.output.recv_timeout(wait) {
                     Ok(Ok(ev)) => ev,
                     Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if completed {
+                            break;
+                        }
+                        continue;
+                    }
                 }
             };
             let params = &event["params"];
@@ -390,16 +395,25 @@ impl Server {
             }
             match event["method"].as_str() {
                 Some("thread/tokenUsage/updated") if params["turnId"] == turn => {
-                    let last = &params["tokenUsage"]["last"];
+                    let bucket = if params["tokenUsage"]["last"].is_object() {
+                        &params["tokenUsage"]["last"]
+                    } else {
+                        &params["tokenUsage"]["total"]
+                    };
                     *usage = Some(kageha_core::contracts::execution::ModelUsage {
-                        input_tokens: last["inputTokens"].as_u64(),
-                        output_tokens: last["outputTokens"].as_u64(),
-                        cached_tokens: last["cachedInputTokens"].as_u64(),
+                        input_tokens: bucket["inputTokens"].as_u64(),
+                        output_tokens: bucket["outputTokens"].as_u64(),
+                        cached_tokens: bucket["cachedInputTokens"].as_u64(),
                     });
+                    if completed {
+                        break;
+                    }
                 }
                 Some("turn/completed") if params["turn"]["id"] == turn => {
                     completed = true;
-                    break;
+                    if usage.is_some() {
+                        break;
+                    }
                 }
                 _ => {}
             }

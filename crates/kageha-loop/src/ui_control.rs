@@ -14,23 +14,23 @@ const ALLOWED_KEYS: &[&str] = &[
     "preview_job_id", "preview_title", "panel_size", "sidebar", "message", "tone",
 ];
 
-pub(crate) const DESCRIPTION: &str = "Control the workspace UI directly: open/close/focus right-panel surfaces (preview, canvas, files, browser, computer, docker, subagents), preview a built static web app directory (`preview_dir`, e.g. 'outputs/app/dist') or live loopback dev server (`preview_port` + optional `preview_job_id`), jump to a file and optional line number in Files, focus a Canvas block, resize the right panel (compact/default/wide/fullscreen) or collapse the sidebar for visual room, or show a brief status toast.";
+pub(crate) const DESCRIPTION: &str = "Control workspace UI panels (preview via preview_dir/preview_port, files via path+line, canvas via block_id, browser, computer, docker, subagents), resize panel_size, toggle sidebar, or show toast.";
 
 pub(crate) fn properties() -> Value {
     json!({
         "action": { "type": "string", "enum": ACTIONS },
-        "surface": { "type": "string", "enum": SURFACES, "description": "Right-panel surface to open or focus." },
-        "path": { "type": "string", "maxLength": 512, "description": "Relative session/workspace file path when opening surface='files'." },
-        "line": { "type": "integer", "minimum": 1, "maximum": 1_000_000, "description": "Optional 1-based line number to highlight in Files." },
-        "block_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$", "description": "Canvas block id to scroll into view when focusing surface='canvas'." },
-        "preview_dir": { "type": "string", "maxLength": 512, "description": "Relative workspace directory (e.g. 'outputs/my-app/dist') to serve interactively in surface='preview'." },
-        "preview_port": { "type": "integer", "minimum": 1024, "maximum": 65535, "description": "Loopback port of a running local server (avoid 5173/8788) to proxy interactively in surface='preview'." },
-        "preview_job_id": { "type": "string", "maxLength": 64, "description": "Optional background shell_job id backing preview_port so the UI can stop it." },
-        "preview_title": { "type": "string", "maxLength": 120, "description": "Optional display title for the Preview toolbar." },
-        "panel_size": { "type": "string", "enum": PANEL_SIZES, "description": "Resize or expand the right workspace panel." },
-        "sidebar": { "type": "string", "enum": SIDEBAR_STATES, "description": "Optional left sidebar visibility." },
-        "message": { "type": "string", "maxLength": 160, "description": "Short toast text when action='toast'." },
-        "tone": { "type": "string", "enum": TOAST_TONES, "description": "Toast tone (default 'info')." }
+        "surface": { "type": "string", "enum": SURFACES },
+        "path": { "type": "string", "maxLength": 512 },
+        "line": { "type": "integer", "minimum": 1, "maximum": 1_000_000 },
+        "block_id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "preview_dir": { "type": "string", "maxLength": 512 },
+        "preview_port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "preview_job_id": { "type": "string", "maxLength": 64 },
+        "preview_title": { "type": "string", "maxLength": 120 },
+        "panel_size": { "type": "string", "enum": PANEL_SIZES },
+        "sidebar": { "type": "string", "enum": SIDEBAR_STATES },
+        "message": { "type": "string", "maxLength": 160 },
+        "tone": { "type": "string", "enum": TOAST_TONES }
     })
 }
 

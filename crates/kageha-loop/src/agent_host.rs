@@ -11,6 +11,7 @@ pub(crate) struct DatabaseState {
     /// The file path that keys batched stream chunks; `None` for in-memory databases.
     pub(crate) events_key: Option<String>,
     pub(crate) profiles: Arc<dyn Repository>,
+    pub(crate) route_health: Arc<kageha_models::RouteHealth>,
 }
 impl DatabaseState {
     pub(crate) fn open(connection: Connection) -> io::Result<Database> {
@@ -100,6 +101,7 @@ impl DatabaseState {
             events_key,
             connection: Mutex::new(connection),
             profiles,
+            route_health: Arc::new(kageha_models::RouteHealth::new()),
         }))
     }
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Connection>> {

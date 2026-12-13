@@ -122,6 +122,17 @@ pub(crate) fn saved(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result
     } else {
         None
     };
+    let request_budget: Value = db
+        .query_row(
+            "SELECT json_extract(result,'$.request_budget') FROM ui_runtime_results WHERE turn=? AND json_valid(result)",
+            [turn],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .or_else(|| crate::ui_persistence::snapshot(db, turn).ok())
+        .unwrap_or(Value::Null);
     let mut result = json!({
         "session_id":chat, "turn_id":turn, "status":status, "objective":objective,
         "response":answer.filter(|answer| !answer.trim().is_empty()),
@@ -131,6 +142,7 @@ pub(crate) fn saved(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result
         "unconfirmed_action":unconfirmed,
         "scheduled_email":ui_schedules::email_delivery_status(db, chat, turn)?,
         "whatsapp_delivery":Value::Null,
+        "request_budget":request_budget,
     });
     if request.starts_with(ui_email::REQUEST_PREFIX) {
         if let Some(delivery) = ui_email::delivery_status(db, turn)? {

@@ -1,5 +1,29 @@
 use super::*;
 
+/// Model-facing worker summary: keeps identity, status, result, and artifacts while
+/// omitting echoed `objective`, UI controls, and `progress.last_tool` (raw tool cards).
+fn compact_job(job: Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for k in ["id", "state", "label", "session_id"] {
+        if let Some(v) = job.get(k).filter(|v| !v.is_null()) { out.insert(k.into(), v.clone()); }
+    }
+    if let Some(v) = job.get("title").filter(|v| v.as_str().is_some_and(|s| !s.is_empty())) { out.insert("title".into(), v.clone()); }
+    if let Some(persona) = job["spec"]["persona_id"].as_str() { out.insert("spec".into(), json!({"persona_id": persona})); }
+    if job["workspace"]["mode"] == "worktree" { out.insert("workspace".into(), job["workspace"].clone()); }
+    if job["artifacts"].as_array().is_some_and(|a| !a.is_empty()) { out.insert("artifacts".into(), job["artifacts"].clone()); }
+    if job["result"].as_object().is_some_and(|m| !m.is_empty()) { out.insert("result".into(), job["result"].clone()); }
+    if job["error"]["code"].as_str().is_some_and(|s| !s.is_empty()) || !job["error"]["approval_id"].is_null() {
+        out.insert("error".into(), job["error"].clone());
+    }
+    if !job["question"].is_null() { out.insert("question".into(), job["question"].clone()); }
+    if matches!(job["state"].as_str(), Some("queued" | "running" | "cancelling" | "waiting_input")) {
+        let mut prog = json!({"steps": job["progress"]["steps"]});
+        if !job["progress"]["current_tool"].is_null() { prog["current_tool"] = job["progress"]["current_tool"].clone(); }
+        out.insert("progress".into(), prog);
+    }
+    Value::Object(out)
+}
+
 impl Tools<'_> {
     /// Returns the browser tool spec(s) for this turn: lean `browser` (+ conditional `browser_secret`)
     /// on interactive/unattended turns, or the legacy workflow-scoped suite when constrained.
@@ -594,7 +618,7 @@ impl Tools<'_> {
                 Some(self.turn),
                 &options,
             )
-            .map(|v| v.to_string())
+            .map(|v| compact_job(v).to_string())
             .map_err(api_failure);
         }
         if name == "agent_handoff_preview" {
@@ -655,13 +679,15 @@ impl Tools<'_> {
             host.supervisor.flush().map_err(io::Error::other)?;
             if name == "agent_wait" {
                 return crate::ui_jobs::get(self.db, &ids[0])
-                    .map(|v| v.to_string())
+                    .map(|v| compact_job(v).to_string())
                     .map_err(api_failure);
             }
             let jobs = finished
                 .iter()
                 .map(|run| {
-                    crate::ui_jobs::get(self.db, run.spec.input["configuration"]["job_id"].as_str().unwrap_or(&run.spec.id)).map_err(api_failure)
+                    crate::ui_jobs::get(self.db, run.spec.input["configuration"]["job_id"].as_str().unwrap_or(&run.spec.id))
+                        .map(compact_job)
+                        .map_err(api_failure)
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             if name == "agent_wait_all" {
@@ -683,7 +709,7 @@ impl Tools<'_> {
                     .map(|v| v.to_string())
                     .map_err(api_failure);
             }
-            return Ok(job.to_string());
+            return Ok(compact_job(job).to_string());
         }
         if matches!(
             name,

@@ -48,7 +48,7 @@ pub(crate) const BLOCK_TYPES: &[&str] = &[
 // Retained for stored boards and patches from older clients.
 const LEGACY_BLOCK_TYPES: &[&str] = &["list", "steps", "timeline", "kv", "link-card", "svg"];
 
-pub(crate) const DESCRIPTION: &str = "Canvas stores typed blocks in the right panel or inline in a reply. Layouts: bento, stack, grid, stage. Blocks: markdown, kpi, table, chart, image, code, callout, actions, html, controls. HTML runs in a themeable sandbox with auto-height and declared actions. Panel size and visibility are configurable.";
+pub(crate) const DESCRIPTION: &str = "Render typed blocks (incl. html) in right panel or inline (`surface`, layouts: bento/stack/grid/stage).";
 
 type Rejection = (String, String);
 
@@ -57,39 +57,26 @@ pub(crate) fn properties() -> Value {
     let id = json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"});
     json!({
         "action":{"type":"string","enum":ACTIONS},
-        "surface":{"type":"string","enum":SURFACES,"description":"Target 'panel' (right Canvas inspector, default) or 'inline' (flush inside this chat turn)."},
-        "panel":{"type":"object","additionalProperties":false,"properties":{
-            "open":{"type":"boolean"},
-            "size":{"type":"string","enum":PANEL_SIZES}
-        },"description":"Optional right-panel sizing/visibility hint for panel surface."},
-        "title":{"type":"string","maxLength":120,"description":"Board title."},
+        "surface":{"type":"string","enum":SURFACES},
+        "panel":{"type":"object","additionalProperties":false,"properties":{"open":{"type":"boolean"},"size":{"type":"string","enum":PANEL_SIZES}}},
+        "title":{"type":"string","maxLength":120},
         "layout":{"type":"object","additionalProperties":false,"properties":{
-            "mode":{"type":"string","enum":LAYOUT_MODES},
-            "gap":{"type":"string","enum":["sm","md","lg"]},
-            "density":{"type":"string","enum":["comfortable","compact"]}
+            "mode":{"type":"string","enum":LAYOUT_MODES},"gap":{"type":"string","enum":["sm","md","lg"]},"density":{"type":"string","enum":["comfortable","compact"]}
         }},
-        "blocks":{"type":"array","maxItems":MAX_BLOCKS_PER_CALL,"description":"Blocks for set/upsert, or partial blocks (id plus changed fields) for patch.",
+        "blocks":{"type":"array","maxItems":MAX_BLOCKS_PER_CALL,
             "items":{"type":"object","properties":{
-                "id":id,
-                "type":{"type":"string","enum":BLOCK_TYPES},
-                "title":{"type":"string","maxLength":120},
-                "subtitle":{"type":"string","maxLength":200},
-                "size":{"type":"string","enum":SIZES},
-                "aspect":{"type":"string","enum":ASPECTS},
-                "priority":{"type":"integer","minimum":-1000,"maximum":1000},
-                "group":{"type":"string","maxLength":40},
-                "tone":{"type":"string","enum":TONES},
-                "emphasis":{"type":"string","enum":EMPHASES},
-                "icon":{"type":"string","enum":ICONS},
+                "id":id,"type":{"type":"string","enum":BLOCK_TYPES},
+                "title":{"type":"string","maxLength":120},"subtitle":{"type":"string","maxLength":200},
+                "size":{"type":"string","enum":SIZES},"aspect":{"type":"string","enum":ASPECTS},
+                "priority":{"type":"integer","minimum":-1000,"maximum":1000},"group":{"type":"string","maxLength":40},
+                "tone":{"type":"string","enum":TONES},"emphasis":{"type":"string","enum":EMPHASES},"icon":{"type":"string","enum":ICONS},
                 "placement":{"type":"object","additionalProperties":false,"properties":{
-                    "col":{"type":"integer","minimum":1,"maximum":12},
-                    "row":{"type":"integer","minimum":1,"maximum":200},
-                    "colSpan":{"type":"integer","minimum":1,"maximum":12},
-                    "rowSpan":{"type":"integer","minimum":1,"maximum":12}
+                    "col":{"type":"integer","minimum":1,"maximum":12},"row":{"type":"integer","minimum":1,"maximum":200},
+                    "colSpan":{"type":"integer","minimum":1,"maximum":12},"rowSpan":{"type":"integer","minimum":1,"maximum":12}
                 }},
-                "data":{"type":"object","description":"markdown {text}; kpi {label,value,delta?,trend?,sparkline?}; table {columns:[{key,label,align?}],rows,maxRows?}; chart {kind:line|bar|area|pie|scatter,series:[{name,points:[[x,y]]}],xLabel?,yLabel?}; image {src,alt,fit?}; code {language,text}; callout {text,tone?}; actions {buttons:[{id,label,style?}]}; controls {actionId,submitLabel?,fields:[{id,type:select|toggle|range|text|segmented,label,value?,options?,min?,max?,step?,placeholder?}]}; html {html,height?,maxHeight?,autoHeight?,actions?:[{id,label,style?}],assets?:[{key,path}]}. HTML has theme tokens, auto-resize, and kagehaCanvas.setPayload/action for declared host actions."}
+                "data":{"type":"object","description":"markdown{text}|kpi{label,value,delta?,trend?,sparkline?}|table{columns,rows,maxRows?}|chart{kind,series,xLabel?,yLabel?}|image{src,alt,fit?}|code{language,text}|callout{text,tone?}|actions{buttons}|controls{actionId,submitLabel?,fields}|html{html,height?,maxHeight?,autoHeight?,actions?,assets?}"}
             },"required":["id"]}},
-        "ids":{"type":"array","maxItems":MAX_BLOCKS_PER_CALL,"items":id,"description":"Block ids for remove or focus (focus uses the first)."}
+        "ids":{"type":"array","maxItems":MAX_BLOCKS_PER_CALL,"items":id}
     })
 }
 

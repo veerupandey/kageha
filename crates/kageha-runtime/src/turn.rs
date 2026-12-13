@@ -251,7 +251,7 @@ impl Turn {
 /// Largest tool result kept in context. Hosts spill larger results to a file
 /// and return a bounded excerpt with its path, so this cap only applies to
 /// hosts that do not spill.
-pub const TOOL_RESULT_BYTES: usize = 32 * 1024;
+pub const TOOL_RESULT_BYTES: usize = 12 * 1024;
 
 /// Safety cap for tool results a host did not spill. Each result over
 /// [`TOOL_RESULT_BYTES`] is replaced once by a deterministic bounded preview;

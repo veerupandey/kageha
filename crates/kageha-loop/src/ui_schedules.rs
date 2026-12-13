@@ -196,6 +196,21 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     if !has_snoozed {
         db.execute("ALTER TABLE ui_notifications ADD COLUMN snoozed_schedule_id TEXT", [])?;
     }
+    for (col, def) in [
+        ("last_checked_at", "INTEGER"),
+        ("next_check_at", "INTEGER"),
+        ("last_error", "TEXT"),
+        ("last_result", "TEXT"),
+    ] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_monitor_cursors') WHERE name=?1)",
+            [col],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            db.execute(&format!("ALTER TABLE ui_monitor_cursors ADD COLUMN {col} {def}"), [])?;
+        }
+    }
     Ok(())
 }
 
@@ -1652,6 +1667,9 @@ fn verify_responsibility_wakeup_active(db: &Database, schedule_id: &str) -> ApiR
 }
 
 fn tick(db: &Database, workspace: &Path, now: i64) -> ApiResult<()> {
+    if let Err((_, error)) = tick_monitors(db, now) {
+        eprintln!("Proactive monitors: {error}");
+    }
     if let Err((_, error)) = notify_completed_runs(db, now) {
         eprintln!("Scheduled notifications: {error}");
     }
@@ -2232,6 +2250,111 @@ pub(crate) fn handle_responsibilities(
     crate::ui_channel_handoff::respond(request, result)
 }
 
+fn resolve_monitor_integration_id(db: &Database, source_kind: &str, account_id: &str) -> String {
+    match source_kind {
+        "email" if matches!(account_id, "primary" | "gmail") => db.lock().ok()
+            .and_then(|c| crate::native_auth::account_ids(&c, "gmail").ok())
+            .and_then(|ids| ids.into_iter().next())
+            .unwrap_or_else(|| "gmail".into()),
+        "calendar" if matches!(account_id, "primary" | "google-calendar") => "google-calendar".into(),
+        _ => account_id.to_string(),
+    }
+}
+
+fn fetch_monitor_item_ids(db: &Database, source_kind: &str, account_id: &str) -> Result<Vec<String>, String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let iid = resolve_monitor_integration_id(db, source_kind, account_id);
+    match source_kind {
+        "email" => {
+            let val = crate::native_auth::gmail_path_read(db, "main", &iid, "messages?maxResults=10&q=in:inbox", &cancel).map_err(|(_, m)| m)?;
+            if val.get("recovery").is_some() { return Err(val["message"].as_str().unwrap_or("Gmail reconnect required").into()); }
+            Ok(val["messages"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default())
+        }
+        "calendar" => {
+            let val = crate::native_auth::read(db, "main", &iid, "calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=10", &cancel).map_err(|(_, m)| m)?;
+            Ok(val["items"].as_array().map(|a| a.iter().filter_map(|e| {
+                let id = e["id"].as_str()?;
+                let upd = e["updated"].as_str().unwrap_or("");
+                Some(if upd.is_empty() { id.into() } else { format!("{id}@{upd}") })
+            }).collect()).unwrap_or_default())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+pub(crate) fn apply_monitor_delta(
+    db: &Database, source_kind: &str, account_id: &str, cadence_secs: i64,
+    prev_cursor: Option<&str>, fetched: Result<Vec<String>, String>, now: i64,
+) -> ApiResult<(String, usize)> {
+    let next_check = now + cadence_secs.clamp(60, 86_400);
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    let (newest, result_label, last_err, surfaced) = match fetched {
+        Err(msg) => (None, "error", Some(msg), 0usize),
+        Ok(ids) => {
+            let newest = ids.first().cloned();
+            let unseen: Vec<String> = prev_cursor.filter(|s| !s.is_empty())
+                .map(|prev| ids.into_iter().take_while(|id| id != prev).collect())
+                .unwrap_or_default();
+            let source_key = format!("{source_kind}:{account_id}");
+            let mut surfaced = 0usize;
+            if unseen.is_empty() {
+                tx.execute("UPDATE ui_responsibilities SET last_silent_check_at=?1, updated_at=?1 WHERE monitoring_source=?2 AND state='open'", params![now, source_key]).map_err(db_error)?;
+            } else {
+                let open_resps: Vec<(String, i64, Option<String>, String, String)> = crate::ui_channel_handoff::query_rows(
+                    &tx, "SELECT id, revision, next_schedule_id, origin_session_id, title FROM ui_responsibilities WHERE monitoring_source=?1 AND state='open'",
+                    [&source_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                for ev_id in &unseen {
+                    for (resp_id, cur_rev, old_sid, origin_sid, title) in &open_resps {
+                        let inserted = tx.execute(
+                            "INSERT OR IGNORE INTO ui_responsibility_events(responsibility_id,source_kind,account_id,event_id,seen_at) VALUES (?1,?2,?3,?4,?5)",
+                            params![resp_id, source_kind, account_id, ev_id, now],
+                        ).map_err(db_error)?;
+                        if inserted == 0 { continue; }
+                        if let Some(old_id) = old_sid {
+                            tx.execute("UPDATE ui_schedules SET active=0, next=NULL WHERE id=?1", [old_id]).map_err(db_error)?;
+                        }
+                        let next_rev = cur_rev + 1;
+                        let sid = format!("ev_{resp_id}_{next_rev}");
+                        schedule_responsibility_job(
+                            &tx, &sid, now, format!("Event review: {title}"),
+                            format!("[responsibility:{resp_id}:rev:{next_rev}:event:{ev_id}] New {source_kind} event arrived for \"{title}\". Inspect and act or reply SILENT_OK."),
+                            origin_sid.clone(),
+                        )?;
+                        tx.execute(
+                            "UPDATE ui_responsibilities SET revision=?1, last_event_at=?2, wakeup_at=?2, wakeup_reason='event_triggered_review', next_schedule_id=?3, updated_at=?2 WHERE id=?4",
+                            params![next_rev, now, sid, resp_id],
+                        ).map_err(db_error)?;
+                        surfaced += 1;
+                    }
+                }
+            }
+            (newest, if surfaced > 0 { "surfaced" } else { "silent" }, None, surfaced)
+        }
+    };
+    tx.execute(
+        "UPDATE ui_monitor_cursors SET cursor=COALESCE(?1, cursor), last_checked_at=?2, next_check_at=?3, last_error=?4, last_result=?5, updated_at=?2 WHERE source_kind=?6 AND account_id=?7",
+        params![newest, now, next_check, last_err, result_label, source_kind, account_id],
+    ).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok((result_label.into(), surfaced))
+}
+
+fn tick_monitors(db: &Database, now: i64) -> ApiResult<()> {
+    let due: Vec<(String, String, i64, Option<String>)> = {
+        let c = db.lock().map_err(db_error)?;
+        crate::ui_channel_handoff::query_rows(
+            &c, "SELECT source_kind, account_id, cadence_secs, cursor FROM ui_monitor_cursors WHERE enabled=1 AND source_kind IN ('email','calendar') AND COALESCE(next_check_at,0) <= ?1 ORDER BY COALESCE(next_check_at,0) ASC LIMIT 8",
+            [now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?
+    };
+    for (sk, acct, cad, prev) in due {
+        let _ = apply_monitor_delta(db, &sk, &acct, cad, prev.as_deref(), fetch_monitor_item_ids(db, &sk, &acct), now);
+    }
+    Ok(())
+}
+
 pub(crate) fn handle_monitoring(
     mut request: Request,
     db: &Database,
@@ -2243,7 +2366,8 @@ pub(crate) fn handle_monitoring(
             let c = db.lock().map_err(db_error)?;
             let rows = crate::ui_channel_handoff::query_rows(
                 &c,
-                "SELECT source_kind,account_id,enabled,cadence_secs,cursor,revision,revoked_at,updated_at
+                "SELECT source_kind,account_id,enabled,cadence_secs,cursor,revision,revoked_at,updated_at,
+                        last_checked_at,next_check_at,last_error,last_result
                  FROM ui_monitor_cursors ORDER BY source_kind, account_id",
                 [],
                 |r| {
@@ -2256,6 +2380,10 @@ pub(crate) fn handle_monitoring(
                         "revision": r.get::<_, i64>(5)?,
                         "revoked_at": r.get::<_, Option<i64>>(6)?,
                         "updated_at": r.get::<_, i64>(7)?,
+                        "last_checked_at": r.get::<_, Option<i64>>(8)?,
+                        "next_check_at": r.get::<_, Option<i64>>(9)?,
+                        "last_error": r.get::<_, Option<String>>(10)?,
+                        "last_result": r.get::<_, Option<String>>(11)?,
                     }))
                 },
             )?;
@@ -2278,20 +2406,24 @@ pub(crate) fn handle_monitoring(
                 .ok_or_else(|| invalid("enabled boolean is required"))?;
             let cadence_secs = body["cadence_secs"].as_i64().unwrap_or(300).clamp(60, 86_400);
             let cursor = body["cursor"].as_str();
+            let run_now = body["run_now"].as_bool().unwrap_or(false);
+            let next_check_at = if enabled { Some(if run_now { now } else { now + cadence_secs }) } else { None };
             let mut c = db.lock().map_err(db_error)?;
             let tx = c.transaction().map_err(db_error)?;
             let revoked_at = if enabled { None } else { Some(now) };
             tx.execute(
-                "INSERT INTO ui_monitor_cursors(source_kind,account_id,enabled,cadence_secs,cursor,revision,revoked_at,updated_at)
-                 VALUES (?,?,?,?,?,1,?,?)
+                "INSERT INTO ui_monitor_cursors(source_kind,account_id,enabled,cadence_secs,cursor,revision,revoked_at,next_check_at,updated_at)
+                 VALUES (?,?,?,?,?,1,?,?,?)
                  ON CONFLICT(source_kind,account_id) DO UPDATE SET
                    enabled=excluded.enabled,
                    cadence_secs=excluded.cadence_secs,
                    cursor=COALESCE(excluded.cursor, ui_monitor_cursors.cursor),
                    revision=ui_monitor_cursors.revision+1,
                    revoked_at=excluded.revoked_at,
+                   next_check_at=excluded.next_check_at,
+                   last_error=CASE WHEN excluded.enabled=0 THEN NULL ELSE ui_monitor_cursors.last_error END,
                    updated_at=excluded.updated_at",
-                params![source_kind, account_id, if enabled { 1i64 } else { 0i64 }, cadence_secs, cursor, revoked_at, now],
+                params![source_kind, account_id, if enabled { 1i64 } else { 0i64 }, cadence_secs, cursor, revoked_at, next_check_at, now],
             )
             .map_err(db_error)?;
             let mut cancelled_wakeups = 0usize;
@@ -2317,14 +2449,18 @@ pub(crate) fn handle_monitoring(
                     )
                     .map_err(db_error)?;
             }
-            let rev: i64 = tx
+            let (rev, prev_cursor): (i64, Option<String>) = tx
                 .query_row(
-                    "SELECT revision FROM ui_monitor_cursors WHERE source_kind=? AND account_id=?",
+                    "SELECT revision, cursor FROM ui_monitor_cursors WHERE source_kind=? AND account_id=?",
                     params![source_kind, account_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(db_error)?;
             tx.commit().map_err(db_error)?;
+            drop(c);
+            let immediate_result = (enabled && run_now && matches!(source_kind, "email" | "calendar"))
+                .then(|| apply_monitor_delta(db, source_kind, account_id, cadence_secs, prev_cursor.as_deref(), fetch_monitor_item_ids(db, source_kind, account_id), now).ok().map(|(r, _)| r))
+                .flatten();
             Ok(json!({
                 "ok": true,
                 "source_kind": source_kind,
@@ -2333,6 +2469,7 @@ pub(crate) fn handle_monitoring(
                 "cadence_secs": cadence_secs,
                 "revision": rev,
                 "cancelled_wakeups": cancelled_wakeups,
+                "checked_result": immediate_result,
             }))
         }
         _ => Err((405, "Use GET or POST".into())),
@@ -2719,5 +2856,24 @@ mod tests {
             crate::ui_email::scheduled_binding_warning(&c, &stale_binding).as_deref(),
             Some("This schedule’s Gmail pairing changed.")
         );
+    }
+
+    #[test]
+    fn p1_monitor_delta_records_errors_silent_checks_and_supersedes_open_responsibility_timer() {
+        let fixture = crate::audited_session_tests::Fixture::for_chat("sess_1");
+        let now = 1_760_000_000i64;
+        {
+            let c = fixture.db.lock().unwrap();
+            c.execute("INSERT INTO ui_monitor_cursors(source_kind,account_id,enabled,cadence_secs,cursor,revision,updated_at) VALUES ('email','primary',1,300,NULL,1,?1)", [now]).unwrap();
+            c.execute("INSERT INTO ui_responsibilities(id,origin_session_id,title,state,revision,wakeup_at,wakeup_reason,next_schedule_id,monitoring_source,updated_at) VALUES ('resp_sup_1','sess_1','Supplier quote follow-up','open',1,?1,'timer','wk_old_1','email:primary',?2)", params![now + 3600, now]).unwrap();
+            schedule_responsibility_job(&c, "wk_old_1", now + 3600, "Timer".into(), "Check".into(), "sess_1".into()).unwrap();
+        }
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, None, Err("OAuth token expired".into()), now).unwrap(), ("error".into(), 0));
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, None, Ok(vec!["msg_100".into(), "msg_99".into()]), now + 300).unwrap(), ("silent".into(), 0));
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, Some("msg_100"), Ok(vec!["msg_101".into(), "msg_100".into()]), now + 600).unwrap(), ("surfaced".into(), 1));
+        let c = fixture.db.lock().unwrap();
+        assert_eq!(c.query_row("SELECT active FROM ui_schedules WHERE id='wk_old_1'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(c.query_row("SELECT revision, next_schedule_id FROM ui_responsibilities WHERE id='resp_sup_1'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).unwrap(), (2, Some("ev_resp_sup_1_2".into())));
+        assert_eq!(c.query_row("SELECT cursor, last_result, last_error FROM ui_monitor_cursors WHERE source_kind='email' AND account_id='primary'", [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))).unwrap(), (Some("msg_101".into()), Some("surfaced".into()), None));
     }
 }
