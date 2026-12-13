@@ -17,6 +17,22 @@ function ActiveDotsIcon({ label }: { label: string }) {
   );
 }
 
+const STEP_META = {
+  in_progress: { label: "In progress", cls: "font-medium text-[var(--text)]" },
+  done: { label: "Done", cls: "text-[var(--text-muted)]" },
+  failed: { label: "Failed", cls: "text-[var(--danger)]" },
+  skipped: { label: "Skipped", cls: "text-[var(--text-secondary)]" },
+  pending: { label: "Pending", cls: "text-[var(--text-secondary)]" },
+} as const;
+
+function StepIcon({ status, label }: { status: string; label: string }) {
+  if (status === "in_progress") return <ActiveDotsIcon label={label} />;
+  if (status === "done") return <CheckCircle2 aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+  if (status === "failed") return <AlertCircle aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]" />;
+  if (status === "skipped") return <Minus aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
+  return <Circle aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]/75" />;
+}
+
 export function TaskPlanCard({ plan }: { plan: TaskPlan; streaming: boolean }) {
   return (
     <div
@@ -25,36 +41,11 @@ export function TaskPlanCard({ plan }: { plan: TaskPlan; streaming: boolean }) {
     >
       <ul className="space-y-2 text-[13px] leading-snug text-[var(--text-secondary)]">
         {plan.steps.map((step) => {
-          const active = step.status === "in_progress";
-          const done = step.status === "done";
-          const failed = step.status === "failed";
-          const skipped = step.status === "skipped";
-          const label = active ? "In progress" : done ? "Done" : failed ? "Failed" : skipped ? "Skipped" : "Pending";
+          const meta = STEP_META[step.status as keyof typeof STEP_META] ?? STEP_META.pending;
           return (
-            <li
-              key={step.id}
-              className={`flex items-center gap-2.5 ${
-                failed
-                  ? "text-[var(--danger)]"
-                  : active
-                    ? "font-medium text-[var(--text)]"
-                    : done
-                      ? "text-[var(--text-muted)]"
-                      : "text-[var(--text-secondary)]"
-              }`}
-            >
-              {active ? (
-                <ActiveDotsIcon label={label} />
-              ) : done ? (
-                <CheckCircle2 aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              ) : failed ? (
-                <AlertCircle aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]" />
-              ) : skipped ? (
-                <Minus aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-              ) : (
-                <Circle aria-label={label} className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]/75" />
-              )}
-              <span className={skipped ? "line-through" : ""}>{step.label}</span>
+            <li key={step.id} className={`flex items-center gap-2.5 ${meta.cls}`}>
+              <StepIcon status={step.status} label={meta.label} />
+              <span className={step.status === "skipped" ? "line-through" : ""}>{step.label}</span>
             </li>
           );
         })}

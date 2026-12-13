@@ -16,9 +16,6 @@ const THREAD_PROFILES = [
   { id: "full", label: "Full" },
 ] as const;
 
-const selectedCardClass = (selected: boolean, idleBorder = "border-[var(--border)]") =>
-  selected ? "border-[var(--accent)] bg-[var(--accent-soft)]" : `${idleBorder} hover:bg-[var(--surface-hover)]`;
-
 export function PermissionsTab() {
   const sessionId = useAppStore((s) => s.activeSessionId);
   const load = useCallback(async () => {
@@ -51,7 +48,7 @@ export function PermissionsTab() {
   return (
     <div className="space-y-7">
       <Section
-        title="Autonomy" aria-label="Autonomy"
+        title="Autonomy"
         description="Choose the runtime’s default approval policy. Explicit thread profiles and managed requirements still apply."
       >
         <ResourceState {...resource} />
@@ -70,7 +67,9 @@ export function PermissionsTab() {
                   if (profile.id !== "full") setConfirmFull(false);
                   apply(profile.id);
                 }}
-                className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50 ${selectedCardClass(active)}`}
+                className={`flex w-full items-start gap-3 rounded-xl border p-4 text-left focus-visible:outline-2 focus-visible:outline-[var(--accent)] disabled:opacity-50 ${
+                  active ? "border-[var(--accent)] bg-[var(--accent-soft)]" : "border-[var(--border)] hover:bg-[var(--surface-hover)]"
+                }`}
               >
                 <span
                   aria-hidden="true"

@@ -8,29 +8,29 @@ use std::{
 };
 
 const HELP: &str = "kageha up --workspace DIR --state-dir DIR [--resources DIR] [--bin-dir DIR] [--bind IP:PORT] [--token-file FILE]\nkageha doctor [--resources DIR] [--bin-dir DIR]\nkageha migrate (--legacy-sessions DIR | --legacy-agents DIR | --legacy-task-plans DIR | --legacy-agent-knowledge DIR | --legacy-workspace-knowledge DIR | --legacy-projects DIR) [--workspace DIR] --state-dir DIR [--bin-dir DIR]\nInstalled resources: bin/../share/kageha. No Python or Node is launched.\nMigration covers conversation history, agent definitions/revisions, private/shared knowledge, projects/chat tags and review-only task plans; other stores remain.";
+const LEGACY_DOMAINS: &[&str] = &[
+    "--legacy-sessions",
+    "--legacy-agents",
+    "--legacy-task-plans",
+    "--legacy-agent-knowledge",
+    "--legacy-workspace-knowledge",
+    "--legacy-projects",
+];
+pub(crate) fn valid_token(value: &str) -> bool {
+    (32..=256).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
 }
-fn options(args: impl Iterator<Item = String>) -> io::Result<BTreeMap<String, String>> {
-    let mut args = args;
+fn options(mut args: impl Iterator<Item = String>) -> io::Result<BTreeMap<String, String>> {
     let mut values = BTreeMap::new();
     while let Some(key) = args.next() {
-        if !matches!(
+        let allowed = matches!(
             key.as_str(),
-            "--workspace"
-                | "--state-dir"
-                | "--resources"
-                | "--bin-dir"
-                | "--bind"
-                | "--token-file"
-                | "--legacy-sessions"
-                | "--legacy-agents"
-                | "--legacy-task-plans"
-                | "--legacy-agent-knowledge"
-                | "--legacy-projects"
-                | "--legacy-workspace-knowledge"
-        ) || values.contains_key(&key)
-        {
+            "--workspace" | "--state-dir" | "--resources" | "--bin-dir" | "--bind" | "--token-file"
+        ) || LEGACY_DOMAINS.contains(&key.as_str());
+        if !allowed || values.contains_key(&key) {
             return Err(invalid("Unknown or duplicate option; use --help"));
         }
         let value = args
@@ -79,11 +79,7 @@ fn read_token(path: &Path) -> io::Result<String> {
     let mut value = String::new();
     fs::File::open(path)?.take(259).read_to_string(&mut value)?;
     let value = value.trim_end_matches(['\r', '\n']);
-    if !(32..=256).contains(&value.len())
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    if !valid_token(value) {
         return Err(invalid("Invalid server token"));
     }
     Ok(value.into())
@@ -93,11 +89,7 @@ fn server_token(state: &Path, explicit: Option<&str>) -> io::Result<String> {
         return read_token(Path::new(path));
     }
     if let Ok(value) = std::env::var("KAGEHA_SERVER_TOKEN") {
-        if !(32..=256).contains(&value.len())
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !valid_token(&value) {
             return Err(invalid("Invalid configured server token"));
         }
         return Ok(value);
@@ -159,34 +151,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::er
     let host = bin.join("kageha-loop");
     if command == "migrate" {
         if values.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "--legacy-sessions"
-                    | "--legacy-agents"
-                    | "--legacy-task-plans"
-                | "--legacy-agent-knowledge"
-                | "--legacy-projects"
-                | "--legacy-workspace-knowledge"
-                    | "--workspace"
-                    | "--state-dir"
-                    | "--bin-dir"
-            )
+            !matches!(key.as_str(), "--workspace" | "--state-dir" | "--bin-dir")
+                && !LEGACY_DOMAINS.contains(&key.as_str())
         }) {
             return Err(
                 invalid("migrate accepts one legacy domain, --state-dir and --bin-dir").into(),
             );
         }
-        let domains = [
-            "--legacy-sessions",
-            "--legacy-agents",
-            "--legacy-task-plans",
-            "--legacy-agent-knowledge",
-            "--legacy-workspace-knowledge",
-            "--legacy-projects",
-        ]
-        .into_iter()
-        .filter(|key| values.contains_key(*key))
-        .collect::<Vec<_>>();
+        let domains: Vec<_> = LEGACY_DOMAINS
+            .iter()
+            .copied()
+            .filter(|key| values.contains_key(*key))
+            .collect();
         if domains.len() != 1 {
             return Err(invalid("migrate requires exactly one of --legacy-sessions, --legacy-agents, --legacy-task-plans or --legacy-agent-knowledge/--legacy-workspace-knowledge/--legacy-projects").into());
         }

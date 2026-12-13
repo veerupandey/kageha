@@ -14,7 +14,7 @@ opens the site and calls `request_secure_login(purpose=...)`.
 
 The agent receives an approval result, not a password, OTP, or cookie handle.
 This flow adds no credential vault, provider setup, or new browser container. It
-uses the existing local, Docker, or remote browser workspace selected for the chat.
+uses the existing local or remote browser workspace selected for the chat.
 Public browsing and older credential tools retain their existing behavior.
 
 ## Access boundary
@@ -38,12 +38,3 @@ sandbox for all tools. Independently authorized shell/computer tools, browser
 profiles, preview frames, and website session storage keep their existing trust
 boundary. The agent is instructed not to bypass the handoff or extract cookies.
 Use an isolated execution environment when stronger separation is required.
-
-## Validation
-
-`tests/test_secure_login_flow.py` exercises the actual tool registration and
-approval gate, including real Chromium with a synthetic sign-in/MFA page.
-It covers pause, resume, permitted work, completion, cancellation, expiry,
-restart, and revocation during pending approval. The WebUI tests cover the
-browser-control API, confirmation card, and existing browser controls. No real
-account credentials or external identity-provider calls are used by these tests.

@@ -50,7 +50,7 @@ function McpServers() {
 
   return (
     <ResourceSection
-      title="MCP servers" aria-label="MCP servers"
+      title="MCP servers"
       description="Connect tools over HTTP or a local process. New servers start disabled."
       resource={resource}
       action={action}
@@ -176,7 +176,7 @@ function Integrations() {
 
   return (
     <ResourceSection
-      title="OAuth integrations" aria-label="OAuth integrations"
+      title="OAuth integrations"
       description="Authorize services like Gmail, Google Calendar, Google Drive, and GitHub."
       resource={resource}
       action={action}
@@ -232,7 +232,7 @@ function Channels() {
 
   return (
     <ResourceSection
-      title="Channels" aria-label="Channels"
+      title="Channels"
       description="Connect Telegram or messaging gateways for remote access."
       resource={resource}
       action={action}
@@ -268,31 +268,31 @@ function Channels() {
                     </Button>
                   )}
                   {configured && (
-                    <Button
-                      disabled={action.busy}
-                      onClick={() => void action.run(async () => {
-                        const res = await post(`/api/channels/${encodeURIComponent(id)}/check`);
-                        await resource.refresh();
-                        if (res.ok === false && text(res.detail)) throw new Error(text(res.detail));
-                      }, `${name} check complete.`)}
-                    >
-                      Check
-                    </Button>
-                  )}
-                  {configured && (
-                    <ConfirmButton
-                      active={confirmRemove === id}
-                      disabled={action.busy}
-                      label="Disconnect"
-                      confirmLabel="Confirm remove"
-                      onStart={() => setConfirmRemove(id)}
-                      onCancel={() => setConfirmRemove(null)}
-                      onConfirm={() => mutate(async () => {
-                        await send("DELETE", `/api/channels/${encodeURIComponent(id)}`, revision !== undefined ? { expected_revision: revision } : {});
-                        setConfirmRemove(null);
-                        setEditingId(null);
-                      }, `Disconnected ${name}.`)}
-                    />
+                    <>
+                      <Button
+                        disabled={action.busy}
+                        onClick={() => void action.run(async () => {
+                          const res = await post(`/api/channels/${encodeURIComponent(id)}/check`);
+                          await resource.refresh();
+                          if (res.ok === false && text(res.detail)) throw new Error(text(res.detail));
+                        }, `${name} check complete.`)}
+                      >
+                        Check
+                      </Button>
+                      <ConfirmButton
+                        active={confirmRemove === id}
+                        disabled={action.busy}
+                        label="Disconnect"
+                        confirmLabel="Confirm remove"
+                        onStart={() => setConfirmRemove(id)}
+                        onCancel={() => setConfirmRemove(null)}
+                        onConfirm={() => mutate(async () => {
+                          await send("DELETE", `/api/channels/${encodeURIComponent(id)}`, revision !== undefined ? { expected_revision: revision } : {});
+                          setConfirmRemove(null);
+                          setEditingId(null);
+                        }, `Disconnected ${name}.`)}
+                      />
+                    </>
                   )}
                 </div>
 

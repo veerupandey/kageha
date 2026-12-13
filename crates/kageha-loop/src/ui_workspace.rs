@@ -386,20 +386,19 @@ pub(crate) fn approved_media_note(db: &Database, chat: &str) -> io::Result<Optio
 /// Chat-root relative artifact path for a workspace-relative path, or `None` for paths that
 /// are Host-owned (`.kageha/`) or not a plain relative path.
 pub(crate) fn artifact_path(workspace_path: &str) -> Option<String> {
-    // Only canonical `a/b/c` forms, so one file has exactly one artifact path.
-    let mut segments = workspace_path.split('/');
-    // Installed tools and package caches are workspace infrastructure, not user
-    // deliverables. In particular pip --target pylibs must not publish thousands
-    // of native libraries alongside a report.
-    let mut parts=workspace_path.split('/').peekable();
-    while let Some(part)=parts.next() {
-        if parts.peek().is_some() && (matches!(part,"node_modules"|".venv"|"venv"|"pylibs"|"__pycache__"|".git"|".cache")
-            || part.ends_with(".dist-info") || part.ends_with(".egg-info")) {return None}
-    }
-    if workspace_path.split('/').next() == Some(STATE_DIR)
-        || !segments.all(|part| !part.is_empty() && part != "." && part != "..")
-    {
-        return None;
+    // Only canonical `a/b/c` forms; skip host state (`.kageha/`) and package/cache directories.
+    let mut parts = workspace_path.split('/').enumerate().peekable();
+    while let Some((idx, part)) = parts.next() {
+        if part.is_empty() || matches!(part, "." | "..") || (idx == 0 && part == STATE_DIR) {
+            return None;
+        }
+        if parts.peek().is_some()
+            && (matches!(part, "node_modules" | ".venv" | "venv" | "pylibs" | "__pycache__" | ".git" | ".cache")
+                || part.ends_with(".dist-info")
+                || part.ends_with(".egg-info"))
+        {
+            return None;
+        }
     }
     Some(format!("{WORKSPACE_DIR}/{workspace_path}"))
 }

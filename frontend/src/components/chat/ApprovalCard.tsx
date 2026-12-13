@@ -5,6 +5,20 @@ import type { ApprovalRequest } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 import { friendlyToolName } from "./toolFormat";
 
+const PRIMARY_BTN = "inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent)] transition hover:bg-[var(--surface-hover)] disabled:opacity-50";
+const QUIET_BTN = "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50";
+const MUTED_BTN = "rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] disabled:opacity-50";
+
+function clearRunHandoff(sessionId: string, field: "browserHandoff" | "computerHandoff") {
+  useAppStore.setState((s) => {
+    const existing = s.runsById[sessionId];
+    return {
+      liveVersion: s.liveVersion + 1,
+      ...(existing ? { runsById: { ...s.runsById, [sessionId]: { ...existing, [field]: null } } } : {}),
+    };
+  });
+}
+
 export function PromptShell({ context, children, testId }: { context: ReactNode; children: ReactNode; testId?: string }) {
   return (
     <div data-testid={testId} className="my-3 rounded-xl bg-[var(--surface)] px-4 py-3 text-sm">
@@ -20,7 +34,6 @@ export function ApprovalCard({ approval }: { approval: ApprovalRequest }) {
   const [note, setNote] = useState("");
   const [showDenyNote, setShowDenyNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const quietButton = "rounded-md px-3 py-1.5 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-50";
 
   const submit = async (approved: boolean, scope: "once" | "session" | "full" = "once") => {
     setBusy(true);
@@ -53,19 +66,19 @@ export function ApprovalCard({ approval }: { approval: ApprovalRequest }) {
       )}
       {error && <p role="alert" className="mt-2 text-xs text-[var(--danger)]">{error}</p>}
       <div className="mt-2 flex flex-wrap items-center gap-1">
-        <button type="button" disabled={busy} onClick={() => void submit(true)} className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent)] hover:bg-[var(--surface-hover)] disabled:opacity-50">
+        <button type="button" disabled={busy} onClick={() => void submit(true)} className={PRIMARY_BTN}>
           {busy && <Loader2 className="h-3 w-3 animate-spin" />}
           {busy ? "Submitting…" : "Approve once"}
         </button>
-        <button type="button" disabled={busy} onClick={() => showDenyNote ? void submit(false) : setShowDenyNote(true)} className={quietButton}>
+        <button type="button" disabled={busy} onClick={() => showDenyNote ? void submit(false) : setShowDenyNote(true)} className={QUIET_BTN}>
           {showDenyNote ? "Confirm deny" : "Deny"}
         </button>
-        {showDenyNote && <button type="button" disabled={busy} onClick={() => { setShowDenyNote(false); setNote(""); }} className={quietButton}>Cancel</button>}
+        {showDenyNote && <button type="button" disabled={busy} onClick={() => { setShowDenyNote(false); setNote(""); }} className={QUIET_BTN}>Cancel</button>}
       </div>
       {approval.risk_class !== "specialist" && (
         <details className="mt-2 text-xs text-[var(--text-muted)]">
           <summary className="w-fit cursor-pointer rounded-md">Approval scope</summary>
-          <button type="button" disabled={busy} onClick={() => void submit(true, "session")} className={`mt-1 ${quietButton}`}>Allow for thread</button>
+          <button type="button" disabled={busy} onClick={() => void submit(true, "session")} className={`mt-1 ${QUIET_BTN}`}>Allow for thread</button>
         </details>
       )}
     </PromptShell>
@@ -87,13 +100,7 @@ export function BrowserHandoffCard({ sessionId, handoff }: { sessionId: string; 
     setError(null);
     try {
       await api.browserCommand(sessionId, "lease", body);
-      useAppStore.setState((s) => {
-        const existing = s.runsById[sessionId];
-        return {
-          liveVersion: s.liveVersion + 1,
-          ...(existing ? { runsById: { ...s.runsById, [sessionId]: { ...existing, browserHandoff: null } } } : {}),
-        };
-      });
+      clearRunHandoff(sessionId, "browserHandoff");
     } catch (err) {
       setError(err instanceof Error ? err.message : fallbackError);
     } finally {
@@ -120,17 +127,12 @@ export function BrowserHandoffCard({ sessionId, handoff }: { sessionId: string; 
           type="button"
           disabled={busy !== null}
           onClick={() => void runLease("return", { action: "return", ...(handoffId ? { handoffId } : {}) }, "Could not hand back browser control.")}
-          className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent)] transition hover:bg-[var(--surface-hover)] disabled:opacity-50"
+          className={PRIMARY_BTN}
         >
           {busy === "return" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Hand className="h-3.5 w-3.5" />}
           {busy === "return" ? "Returning control…" : "I've released control — continue"}
         </button>
-        <button
-          type="button"
-          disabled={busy !== null}
-          onClick={() => openStageTab("browser")}
-          className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50"
-        >
+        <button type="button" disabled={busy !== null} onClick={() => openStageTab("browser")} className={QUIET_BTN}>
           <Globe className="h-3.5 w-3.5" />
           Open Browser
         </button>
@@ -139,7 +141,7 @@ export function BrowserHandoffCard({ sessionId, handoff }: { sessionId: string; 
             type="button"
             disabled={busy !== null}
             onClick={() => void runLease("defer", { action: "defer-handoff", handoffId }, "Could not skip browser handoff.")}
-            className="rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] disabled:opacity-50"
+            className={MUTED_BTN}
           >
             {busy === "defer" ? "Skipping…" : "Continue without browser"}
           </button>
@@ -179,13 +181,7 @@ export function ComputerHandoffCard({ sessionId, handoff, turnIdle = false }: {
       : "Desktop control is paused. Hand back control so the agent can continue.");
 
   const finishHandoff = (resumePrompt: string) => {
-    useAppStore.setState((s) => {
-      const existing = s.runsById[sessionId];
-      return {
-        liveVersion: s.liveVersion + 1,
-        ...(existing ? { runsById: { ...s.runsById, [sessionId]: { ...existing, computerHandoff: null } } } : {}),
-      };
-    });
+    clearRunHandoff(sessionId, "computerHandoff");
     if (turnIdle) {
       void useAppStore.getState().sendMessage(resumePrompt, { sessionId });
     }
@@ -273,32 +269,17 @@ export function ComputerHandoffCard({ sessionId, handoff, turnIdle = false }: {
         </p>
       )}
       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          disabled={busy || openingPerm !== null}
-          onClick={() => void handBackAndContinue()}
-          className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-soft)] px-3 py-1.5 text-[13px] font-medium text-[var(--accent)] transition hover:bg-[var(--surface-hover)] disabled:opacity-50"
-        >
+        <button type="button" disabled={busy || openingPerm !== null} onClick={() => void handBackAndContinue()} className={PRIMARY_BTN}>
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Hand className="h-3.5 w-3.5" />}
           {busy ? "Returning control…" : isPermissionHandoff ? "Permissions enabled — continue" : "Hand back control & continue"}
         </button>
         {!isPermissionHandoff && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => openStageTab(isLinux ? "docker" : "computer")}
-            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50"
-          >
+          <button type="button" disabled={busy} onClick={() => openStageTab(isLinux ? "docker" : "computer")} className={QUIET_BTN}>
             <Monitor className="h-3.5 w-3.5" />
             {isLinux ? "Open Linux Desktop" : "Open Computer"}
           </button>
         )}
-        <button
-          type="button"
-          disabled={busy || openingPerm !== null}
-          onClick={() => finishHandoff("Continue without computer control.")}
-          className="rounded-md px-2.5 py-1.5 text-[13px] text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] disabled:opacity-50"
-        >
+        <button type="button" disabled={busy || openingPerm !== null} onClick={() => finishHandoff("Continue without computer control.")} className={MUTED_BTN}>
           Continue without computer
         </button>
       </div>

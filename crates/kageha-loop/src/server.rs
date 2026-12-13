@@ -49,11 +49,14 @@ pub(crate) fn signed_session(token:&str)->String {
     mac.update(b"kageha-webui-session-v1");
     data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
 }
+fn const_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
 pub(crate) fn cookie_authorized(cookie:&str,token:&str)->bool {
     use hmac::{Hmac,Mac};use sha2::Sha256;
     cookie.split(';').filter_map(|item|item.trim().split_once('=')).any(|(name,value)|{
         if name=="kageha_native_session" {
-            value.len()==token.len()&&value.bytes().zip(token.bytes()).fold(0,|d,(a,b)|d|(a^b))==0
+            const_eq(value, token)
         } else if name=="kageha_auth" {
             let Ok(bytes)=data_encoding::HEXLOWER.decode(value.as_bytes()) else{return false};
             let Ok(mut mac)=Hmac::<Sha256>::new_from_slice(token.as_bytes()) else{return false};
@@ -62,25 +65,13 @@ pub(crate) fn cookie_authorized(cookie:&str,token:&str)->bool {
     })
 }
 fn authorized(request: &Request, token: &str) -> bool {
-    let supplied = request
-        .headers()
-        .iter()
-        .find(|header| header.field.equiv("Authorization"))
-        .map(|header| header.value.as_str())
-        .unwrap_or("");
-    let cookie = request
-        .headers()
-        .iter()
-        .find(|header| header.field.equiv("Cookie"))
-        .map(|header| header.value.as_str())
-        .unwrap_or("");
-    if cookie_authorized(cookie,token) { return true; }
-    let expected = format!("Bearer {token}");
-    let difference = supplied
-        .bytes()
-        .zip(expected.bytes())
-        .fold(0, |bits, (a, b)| bits | (a ^ b));
-    supplied.len() == expected.len() && difference == 0
+    let header = |name: &str| {
+        request.headers().iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+            .unwrap_or("")
+    };
+    cookie_authorized(header("Cookie"), token) || const_eq(header("Authorization"), &format!("Bearer {token}"))
 }
 
 pub(crate) fn handle(
@@ -241,11 +232,7 @@ pub(crate) fn handle(
 
 pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std::error::Error>> {
     let token = std::env::var("KAGEHA_SERVER_TOKEN")?;
-    if !(32..=256).contains(&token.len())
-        || !token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    if !crate::harness::valid_token(&token) {
         return Err("set KAGEHA_SERVER_TOKEN to at least 32 characters".into());
     }
     let workspace = workspace.canonicalize()?;

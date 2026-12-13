@@ -61,6 +61,7 @@ function workerJob(value: unknown, jobId?: unknown, activity?: unknown, childSes
   const parent = raw.parent_chat ?? raw.parent_session;
   const approval = raw.pending_approval === undefined ? raw.question : raw.pending_approval;
   const label = raw.title ?? raw.label;
+  const app = record(approval);
   return [{
     ...raw,
     id,
@@ -68,8 +69,12 @@ function workerJob(value: unknown, jobId?: unknown, activity?: unknown, childSes
     ...(typeof child === "string" ? { child_chat: child } : {}),
     ...(typeof parent === "string" ? { parent_chat: parent } : {}),
     ...(approval === null ? { pending_approval: null } : {}),
-    ...(typeof record(approval).approval_id === "string" ? {
-      pending_approval: { action: typeof record(approval).action === "string" ? String(record(approval).action) : undefined, approval_id: String(record(approval).approval_id), detail: String(record(approval).detail ?? record(approval).question ?? "") },
+    ...(typeof app.approval_id === "string" ? {
+      pending_approval: {
+        action: typeof app.action === "string" ? app.action : undefined,
+        approval_id: app.approval_id,
+        detail: String(app.detail ?? app.question ?? ""),
+      },
     } : {}),
     ...(activity && typeof activity === "object" ? { activity: record(activity) } : {}),
   }];
@@ -167,6 +172,12 @@ export class SessionStream {
       this.pendingThinking = "";
       this.callbacks.onThinkingDelta?.(thinking, this.pendingTurnId);
     }
+  }
+
+  private resetTextBoundary() {
+    this.flushDeltas();
+    this.lastTextItemId = null;
+    this.hasEmittedText = false;
   }
 
   private flushApprovals() {
@@ -403,9 +414,7 @@ export class SessionStream {
         const note = kind === "assistant_progress" && typeof inner.text === "string" ? inner.text.trim() : "";
         const isModelNote = Boolean(note) && inner.origin !== "local" && typeof inner.acknowledgment_id !== "string";
         if (isModelNote) {
-          this.flushDeltas();
-          this.lastTextItemId = null;
-          this.hasEmittedText = false;
+          this.resetTextBoundary();
           this.callbacks.onProgressNote?.(note, typeof inner.step === "number" ? inner.step : undefined, turnId);
         }
         const base = [parsed.label, inner.label, isModelNote ? null : inner.text, inner.message]
@@ -416,9 +425,7 @@ export class SessionStream {
       }
       case "tool_card": {
         if (historicalTurn) break;
-        this.flushDeltas();
-        this.lastTextItemId = null;
-        this.hasEmittedText = false;
+        this.resetTextBoundary();
         const card = parsed.tool_card ? record(parsed.tool_card) : inner;
         if (typeof card.id === "string") this.callbacks.onToolCard?.(card as unknown as ToolCall, turnId);
         break;
@@ -505,15 +512,9 @@ export class SessionStream {
       case "session_close_finished":
         return this.callbacks.onSessionCloseFinished?.();
       case "error":
-        this.flushDeltas();
-        this.lastTextItemId = null;
-        this.hasEmittedText = false;
-        return this.callbacks.onDone?.({ ...inner, status: inner.status ?? "error" }, turnId);
       case "done":
-        this.flushDeltas();
-        this.lastTextItemId = null;
-        this.hasEmittedText = false;
-        return this.callbacks.onDone?.(inner, turnId);
+        this.resetTextBoundary();
+        return this.callbacks.onDone?.(kind === "error" ? { ...inner, status: inner.status ?? "error" } : inner, turnId);
     }
   }
 }

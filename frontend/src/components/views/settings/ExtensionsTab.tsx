@@ -24,7 +24,7 @@ function Skills({ query, resource }: { query: string; resource: Resource<Awaited
 
   return (
     <ResourceSection
-      title="Skills" aria-label="Skills"
+      title="Skills"
       description="Reusable instructions the assistant can load for specific work. Archive a skill to stop offering it."
       resource={resource}
       action={action}
@@ -149,7 +149,7 @@ function Plugins({ query, resource, catalog, onHooksChanged }: {
 
   return (
     <ResourceSection
-      title="Plugins" aria-label="Plugins"
+      title="Plugins"
       description="Installed packages can include skills, agents, tools, and hooks. Review a package before installing it."
       resource={resource}
       action={action}
@@ -294,7 +294,7 @@ function Agents({ query, resource }: { query: string; resource: Resource<Awaited
 
   return (
     <ResourceSection
-      title="Personas & agents" aria-label="Personas & agents"
+      title="Personas & agents"
       description="Choose a persona for your next thread, or create and manage specialists with custom instructions."
       resource={resource}
       action={action}
@@ -410,7 +410,7 @@ export function ExtensionsTab() {
       <Skills query={query} resource={skills} />
       <Plugins query={query} resource={plugins} catalog={catalog} onHooksChanged={hooks.refresh} />
       {(!query || hooks.loading || hooks.error || entries.length > 0) && <ResourceSection
-        title="Hooks" aria-label="Hooks"
+        title="Hooks"
         description="Active hooks run at lifecycle events. Toggle plugin hooks above; configure local hooks in .kageha/hooks.json on the host."
         resource={hooks}
         empty={!entries.length ? "No active hooks. Enable hooks from an installed plugin or configure a local hook file." : undefined}

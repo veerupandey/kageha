@@ -261,21 +261,17 @@ fn validate_structured_answers(fields: &[Value], raw: &Value) -> ApiResult<Value
         allowed_ids.insert(id);
         let val = map.get(id);
         match field["type"].as_str().unwrap_or("") {
-            "text" | "textarea" => {
+            kind @ ("text" | "textarea" | "radio" | "select") => {
                 let text = val.and_then(Value::as_str).map(str::trim).unwrap_or("");
                 if text.is_empty() {
-                    if required { return Err((400, format!("Field '{label}' is required"))); }
-                    continue;
-                }
-                if text.len() > 4096 {
-                    return Err((400, format!("Field '{label}' exceeds 4096 bytes")));
-                }
-                cleaned.insert(id.into(), json!(text));
-            }
-            "radio" | "select" => {
-                let text = val.and_then(Value::as_str).map(str::trim).unwrap_or("");
-                if text.is_empty() {
-                    if required { return Err((400, format!("Select an option for '{label}'"))); }
+                    if required {
+                        let msg = if matches!(kind, "radio" | "select") {
+                            format!("Select an option for '{label}'")
+                        } else {
+                            format!("Field '{label}' is required")
+                        };
+                        return Err((400, msg));
+                    }
                     continue;
                 }
                 if text.len() > 4096 {

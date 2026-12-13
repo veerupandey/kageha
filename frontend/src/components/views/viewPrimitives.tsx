@@ -8,7 +8,7 @@ export const INPUT_CLS =
 export const ICON_BTN_CLS =
   "rounded-md border border-[var(--border)] bg-[var(--surface)] p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-50";
 
-export interface ViewTab<T extends string> {
+interface ViewTab<T extends string> {
   id: T;
   label: string;
   icon: ReactNode;
@@ -104,6 +104,6 @@ export function RowMenu({ label, disabled, items }: { label: string; disabled?: 
       {items.map((item) => <DropdownMenu.Item key={item.label} onSelect={item.onSelect} className={`cursor-pointer rounded-md px-3 py-2 outline-none focus:bg-[var(--surface-hover)] ${item.danger ? "text-[var(--danger)]" : "text-[var(--text)]"}`}>{item.label}</DropdownMenu.Item>)}
     </DropdownMenu.Content></DropdownMenu.Portal></DropdownMenu.Root>;
 }
-export function FormFooter({ onCancel, submitLabel, busy }: { onCancel: () => void; submitLabel: string; busy?: boolean; compact?: boolean }) {
+export function FormFooter({ onCancel, submitLabel, busy }: { onCancel: () => void; submitLabel: string; busy?: boolean }) {
   return <div className="flex items-center justify-end gap-2"><Button onClick={onCancel}>Cancel</Button><Button type="submit" variant="primary" disabled={busy}>{submitLabel}</Button></div>;
 }

@@ -7,7 +7,7 @@ export function Section({ title, description, children, action }: {
   title: string; description?: string; children: ReactNode; action?: ReactNode;
 }) {
   return (
-    <section className="space-y-4 border-b border-[var(--border)] pb-7 last:border-0">
+    <section aria-label={title} className="space-y-4 border-b border-[var(--border)] pb-7 last:border-0">
       <div className="flex items-start justify-between gap-3">
         <div><h3 className="text-sm font-semibold">{title}</h3>
           {description && <p className="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">{description}</p>}

@@ -123,15 +123,8 @@ pub fn xdotool_args_for_action(
             let btn = super::pointer_button(args, false)
                 .ok_or_else(|| invalid("unsupported mouse button"))?.to_string();
             let count = args["count"].as_u64().unwrap_or(1).clamp(1, 3);
-            words.extend([
-                "mousemove".into(),
-                coord(args, "x", width, false)?,
-                coord(args, "y", height, false)?,
-                "click".into(),
-                "--repeat".into(),
-                count.to_string(),
-                btn,
-            ]);
+            let [x, y] = point(args, "x", "y", false)?;
+            words.extend(["mousemove".into(), x, y, "click".into(), "--repeat".into(), count.to_string(), btn]);
         }
         "drag" | "drag_handle" => {
             let points = if let Some(path) = args.get("path").and_then(Value::as_array).filter(|_| method == "drag") {
@@ -199,49 +192,27 @@ pub fn xdotool_args_for_action(
 pub fn linux_host_capabilities() -> Value {
     let runner = LocalLinuxRunner;
     let wayland = is_wayland_session();
-    let display = std::env::var("DISPLAY").ok();
-    let xdg_portal = wayland
-        && runner
-            .run(
-                "gdbus",
-                &[
-                    "call",
-                    "--session",
-                    "--dest",
-                    "org.freedesktop.portal.Desktop",
-                    "--object-path",
-                    "/org/freedesktop/portal/desktop",
-                    "--method",
-                    "org.freedesktop.DBus.Properties.Get",
-                    "org.freedesktop.portal.ScreenCast",
-                    "version",
-                ],
-                &[],
-            )
-            .is_ok_and(|o| o.success);
-    let atspi_bus = runner
-        .run(
-            "gdbus",
-            &[
-                "call",
-                "--session",
-                "--dest",
-                "org.a11y.Bus",
-                "--object-path",
-                "/org/a11y/bus",
-                "--method",
-                "org.a11y.Status.IsEnabled",
-            ],
-            &[],
-        )
-        .is_ok_and(|o| o.success);
-    let audio_capture = runner
-        .run("pactl", &["info"], &[])
-        .is_ok_and(|o| o.success);
+    let gdbus_ok = |extra: &[&str]| {
+        let mut args = vec!["call", "--session"];
+        args.extend_from_slice(extra);
+        runner.run("gdbus", &args, &[]).is_ok_and(|o| o.success)
+    };
+    let xdg_portal = wayland && gdbus_ok(&[
+        "--dest", "org.freedesktop.portal.Desktop",
+        "--object-path", "/org/freedesktop/portal/desktop",
+        "--method", "org.freedesktop.DBus.Properties.Get",
+        "org.freedesktop.portal.ScreenCast", "version",
+    ]);
+    let atspi_bus = gdbus_ok(&[
+        "--dest", "org.a11y.Bus",
+        "--object-path", "/org/a11y/bus",
+        "--method", "org.a11y.Status.IsEnabled",
+    ]);
+    let audio_capture = runner.run("pactl", &["info"], &[]).is_ok_and(|o| o.success);
 
     json!({
         "platform": if wayland { "linux-wayland" } else { "linux-x11" },
-        "display": display,
+        "display": std::env::var("DISPLAY").ok(),
         "wayland": wayland,
         "accessibility_api": "AT-SPI2",
         "atspi_bus_active": atspi_bus,
@@ -254,33 +225,18 @@ pub fn linux_host_capabilities() -> Value {
     })
 }
 
+const INTERACTIVE_ROLES: &[&str] = &[
+    "push-button", "button", "text", "entry", "password-text", "check-box", "radio-button",
+    "menu-item", "combo-box", "link", "tab", "slider", "spin-button", "table-cell",
+    "AXButton", "AXTextField", "AXCheckBox", "AXMenuItem", "AXLink",
+];
+
 /// Apply structural AT-SPI2 element tree condensation matching Protocol 2 Phase 1 rules:
 /// drops unlabeled layout containers, deduplicates adjacent repeated leaf signatures, and
 /// caps node count cleanly.
 pub fn condense_atspi_elements(nodes: &[Value], max_depth: usize, max_nodes: usize) -> Vec<Value> {
     let mut kept = Vec::new();
     let mut seen_sibling_sigs: HashMap<(u64, String, String), usize> = HashMap::new();
-    let interactive_roles = [
-        "push-button",
-        "button",
-        "text",
-        "entry",
-        "password-text",
-        "check-box",
-        "radio-button",
-        "menu-item",
-        "combo-box",
-        "link",
-        "tab",
-        "slider",
-        "spin-button",
-        "table-cell",
-        "AXButton",
-        "AXTextField",
-        "AXCheckBox",
-        "AXMenuItem",
-        "AXLink",
-    ];
     for node in nodes {
         if kept.len() >= max_nodes {
             break;
@@ -293,7 +249,7 @@ pub fn condense_atspi_elements(nodes: &[Value], max_depth: usize, max_nodes: usi
         let label = node["label"].as_str().or_else(|| node["name"].as_str()).unwrap_or("").trim();
         let value = node["value"].as_str().unwrap_or("").trim();
         let interactive = node["enabled"].as_bool().unwrap_or(false)
-            || interactive_roles.iter().any(|r| role.eq_ignore_ascii_case(r));
+            || INTERACTIVE_ROLES.iter().any(|r| role.eq_ignore_ascii_case(r));
         if !interactive && label.is_empty() && value.is_empty() {
             continue;
         }
@@ -612,49 +568,26 @@ impl DesktopBackend for LinuxBackend {
                 self.run_x("xdotool", &["key", "--clearmodifiers", "ctrl+v"])?;
                 Ok(json!({"ok": true, "method": "paste"}))
             }
-            "set_value" => {
+            "set_value" | "focus_element" => {
                 let tok = args["element_token"].as_str().ok_or("element_token required")?;
-                let val = args["value"].as_str().ok_or("value required")?;
                 let (ex, ey) = self.resolve_element_point(tok)?;
-                self.run_x(
-                    "xdotool",
-                    &[
-                        "mousemove",
-                        &(ex.round() as u32).to_string(),
-                        &(ey.round() as u32).to_string(),
-                        "click",
-                        "1",
-                        "key",
-                        "--clearmodifiers",
-                        "ctrl+a",
-                        "type",
-                        "--clearmodifiers",
-                        "--delay",
-                        "0",
-                        "--",
-                        val,
-                    ],
-                )?;
-                Ok(json!({"ok": true, "method": "set_value"}))
+                let (xs, ys) = ((ex.round() as u32).to_string(), (ey.round() as u32).to_string());
+                if method == "focus_element" {
+                    self.run_x("xdotool", &["mousemove", &xs, &ys, "click", "1"])?;
+                    Ok(json!({"ok": true}))
+                } else {
+                    let val = args["value"].as_str().ok_or("value required")?;
+                    self.run_x("xdotool", &[
+                        "mousemove", &xs, &ys, "click", "1",
+                        "key", "--clearmodifiers", "ctrl+a",
+                        "type", "--clearmodifiers", "--delay", "0", "--", val,
+                    ])?;
+                    Ok(json!({"ok": true, "method": "set_value"}))
+                }
             }
             "focus_window" => {
                 let wid = args["window_id"].as_u64().ok_or("window_id required")?;
                 self.run_x("xdotool", &["windowactivate", &wid.to_string()])?;
-                Ok(json!({"ok": true}))
-            }
-            "focus_element" => {
-                let tok = args["element_token"].as_str().ok_or("element_token required")?;
-                let (ex, ey) = self.resolve_element_point(tok)?;
-                self.run_x(
-                    "xdotool",
-                    &[
-                        "mousemove",
-                        &(ex.round() as u32).to_string(),
-                        &(ey.round() as u32).to_string(),
-                        "click",
-                        "1",
-                    ],
-                )?;
                 Ok(json!({"ok": true}))
             }
             "launch_app" => {
@@ -681,8 +614,7 @@ impl DesktopBackend for LinuxBackend {
             }
             "assert_ax" => {
                 let query = args["label"].as_str().unwrap_or("").to_lowercase();
-                let found = self.has_label(&query);
-                if !found {
+                if !self.has_label(&query) {
                     return Err(format!("assert_ax failed: no element matching '{query}'"));
                 }
                 Ok(json!({"ok": true, "matched": true}))

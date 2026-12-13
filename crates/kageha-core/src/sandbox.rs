@@ -68,51 +68,10 @@ pub fn probe() -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     { Err("Process sandbox unsupported on this OS".into()) }
 }
-/// The fixed part of the macOS Seatbelt profile: what the shell, ordinary command-line
-/// tools and the system frameworks they load need, independent of the roots.
-///
-/// It is written out rather than imported from Apple's `bsd.sb`/`system.sb`. Those files
-/// are private interface that Apple can change without notice (widening or narrowing what
-/// every sandboxed process may do) and they allow all XPC-service lookups. Their lists
-/// were the starting point, together with the Codex CLI Seatbelt base policy (itself
-/// derived from Chromium's `common.sb`), trimmed to what the shell tests need:
-///
-/// - Device files: `/dev/fd/*` (process substitution; xnu applies the normal descriptor
-///   checks), `/dev/stdin`, `/dev/stdout` and `/dev/stderr` (links there), `/dev/null`,
-///   `/dev/zero`, `/dev/tty`, `/dev/dtracehelper` (opened by dyld), read-only
-///   `/dev/random` and `/dev/urandom`.
-/// - `file-read-metadata` everywhere, as in `bsd.sb`: path resolution, `stat`, `ls -ld ..`
-///   and `pwd` work on the ancestors of the roots. [`seatbelt_policy`] also lets the
-///   ancestor directories of the caller's roots be listed (literal paths, so `ls ..` works
-///   but nothing below them opens). Other listings and file contents outside the read
-///   roots stay denied.
-/// - Mach services, by name or `global-name-prefix`, that libSystem, CoreFoundation and
-///   ordinary command-line tools use: `coreservices.*`/`CoreServices.*` and `lsd.*`
-///   (LaunchServices type and bundle lookups), `cfprefsd.*` (preferences), `trustd*` and
-///   `SecurityServer` (certificate trust, keychain-free Security calls), `logd*`,
-///   `diagnosticd` and `system.*` (logging, notify, user and group lookups), `analyticsd*`,
-///   `distributed_notifications*`, `FontObjectsServer` and `fonts*` (CoreText), plus
-///   `bsd.dirhelper` and `appleneuralengine` for Vision/CoreML. No blanket
-///   `(allow mach-lookup)`: Apple Events and DiskArbitration (mount and eject) stay
-///   denied, and `coreservices.launchservicesd`, `lsd.open` and `lsd.modifydb` are denied
-///   explicitly, because they launch or register applications outside the sandbox.
-/// - Preference reads for the global domain and `com.apple.*` (framework settings), not
-///   third-party application preferences, which may hold credentials. Writes go through
-///   `cfprefsd`, which enforces `user-preference-write`, and are denied.
-/// - IOKit user clients for IOSurface, the GPU and the Neural Engine (Vision, CoreML,
-///   Metal), and the power-management root domain that libraries query at start-up.
-/// - POSIX semaphores and shared memory (Python multiprocessing, OpenMP), except Apple's
-///   `apple.*` objects, of which only the notification center and preferences are readable.
-/// - `process-info` and signals within the sandbox, so `ps`, `kill %1` and `timeout` work
-///   on the session's own processes.
-/// - The one write outside the roots: `/usr/bin/diff` copies a non-regular input (such as
-///   `<(cmd)`) to a temporary file at the fixed path `/tmp/diff.XXXXXXXX`, ignoring
-///   TMPDIR. Only regular files matching exactly that name can be created, read, written
-///   and removed there; nothing else under `/tmp`.
-///
-/// `file-issue-extension`, which frameworks use to hand a cache file to a system service
-/// (Vision gives the Neural Engine compiler its model cache this way), is allowed only for
-/// the write roots ([`seatbelt_policy`]).
+/// Fixed macOS Seatbelt base policy (self-contained, no private Apple `bsd.sb`/`system.sb` imports).
+/// Allows standard stdio/dev nodes, `file-read-metadata`, core Apple Mach/IOKit/IPC services
+/// (explicitly denying LaunchServices open/register), `com.apple.*` pref reads, same-sandbox signals,
+/// and `/private/tmp/diff.XXXXXXXX` regular files for `/usr/bin/diff` process substitution.
 #[cfg(target_os = "macos")]
 const SEATBELT_BASE: &str = r#"(version 1)
 (deny default)
@@ -264,27 +223,15 @@ impl ProcessSandbox {
             }
         }
         // Public runtime configuration, never private-key directories or user dotfiles.
-        for file in [
-            "/etc/ssl/openssl.cnf",
-            "/etc/ssl/cert.pem",
-            "/etc/ssl/certs",
-        ] {
-            if let Ok(path) = Path::new(file).canonicalize() {
-                reads.push(path);
-            }
-        }
-        if self.network {
-            for file in [
+        let etc_files = ["/etc/ssl/openssl.cnf", "/etc/ssl/cert.pem", "/etc/ssl/certs"]
+            .into_iter()
+            .chain(self.network.then_some([
                 "/etc/resolv.conf",
                 "/etc/hosts",
                 "/etc/nsswitch.conf",
                 "/etc/gai.conf",
-            ] {
-                if let Ok(path) = Path::new(file).canonicalize() {
-                    reads.push(path);
-                }
-            }
-        }
+            ]).into_iter().flatten());
+        reads.extend(etc_files.filter_map(|file| Path::new(file).canonicalize().ok()));
         #[cfg(target_os = "macos")]
         {
             if !available() {

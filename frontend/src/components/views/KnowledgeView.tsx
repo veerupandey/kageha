@@ -86,7 +86,7 @@ function DocumentEditor({ document, editing = false, busy, onChange, onCancel, o
       className={editing
         ? "w-full resize-y rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-2 font-mono text-control text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
         : `${INPUT_CLS} resize-y px-2.5 py-2`} />
-    <FormFooter compact busy={busy} onCancel={onCancel}
+    <FormFooter busy={busy} onCancel={onCancel}
       submitLabel={editing ? (busy ? "Saving…" : "Save changes") : (busy ? "Indexing…" : "Index Document")} />
   </form>;
 }

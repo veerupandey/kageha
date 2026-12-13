@@ -126,11 +126,10 @@ impl Tools {
         }
         match call.name.as_str() {
             "remote_exec" => {
-                let script = call.arguments["command"]
+                call.arguments["command"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 32768 && !s.contains('\0'))
                     .ok_or_else(|| io::Error::other("A bounded command is required"))?;
-                let _ = script;
                 if call
                     .arguments
                     .get("timeout_s")
@@ -141,20 +140,17 @@ impl Tools {
             }
             "remote_upload" => {
                 self.path(call)?;
-                remote::relative(
-                    call.arguments["destination"]
-                        .as_str()
-                        .ok_or_else(|| io::Error::other("Destination required"))?,
-                )?;
-                if call.arguments["destination"].as_str().unwrap().len() > 1024 {
+                let dest = call.arguments["destination"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("Destination required"))?;
+                remote::relative(dest)?;
+                if dest.len() > 1024 {
                     return Err(io::Error::other(
                         "Remote upload destination exceeds 1024 bytes",
                     ));
                 }
             }
-            "read_file" => {
-                remote::relative(self.path(call)?)?;
-            }
+            "read_file" => remote::relative(self.path(call)?)?,
             _ => {}
         }
         Ok(())
@@ -210,6 +206,18 @@ impl Tools {
             fingerprint: digest(&fingerprint),
         })
     }
+    fn snapshot_if_upload(
+        &self,
+        context: &ToolContext,
+        call: &ToolCall,
+        control: &Control<'_>,
+    ) -> io::Result<Option<Snapshot>> {
+        if call.name == "remote_upload" {
+            Ok(Some(self.source.snapshot(context, self.path(call)?, control)?))
+        } else {
+            Ok(None)
+        }
+    }
 }
 impl ToolPort for Tools {
     fn discover(&self) -> io::Result<Vec<Value>> {
@@ -221,29 +229,22 @@ impl ToolPort for Tools {
         ))
     }
     fn dispatch_access_in(&self, _: &ToolContext, call: &ToolCall) -> io::Result<DispatchAccess> {
-        if call.name == "remote_receipts" {
-            Ok(DispatchAccess::Resource(String::new()))
+        Ok(DispatchAccess::Resource(if call.name == "remote_receipts" {
+            String::new()
         } else {
-            Ok(DispatchAccess::Resource(format!(
-                "execution:{}",
-                self.remote.config.target()
-            )))
-        }
+            format!("execution:{}", self.remote.config.target())
+        }))
     }
     fn binding(&self, context: &ToolContext, call: &ToolCall) -> io::Result<ToolBinding> {
         self.validate(context, call)?;
-        let snapshot = if call.name == "remote_upload" {
-            Some(self.source.snapshot(
-                context,
-                self.path(call)?,
-                &Control {
-                    cancelled: &std::sync::atomic::AtomicBool::new(false),
-                    deadline: None,
-                },
-            )?)
-        } else {
-            None
-        };
+        let snapshot = self.snapshot_if_upload(
+            context,
+            call,
+            &Control {
+                cancelled: &std::sync::atomic::AtomicBool::new(false),
+                deadline: None,
+            },
+        )?;
         self.authority(context, call, snapshot.as_ref())
     }
     fn execute_in(
@@ -265,11 +266,7 @@ impl ToolPort for Tools {
     ) -> io::Result<ToolReply> {
         control.check()?;
         self.validate(context, call)?;
-        let snapshot = if call.name == "remote_upload" {
-            Some(self.source.snapshot(context, self.path(call)?, control)?)
-        } else {
-            None
-        };
+        let snapshot = self.snapshot_if_upload(context, call, control)?;
         if self.authority(context, call, snapshot.as_ref())? != *binding {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

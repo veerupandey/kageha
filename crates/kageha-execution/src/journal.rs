@@ -27,6 +27,53 @@ impl Drop for WriterLease {
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("Execution journal: {e}"))
 }
+fn validate_scope(context: &ToolContext, call: &str, target: &str, digest: &str) -> io::Result<()> {
+    if [&context.session, &context.turn, call]
+        .iter()
+        .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+        || [target, digest]
+            .iter()
+            .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(err("Invalid execution scope or digest"));
+    }
+    Ok(())
+}
+fn is_erased(db: &Connection, session: &str) -> io::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_tombstones WHERE session=?)",
+        [session],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+fn existing_receipt(
+    db: &Connection,
+    context: &ToolContext,
+    call: &str,
+    target: &str,
+    digest: &str,
+    uncertain_msg: &str,
+) -> io::Result<Option<ToolReply>> {
+    let row: Option<(String, String, Option<String>)> = db
+        .query_row(
+            "SELECT target,digest,result FROM execution_receipts WHERE session=? AND turn=? AND call=?",
+            params![context.session, context.turn, call],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(err)?;
+    let Some((old_target, old_digest, result)) = row else {
+        return Ok(None);
+    };
+    if old_target != target || old_digest != digest {
+        return Err(err("Execution call identity reused for different input or authority"));
+    }
+    match result {
+        Some(result) => serde_json::from_str(&result).map(Some).map_err(err),
+        None => Err(uncertain_stop(uncertain_msg)),
+    }
+}
 impl Journal {
     pub fn open(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -85,12 +132,18 @@ impl Journal {
     }
     /// Inspect an exact prior call before requesting another authorization.
     /// Reading this receipt never dispatches or clears an unknown outcome.
-    pub fn completed(&self,context:&ToolContext,call:&str,target:&str,digest:&str)->io::Result<Option<ToolReply>> {
-        if [&context.session,&context.turn,call].iter().any(|v|v.is_empty()||v.len()>256||v.chars().any(char::is_control))||[target,digest].iter().any(|v|v.len()!=64||!v.bytes().all(|b|b.is_ascii_hexdigit())){return Err(err("Invalid execution scope or digest"));}
+    pub fn completed(&self, context: &ToolContext, call: &str, target: &str, digest: &str) -> io::Result<Option<ToolReply>> {
+        validate_scope(context, call, target, digest)?;
         self.ensure_session(&context.session)?;
-        let db=self.db.lock().map_err(err)?;
-        let row:Option<(String,String,Option<String>)>=db.query_row("SELECT target,digest,result FROM execution_receipts WHERE session=? AND turn=? AND call=?",params![context.session,context.turn,call],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
-        match row {None=>Ok(None),Some((old_target,old_digest,result))=>{if old_target!=target||old_digest!=digest{return Err(err("Execution call identity reused for different input or authority"));}match result{Some(result)=>serde_json::from_str(&result).map(Some).map_err(err),None=>Err(uncertain_stop("Earlier execution is unverified; inspect its receipt without replay"))}}}
+        let db = self.db.lock().map_err(err)?;
+        existing_receipt(
+            &db,
+            context,
+            call,
+            target,
+            digest,
+            "Earlier execution is unverified; inspect its receipt without replay",
+        )
     }
     pub fn run(
         &self,
@@ -101,15 +154,7 @@ impl Journal {
         control: &Control<'_>,
         action: impl FnOnce() -> io::Result<ToolReply>,
     ) -> io::Result<ToolReply> {
-        if [&context.session, &context.turn, call]
-            .iter()
-            .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
-            || [target, digest]
-                .iter()
-                .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(err("Invalid execution scope or digest"));
-        }
+        validate_scope(context, call, target, digest)?;
         let lane = {
             let mut lanes = self.lanes.lock().map_err(err)?;
             if let Some(lane) = lanes.get(target).and_then(Weak::upgrade) {
@@ -136,24 +181,18 @@ impl Journal {
         };
         let receipt = {
             let db = self.db.lock().map_err(err)?;
-            let erased: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM execution_tombstones WHERE session=?)",
-                    [&context.session],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if erased {
+            if is_erased(&db, &context.session)? {
                 return Err(err("Execution session was erased"));
             }
-            let existing:Option<(String,String,Option<String>)>=db.query_row("SELECT target,digest,result FROM execution_receipts WHERE session=? AND turn=? AND call=?",params![context.session,context.turn,call],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
-            if let Some((old_target, old_digest, result)) = existing {
-                if old_target != target || old_digest != digest {
-                    return Err(err(
-                        "Execution call identity reused for different input or authority",
-                    ));
-                }
-                return match result{Some(result)=>serde_json::from_str(&result).map_err(err),None=>Err(uncertain_stop("Earlier execution is unverified; never repeat this call with a new identity"))};
+            if let Some(reply) = existing_receipt(
+                &db,
+                context,
+                call,
+                target,
+                digest,
+                "Earlier execution is unverified; never repeat this call with a new identity",
+            )? {
+                return Ok(reply);
             }
             let blocked:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM execution_receipts WHERE target=? AND state IN ('pending','uncertain'))",[target],|r|r.get(0)).map_err(err)?;
             if blocked {
@@ -189,17 +228,7 @@ impl Journal {
     }
     /// Erased sessions may inspect their empty history but cannot issue new remote operations.
     pub fn ensure_session(&self, session: &str) -> io::Result<()> {
-        let erased: bool = self
-            .db
-            .lock()
-            .map_err(err)?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM execution_tombstones WHERE session=?)",
-                [session],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
-        if erased {
+        if is_erased(&*self.db.lock().map_err(err)?, session)? {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Execution session was erased",
@@ -210,14 +239,7 @@ impl Journal {
     pub fn receipts(&self, session: Option<&str>) -> io::Result<Vec<Value>> {
         let db = self.db.lock().map_err(err)?;
         if let Some(session) = session {
-            let erased: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM execution_tombstones WHERE session=?)",
-                    [session],
-                    |r| r.get(0),
-                )
-                .map_err(err)?;
-            if erased {
+            if is_erased(&db, session)? {
                 return Ok(Vec::new());
             }
         }

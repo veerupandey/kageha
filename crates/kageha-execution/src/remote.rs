@@ -152,59 +152,42 @@ impl Remote {
         } else {
             format!("{}@{}", self.config.user, self.config.host)
         };
-        let mut args = vec![
-            "-F".into(),
-            "/dev/null".into(),
-            "-o".into(),
-            "BatchMode=yes".into(),
-            "-o".into(),
-            format!(
-                "StrictHostKeyChecking={}",
-                if self.config.accept_new_host_keys {
-                    "accept-new"
-                } else {
-                    "yes"
-                }
-            ),
-            "-o".into(),
-            "ConnectTimeout=8".into(),
-            "-o".into(),
-            "ForwardAgent=no".into(),
-            "-o".into(),
-            "ForwardX11=no".into(),
-            "-o".into(),
-            "ControlMaster=no".into(),
-            "-o".into(),
-            "ControlPath=none".into(),
-            "-o".into(),
-            "ControlPersist=no".into(),
-            "-p".into(),
-            self.config.port.to_string(),
-        ];
+        let host_key_check = if self.config.accept_new_host_keys {
+            "StrictHostKeyChecking=accept-new"
+        } else {
+            "StrictHostKeyChecking=yes"
+        };
+        let mut args: Vec<String> = ["-F", "/dev/null", "-p", &self.config.port.to_string()]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        for opt in [
+            "BatchMode=yes",
+            host_key_check,
+            "ConnectTimeout=8",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ControlPersist=no",
+        ] {
+            args.extend(["-o".into(), opt.into()]);
+        }
         if !self.config.identity.is_empty() {
-            args.extend([
-                "-o".into(),
-                "IdentitiesOnly=yes".into(),
-                "-i".into(),
-                self.config.identity.clone(),
-            ]);
+            args.extend(["-o".into(), "IdentitiesOnly=yes".into(), "-i".into(), self.config.identity.clone()]);
         }
         if !self.config.known_hosts.is_empty() {
-            args.extend([
-                "-o".into(),
-                "GlobalKnownHostsFile=/dev/null".into(),
-                "-o".into(),
-                "UpdateHostKeys=no".into(),
-                "-o".into(),
-                format!(
-                    "UserKnownHostsFile=\"{}\"",
-                    self.config
-                        .known_hosts
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"")
-                        .replace('%', "%%")
-                ),
-            ]);
+            let escaped = self.config.known_hosts
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            for opt in [
+                "GlobalKnownHostsFile=/dev/null".to_string(),
+                "UpdateHostKeys=no".to_string(),
+                format!("UserKnownHostsFile=\"{escaped}\""),
+            ] {
+                args.extend(["-o".into(), opt]);
+            }
         }
         args.extend(["--".into(), target, script.into()]);
         let mut command = if let Some(sandbox) = &self.config.sandbox {
