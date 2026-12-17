@@ -10,12 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
-// Protocol v1 closes a connection after this many requests, including handshake.
-const REQUESTS_PER_CONNECTION: usize = 64;
-// The daemon closes a connection that is idle for 5 seconds (x-limits.idle_ms in
-// the protocol schema). Replace a connection before it can reach that limit; a
-// request written to a closed socket fails with EPIPE.
-const IDLE_RECONNECT: Duration = Duration::from_secs(3);
+// Compatibility defaults when an older daemon does not advertise limits in handshake.
+const DEFAULT_REQUESTS_PER_CONNECTION: usize = 64;
+const DEFAULT_IDLE_RECONNECT: Duration = Duration::from_secs(3);
 
 pub fn milliseconds() -> u64 {
     SystemTime::now()
@@ -63,6 +60,8 @@ pub struct Client {
     client: String,
     actor: String,
     connection_requests: usize,
+    max_requests: usize,
+    idle_reconnect: Duration,
     read_only: bool,
     last_used: Instant,
 }
@@ -113,6 +112,8 @@ impl Client {
             client: format!("native-{actor}-{chat}"),
             actor: actor.into(),
             connection_requests: 0,
+            max_requests: DEFAULT_REQUESTS_PER_CONNECTION,
+            idle_reconnect: DEFAULT_IDLE_RECONNECT,
             read_only,
             last_used: Instant::now(),
         };
@@ -124,6 +125,17 @@ impl Client {
             return Err(io::Error::other(
                 "configure the browser with standalone authority",
             ));
+        }
+        if let Some(max) = reply["result"]["limits"]["requests_per_connection"].as_u64() {
+            if max >= 2 {
+                client.max_requests = (max as usize).min(65_536);
+            }
+        }
+        if let Some(idle_ms) = reply["result"]["limits"]["idle_ms"].as_u64() {
+            if idle_ms >= 2_000 {
+                let margin = (idle_ms / 6).clamp(1_000, 10_000);
+                client.idle_reconnect = Duration::from_millis(idle_ms.saturating_sub(margin));
+            }
         }
         client.epoch = reply["service_epoch"]
             .as_str()
@@ -169,8 +181,8 @@ impl Client {
             ));
         }
         if method != "handshake"
-            && (self.connection_requests >= REQUESTS_PER_CONNECTION
-                || self.last_used.elapsed() >= IDLE_RECONNECT)
+            && (self.connection_requests >= self.max_requests
+                || self.last_used.elapsed() >= self.idle_reconnect)
         {
             let _ = self.io.get_ref().shutdown(std::net::Shutdown::Both);
             let replacement =
@@ -378,10 +390,6 @@ impl Client {
             .map(|(_, bytes)| bytes)
     }
 
-    pub fn capture(&mut self, selection: &Value, format: &str, quality: u8, max_width: u64) -> io::Result<(Value, Vec<u8>)> {
-        self.capture_with_options(selection, format, quality, max_width, false, None)
-    }
-
     pub fn capture_with_options(
         &mut self,
         selection: &Value,
@@ -410,26 +418,6 @@ impl Client {
     pub fn headless_capture(&mut self, params: Value) -> io::Result<(Value, Vec<u8>)> {
         let (reply, bytes) = self.exchange("headless_capture", params, None)?;
         Ok((reply["result"].clone(), bytes))
-    }
-
-    pub fn stream_frame(
-        &mut self,
-        selection: &Value,
-        since_sequence: u64,
-        wait_ms: u64,
-    ) -> io::Result<(Option<Vec<u8>>, u64, u64, u64)> {
-        let mut params = target(selection);
-        params["since_sequence"] = json!(since_sequence);
-        params["wait_ms"] = json!(wait_ms);
-        params["quality"] = json!(78);
-        let (reply, bytes) = self.exchange("preview_tab", params, None)?;
-        let seq = reply["result"]["sequence"].as_u64().unwrap_or(since_sequence);
-        if reply["result"]["unchanged"] == true || bytes.is_empty() {
-            return Ok((None, seq, 0, 0));
-        }
-        let width = reply["result"]["width"].as_u64().unwrap_or(0);
-        let height = reply["result"]["height"].as_u64().unwrap_or(0);
-        Ok((Some(bytes), seq, width, height))
     }
 
     pub fn stream_frame_with_meta(
@@ -497,7 +485,9 @@ mod tests {
         });
         let mut client = Client { io: BufReader::new(socket), root: "/tmp".into(), epoch: "epoch".into(),
             descriptor: json!({"instance_id":"instance","application_id":"app"}), chat: "settings".into(),
-            client: "native-user-settings".into(), actor: "user".into(), connection_requests: 0, read_only: false, last_used: Instant::now() };
+            client: "native-user-settings".into(), actor: "user".into(), connection_requests: 0,
+            max_requests: DEFAULT_REQUESTS_PER_CONNECTION, idle_reconnect: DEFAULT_IDLE_RECONNECT,
+            read_only: false, last_used: Instant::now() };
         assert_eq!(client.call_user_interactive("credential_vault_authorize", json!({}), None).unwrap()["ok"], true);
         assert_eq!(client.io.get_ref().read_timeout().unwrap(), Some(Duration::from_secs(30)));
         client.call("credential_vault_status", json!({}), None).unwrap();
@@ -538,15 +528,17 @@ mod tests {
                     let response = json!({"request_id":request["request_id"],"workspace_id":request["workspace_id"],
                         "client_id":request["client_id"],"instance_id":request["instance_id"],
                         "application_id":request["application_id"],"service_epoch":"epoch","status":"ok",
-                        "result":{"action_backend":"standalone","ok":true}});
+                        "result":{"action_backend":"standalone","limits":{"requests_per_connection":16384,"idle_ms":60000},"ok":true}});
                     writeln!(peer.get_mut(), "{response}").unwrap();
                 }
             }
             connections
         });
         let mut client = Client::connect_to("chat", "agent", root, false).unwrap();
+        assert_eq!(client.max_requests, 16384);
+        assert_eq!(client.idle_reconnect, Duration::from_secs(50));
         client.call("browser_selection", json!({}), None).unwrap();
-        std::thread::sleep(IDLE_RECONNECT + Duration::from_millis(200));
+        client.last_used = Instant::now() - client.idle_reconnect - Duration::from_millis(10);
         assert_eq!(client.call("browser_selection", json!({}), None).unwrap()["ok"], true);
         assert_eq!(server.join().unwrap(), 2, "the idle connection must be replaced, not reused");
     }
@@ -620,6 +612,8 @@ mod tests {
             client: "native-user-c1".into(),
             actor: "user".into(),
             connection_requests: 0,
+            max_requests: DEFAULT_REQUESTS_PER_CONNECTION,
+            idle_reconnect: DEFAULT_IDLE_RECONNECT,
             read_only: false,
             last_used: Instant::now(),
         };

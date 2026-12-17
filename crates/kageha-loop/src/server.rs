@@ -267,6 +267,8 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
          PRAGMA synchronous=NORMAL;
          PRAGMA temp_store=MEMORY;
          PRAGMA cache_size=-32000;
+         PRAGMA mmap_size=268435456;
+         PRAGMA wal_autocheckpoint=1000;
          CREATE TABLE IF NOT EXISTS native_chat_turns(
              sequence INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL,
              request_id TEXT NOT NULL,message TEXT NOT NULL,answer TEXT,status TEXT NOT NULL,

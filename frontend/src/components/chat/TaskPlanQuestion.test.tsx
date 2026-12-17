@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { TaskPlanCard } from "./TaskPlanCard";
 import { AnsweredQuestionsCard, QuestionCard } from "./QuestionCard";
 import { PreviewInspector } from "../inspector/PreviewInspector";
+import { ApiError } from "../../lib/api";
 import { useAppStore } from "../../store/appStore";
 
 describe("TaskPlanCard", () => {
@@ -20,7 +21,6 @@ describe("TaskPlanCard", () => {
             { id: "c", label: "Test and verify end-to-end live", status: "pending" },
           ],
           focus: "Wiring agent-driven right panel state in appStore",
-          focus_started_ms: Date.now() - 5000,
         }}
       />,
     );
@@ -127,6 +127,17 @@ describe("QuestionCard", () => {
     expect(screen.getByText("3 questions")).toBeTruthy();
     expect(screen.getByText("(write-in)")).toBeTruthy();
     expect(screen.getByText("Skipped")).toBeTruthy();
+  });
+
+  it("clears draft and notifies via toast on 409 stale question error", async () => {
+    const pushToast = vi.fn();
+    useAppStore.setState({ answerQuestion: vi.fn().mockRejectedValueOnce(new ApiError(409, "This question is no longer waiting for a response")), pushToast });
+    const drafts = new Map([["s3:q-stale", { text: "", answers: { login: "yes" }, other: {} }]]);
+    render(<QuestionCard sessionId="s3" drafts={drafts} question={{ approval_id: "q-stale", action: "ask_human", detail: "Signed in?", nonblocking: true, fields: [{ id: "login", type: "radio", label: "Signed in?", options: [{ value: "yes", label: "Yes" }] }] }} />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Submit" })); });
+    expect(drafts.has("s3:q-stale")).toBe(false);
+    expect(pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "This question is no longer waiting for a response", tone: "info", sessionId: "s3" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

@@ -6,8 +6,7 @@ use sha2::{Digest, Sha256};
 pub(crate) const CANDIDATES: &str = "private_idle_candidates";
 pub(crate) const RECOVER: &str = "recover_private_capacity";
 pub(crate) const SUSPEND: &str = "suspend_idle_private";
-pub(crate) const VIEW: &str = "note_private_browser_view";
-pub(crate) const LOCAL_METHODS: &[&str] = &[CANDIDATES, RECOVER, SUSPEND, VIEW];
+pub(crate) const LOCAL_METHODS: &[&str] = &[CANDIDATES, RECOVER, SUSPEND];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -180,7 +180,11 @@ impl<'a> ChatStream<'a> {
     fn merge_usage(&mut self, usage: &Value) {
         if let Some(fields) = usage.as_object() {
             for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
-                self.usage.insert(key.clone(), value.clone());
+                if let (Some(Value::Object(previous)), Some(details)) = (self.usage.get_mut(key), value.as_object()) {
+                    previous.extend(details.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())));
+                } else {
+                    self.usage.insert(key.clone(), value.clone());
+                }
             }
         }
     }
@@ -389,6 +393,7 @@ impl<'a> ChatStream<'a> {
                 continue;
             }
             // With `stream_options.include_usage`, usage arrives in a final chunk with no choices.
+            self.merge_usage(&frame["usageMetadata"]);
             self.merge_usage(&frame["usage"]);
             let choice = &frame["choices"][0];
             let delta = &choice["delta"];
@@ -835,6 +840,21 @@ data: {"type":"message_stop"}
             json!({"a":1})
         );
         assert_eq!(reply["message"]["content"], "");
+    }
+
+    #[test]
+    fn split_details_preserve_zero_and_missing_usage_stays_unknown() {
+        let mut stream = ChatStream::new(None, "usage".into());
+        let mut reply = json!({});
+        stream.attach_usage(&mut reply);
+        assert!(crate::protocol::model_usage(&reply).is_none());
+        stream.merge_usage(&json!({"prompt_tokens":123,"prompt_tokens_details":{"cached_tokens":0}}));
+        stream.merge_usage(&json!({"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":null,"audio_tokens":10}}));
+        stream.attach_usage(&mut reply);
+        let usage = crate::protocol::model_usage(&reply).unwrap();
+        assert_eq!(usage.cached_tokens, Some(0));
+        assert_eq!(usage.input_tokens, Some(123));
+        assert_eq!(usage.output_tokens, Some(5));
     }
 
     #[test]

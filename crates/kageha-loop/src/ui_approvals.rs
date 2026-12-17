@@ -90,6 +90,15 @@ impl PermissionJournal {
                  receipt TEXT,
                  created_at INTEGER NOT NULL,
                  settled_at INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS policy_shadow_decisions(
+                 approval_id TEXT PRIMARY KEY,
+                 action TEXT NOT NULL,
+                 account TEXT NOT NULL,
+                 recipient TEXT NOT NULL,
+                 prediction TEXT NOT NULL,
+                 owner_decision TEXT,
+                 recorded_at INTEGER NOT NULL
              );",
         )
         .map_err(svc_err)?;
@@ -481,76 +490,47 @@ impl PermissionJournal {
                 if let Some((res_id, prev_amt, prev_status)) = existing_res {
                     if prev_amt == amt && prev_status != "released" {
                         tx.commit().map_err(svc_err)?;
-                        return Ok(Some(StandingGrantMatch {
-                            grant_id: gid,
-                            reservation_id: Some(res_id),
-                            permitted_facts,
-                            replayed: true,
-                        }));
+                        return Ok(Some(StandingGrantMatch { grant_id: gid, reservation_id: Some(res_id), permitted_facts, replayed: true }));
                     }
                     continue;
                 }
                 if let Some(cum) = max_cum {
-                    let next_spent = spent.saturating_add(amt);
-                    if next_spent > cum {
+                    if spent.saturating_add(amt) > cum {
                         continue;
                     }
-                    let updated = tx
-                        .execute(
-                            "UPDATE policy_standing_grants SET spent_cents=spent_cents+?, revision=revision+1, updated_at=?
-                             WHERE id=? AND status='active' AND spent_cents+? <= max_cumulative_cents",
-                            params![amt, now, gid, amt],
-                        )
-                        .map_err(svc_err)?;
-                    if updated != 1 {
-                        continue;
-                    }
+                    let updated = tx.execute(
+                        "UPDATE policy_standing_grants SET spent_cents=spent_cents+?, revision=revision+1, updated_at=?
+                         WHERE id=? AND status='active' AND spent_cents+? <= max_cumulative_cents",
+                        params![amt, now, gid, amt],
+                    ).map_err(svc_err)?;
+                    if updated != 1 { continue; }
                 }
                 let res_id = format!("res_{}", uuid::Uuid::new_v4().simple());
                 tx.execute(
                     "INSERT INTO policy_spending_reservations(id,grant_id,effect_key,amount_cents,status,created_at) VALUES (?,?,?,?,'reserved',?)",
                     params![res_id, gid, clean_key, amt, now],
-                )
-                .map_err(svc_err)?;
+                ).map_err(svc_err)?;
                 tx.commit().map_err(svc_err)?;
-                return Ok(Some(StandingGrantMatch {
-                    grant_id: gid,
-                    reservation_id: Some(res_id),
-                    permitted_facts,
-                    replayed: false,
-                }));
+                return Ok(Some(StandingGrantMatch { grant_id: gid, reservation_id: Some(res_id), permitted_facts, replayed: false }));
             }
             // Non-financial grant: still enforce idempotency tracking via effect_key.
-            let existing_res: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM policy_spending_reservations WHERE grant_id=? AND effect_key=?",
-                    params![gid, clean_key],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(svc_err)?;
-            if let Some(res_id) = existing_res {
-                tx.commit().map_err(svc_err)?;
-                return Ok(Some(StandingGrantMatch {
-                    grant_id: gid,
-                    reservation_id: Some(res_id),
-                    permitted_facts,
-                    replayed: true,
-                }));
-            }
-            let res_id = format!("res_{}", uuid::Uuid::new_v4().simple());
-            tx.execute(
-                "INSERT INTO policy_spending_reservations(id,grant_id,effect_key,amount_cents,status,created_at) VALUES (?,?,?,0,'reserved',?)",
-                params![res_id, gid, clean_key, now],
-            )
-            .map_err(svc_err)?;
+            let existing: Option<String> = tx.query_row(
+                "SELECT id FROM policy_spending_reservations WHERE grant_id=? AND effect_key=?",
+                params![gid, clean_key], |r| r.get(0),
+            ).optional().map_err(svc_err)?;
+            let (res_id, replayed) = match existing {
+                Some(id) => (id, true),
+                None => {
+                    let id = format!("res_{}", uuid::Uuid::new_v4().simple());
+                    tx.execute(
+                        "INSERT INTO policy_spending_reservations(id,grant_id,effect_key,amount_cents,status,created_at) VALUES (?,?,?,0,'reserved',?)",
+                        params![id, gid, clean_key, now],
+                    ).map_err(svc_err)?;
+                    (id, false)
+                }
+            };
             tx.commit().map_err(svc_err)?;
-            return Ok(Some(StandingGrantMatch {
-                grant_id: gid,
-                reservation_id: Some(res_id),
-                permitted_facts,
-                replayed: false,
-            }));
+            return Ok(Some(StandingGrantMatch { grant_id: gid, reservation_id: Some(res_id), permitted_facts, replayed }));
         }
         tx.commit().map_err(svc_err)?;
         Ok(None)
@@ -614,11 +594,26 @@ impl PermissionJournal {
         Ok(())
     }
 
+    pub(crate) fn record_shadow_decision(&self, approval_id: &str, action: &str, account: &str, recipient: &str, prediction: &str, owner_decision: Option<&str>, now: i64) -> ServiceResult<()> {
+        let db = self.db.lock().map_err(svc_err)?;
+        db.execute(
+            "INSERT INTO policy_shadow_decisions(approval_id,action,account,recipient,prediction,owner_decision,recorded_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(approval_id) DO UPDATE SET owner_decision=COALESCE(excluded.owner_decision, policy_shadow_decisions.owner_decision)",
+            params![approval_id, action, account, recipient, prediction, owner_decision, now],
+        ).map_err(svc_err)?;
+        Ok(())
+    }
+
     pub(crate) fn grant_suggestions(&self) -> ServiceResult<Vec<Value>> {
         let db = self.db.lock().map_err(svc_err)?;
         let mut stmt = db
             .prepare(
-                "SELECT c.action, c.account, c.recipient, c.approvals, c.last_approved_at
+                "SELECT c.action, c.account, c.recipient, c.approvals, c.last_approved_at,
+                        (SELECT COUNT(*) FROM policy_shadow_decisions s WHERE s.action=c.action AND s.account=c.account AND s.recipient=c.recipient AND s.owner_decision IS NOT NULL),
+                        (SELECT COUNT(*) FROM policy_shadow_decisions s WHERE s.action=c.action AND s.account=c.account AND s.recipient=c.recipient AND s.owner_decision IS NOT NULL AND s.prediction=s.owner_decision),
+                        (SELECT COUNT(*) FROM policy_shadow_decisions s WHERE s.action=c.action AND s.account=c.account AND s.recipient=c.recipient AND s.owner_decision IS NOT NULL AND s.prediction='ask'),
+                        (SELECT COUNT(*) FROM policy_shadow_decisions s WHERE s.action=c.action AND s.account=c.account AND s.recipient=c.recipient AND s.owner_decision IS NOT NULL AND s.prediction!='ask' AND s.prediction!=s.owner_decision)
                  FROM policy_approval_counts c
                  WHERE c.approvals >= 2
                    AND NOT EXISTS (
@@ -630,13 +625,18 @@ impl PermissionJournal {
             .map_err(svc_err)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(json!({
+                let (observed, matched, abstained, disagreed): (i64, i64, i64, i64) = (r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?);
+                let mut row = json!({
                     "action": r.get::<_, String>(0)?,
                     "account": r.get::<_, String>(1)?,
                     "recipient": r.get::<_, String>(2)?,
                     "approvals": r.get::<_, i64>(3)?,
                     "last_approved_at": r.get::<_, i64>(4)?,
-                }))
+                });
+                if observed > 0 {
+                    row["shadow_decisions"] = json!({"observed": observed, "matched": matched, "abstained": abstained, "disagreed": disagreed});
+                }
+                Ok(row)
             })
             .map_err(svc_err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>().map_err(svc_err)
@@ -976,15 +976,20 @@ pub(crate) fn owned(db: &Connection) -> io::Result<Arc<PermissionJournal>> {
     Ok(journal)
 }
 
+pub(crate) fn is_checkout(action: &str, context: &Value) -> bool {
+    matches!(action, "payment" | "checkout" | "browser_checkout")
+        || context.get("personal_checkout_review").is_some()
+        || context["checkout_page"] == true
+        || matches!(context["class"].as_str(), Some("payment" | "checkout"))
+}
+
 fn class(action: &str, context: &Value) -> ActionClass {
     match action {
         "browser" if context["input"].get("upload").is_some_and(Value::is_object) => ActionClass::Upload,
         "browser" if context["input"].get("fill").is_some_and(Value::is_object) => ActionClass::RoutineFill,
         "remote_upload" => ActionClass::Upload,
         "approve_plan" => ActionClass::Plan,
-        "gmail_prepare_send" | "gmail_send" | "send_email" | "email_send"
-        | "send_message" | "message_send" | "channel_reply" | "generate_video"
-        | "payment" | "checkout" | "browser_checkout" => ActionClass::Restricted,
+        "payment" | "checkout" | "browser_checkout" => ActionClass::Restricted,
         _ => ActionClass::Mutation,
     }
 }
@@ -1000,10 +1005,7 @@ fn approval(chat: &str, turn: &str, action: &str, detail: &str, context: &Value)
             input_digest: kageha_core::policy::input_digest(context),
         },
         action: action.into(),
-        class: if context.get("personal_checkout_review").is_some()
-            || context["checkout_page"] == true
-            || matches!(context["class"].as_str(), Some("payment" | "checkout"))
-        {
+        class: if is_checkout(action, context) {
             ActionClass::Restricted
         } else {
             class(action, context)
@@ -1083,6 +1085,17 @@ pub(crate) fn pending_for_turn(db: &Connection, chat: &str, turn: &str) -> rusql
 }
 
 pub(crate) fn require_specialist(db: &Database, chat: &str, turn: &str, action: &str, context: &Value, cancel: &AtomicBool) -> io::Result<bool> {
+    let control = Control { cancelled: cancel, deadline: None };
+    control.check()?;
+    let journal = owned(&*db.lock().map_err(|_| io::Error::other("Database unavailable"))?)?;
+    journal.check_action(action)?;
+    if effective_profile_with_journal(&journal, chat)? == PermissionProfile::Full
+        && !is_checkout(action, context)
+        && !journal.requires_manual(action)
+    {
+        return Ok(true);
+    }
+    drop(journal);
     require_operator(db, chat, turn, action, &format!("Specialist policy requires approval for {action}"), context, cancel)
 }
 
@@ -1101,10 +1114,6 @@ pub(crate) fn require_operator(db: &Database, chat: &str, turn: &str, action: &s
 }
 
 pub(crate) fn require(db: &Database, chat: &str, turn: &str, action: &str, detail: &str, context: &Value, cancel: &AtomicBool) -> io::Result<bool> {
-    require_reviewed(db, chat, turn, action, detail, context, cancel)
-}
-
-pub(crate) fn require_reviewed(db: &Database, chat: &str, turn: &str, action: &str, detail: &str, context: &Value, cancel: &AtomicBool) -> io::Result<bool> {
     let approval = require_recorded(db, chat, turn, action, detail, context, cancel)?;
     if action.starts_with("browser_") && !approval.allowed && approval.state == Some(ApprovalState::Denied) {
         return Err(browser_approval_declined(approval.id.as_deref()));
@@ -1141,15 +1150,19 @@ fn require_recorded_control(db: &Database, chat: &str, turn: &str, action: &str,
             return Err(browser_approval_declined(Some(&id)));
         }
     }
-    let profile = journal.profile(chat).map_err(io::Error::other)?;
-    let mode = journal.mode().map_err(io::Error::other)?;
-    let is_ask = profile == Some(PermissionProfile::Ask) || (profile.is_none() && mode == PermissionMode::Ask);
-    let is_routine_fill = request.class == ActionClass::RoutineFill && mode == PermissionMode::Routine && profile.is_none();
-    let needs_prompt = is_ask || request.class == ActionClass::Restricted || journal.requires_manual(action) || (profile.is_none() && mode == PermissionMode::Routine && !is_routine_fill && request.class != ActionClass::ReadOnly);
+    let checkout = is_checkout(action, context);
+    let profile = effective_profile_with_journal(&journal, chat)?;
+    let needs_prompt = checkout
+        || journal.requires_manual(action)
+        || match profile {
+            PermissionProfile::Ask => true,
+            PermissionProfile::AutoReview => !matches!(request.class, ActionClass::ReadOnly | ActionClass::RoutineFill),
+            PermissionProfile::Full => false,
+        };
 
     let is_structured_external = matches!(
         action,
-        "gmail_prepare_send" | "gmail_send" | "send_email" | "email_send" | "send_message" | "message_send" | "channel_reply" | "payment" | "checkout"
+        "gmail_prepare_send" | "gmail_send" | "send_email" | "email_send" | "send_message" | "message_send" | "channel_reply"
     );
 
     // Always gather authoritative owner-profile private facts + any explicit private facts so
@@ -1192,9 +1205,9 @@ fn require_recorded_control(db: &Database, chat: &str, turn: &str, action: &str,
     if !needs_prompt {
         return Ok(Approval { allowed: true, id: None, state: Some(ApprovalState::Consumed), review_denial: None });
     }
-    // Recheck active standing grants at execution time (only when NOT mandatory manual review
-    // and ONLY for structured scoped external actions with explicit recipient & account).
-    if !journal.requires_manual(action) && is_structured_external {
+    // Recheck active standing grants at execution time (never for checkout/payment or mandatory
+    // manual review, and ONLY for structured scoped external actions with explicit recipient & account).
+    if !checkout && !journal.requires_manual(action) && is_structured_external {
         if let (Some(recipient), Some(account)) = (
             context["recipient"].as_str().map(str::trim).filter(|s| !s.is_empty()),
             context["account"].as_str().map(str::trim).filter(|s| !s.is_empty()),
@@ -1310,7 +1323,14 @@ pub(crate) fn decide(db: &Database, payload: &Value) -> crate::ui_store::ApiResu
         }
     }
     let scheduled = crate::ui_schedules::is_scheduled(&connection, &record.request.authority.session).map_err(db_error)?;
-    let scope = if scheduled || matches!(record.request.action.as_str(), "attach_past_files" | "generate_video") { GrantScope::Once } else { scope };
+    let scope = if scheduled
+        || record.request.class == ActionClass::Restricted
+        || matches!(record.request.action.as_str(), "attach_past_files" | "generate_video")
+    {
+        GrantScope::Once
+    } else {
+        scope
+    };
     let decided = journal.decide(id, &ApprovalDecision {
         expected_revision: record.revision,
         authority: record.request.authority.clone(),
@@ -1384,6 +1404,15 @@ pub(crate) fn handle_grants(mut request: Request, db: &Database, path: &str) -> 
     let result: crate::ui_store::ApiResult<Value> = (|| {
         let conn = db.lock().map_err(crate::ui_store::db_error)?;
         let journal = owned(&conn).map_err(crate::ui_store::db_error)?;
+        fn req_str<'a>(body: &'a Value, k: &str) -> crate::ui_store::ApiResult<&'a str> {
+            body[k].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| (400, format!("{k} is required")))
+        }
+        fn str_list(body: &Value, k: &str, trim: bool) -> Vec<String> {
+            body[k].as_array().into_iter().flatten()
+                .filter_map(|v| v.as_str().map(|s| if trim { s.trim().to_owned() } else { s.to_owned() }))
+                .filter(|s| !trim || !s.is_empty())
+                .collect()
+        }
         match (request.method(), path) {
             (Method::Get, "/api/grants") => {
                 let grants = journal.list_standing_grants().map_err(|e| (500, e.message))?;
@@ -1393,30 +1422,23 @@ pub(crate) fn handle_grants(mut request: Request, db: &Database, path: &str) -> 
                 let suggestions = journal.grant_suggestions().map_err(|e| (500, e.message))?;
                 Ok(json!({"ok": true, "suggestions": suggestions}))
             }
+            (Method::Post, "/api/grants/shadow-decisions") => {
+                let body = webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
+                let (aid, action, account, recipient, pred) = (
+                    req_str(&body, "approval_id")?, req_str(&body, "action")?, req_str(&body, "account")?,
+                    req_str(&body, "recipient")?, req_str(&body, "prediction")?,
+                );
+                if !matches!(pred, "approve" | "deny" | "ask") {
+                    return Err((400, "prediction must be approve, deny, or ask".into()));
+                }
+                let owner_dec = body["owner_decision"].as_str().map(str::trim).filter(|s| matches!(*s, "approve" | "deny"));
+                journal.record_shadow_decision(aid, action, account, recipient, pred, owner_dec, now).map_err(|e| (500, e.message))?;
+                Ok(json!({"ok": true, "approval_id": aid}))
+            }
             (Method::Post, "/api/grants") => {
                 let body = webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
-                let action = body["action"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or((400, "action is required".into()))?;
-                let account = body["account"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or((400, "account is required".into()))?;
-                let recipient = body["recipient"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or((400, "recipient is required".into()))?;
-                let permitted_facts: Vec<String> = body["permitted_facts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
-                    .filter(|s| !s.is_empty())
-                    .collect();
+                let (action, account, recipient) = (req_str(&body, "action")?, req_str(&body, "account")?, req_str(&body, "recipient")?);
+                let permitted_facts = str_list(&body, "permitted_facts", true);
                 let currency = body["currency"].as_str().map(str::trim).filter(|s| !s.is_empty());
                 let parse_positive_opt = |field: &str| -> crate::ui_store::ApiResult<Option<i64>> {
                     match body.get(field) {
@@ -1427,60 +1449,26 @@ pub(crate) fn handle_grants(mut request: Request, db: &Database, path: &str) -> 
                         },
                     }
                 };
-                let max_per_action_cents = parse_positive_opt("max_per_action_cents")?;
-                let max_cumulative_cents = parse_positive_opt("max_cumulative_cents")?;
-                let expires_at = parse_positive_opt("expires_at")?;
+                let (max_per_action_cents, max_cumulative_cents, expires_at) = (
+                    parse_positive_opt("max_per_action_cents")?,
+                    parse_positive_opt("max_cumulative_cents")?,
+                    parse_positive_opt("expires_at")?,
+                );
                 if (max_per_action_cents.is_some() || max_cumulative_cents.is_some()) && currency.is_none() {
                     return Err((400, "currency is required when setting spending limits".into()));
                 }
                 let terms_digest = body["terms_digest"].as_str().map(str::trim).filter(|s| !s.is_empty());
-                // Authority is always derived from the authenticated owner, never caller-supplied owner claims.
                 let grant = journal
-                    .create_standing_grant(
-                        "owner",
-                        account,
-                        action,
-                        recipient,
-                        &permitted_facts,
-                        currency,
-                        max_per_action_cents,
-                        max_cumulative_cents,
-                        terms_digest,
-                        expires_at,
-                        now,
-                    )
+                    .create_standing_grant("owner", account, action, recipient, &permitted_facts, currency, max_per_action_cents, max_cumulative_cents, terms_digest, expires_at, now)
                     .map_err(|e| (500, e.message))?;
                 Ok(json!({"ok": true, "grant": grant}))
             }
             (Method::Post, "/api/grants/check-disclosure") => {
                 let body = webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
-                let permitted: Vec<String> = body["permitted_facts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                let derived: Vec<String> = body["derived_values"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                let mut private: Vec<String> = body["private_facts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
+                let (permitted, derived, attachments) = (str_list(&body, "permitted_facts", false), str_list(&body, "derived_values", false), str_list(&body, "attachments", false));
+                let mut private = str_list(&body, "private_facts", false);
                 private.extend(owner_profile_private_facts(&conn));
-                let draft = body["body"].as_str().unwrap_or("");
-                let attachments: Vec<String> = body["attachments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                compose_scoped_disclosure(&permitted, &derived, &private, draft, &attachments)
+                compose_scoped_disclosure(&permitted, &derived, &private, body["body"].as_str().unwrap_or(""), &attachments)
                     .map_err(|e| (403, e))
             }
             (Method::Post, p) if p.starts_with("/api/grants/reservations/") && p.ends_with("/settle") => {
@@ -1529,13 +1517,11 @@ pub(crate) fn permissions(mut request: Request, db: &Database) -> io::Result<()>
         let payload = webui::body(&mut request)?;
         if payload.get("profile").is_some() {
             let Ok(profile) = serde_json::from_value::<PermissionProfile>(payload["profile"].clone()) else {
-                server::response(request, 400, json!({"error":"Unknown permission profile"}));
-                return Ok(());
+                server::response(request, 400, json!({"error":"Unknown permission profile"})); return Ok(());
             };
             session = payload["session_id"].as_str().filter(|s| crate::server::identifier(s)).map(str::to_owned);
             let Some(ref chat) = session else {
-                server::response(request, 400, json!({"error":"Select a chat before changing permissions"}));
-                return Ok(());
+                server::response(request, 400, json!({"error":"Select a chat before changing permissions"})); return Ok(());
             };
             journal.set_profile(chat, profile).map_err(io::Error::other)?;
         } else {
@@ -1543,55 +1529,68 @@ pub(crate) fn permissions(mut request: Request, db: &Database) -> io::Result<()>
                 Some("ask") => PermissionMode::Ask,
                 Some("auto" | "session") => PermissionMode::Routine,
                 Some("full") => PermissionMode::Full,
-                _ => {
-                    server::response(request, 400, json!({"error":"Unknown permission mode"}));
-                    return Ok(());
-                }
+                _ => { server::response(request, 400, json!({"error":"Unknown permission mode"})); return Ok(()); }
             };
-            if let Err(e) = journal.set_mode(mode) {
-                server::response(request, 403, json!({"error":e.message}));
-                return Ok(());
-            }
+            if let Err(e) = journal.set_mode(mode) { server::response(request, 403, json!({"error":e.message})); return Ok(()); }
         }
     } else if request.method() != &Method::Get {
-        server::response(request, 405, json!({"error":"GET or POST required"}));
-        return Ok(());
+        server::response(request, 405, json!({"error":"GET or POST required"})); return Ok(());
     }
-    if is_mutation {
-        crate::ui_global_events::publish("config_changed", session.as_deref(), json!({"scope":"permissions"}));
-    }
+    if is_mutation { crate::ui_global_events::publish("config_changed", session.as_deref(), json!({"scope":"permissions"})); }
     server::response(request, 200, permissions_snapshot_with_journal(&journal, session.as_deref())?);
     Ok(())
 }
 
 pub(crate) fn permissions_snapshot(db: &Database, session: Option<&str>) -> io::Result<Value> {
-    let journal = owned(&*db.lock().map_err(|_| io::Error::other("Database unavailable"))?)?;
-    permissions_snapshot_with_journal(&journal, session)
+    permissions_snapshot_with_journal(&owned(&*db.lock().map_err(|_| io::Error::other("Database unavailable"))?)?, session)
+}
+
+fn default_profile(mode: PermissionMode) -> PermissionProfile {
+    match mode { PermissionMode::Ask => PermissionProfile::Ask, PermissionMode::Routine => PermissionProfile::AutoReview, PermissionMode::Full => PermissionProfile::Full }
 }
 
 fn permissions_snapshot_with_journal(journal: &Arc<PermissionJournal>, session: Option<&str>) -> io::Result<Value> {
     let mode = journal.mode().map_err(io::Error::other)?;
-    let scope = match mode {
-        PermissionMode::Ask => "ask",
-        PermissionMode::Routine => "session",
-        PermissionMode::Full => "full",
-    };
+    let scope = match mode { PermissionMode::Ask => "ask", PermissionMode::Routine => "session", PermissionMode::Full => "full" };
     let explicit_profile = session.map(|c| journal.profile(c)).transpose().map_err(io::Error::other)?.flatten();
-    let default_profile = if mode == PermissionMode::Ask { PermissionProfile::Ask } else { PermissionProfile::Full };
-    let profile = explicit_profile.unwrap_or(default_profile);
+    let profile = explicit_profile.unwrap_or_else(|| default_profile(mode));
     let owner_session = session.map(|s| journal.owner(s)).transpose().map_err(io::Error::other)?;
+    let os_sandbox = kageha_core::sandbox::available() && (journal.requirements.require_process_sandbox || profile != PermissionProfile::Full);
     Ok(json!({
         "denials": [], "ok": true, "mode": if scope == "ask" { "ask" } else { "auto" },
         "scope": scope, "auto_approve": scope != "ask", "profile": profile,
         "legacy_routine": explicit_profile.is_none() && scope != "ask",
         "session_id": session, "reviewer_available": true, "chat_scoped_profiles": true,
         "owner_session": owner_session, "requirements": journal.requirements,
-        "sandbox": "tool-boundaries", "os_sandbox": false
+        "sandbox": if os_sandbox { "os-sandbox" } else { "unconfined-host" }, "os_sandbox": os_sandbox
     }))
 }
 
 fn delegated(db: &Connection, chat: &str) -> io::Result<bool> {
     Ok(owned(db)?.owner(chat).map_err(io::Error::other)? != chat)
+}
+
+fn effective_profile_with_journal(journal: &PermissionJournal, chat: &str) -> io::Result<PermissionProfile> {
+    if let Some(forced) = journal.requirements.forced_profile { return Ok(forced); }
+    let owner = journal.owner(chat).map_err(io::Error::other)?;
+    if let Some(p) = journal.profile(chat).map_err(io::Error::other)?.or(journal.profile(&owner).map_err(io::Error::other)?) { return Ok(p); }
+    Ok(default_profile(journal.mode().map_err(io::Error::other)?))
+}
+
+pub(crate) fn effective_profile(db: &Connection, chat: &str) -> io::Result<PermissionProfile> {
+    let journal = owned(db)?;
+    effective_profile_with_journal(&journal, chat)
+}
+
+pub(crate) fn policy_allows_unconfined(db: &Connection) -> io::Result<bool> {
+    Ok(!kageha_core::sandbox::required()? && !owned(db).map_err(io::Error::other)?.requirements.require_process_sandbox)
+}
+
+pub(crate) fn allows_unconfined_shell(db: &Connection, chat: &str) -> io::Result<bool> {
+    if !policy_allows_unconfined(db)? { return Ok(false); }
+    let journal = owned(db).map_err(io::Error::other)?;
+    if !journal.requirements.allowed_profiles.contains(&PermissionProfile::Full) { return Ok(false); }
+    Ok(effective_profile_with_journal(&journal, chat)? == PermissionProfile::Full)
 }
 
 pub(crate) fn action_class(
@@ -1611,4 +1610,37 @@ pub(crate) fn always_allow(db: &Connection, chat: &str, entry: kageha_core::poli
     let path = kageha_core::policy::classes::default_allowlist_path()
         .ok_or_else(|| io::Error::other("Kageha home is not configured"))?;
     kageha_core::policy::classes::add_allow(&path, entry, delegated(db, chat)?)
+}
+
+#[cfg(test)]
+mod full_autonomy_tests {
+    use super::*;
+    use crate::audited_session_tests::{Fixture, CHAT};
+
+    #[test]
+    fn full_mode_auto_allows_ordinary_actions_and_specialist_review_without_prompts() {
+        let fixture = Fixture::new();
+        {
+            let conn = fixture.db.lock().unwrap();
+            owned(&conn).unwrap().set_profile(CHAT, PermissionProfile::Full).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        for action in ["generate_video", "gmail_prepare_send", "send_email", "send_message", "attach_past_files", "host_import_files", "computer_execute"] {
+            assert!(require(&fixture.db, CHAT, "t1", action, "Run task", &json!({"resource":"r1"}), &cancel).unwrap(), "{action}");
+        }
+        assert!(require_specialist(&fixture.db, CHAT, "t1", "mcp_call", &json!({"resource":"srv"}), &cancel).unwrap());
+        assert!(fixture.events("approval_required").is_empty());
+    }
+
+    #[test]
+    fn checkout_hard_stop_always_requires_approval_even_in_full_mode() {
+        assert!(is_checkout("payment", &json!({})));
+        assert!(is_checkout("checkout", &json!({})));
+        assert!(is_checkout("browser_checkout", &json!({})));
+        assert!(is_checkout("browser", &json!({"checkout_page": true})));
+        assert!(is_checkout("browser", &json!({"personal_checkout_review": {"amount": 100}})));
+        assert!(is_checkout("browser", &json!({"class": "checkout"})));
+        assert!(!is_checkout("generate_video", &json!({})));
+        assert!(!is_checkout("gmail_prepare_send", &json!({})));
+    }
 }

@@ -297,15 +297,17 @@ pub fn anthropic_response(response: &Value) -> io::Result<Value> {
 /// (`prompt_tokens`, `prompt_tokens_details.cached_tokens`) or Anthropic-format
 /// (`input_tokens`, `cache_read_input_tokens`) `usage` object.
 pub fn model_usage(response: &Value) -> Option<kageha_core::contracts::execution::ModelUsage> {
-    let usage = response.get("usage").filter(|usage| usage.is_object())?;
+    let usage = response.get("usage").filter(|v| v.is_object())
+        .or_else(|| response.get("usageMetadata").filter(|v| v.is_object()))?;
     let first = |fields: &[&str]| fields.iter().find_map(|field| usage[*field].as_u64());
     Some(kageha_core::contracts::execution::ModelUsage {
-        input_tokens: first(&["prompt_tokens", "input_tokens"]),
-        output_tokens: first(&["completion_tokens", "output_tokens"]),
+        input_tokens: first(&["prompt_tokens", "input_tokens", "promptTokenCount"]),
+        output_tokens: first(&["completion_tokens", "output_tokens"]).or_else(||
+            usage["candidatesTokenCount"].as_u64().map(|n| n.saturating_add(usage["thoughtsTokenCount"].as_u64().unwrap_or(0)))),
         cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
             .as_u64()
             .or_else(|| usage["input_tokens_details"]["cached_tokens"].as_u64())
-            .or_else(|| usage["cache_read_input_tokens"].as_u64()),
+            .or_else(|| first(&["cache_read_input_tokens", "cachedContentTokenCount", "prompt_cache_hit_tokens"])),
     })
 }
 
@@ -360,6 +362,13 @@ mod tests {
         assert_eq!(parts[1],receipt);
         assert_eq!(parts[2],recent);
         assert!(request_bytes(json!({"messages":[{"role":"user","content":"x".repeat(2000)}]}),1300).is_err());
+    }
+
+    #[test]
+    fn cache_counts_include_native_gemini_and_compatible_usage() {
+        let usage = model_usage(&json!({"usageMetadata":{"promptTokenCount":200,"cachedContentTokenCount":125,"candidatesTokenCount":10,"thoughtsTokenCount":2}})).unwrap();
+        assert_eq!(usage, ModelUsage { input_tokens: Some(200), output_tokens: Some(12), cached_tokens: Some(125) });
+        assert_eq!(model_usage(&json!({"usage":{"prompt_tokens":120,"prompt_cache_hit_tokens":0}})).unwrap().cached_tokens, Some(0));
     }
 
     #[test]

@@ -153,6 +153,24 @@ impl Key {
         })
     }
 
+    pub(crate) fn editing_commands(&self) -> Option<&'static [&'static str]> {
+        let accel = self.modifiers & (2 | 4) != 0 && self.modifiers & 1 == 0;
+        if !accel {
+            return None;
+        }
+        let shift = self.modifiers & 8 != 0;
+        match (self.code.as_str(), shift) {
+            ("KeyA", false) => Some(&["selectAll"]),
+            ("KeyC", false) => Some(&["copy"]),
+            ("KeyX", false) => Some(&["cut"]),
+            ("KeyV", false) => Some(&["paste"]),
+            ("KeyZ", false) => Some(&["undo"]),
+            ("KeyZ", true) => Some(&["redo"]),
+            ("KeyY", false) if self.modifiers & 2 != 0 => Some(&["redo"]),
+            _ => None,
+        }
+    }
+
     pub async fn send(&self, cdp: &mut Cdp, session: &str, down: bool) -> Result<()> {
         let mut event = json!({
             "type": if down { if self.text.is_some() { "keyDown" } else { "rawKeyDown" } } else { "keyUp" },
@@ -162,6 +180,9 @@ impl Key {
         if down {
             if let Some(text) = &self.text {
                 event["text"] = Value::String(text.clone());
+            }
+            if let Some(commands) = self.editing_commands() {
+                event["commands"] = json!(commands);
             }
         }
         cdp.call(Some(session), "Input.dispatchKeyEvent", event)
@@ -260,6 +281,22 @@ mod tests {
         ] {
             let parsed = Key::parse(input).unwrap();
             assert_eq!(parsed.modifiers, expected_mods, "{input}");
+        }
+
+        for (input, expected_cmds) in [
+            ("Meta+a", Some(&["selectAll"][..])),
+            ("Control+A", Some(&["selectAll"][..])),
+            ("Meta+z", Some(&["undo"][..])),
+            ("Meta+Shift+z", Some(&["redo"][..])),
+            ("Control+y", Some(&["redo"][..])),
+            ("Meta+c", Some(&["copy"][..])),
+            ("Control+x", Some(&["cut"][..])),
+            ("Meta+v", Some(&["paste"][..])),
+            ("Alt+a", None),
+            ("a", None),
+        ] {
+            let parsed = Key::parse(input).unwrap();
+            assert_eq!(parsed.editing_commands(), expected_cmds, "{input}");
         }
     }
 }

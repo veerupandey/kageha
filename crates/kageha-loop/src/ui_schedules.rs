@@ -153,6 +153,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
            monitoring_source TEXT,
            last_event_at INTEGER,
            last_silent_check_at INTEGER,
+           checkpoint_json TEXT NOT NULL DEFAULT '{}',
            updated_at INTEGER NOT NULL);
          CREATE INDEX IF NOT EXISTS ui_responsibilities_wakeup ON ui_responsibilities(state, wakeup_at);
          CREATE TABLE IF NOT EXISTS ui_monitor_cursors(
@@ -173,42 +174,23 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
            seen_at INTEGER NOT NULL,
            PRIMARY KEY(responsibility_id, source_kind, account_id, event_id));",
     )?;
-    let has_channel: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_schedule_runs') WHERE name='channel')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_channel {
-        db.execute(
-            "ALTER TABLE ui_schedule_runs ADD COLUMN channel TEXT NOT NULL DEFAULT 'imessage'",
-            [],
-        )?;
-    }
-    let has_continuation: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_schedule_runs') WHERE name='continued_request')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_continuation {
-        db.execute("ALTER TABLE ui_schedule_runs ADD COLUMN continued_request TEXT", [])?;
-    }
-    let has_snoozed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_notifications') WHERE name='snoozed_schedule_id')", [], |row| row.get(0))?;
-    if !has_snoozed {
-        db.execute("ALTER TABLE ui_notifications ADD COLUMN snoozed_schedule_id TEXT", [])?;
-    }
-    for (col, def) in [
-        ("last_checked_at", "INTEGER"),
-        ("next_check_at", "INTEGER"),
-        ("last_error", "TEXT"),
-        ("last_result", "TEXT"),
+    for (table, col, ddl) in [
+        ("ui_schedule_runs", "channel", "TEXT NOT NULL DEFAULT 'imessage'"),
+        ("ui_schedule_runs", "continued_request", "TEXT"),
+        ("ui_notifications", "snoozed_schedule_id", "TEXT"),
+        ("ui_responsibilities", "checkpoint_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("ui_monitor_cursors", "last_checked_at", "INTEGER"),
+        ("ui_monitor_cursors", "next_check_at", "INTEGER"),
+        ("ui_monitor_cursors", "last_error", "TEXT"),
+        ("ui_monitor_cursors", "last_result", "TEXT"),
     ] {
         let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_monitor_cursors') WHERE name=?1)",
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
             [col],
             |row| row.get(0),
         )?;
         if !exists {
-            db.execute(&format!("ALTER TABLE ui_monitor_cursors ADD COLUMN {col} {def}"), [])?;
+            db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
         }
     }
     Ok(())
@@ -981,6 +963,56 @@ pub(crate) fn handle_notifications(mut request: Request, db: &Database, path: &s
             let c = db.lock().map_err(db_error);
             c.and_then(|c| Ok(json!({"notifications": unread_notifications(&c)?, "available": true})))
         }
+        (Method::Post, "/api/notifications/validate") => (|| {
+            let body = webui::body(&mut request).map_err(|_| invalid("Invalid JSON"))?;
+            let items = body["items"].as_array().ok_or_else(|| invalid("items array is required"))?;
+            let c = db.lock().map_err(db_error)?;
+            let now = timestamp();
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(id) = item["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if item["expires_at"].as_i64().is_some_and(|exp| exp > 0 && exp <= now) {
+                    out.push(json!({"id": id, "disposition": "expired"}));
+                    continue;
+                }
+                if let Some(rid) = item["responsibility_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let row = c.query_row(
+                        "SELECT state, revision, origin_session_id FROM ui_responsibilities WHERE id=?",
+                        [rid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+                    ).optional().map_err(db_error)?;
+                    let Some((state, cur_rev, origin_sid)) = row else {
+                        out.push(json!({"id": id, "disposition": "superseded"}));
+                        continue;
+                    };
+                    if state != "open" {
+                        out.push(json!({"id": id, "disposition": "superseded", "current_revision": cur_rev}));
+                        continue;
+                    }
+                    let req_rev = item["revision"].as_i64().or_else(|| item["responsibility_revision"].as_i64());
+                    if req_rev.is_some_and(|r| r != cur_rev) {
+                        let created: Option<i64> = c.query_row("SELECT created_at FROM ui_notifications WHERE id=?", [id], |r| r.get(0))
+                            .optional().map_err(db_error)?;
+                        let rep = created.and_then(|ts| c.query_row(
+                            "SELECT id FROM ui_notifications WHERE origin_session_id=?1 AND created_at>?2 AND id!=?3 ORDER BY created_at DESC LIMIT 1",
+                            params![origin_sid, ts, id], |r| r.get::<_, String>(0),
+                        ).optional().ok().flatten());
+                        let mut entry = json!({"id": id, "disposition": "superseded", "current_revision": cur_rev});
+                        if let Some(r) = rep { entry["replacement_id"] = json!(r); }
+                        out.push(entry);
+                        continue;
+                    }
+                    out.push(json!({"id": id, "disposition": "valid", "current_revision": cur_rev}));
+                } else {
+                    let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM ui_notifications WHERE id=?)", [id], |r| r.get(0))
+                        .map_err(db_error)?;
+                    out.push(json!({"id": id, "disposition": if exists { "valid" } else { "unknown" }}));
+                }
+            }
+            Ok(json!({"ok": true, "items": out}))
+        })(),
         (Method::Post, p) if p.starts_with("/api/notifications/")
             && (p.ends_with("/read") || p.ends_with("/snooze")) => (|| {
             let (id, action) = p["/api/notifications/".len()..].rsplit_once('/')
@@ -1119,6 +1151,93 @@ fn snooze(c: &mut Connection, id: &str, minutes: i64, now: i64) -> ApiResult<Val
     Ok(json!({"ok": true, "schedule_id": new_id, "snoozed_until": snoozed.timing.local_time(due)}))
 }
 
+fn schedule_run_profile(
+    tx: &Connection,
+    job: &Job,
+) -> ApiResult<kageha_core::contracts::policy::PermissionProfile> {
+    if let Some(origin) = job.origin_session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        return crate::ui_approvals::effective_profile(tx, origin).map_err(db_error);
+    }
+    let journal = crate::ui_approvals::owned(tx).map_err(db_error)?;
+    let mode = journal.mode().map_err(db_error)?;
+    Ok(match mode {
+        kageha_core::contracts::policy::PermissionMode::Ask => kageha_core::contracts::policy::PermissionProfile::Ask,
+        kageha_core::contracts::policy::PermissionMode::Routine => kageha_core::contracts::policy::PermissionProfile::AutoReview,
+        kageha_core::contracts::policy::PermissionMode::Full => kageha_core::contracts::policy::PermissionProfile::Full,
+    })
+}
+
+fn record_reminder(tx: &Connection, id: &str, turn: &str, job: &Job, now: i64, missed: bool) -> ApiResult<()> {
+    let title = if missed { format!("Missed reminder: {}", job.name) } else { job.name.clone() };
+    record_notification(tx, turn, Some(id), "reminder", &title, &job.instruction,
+        job.origin_session_id.as_deref().unwrap_or(""), None, if missed { "failed" } else { "success" },
+        job.priority.as_deref().unwrap_or("important"), now).map_err(db_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_task(
+    tx: &Connection, workspace: &Path, job: &Job, run: &Occurrence, due_local: &str,
+    persona: &Value, knowledge: &kageha_workspace::knowledge::scope::Scope,
+    team: Option<Value>, chains: RoleChains, one_off: bool,
+) -> ApiResult<()> {
+    let time = crate::ui_store::now();
+    let agent_id = persona["id"].as_str().ok_or_else(|| invalid("Missing scheduled coordinator ID"))?;
+    let mut config = json!({
+        "agent_id":agent_id, "persona":persona, "knowledge_scope":knowledge,
+        "agent_mode":"normal", "depth":0, "scheduled_occurrence":true, "scheduled_local_time":due_local,
+        "scheduled_email_report":job.delivery == Delivery::Email, "scheduled_report_media":job.media_followup,
+        "model":chains.executor.first().map_or("", String::as_str), "model_chains":chains, "team":team,
+    });
+    if let Some(model) = &job.model { config["scheduled_model"] = json!(model); }
+    let insert = if one_off { "INSERT OR IGNORE" } else { "INSERT" };
+    tx.execute(&format!("{insert} INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)"),
+        params![run.session, job.name, time, time]).map_err(db_error)?;
+    crate::ui_store::put(tx, "session-persona", &run.session, json!({"id":agent_id})).map_err(db_error)?;
+    if !one_off {
+        if let Some(model) = config["model"].as_str().filter(|m| crate::ui_settings::connection_id(m).is_some()) {
+            crate::ui_store::put(tx, "session-model", &run.session, json!({"model":model})).map_err(db_error)?;
+        }
+    }
+    tx.execute(&format!("{insert} INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')"),
+        params![run.session, run.request, job.instruction]).map_err(db_error)?;
+    tx.execute(&format!("{insert} INTO ui_run_specs VALUES (?,?,?)"),
+        params![run.session, run.request, config.to_string()]).map_err(db_error)?;
+    tx.execute(&format!("{insert} INTO ui_turn_uploads VALUES (?,?,'[]')"),
+        params![run.session, run.request]).map_err(db_error)?;
+    let run_profile = schedule_run_profile(tx, job)?;
+    crate::ui_approvals::owned(tx).map_err(db_error)?.set_profile(&run.session, run_profile).map_err(db_error)?;
+    let spec = crate::runtime_host::spec(workspace, &run.session, &run.request, &run.turn, agent_id,
+        &job.instruction, 0, None, None, vec![json!({"role":"user","content":job.instruction})], config, 128);
+    crate::runtime_host::prepare(tx, &spec).map_err(db_error)
+}
+
+fn scheduled_models(db: &Database, job: &Job, persona: &Value, recurring: bool) -> ApiResult<RoleChains> {
+    if let Some(model) = &job.model {
+        crate::ui_settings::configured(db, model, "default").map_err(|(code, reason)| {
+            (code, if recurring { format!("The selected scheduled model is unavailable. {reason}") } else { reason })
+        })?;
+        return Ok(RoleChains { executor: vec![model.clone()], ..RoleChains::default() });
+    }
+    let mut chains = RoleChains::resolve(&Value::Null, &persona["model_preferences"])
+        .map_err(|_| invalid("The coordinator's model preferences are invalid"))?;
+    let unavailable = || invalid("No ready model is configured for the scheduled coordinator");
+    if let Some(requested) = chains.executor.first().cloned() {
+        crate::model_router::pin_connection(&mut chains, &requested);
+        if recurring && !chains.executor.iter().any(|id| crate::ui_settings::configured(db, id, "default").is_ok()) {
+            return Err(unavailable());
+        }
+    } else {
+        let selected = {
+            let connection = db.lock().map_err(db_error)?;
+            crate::ui_settings::selected_id(&connection, "", "default")
+        };
+        let model = selected.and_then(|id| crate::ui_settings::configured(db, &id, "default").map(|_| id))
+            .map_err(|err| if recurring { unavailable() } else { err })?;
+        crate::model_router::pin_connection(&mut chains, &model);
+    }
+    Ok(chains)
+}
+
 fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<Option<String>> {
     let current = schedule(&*db.lock().map_err(db_error)?, id)?;
     let Some(due) = current.next.filter(|due| current.active && *due <= now) else {
@@ -1135,40 +1254,7 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
             } else {
                 "The saved team or its coordinator is unavailable".to_owned()
             })?;
-        if let Some(model) = &job.model {
-            crate::ui_settings::configured(db, model, "default").map_err(|(_, reason)| {
-                format!("The selected scheduled model is unavailable. {reason}")
-            })?;
-            return Ok((persona, team, RoleChains {
-                executor: vec![model.clone()],
-                ..RoleChains::default()
-            }));
-        }
-        let mut chains = RoleChains::resolve(&Value::Null, &persona["model_preferences"])
-            .map_err(|_| "The coordinator's model preferences are invalid".to_owned())?;
-        let ready = if chains.executor.is_empty() {
-            let default = {
-                let connection = db.lock().map_err(|_| "Scheduled model settings are unavailable".to_owned())?;
-                crate::ui_settings::selected_id(&connection, "", "default")
-            };
-            default.is_ok_and(|model| {
-                if crate::ui_settings::configured(db, &model, "default").is_err() {
-                    return false;
-                }
-                crate::model_router::pin_connection(&mut chains, &model);
-                true
-            })
-        } else {
-            let requested = chains.executor[0].clone();
-            crate::model_router::pin_connection(&mut chains, &requested);
-            chains
-                .executor
-                .iter()
-                .any(|model| crate::ui_settings::configured(db, model, "default").is_ok())
-        };
-        if !ready {
-            return Err("No ready model is configured for the scheduled coordinator".to_owned());
-        }
+        let chains = scheduled_models(db, &job, &persona, true).map_err(|(_, reason)| reason)?;
         Ok((persona, team, chains))
     };
     let agent = (!missed && job.kind != ScheduleKind::Reminder).then(resolve_agent);
@@ -1236,37 +1322,9 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
              WHERE schedule_id=? AND due=?",
             params![id,due],
         ).map_err(db_error)?;
-        if job.kind == ScheduleKind::Reminder {
-            record_notification(
-                &tx,
-                &run.turn,
-                Some(id),
-                "reminder",
-                &format!("Missed reminder: {}", job.name),
-                &job.instruction,
-                job.origin_session_id.as_deref().unwrap_or(""),
-                None,
-                "failed",
-                job.priority.as_deref().unwrap_or("important"),
-                now,
-            )
-            .map_err(db_error)?;
-        }
-    } else if job.kind == ScheduleKind::Reminder {
-        record_notification(
-            &tx,
-            &run.turn,
-            Some(id),
-            "reminder",
-            &job.name,
-            &job.instruction,
-            job.origin_session_id.as_deref().unwrap_or(""),
-            None,
-            "success",
-            job.priority.as_deref().unwrap_or("important"),
-            now,
-        )
-        .map_err(db_error)?;
+    }
+    if job.kind == ScheduleKind::Reminder {
+        record_reminder(&tx, id, &run.turn, &job, now, missed)?;
     } else if let Some(agent) = agent {
         let running: i64 = tx
             .query_row(
@@ -1292,71 +1350,7 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
                 return Ok(None);
             }
         };
-        let time = crate::ui_store::now();
-        let agent_id = persona["id"]
-            .as_str()
-            .ok_or_else(|| invalid("Missing scheduled coordinator ID"))?;
-        let mut config = json!({
-            "agent_id": agent_id, "persona": persona, "knowledge_scope": knowledge,
-            "agent_mode": "normal", "depth": 0,
-            "scheduled_occurrence": true, "scheduled_local_time": due_local,
-            "scheduled_email_report": job.delivery == Delivery::Email,
-            "scheduled_report_media": job.media_followup,
-            "model": chains.executor.first().map_or("", String::as_str),
-            "model_chains": chains, "team": team,
-        });
-        if let Some(model) = &job.model {
-            config["scheduled_model"] = json!(model);
-        }
-        tx.execute(
-            "INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)",
-            params![run.session, job.name, time, time],
-        )
-        .map_err(db_error)?;
-        crate::ui_store::put(&tx, "session-persona", &run.session, json!({"id":agent_id}))
-            .map_err(db_error)?;
-        if let Some(model) = config["model"].as_str()
-            .filter(|model| crate::ui_settings::connection_id(model).is_some())
-        {
-            crate::ui_store::put(&tx, "session-model", &run.session, json!({"model":model}))
-                .map_err(db_error)?;
-        }
-        tx.execute(
-            "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
-            params![run.session,run.request,job.instruction],
-        ).map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO ui_run_specs VALUES (?,?,?)",
-            params![run.session, run.request, config.to_string()],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO ui_turn_uploads VALUES (?,?,'[]')",
-            params![run.session, run.request],
-        )
-        .map_err(db_error)?;
-        crate::ui_approvals::owned(&tx)
-            .map_err(db_error)?
-            .set_profile(
-                &run.session,
-                kageha_core::contracts::policy::PermissionProfile::Ask,
-            )
-            .map_err(db_error)?;
-        let spec = crate::runtime_host::spec(
-            workspace,
-            &run.session,
-            &run.request,
-            &run.turn,
-            agent_id,
-            &job.instruction,
-            0,
-            None,
-            None,
-            vec![json!({"role":"user","content":job.instruction})],
-            config,
-            128,
-        );
-        crate::runtime_host::prepare(&tx, &spec).map_err(db_error)?;
+        prepare_task(&tx, workspace, &job, &run, &due_local, &persona, &knowledge, team, chains, false)?;
         tx.execute(
             "UPDATE ui_schedule_runs SET reason=NULL WHERE schedule_id=? AND due=?",
             params![id, due],
@@ -1406,44 +1400,13 @@ fn run_one_off(
             params![current.id, now, due_local, run.session, run.request, run.turn, job.name, current.binding, delivery, job.delivery.channel()],
         )
         .map_err(db_error)?;
-        record_notification(
-            &tx,
-            &run.turn,
-            Some(&current.id),
-            "reminder",
-            &job.name,
-            &job.instruction,
-            job.origin_session_id.as_deref().unwrap_or(""),
-            None,
-            "success",
-            job.priority.as_deref().unwrap_or("important"),
-            now,
-        )
-        .map_err(db_error)?;
+        record_reminder(&tx, &current.id, &run.turn, job, now, false)?;
         tx.commit().map_err(db_error)?;
         crate::ui_global_events::publish("notification", job.origin_session_id.as_deref(), Value::Null);
         return Ok(None);
     }
     let (persona, team) = scheduled_agent(db, job)?;
-    let chains = if let Some(model) = &job.model {
-        crate::ui_settings::configured(db, model, "default")?;
-        RoleChains { executor: vec![model.clone()], ..RoleChains::default() }
-    } else {
-        let mut chains = RoleChains::resolve(&Value::Null, &persona["model_preferences"])
-            .map_err(|_| invalid("The coordinator's model preferences are invalid"))?;
-        if chains.executor.is_empty() {
-            let model = {
-                let c = db.lock().map_err(db_error)?;
-                crate::ui_settings::selected_id(&c, "", "default")?
-            };
-            crate::ui_settings::configured(db, &model, "default")?;
-            crate::model_router::pin_connection(&mut chains, &model);
-        } else {
-            let requested = chains.executor[0].clone();
-            crate::model_router::pin_connection(&mut chains, &requested);
-        }
-        chains
-    };
+    let chains = scheduled_models(db, job, &persona, false)?;
     let mut c = db.lock().map_err(db_error)?;
     let tx = c.transaction().map_err(db_error)?;
     let knowledge = crate::ui_knowledge::resolve_scheduled(&tx, workspace, &persona, &job.knowledge_bases)
@@ -1455,62 +1418,7 @@ fn run_one_off(
         params![current.id, now, due_local, run.session, run.request, run.turn, job.name, current.binding, delivery, job.delivery.channel()],
     )
     .map_err(db_error)?;
-    let time = crate::ui_store::now();
-    let agent_id = persona["id"]
-        .as_str()
-        .ok_or_else(|| invalid("Missing scheduled coordinator ID"))?;
-    let mut config = json!({
-        "agent_id": agent_id, "persona": persona, "knowledge_scope": knowledge,
-        "agent_mode": "normal", "depth": 0,
-        "scheduled_occurrence": true, "scheduled_local_time": due_local,
-        "scheduled_email_report": job.delivery == Delivery::Email,
-        "scheduled_report_media": job.media_followup,
-        "model": chains.executor.first().map_or("", String::as_str),
-        "model_chains": chains, "team": team,
-    });
-    if let Some(model) = &job.model {
-        config["scheduled_model"] = json!(model);
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)",
-        params![run.session, job.name, time, time],
-    )
-    .map_err(db_error)?;
-    crate::ui_store::put(&tx, "session-persona", &run.session, json!({"id": agent_id})).map_err(db_error)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
-        params![run.session, run.request, job.instruction],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO ui_run_specs VALUES (?,?,?)",
-        params![run.session, run.request, config.to_string()],
-    )
-    .map_err(db_error)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO ui_turn_uploads VALUES (?,?,'[]')",
-        params![run.session, run.request],
-    )
-    .map_err(db_error)?;
-    crate::ui_approvals::owned(&tx)
-        .map_err(db_error)?
-        .set_profile(&run.session, kageha_core::contracts::policy::PermissionProfile::Ask)
-        .map_err(db_error)?;
-    let spec = crate::runtime_host::spec(
-        workspace,
-        &run.session,
-        &run.request,
-        &run.turn,
-        agent_id,
-        &job.instruction,
-        0,
-        None,
-        None,
-        vec![json!({"role": "user", "content": job.instruction})],
-        config,
-        128,
-    );
-    crate::runtime_host::prepare(&tx, &spec).map_err(db_error)?;
+    prepare_task(&tx, workspace, job, &run, &due_local, &persona, &knowledge, team, chains, true)?;
     tx.commit().map_err(db_error)?;
     Ok(Some(run.turn))
 }
@@ -1574,15 +1482,11 @@ pub(crate) fn notify_completed_runs(db: &Database, now: i64) -> ApiResult<()> {
         } else {
             let end = trimmed
                 .char_indices()
-                .take_while(|(offset, _)| *offset < 220)
+                .take_while(|(offset, _)| *offset < 4000)
                 .last()
                 .map(|(offset, ch)| offset + ch.len_utf8())
                 .unwrap_or(0);
-            if end < trimmed.len() {
-                format!("{}…", &trimmed[..end])
-            } else {
-                trimmed.to_owned()
-            }
+            if end < trimmed.len() { format!("{}…", &trimmed[..end]) } else { trimmed.to_owned() }
         };
         record_notification(
             &tx,
@@ -1976,6 +1880,144 @@ fn schedule_responsibility_job(
     Ok(())
 }
 
+type RespRow = (i64, String, Option<String>, Option<String>, String, String);
+
+fn load_responsibility_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> ApiResult<RespRow> {
+    tx.query_row(
+        "SELECT revision, state, monitoring_source, next_schedule_id, origin_session_id, title
+         FROM ui_responsibilities WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )
+    .optional()
+    .map_err(db_error)?
+    .ok_or((404, "Responsibility not found".into()))
+}
+
+fn deactivate_schedule_tx(tx: &rusqlite::Transaction<'_>, sched_id: Option<&str>) -> ApiResult<()> {
+    if let Some(old_id) = sched_id {
+        tx.execute("UPDATE ui_schedules SET active=0, next=NULL WHERE id=?", [old_id])
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+fn decode_goal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let cp_raw: String = r.get(11)?;
+    let checkpoint: Value = serde_json::from_str(&cp_raw).unwrap_or_else(|_| json!({}));
+    Ok(json!({
+        "id": r.get::<_, String>(0)?,
+        "origin_session_id": r.get::<_, String>(1)?,
+        "title": r.get::<_, String>(2)?,
+        "state": r.get::<_, String>(3)?,
+        "revision": r.get::<_, i64>(4)?,
+        "wakeup_at": r.get::<_, Option<i64>>(5)?,
+        "wakeup_reason": r.get::<_, Option<String>>(6)?,
+        "next_schedule_id": r.get::<_, Option<String>>(7)?,
+        "monitoring_source": r.get::<_, Option<String>>(8)?,
+        "last_event_at": r.get::<_, Option<i64>>(9)?,
+        "last_silent_check_at": r.get::<_, Option<i64>>(10)?,
+        "checkpoint": checkpoint,
+        "updated_at": r.get::<_, i64>(12)?,
+    }))
+}
+
+const GOAL_SELECT: &str = "SELECT id,origin_session_id,title,state,revision,wakeup_at,wakeup_reason,next_schedule_id,monitoring_source,last_event_at,last_silent_check_at,checkpoint_json,updated_at FROM ui_responsibilities";
+
+pub(crate) fn goal_create(db: &Database, origin_session: &str, title: &str, id: Option<&str>, checkpoint: Option<&Value>) -> ApiResult<Value> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(invalid("Goal title is required"));
+    }
+    let id = match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(given) if crate::server::identifier(given) => given.to_owned(),
+        Some(_) => return Err(invalid("Invalid goal ID")),
+        None => format!("goal_{}", uuid::Uuid::new_v4().simple()),
+    };
+    let cp_json = checkpoint.filter(|v| v.is_object()).map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+    let now = timestamp();
+    let c = db.lock().map_err(db_error)?;
+    c.execute(
+        "INSERT INTO ui_responsibilities(id,origin_session_id,title,state,revision,checkpoint_json,updated_at)
+         VALUES (?1,?2,?3,'open',1,?4,?5)",
+        params![id, origin_session, title, cp_json, now],
+    )
+    .map_err(|e| if matches!(e, rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation) {
+        (409, format!("Goal '{id}' already exists"))
+    } else { db_error(e) })?;
+    c.query_row(&format!("{GOAL_SELECT} WHERE id=?"), [&id], decode_goal_row).map_err(db_error)
+}
+
+pub(crate) fn goal_list(db: &Database) -> ApiResult<Value> {
+    let goals = {
+        let c = db.lock().map_err(db_error)?;
+        crate::ui_channel_handoff::query_rows(&c, &format!("{GOAL_SELECT} ORDER BY updated_at DESC LIMIT 100"), [], decode_goal_row)?
+    };
+    let schedules = list_with_channels(db)?;
+    Ok(json!({"goals": goals, "schedules": schedules["jobs"]}))
+}
+
+pub(crate) fn goal_status(db: &Database, id: &str) -> ApiResult<Value> {
+    let c = db.lock().map_err(db_error)?;
+    if let Some(goal) = c.query_row(&format!("{GOAL_SELECT} WHERE id=?"), [id], decode_goal_row).optional().map_err(db_error)? {
+        return Ok(goal);
+    }
+    status(&c, id)
+}
+
+pub(crate) fn goal_update(db: &Database, id: &str, expected_rev: i64, checkpoint: &Value) -> ApiResult<Value> {
+    if !checkpoint.is_object() {
+        return Err(invalid("checkpoint must be a JSON object"));
+    }
+    let now = timestamp();
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    let (cur_rev, state, _, _, _, _) = load_responsibility_tx(&tx, id)?;
+    if state != "open" {
+        return Err((409, format!("Goal '{id}' is already {state}")));
+    }
+    if cur_rev != expected_rev {
+        return Err((409, format!("Goal revision conflict: expected {expected_rev}, current {cur_rev}")));
+    }
+    let next_rev = cur_rev + 1;
+    tx.execute(
+        "UPDATE ui_responsibilities SET checkpoint_json=?1, revision=?2, updated_at=?3 WHERE id=?4 AND revision=?5 AND state='open'",
+        params![checkpoint.to_string(), next_rev, now, id, expected_rev],
+    )
+    .map_err(db_error)?;
+    let updated = tx.query_row(&format!("{GOAL_SELECT} WHERE id=?"), [id], decode_goal_row).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(updated)
+}
+
+pub(crate) fn goal_resolve(db: &Database, id: &str, expected_rev: i64, cancel: bool, checkpoint: Option<&Value>) -> ApiResult<Value> {
+    let next_state = if cancel { "cancelled" } else { "resolved" };
+    let now = timestamp();
+    let mut c = db.lock().map_err(db_error)?;
+    let tx = c.transaction().map_err(db_error)?;
+    let (cur_rev, state, _, old_sched_id, _, _) = load_responsibility_tx(&tx, id)?;
+    if state != "open" {
+        return Err((409, format!("Goal '{id}' is already {state}")));
+    }
+    if cur_rev != expected_rev {
+        return Err((409, format!("Goal revision conflict: expected {expected_rev}, current {cur_rev}")));
+    }
+    deactivate_schedule_tx(&tx, old_sched_id.as_deref())?;
+    let next_rev = cur_rev + 1;
+    let cp_opt = checkpoint.filter(|v| v.is_object()).map(|v| v.to_string());
+    tx.execute(
+        "UPDATE ui_responsibilities
+         SET state=?1, wakeup_at=NULL, wakeup_reason=NULL, next_schedule_id=NULL,
+             checkpoint_json=COALESCE(?2, checkpoint_json), revision=?3, updated_at=?4
+         WHERE id=?5 AND revision=?6 AND state='open'",
+        params![next_state, cp_opt, next_rev, now, id, expected_rev],
+    )
+    .map_err(db_error)?;
+    let updated = tx.query_row(&format!("{GOAL_SELECT} WHERE id=?"), [id], decode_goal_row).map_err(db_error)?;
+    tx.commit().map_err(db_error)?;
+    Ok(updated)
+}
+
 pub(crate) fn handle_responsibilities(
     mut request: Request,
     db: &Database,
@@ -1990,25 +2032,9 @@ pub(crate) fn handle_responsibilities(
             let c = db.lock().map_err(db_error)?;
             let rows = crate::ui_channel_handoff::query_rows(
                 &c,
-                "SELECT id,origin_session_id,title,state,revision,wakeup_at,wakeup_reason,next_schedule_id,monitoring_source,last_event_at,last_silent_check_at,updated_at
-                 FROM ui_responsibilities ORDER BY updated_at DESC LIMIT 100",
+                &format!("{GOAL_SELECT} ORDER BY updated_at DESC LIMIT 100"),
                 [],
-                |r| {
-                    Ok(json!({
-                        "id": r.get::<_, String>(0)?,
-                        "origin_session_id": r.get::<_, String>(1)?,
-                        "title": r.get::<_, String>(2)?,
-                        "state": r.get::<_, String>(3)?,
-                        "revision": r.get::<_, i64>(4)?,
-                        "wakeup_at": r.get::<_, Option<i64>>(5)?,
-                        "wakeup_reason": r.get::<_, Option<String>>(6)?,
-                        "next_schedule_id": r.get::<_, Option<String>>(7)?,
-                        "monitoring_source": r.get::<_, Option<String>>(8)?,
-                        "last_event_at": r.get::<_, Option<i64>>(9)?,
-                        "last_silent_check_at": r.get::<_, Option<i64>>(10)?,
-                        "updated_at": r.get::<_, i64>(11)?,
-                    }))
-                },
+                decode_goal_row,
             )?;
             Ok(json!({"ok": true, "responsibilities": rows}))
         }
@@ -2031,12 +2057,21 @@ pub(crate) fn handle_responsibilities(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::new_v4().simple()));
             let monitoring_source = body["monitoring_source"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let mut cp = body.get("checkpoint").and_then(Value::as_object).cloned().unwrap_or_default();
+            for key in ["outcome", "verification", "evidence_refs", "depends_on", "option_refs", "expires_at", "option"] {
+                if let Some(val) = body.get(key).filter(|v| !v.is_null()) {
+                    cp.insert(key.into(), val.clone());
+                }
+            }
+            let cp_json = Value::Object(cp).to_string();
             let c = db.lock().map_err(db_error)?;
             c.execute(
-                "INSERT INTO ui_responsibilities(id,origin_session_id,title,state,revision,monitoring_source,updated_at)
-                 VALUES (?,?,?,'open',1,?,?)
-                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, monitoring_source=COALESCE(excluded.monitoring_source, ui_responsibilities.monitoring_source), updated_at=excluded.updated_at",
-                params![id, origin, title, monitoring_source, now],
+                "INSERT INTO ui_responsibilities(id,origin_session_id,title,state,revision,monitoring_source,checkpoint_json,updated_at)
+                 VALUES (?,?,?,'open',1,?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET title=excluded.title, monitoring_source=COALESCE(excluded.monitoring_source, ui_responsibilities.monitoring_source),
+                     checkpoint_json=CASE WHEN excluded.checkpoint_json!='{}' THEN excluded.checkpoint_json ELSE ui_responsibilities.checkpoint_json END,
+                     updated_at=excluded.updated_at",
+                params![id, origin, title, monitoring_source, cp_json, now],
             )
             .map_err(db_error)?;
             let rev: i64 = c
@@ -2053,6 +2088,45 @@ pub(crate) fn handle_responsibilities(
                 return Err(invalid("Invalid responsibility ID"));
             }
             let body = webui::body(&mut request).unwrap_or_else(|_| json!({}));
+            if action == "transition" {
+                let expected_rev = body["expected_revision"].as_i64().ok_or_else(|| invalid("expected_revision is required"))?;
+                let next_state = body["state"].as_str().map(str::trim).unwrap_or("open");
+                if !matches!(next_state, "open" | "resolved" | "cancelled") {
+                    return Err(invalid("state must be open, resolved, or cancelled"));
+                }
+                let mut c = db.lock().map_err(db_error)?;
+                let tx = c.transaction().map_err(db_error)?;
+                let (cur_rev, _, _, old_sched_id, _, _) = load_responsibility_tx(&tx, id)?;
+                if cur_rev != expected_rev {
+                    return Err((409, format!("Responsibility revision conflict: expected {expected_rev}, current {cur_rev}")));
+                }
+                let raw_cp: String = tx.query_row("SELECT checkpoint_json FROM ui_responsibilities WHERE id=?", [id], |r| r.get(0)).map_err(db_error)?;
+                let mut cp = serde_json::from_str::<Value>(&raw_cp).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+                if let Some(extra) = body.get("checkpoint").and_then(Value::as_object) {
+                    for (k, v) in extra { cp.insert(k.clone(), v.clone()); }
+                }
+                for key in ["outcome", "verification", "evidence_refs", "depends_on", "option_refs", "expires_at", "option"] {
+                    if let Some(val) = body.get(key).filter(|v| !v.is_null()) {
+                        cp.insert(key.into(), val.clone());
+                    }
+                }
+                if next_state != "open" {
+                    deactivate_schedule_tx(&tx, old_sched_id.as_deref())?;
+                }
+                let next_rev = cur_rev + 1;
+                tx.execute(
+                    "UPDATE ui_responsibilities
+                     SET state=?1, checkpoint_json=?2, revision=?3, updated_at=?4,
+                         wakeup_at=CASE WHEN ?1!='open' THEN NULL ELSE wakeup_at END,
+                         wakeup_reason=CASE WHEN ?1!='open' THEN NULL ELSE wakeup_reason END,
+                         next_schedule_id=CASE WHEN ?1!='open' THEN NULL ELSE next_schedule_id END
+                     WHERE id=?5 AND revision=?6",
+                    params![next_state, Value::Object(cp).to_string(), next_rev, now, id, expected_rev],
+                ).map_err(db_error)?;
+                let updated = tx.query_row(&format!("{GOAL_SELECT} WHERE id=?"), [id], decode_goal_row).map_err(db_error)?;
+                tx.commit().map_err(db_error)?;
+                return Ok(json!({"ok": true, "id": id, "revision": next_rev, "state": next_state, "responsibility": updated}));
+            }
             let mut c = db.lock().map_err(db_error)?;
             let tx = c.transaction().map_err(db_error)?;
             match action {
@@ -2060,18 +2134,7 @@ pub(crate) fn handle_responsibilities(
                     let expected_rev = body["expected_revision"]
                         .as_i64()
                         .ok_or_else(|| invalid("expected_revision is required"))?;
-                    let row: Option<(i64, String, Option<String>, Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT revision, state, monitoring_source, next_schedule_id, origin_session_id, title
-                             FROM ui_responsibilities WHERE id=?",
-                            [id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                        )
-                        .optional()
-                        .map_err(db_error)?;
-                    let Some((cur_rev, state, mon_src, old_sched_id, origin_sid, title)) = row else {
-                        return Err((404, "Responsibility not found".into()));
-                    };
+                    let (cur_rev, state, mon_src, old_sched_id, origin_sid, title) = load_responsibility_tx(&tx, id)?;
                     if cur_rev != expected_rev {
                         return Err((
                             409,
@@ -2085,14 +2148,7 @@ pub(crate) fn handle_responsibilities(
                     require_active_monitor_tx(&tx, mon_src.as_deref())?;
                     let cancel = body["cancel"].as_bool().unwrap_or(false);
                     let next_rev = cur_rev + 1;
-                    // Atomically deactivate any prior pending scheduler wakeup for this responsibility.
-                    if let Some(ref old_id) = old_sched_id {
-                        tx.execute(
-                            "UPDATE ui_schedules SET active=0, next=NULL WHERE id=?",
-                            [old_id],
-                        )
-                        .map_err(db_error)?;
-                    }
+                    deactivate_schedule_tx(&tx, old_sched_id.as_deref())?;
                     if cancel {
                         tx.execute(
                             "UPDATE ui_responsibilities
@@ -2144,18 +2200,7 @@ pub(crate) fn handle_responsibilities(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| invalid("event_id is required"))?;
-                    let resp_row: Option<(i64, String, Option<String>, Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT revision, state, monitoring_source, next_schedule_id, origin_session_id, title
-                             FROM ui_responsibilities WHERE id=?",
-                            [id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                        )
-                        .optional()
-                        .map_err(db_error)?;
-                    let Some((cur_rev, state, mon_src, old_sched_id, origin_sid, title)) = resp_row else {
-                        return Err((404, "Responsibility not found".into()));
-                    };
+                    let (cur_rev, state, mon_src, old_sched_id, origin_sid, title) = load_responsibility_tx(&tx, id)?;
                     if matches!(state.as_str(), "resolved" | "cancelled") {
                         return Err((409, "Cannot deliver event to closed responsibility".into()));
                     }
@@ -2174,15 +2219,7 @@ pub(crate) fn handle_responsibilities(
                         tx.commit().map_err(db_error)?;
                         return Ok(json!({"ok": true, "duplicate": true, "id": id, "revision": cur_rev}));
                     }
-                    // Atomically supersede & deactivate any prior pending timer wakeup so a racing timer
-                    // cannot act on stale pre-event state, and schedule an immediate event-driven review!
-                    if let Some(ref old_id) = old_sched_id {
-                        tx.execute(
-                            "UPDATE ui_schedules SET active=0, next=NULL WHERE id=?",
-                            [old_id],
-                        )
-                        .map_err(db_error)?;
-                    }
+                    deactivate_schedule_tx(&tx, old_sched_id.as_deref())?;
                     let next_rev = cur_rev + 1;
                     let trigger_review = body["trigger_review"].as_bool().unwrap_or(true);
                     let ev_sched_id = if trigger_review {
@@ -2252,10 +2289,13 @@ pub(crate) fn handle_responsibilities(
 
 fn resolve_monitor_integration_id(db: &Database, source_kind: &str, account_id: &str) -> String {
     match source_kind {
-        "email" if matches!(account_id, "primary" | "gmail") => db.lock().ok()
-            .and_then(|c| crate::native_auth::account_ids(&c, "gmail").ok())
-            .and_then(|ids| ids.into_iter().next())
-            .unwrap_or_else(|| "gmail".into()),
+        "email" if matches!(account_id, "primary" | "gmail") => db.lock().ok().and_then(|c| {
+            // Prefer the owner's personal Gmail (never the dedicated assistant command mailbox).
+            if let Some((owner_acct, _, _)) = crate::ui_email::paired_gmail_accounts(&c) {
+                return Some(owner_acct);
+            }
+            crate::native_auth::account_ids(&c, "gmail").ok().and_then(|ids| ids.into_iter().next())
+        }).unwrap_or_else(|| "gmail".into()),
         "calendar" if matches!(account_id, "primary" | "google-calendar") => "google-calendar".into(),
         _ => account_id.to_string(),
     }
@@ -2266,12 +2306,14 @@ fn fetch_monitor_item_ids(db: &Database, source_kind: &str, account_id: &str) ->
     let iid = resolve_monitor_integration_id(db, source_kind, account_id);
     match source_kind {
         "email" => {
-            let val = crate::native_auth::gmail_path_read(db, "main", &iid, "messages?maxResults=10&q=in:inbox", &cancel).map_err(|(_, m)| m)?;
+            let val = crate::native_auth::gmail_path_read(db, "main", &iid, "messages?maxResults=25&q=in:inbox", &cancel).map_err(|(_, m)| m)?;
             if val.get("recovery").is_some() { return Err(val["message"].as_str().unwrap_or("Gmail reconnect required").into()); }
             Ok(val["messages"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default())
         }
         "calendar" => {
-            let val = crate::native_auth::read(db, "main", &iid, "calendars/primary/events?singleEvents=true&orderBy=startTime&maxResults=10", &cancel).map_err(|(_, m)| m)?;
+            let tmin = jiff::Timestamp::from_second(timestamp().saturating_sub(900)).ok().map(|t| format!("&timeMin={t}")).unwrap_or_default();
+            let path = format!("calendars/primary/events?singleEvents=true&orderBy=startTime{tmin}&maxResults=25");
+            let val = crate::native_auth::read(db, "main", &iid, &path, &cancel).map_err(|(_, m)| m)?;
             Ok(val["items"].as_array().map(|a| a.iter().filter_map(|e| {
                 let id = e["id"].as_str()?;
                 let upd = e["updated"].as_str().unwrap_or("");
@@ -2282,60 +2324,96 @@ fn fetch_monitor_item_ids(db: &Database, source_kind: &str, account_id: &str) ->
     }
 }
 
+fn ensure_default_monitor_responsibility(tx: &Connection, source_kind: &str, account_id: &str, now: i64) -> ApiResult<()> {
+    let title = match source_kind { "email" => "Proactive Email Monitor", "calendar" => "Proactive Calendar Monitor", _ => return Ok(()) };
+    let source_key = format!("{source_kind}:{account_id}");
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM ui_responsibilities WHERE monitoring_source=?1 AND state='open')", [&source_key], |r| r.get::<_, bool>(0)).map_err(db_error)? {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO ui_responsibilities(id,origin_session_id,title,state,revision,monitoring_source,updated_at)
+         VALUES (?1,'owner',?2,'open',1,?3,?4)
+         ON CONFLICT(id) DO UPDATE SET state='open', title=excluded.title, monitoring_source=excluded.monitoring_source,
+           revision=ui_responsibilities.revision+1, updated_at=excluded.updated_at",
+        params![format!("mon_{source_kind}_{account_id}"), title, source_key, now],
+    ).map_err(db_error)?;
+    Ok(())
+}
+
 pub(crate) fn apply_monitor_delta(
     db: &Database, source_kind: &str, account_id: &str, cadence_secs: i64,
     prev_cursor: Option<&str>, fetched: Result<Vec<String>, String>, now: i64,
 ) -> ApiResult<(String, usize)> {
+    const EMPTY_CURSOR: &str = "__empty__";
+    let resolved_iid = resolve_monitor_integration_id(db, source_kind, account_id);
     let next_check = now + cadence_secs.clamp(60, 86_400);
     let mut c = db.lock().map_err(db_error)?;
     let tx = c.transaction().map_err(db_error)?;
-    let (newest, result_label, last_err, surfaced) = match fetched {
+    let still_enabled: bool = tx.query_row(
+        "SELECT enabled != 0 FROM ui_monitor_cursors WHERE source_kind=?1 AND account_id=?2",
+        params![source_kind, account_id], |r| r.get(0),
+    ).optional().map_err(db_error)?.unwrap_or(false);
+    if !still_enabled { return Ok(("disabled".into(), 0)); }
+    let (next_cursor, result_label, last_err, surfaced) = match fetched {
         Err(msg) => (None, "error", Some(msg), 0usize),
         Ok(ids) => {
-            let newest = ids.first().cloned();
-            let unseen: Vec<String> = prev_cursor.filter(|s| !s.is_empty())
-                .map(|prev| ids.into_iter().take_while(|id| id != prev).collect())
-                .unwrap_or_default();
+            let (next_cursor, unseen) = match (source_kind == "calendar", prev_cursor.filter(|s| !s.is_empty())) {
+                (true, prev) => {
+                    let seen: std::collections::HashSet<&str> = prev.filter(|p| *p != EMPTY_CURSOR).map(|p| p.split(',').collect()).unwrap_or_default();
+                    let unseen = if prev.is_none() { Vec::new() } else { ids.iter().filter(|id| !seen.contains(id.as_str())).cloned().collect() };
+                    (Some(if ids.is_empty() { EMPTY_CURSOR.into() } else { ids.join(",") }), unseen)
+                }
+                (false, prev) => {
+                    let newest = ids.first().cloned().or_else(|| Some(EMPTY_CURSOR.into()));
+                    let unseen = match prev {
+                        None => Vec::new(),
+                        Some(EMPTY_CURSOR) => ids,
+                        Some(p) => ids.into_iter().take_while(|id| id != p).collect(),
+                    };
+                    (newest, unseen)
+                }
+            };
             let source_key = format!("{source_kind}:{account_id}");
             let mut surfaced = 0usize;
             if unseen.is_empty() {
                 tx.execute("UPDATE ui_responsibilities SET last_silent_check_at=?1, updated_at=?1 WHERE monitoring_source=?2 AND state='open'", params![now, source_key]).map_err(db_error)?;
             } else {
+                ensure_default_monitor_responsibility(&tx, source_kind, account_id, now)?;
                 let open_resps: Vec<(String, i64, Option<String>, String, String)> = crate::ui_channel_handoff::query_rows(
                     &tx, "SELECT id, revision, next_schedule_id, origin_session_id, title FROM ui_responsibilities WHERE monitoring_source=?1 AND state='open'",
                     [&source_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )?;
-                for ev_id in &unseen {
-                    for (resp_id, cur_rev, old_sid, origin_sid, title) in &open_resps {
-                        let inserted = tx.execute(
+                for (resp_id, cur_rev, old_sid, origin_sid, title) in &open_resps {
+                    let mut fresh = Vec::new();
+                    for ev_id in &unseen {
+                        if tx.execute(
                             "INSERT OR IGNORE INTO ui_responsibility_events(responsibility_id,source_kind,account_id,event_id,seen_at) VALUES (?1,?2,?3,?4,?5)",
                             params![resp_id, source_kind, account_id, ev_id, now],
-                        ).map_err(db_error)?;
-                        if inserted == 0 { continue; }
-                        if let Some(old_id) = old_sid {
-                            tx.execute("UPDATE ui_schedules SET active=0, next=NULL WHERE id=?1", [old_id]).map_err(db_error)?;
-                        }
-                        let next_rev = cur_rev + 1;
-                        let sid = format!("ev_{resp_id}_{next_rev}");
-                        schedule_responsibility_job(
-                            &tx, &sid, now, format!("Event review: {title}"),
-                            format!("[responsibility:{resp_id}:rev:{next_rev}:event:{ev_id}] New {source_kind} event arrived for \"{title}\". Inspect and act or reply SILENT_OK."),
-                            origin_sid.clone(),
-                        )?;
-                        tx.execute(
-                            "UPDATE ui_responsibilities SET revision=?1, last_event_at=?2, wakeup_at=?2, wakeup_reason='event_triggered_review', next_schedule_id=?3, updated_at=?2 WHERE id=?4",
-                            params![next_rev, now, sid, resp_id],
-                        ).map_err(db_error)?;
-                        surfaced += 1;
+                        ).map_err(db_error)? > 0 { fresh.push(ev_id.as_str()); }
                     }
+                    if fresh.is_empty() { continue; }
+                    if let Some(old_id) = old_sid { tx.execute("UPDATE ui_schedules SET active=0, next=NULL WHERE id=?1", [old_id]).map_err(db_error)?; }
+                    let (next_rev, ev_list) = (cur_rev + 1, fresh.join(", "));
+                    let sid = format!("ev_{resp_id}_{next_rev}");
+                    let instruction = match (resp_id.starts_with("mon_"), source_kind) {
+                        (true, "email") => format!("[responsibility:{resp_id}:rev:{next_rev}:events:{ev_list}] New Gmail message(s) on account '{resolved_iid}': {ev_list}. Read them; notify the owner concisely only if urgent, time-sensitive, or actionable, otherwise reply SILENT_OK."),
+                        (true, "calendar") => format!("[responsibility:{resp_id}:rev:{next_rev}:events:{ev_list}] Upcoming Calendar update(s) on '{resolved_iid}': {ev_list}. Notify concisely only if prep or conflict attention is needed, otherwise reply SILENT_OK."),
+                        _ => format!("[responsibility:{resp_id}:rev:{next_rev}:event:{ev_list}] New {source_kind} event on '{resolved_iid}' for \"{title}\". Inspect and act or reply SILENT_OK."),
+                    };
+                    schedule_responsibility_job(&tx, &sid, now, format!("Event review: {title}"), instruction, origin_sid.clone())?;
+                    tx.execute(
+                        "UPDATE ui_responsibilities SET revision=?1, last_event_at=?2, wakeup_at=?2, wakeup_reason='event_triggered_review', next_schedule_id=?3, updated_at=?2 WHERE id=?4",
+                        params![next_rev, now, sid, resp_id],
+                    ).map_err(db_error)?;
+                    surfaced += 1;
                 }
             }
-            (newest, if surfaced > 0 { "surfaced" } else { "silent" }, None, surfaced)
+            (next_cursor, if surfaced > 0 { "surfaced" } else { "silent" }, None, surfaced)
         }
     };
     tx.execute(
         "UPDATE ui_monitor_cursors SET cursor=COALESCE(?1, cursor), last_checked_at=?2, next_check_at=?3, last_error=?4, last_result=?5, updated_at=?2 WHERE source_kind=?6 AND account_id=?7",
-        params![newest, now, next_check, last_err, result_label, source_kind, account_id],
+        params![next_cursor, now, next_check, last_err, result_label, source_kind, account_id],
     ).map_err(db_error)?;
     tx.commit().map_err(db_error)?;
     Ok((result_label.into(), surfaced))
@@ -2371,9 +2449,17 @@ pub(crate) fn handle_monitoring(
                  FROM ui_monitor_cursors ORDER BY source_kind, account_id",
                 [],
                 |r| {
+                    let sk: String = r.get(0)?;
+                    let acct: String = r.get(1)?;
+                    let resolved = match sk.as_str() {
+                        "email" if matches!(acct.as_str(), "primary" | "gmail") => crate::ui_email::paired_gmail_accounts(&c).map(|(a, e, _)| (a, Some(e))).unwrap_or_else(|| (acct.clone(), None)),
+                        _ => (acct.clone(), None),
+                    };
                     Ok(json!({
-                        "source_kind": r.get::<_, String>(0)?,
-                        "account_id": r.get::<_, String>(1)?,
+                        "source_kind": sk,
+                        "account_id": acct,
+                        "resolved_account": resolved.0,
+                        "resolved_email": resolved.1,
                         "enabled": r.get::<_, i64>(2)? != 0,
                         "cadence_secs": r.get::<_, i64>(3)?,
                         "cursor": r.get::<_, Option<String>>(4)?,
@@ -2427,7 +2513,9 @@ pub(crate) fn handle_monitoring(
             )
             .map_err(db_error)?;
             let mut cancelled_wakeups = 0usize;
-            if !enabled {
+            if enabled {
+                ensure_default_monitor_responsibility(&tx, source_kind, account_id, now)?;
+            } else {
                 let source_key = format!("{source_kind}:{account_id}");
                 tx.execute(
                     "UPDATE ui_schedules
@@ -2443,8 +2531,9 @@ pub(crate) fn handle_monitoring(
                     .execute(
                         "UPDATE ui_responsibilities
                          SET wakeup_at=NULL, wakeup_reason='monitoring_revoked', next_schedule_id=NULL,
+                             state=CASE WHEN id LIKE 'mon_%' AND state='open' THEN 'paused' ELSE state END,
                              revision=revision+1, updated_at=?
-                         WHERE monitoring_source=? AND (wakeup_at IS NOT NULL OR next_schedule_id IS NOT NULL)",
+                         WHERE monitoring_source=? AND (wakeup_at IS NOT NULL OR next_schedule_id IS NOT NULL OR (id LIKE 'mon_%' AND state='open'))",
                         params![now, source_key],
                     )
                     .map_err(db_error)?;
@@ -2875,5 +2964,26 @@ mod tests {
         assert_eq!(c.query_row("SELECT active FROM ui_schedules WHERE id='wk_old_1'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(c.query_row("SELECT revision, next_schedule_id FROM ui_responsibilities WHERE id='resp_sup_1'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))).unwrap(), (2, Some("ev_resp_sup_1_2".into())));
         assert_eq!(c.query_row("SELECT cursor, last_result, last_error FROM ui_monitor_cursors WHERE source_kind='email' AND account_id='primary'", [], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))).unwrap(), (Some("msg_101".into()), Some("surfaced".into()), None));
+    }
+
+    #[test]
+    fn monitor_auto_responsibility_empty_bootstrap_calendar_reschedule_and_disable_race() {
+        let fixture = crate::audited_session_tests::Fixture::for_chat("sess_mon");
+        let now = 1_760_000_000i64;
+        fixture.db.lock().unwrap().execute(
+            "INSERT INTO ui_monitor_cursors(source_kind,account_id,enabled,cadence_secs,cursor,revision,updated_at) VALUES ('email','primary',1,300,NULL,1,?1),('calendar','primary',1,300,NULL,1,?1)",
+            [now],
+        ).unwrap();
+        // Empty inbox baseline -> 2 unseen emails auto-create mon_email_primary & batch into 1 review turn.
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, None, Ok(vec![]), now).unwrap(), ("silent".into(), 0));
+        let cur: String = fixture.db.lock().unwrap().query_row("SELECT cursor FROM ui_monitor_cursors WHERE source_kind='email'", [], |r| r.get(0)).unwrap();
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, Some(&cur), Ok(vec!["m2".into(), "m1".into()]), now + 300).unwrap(), ("surfaced".into(), 1));
+        assert_eq!(fixture.db.lock().unwrap().query_row("SELECT COUNT(*) FROM ui_responsibility_events WHERE responsibility_id='mon_email_primary'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        // Calendar reschedule of 2nd event surfaces while 1st unchanged; disabled monitor ignores fetch.
+        assert_eq!(apply_monitor_delta(&fixture.db, "calendar", "primary", 300, None, Ok(vec!["ev1@t1".into(), "ev2@t1".into()]), now).unwrap(), ("silent".into(), 0));
+        let cal_cur: String = fixture.db.lock().unwrap().query_row("SELECT cursor FROM ui_monitor_cursors WHERE source_kind='calendar'", [], |r| r.get(0)).unwrap();
+        assert_eq!(apply_monitor_delta(&fixture.db, "calendar", "primary", 300, Some(&cal_cur), Ok(vec!["ev1@t1".into(), "ev2@t2".into()]), now + 300).unwrap(), ("surfaced".into(), 1));
+        fixture.db.lock().unwrap().execute("UPDATE ui_monitor_cursors SET enabled=0 WHERE source_kind='email'", []).unwrap();
+        assert_eq!(apply_monitor_delta(&fixture.db, "email", "primary", 300, Some("m2"), Ok(vec!["m3".into(), "m2".into()]), now + 600).unwrap(), ("disabled".into(), 0));
     }
 }

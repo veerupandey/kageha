@@ -946,9 +946,7 @@ pub(crate) fn remove_authorization(connection: &Connection, name: &str) -> Resul
 mod tests {
     use super::*;
     fn dynamic_fixture(name:&str)->(Database,Value) {
-        let connection=rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        crate::webui::initialize(&connection).unwrap();
+        let connection = crate::webui::test_mem_db();
         let oauth=public_declaration(&json!({"dynamic_registration":true})).unwrap();
         ui_store::put(&connection,KIND,name,json!({"name":name,"transport":"http","url":"https://api.githubcopilot.com/mcp","oauth":oauth,"enabled":false,"origin":"plugin","plugin":"fixture"})).unwrap();
         let db=crate::agent_host::DatabaseState::open(connection).unwrap();
@@ -1100,7 +1098,7 @@ mod tests {
         let alg=std::env::var("KAGEHA_TEST_JWT_ALG").unwrap();let audience=std::env::var("KAGEHA_TEST_JWT_AUDIENCE").unwrap();let trust=test_trust_loopback(&format!("{origin}/")).unwrap();
         let state_dir=dir.join(format!("state-{alg}"));std::fs::create_dir_all(&state_dir).unwrap();
         let connection=rusqlite::Connection::open(state_dir.join("state.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();crate::webui::initialize(&connection).unwrap();
+        crate::webui::init_test_db(&connection);
         let initial=ui_store::put(&connection,KIND,"fixture",json!({"name":"fixture","transport":"http","url":format!("{origin}/mcp"),"enabled":false,"connected":false,"tools":[]})).unwrap();
         let db=crate::agent_host::DatabaseState::open(connection).unwrap();
         let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=listener.local_addr().unwrap().port();drop(listener);
@@ -1393,9 +1391,7 @@ mod tests {
     }
     #[test]
     fn bearer_is_scoped_to_granted_resource_and_revoked_on_disconnect() {
-        let connection=rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        crate::webui::initialize(&connection).unwrap();
+        let connection = crate::webui::test_mem_db();
         let name="plugin-fixture-mcp";
         let id=grant(name);
         ui_credentials::oauth_store(&connection,&id,&json!({"access_token":"fixture-private-token","expires_in":3600}),true,0).unwrap();
@@ -1430,9 +1426,7 @@ mod tests {
         use std::io::{Read,Write};
         let listener=TcpListener::bind(("127.0.0.1",0)).unwrap();
         let port=listener.local_addr().unwrap().port();drop(listener);
-        let connection=rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        crate::webui::initialize(&connection).unwrap();
+        let connection = crate::webui::test_mem_db();
         let name="plugin-fixture-public";
         assert!(public_declaration(&json!({"client_id":"public-client","callback_url":format!("http://127.0.0.1:{port}/callback"),"callback_port":"bad"})).is_err());
         let declaration=public_declaration(&json!({"client_id":"public-client","callback_url":format!("http://127.0.0.1:{port}/callback")})).unwrap();
@@ -1490,9 +1484,7 @@ mod tests {
     }
     #[test]
     fn expired_grant_refreshes_only_for_its_bound_resource() {
-        let connection=rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        crate::webui::initialize(&connection).unwrap();
+        let connection = crate::webui::test_mem_db();
         let name="plugin-fixture-refresh";let id=grant(name);
         ui_credentials::oauth_store(&connection,&id,&json!({"access_token":"old-token","refresh_token":"private-refresh","expires_in":0}),true,0).unwrap();
         let authority=ui_credentials::oauth_authority(&connection,&id).unwrap().unwrap();
@@ -1513,9 +1505,7 @@ mod tests {
     #[test]
     fn cancelling_reconnect_prevents_a_late_callback_and_preserves_existing_grant() {
         let temporary=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=temporary.local_addr().unwrap().port();drop(temporary);
-        let connection=rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        crate::webui::initialize(&connection).unwrap();let name="plugin-fixture-reconnect";let id=grant(name);
+        let connection = crate::webui::test_mem_db();let name="plugin-fixture-reconnect";let id=grant(name);
         ui_credentials::oauth_store(&connection,&id,&json!({"access_token":"existing-token","expires_in":3600}),true,0).unwrap();
         let authority=ui_credentials::oauth_authority(&connection,&id).unwrap().unwrap();
         ui_store::put(&connection,KIND,name,json!({"name":name,"transport":"http","url":"https://api.githubcopilot.com/mcp",

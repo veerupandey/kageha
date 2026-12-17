@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) trait ToolHost: Sync {
+    fn select_context(&self, _prompt: Vec<Value>, _control: &Control<'_>) -> Option<usize> { None }
     fn record_prompt_sizes(&self, _request: &ModelRequest, _profile: Profile) {}
     /// Optional compact live state (e.g., active browser tab & control owner)
     /// for the per-turn `[meter]`.
@@ -19,6 +21,8 @@ pub(crate) trait ToolHost: Sync {
     }
     fn meter_context(&self) -> Option<String> { None }
     fn request_budget(&self) -> Option<Value> { None }
+    fn reserve_model_attempt(&self, _model_hint: &str, _est_tokens: u64) -> io::Result<Option<(String, Option<(f64, u32)>)>> { Ok(None) }
+    fn settle_model_attempt(&self, _key: &str, _cost_before: Option<(f64, u32)>, _outcome: &io::Result<()>) {}
     fn persistence_policy(&self)->io::Result<Option<kageha_core::contracts::execution::PersistencePolicy>> {Ok(None)}
     /// User messages appended after the batch's tool results (`ToolPort::take_attachments`).
     fn take_attachments(&self)->io::Result<Vec<Value>> {Ok(Vec::new())}
@@ -69,7 +73,7 @@ pub(crate) trait ToolHost: Sync {
     fn role_providers(&self) -> crate::model_router::RoleProviders {
         Default::default()
     }
-    fn steering(&self) -> io::Result<Vec<String>> {
+    fn steering(&self) -> io::Result<Vec<Value>> {
         Ok(Vec::new())
     }
     fn input_resolutions(&self, _keys: &[String]) -> io::Result<Vec<(String, String)>> {
@@ -185,14 +189,22 @@ pub(crate) fn converse_hosted(
     let context_workspace = host
         .and_then(ToolHost::task_workspace)
         .unwrap_or_else(|| workspace.clone());
-    let context_file = (profile == Profile::Lean)
-        .then(|| crate::ui_context_file::ContextFile::for_workspace(&context_workspace));
-    let routed = BrowserModel { model: &by_role, host, profile, context_file };
+    let context_file = profile
+        .editable_context()
+        .then(|| Arc::new(crate::ui_context_file::ContextFile::for_workspace(&context_workspace)));
+    let routed = BrowserModel {
+        model: &by_role,
+        host,
+        profile,
+        context_file: context_file.clone(),
+        context_synced_by_runtime: true,
+    };
     let selected_model: &(dyn ModelPort + Sync) = &routed;
     let tools = HostedTools {
         workspace: &workspace,
         host,
         search_routes: Some(&search_routes),
+        context_file,
         #[cfg(test)]
         model_call_limit: None,
     };
@@ -238,10 +250,18 @@ pub(crate) fn execute_hosted_with_profile(
 ) -> io::Result<String> {
     let workspace = workspace.canonicalize()?;
     let context_workspace = host.task_workspace().unwrap_or_else(|| workspace.clone());
-    let context_file = (profile == Profile::Lean)
-        .then(|| crate::ui_context_file::ContextFile::for_workspace(&context_workspace));
-    let routed = BrowserModel { model, host: Some(host), profile, context_file };
+    let context_file = profile
+        .editable_context()
+        .then(|| Arc::new(crate::ui_context_file::ContextFile::for_workspace(&context_workspace)));
+    let routed = BrowserModel {
+        model,
+        host: Some(host),
+        profile,
+        context_file: context_file.clone(),
+        context_synced_by_runtime: true,
+    };
     let tools = HostedTools { workspace: &workspace, host: Some(host), search_routes: None,
+        context_file,
         model_call_limit: Some(start.max_model_calls) };
     execute_turn(start, &routed, &tools, &Control { cancelled: cancel, deadline: None }, observe)
 }
@@ -251,7 +271,8 @@ struct BrowserModel<'a> {
     model: &'a (dyn ModelPort + Sync),
     host: Option<&'a dyn ToolHost>,
     profile: Profile,
-    context_file: Option<crate::ui_context_file::ContextFile>,
+    context_file: Option<Arc<crate::ui_context_file::ContextFile>>,
+    context_synced_by_runtime: bool,
 }
 impl ModelPort for BrowserModel<'_>{
     fn accounts_invocations(&self)->bool {true}
@@ -266,43 +287,35 @@ impl ModelPort for BrowserModel<'_>{
             .tools
             .iter()
             .any(|t| t["function"]["name"] == "discover_capabilities");
-        if self.profile == Profile::Lean {
-            // Editable working context: materialize/reload `.kageha/context.jsonl`
-            // without touching SQLite's immutable user-facing transcript.
+        if self.profile.editable_context() && !self.context_synced_by_runtime {
             if let Some(ctx) = &self.context_file {
-                if let Some(archive_rel) = ctx.take_archive_rel() {
-                    if let Some(msg) = request.messages.iter_mut().find(|m| {
-                        m["role"] == "user"
-                            && m["content"]
-                                .as_str()
-                                .is_some_and(|c| c.starts_with("[harness] Earlier conversation turns were trimmed"))
-                    }) {
-                        msg["content"] = json!(format!(
-                            "[harness] Earlier conversation turns were archived to `{archive_rel}` and trimmed after a context-window overflow. Inspect the archive via `read_file` if needed and continue."
-                        ));
-                    }
-                }
-                context_edit_error = ctx.sync_and_reload(&mut request.messages);
+                context_edit_error = sync_context_file(ctx, &mut request.messages);
             }
         }
         prune_old_inline_images_over(&mut request.messages, 8, 3);
+        // Select from the authorized catalog before reducing any history.
         if has_discovery {
-            let active = ui_prompt_budget::active_tools(&request.messages);
-            request.tools.retain(|tool| {
-                self.profile.core_tool(tool)
-                    || tool["function"]["name"].as_str().is_some_and(|name| active.contains(name))
+            ui_prompt_budget::select_tools(&request.messages, &mut request.tools, self.profile);
+        }
+        if request.tools.iter().any(|t| t["function"]["name"] == "read_file") {
+            ui_prompt_budget::select_history(&mut request.messages, |prompt| {
+                self.host?.select_context(prompt, control)
             });
         }
         // The runtime meter is transient; bridged requests may arrive without one.
-        // Context syncing above excludes it from the editable JSONL transcript.
+        // Context syncing excludes it from the editable JSONL transcript.
         let previous = request.messages.last().filter(|m| m["role"] == "system")
             .and_then(|m| m["content"].as_str()).filter(|s| s.starts_with("[meter] ")).map(str::to_owned);
         let extra = self.host.and_then(|h| h.meter_context());
-        if previous.is_some() || (!request.tools.is_empty() && extra.is_some()) {
+        let estimate = kageha_runtime::turn::estimate_tokens(&request.tools)
+            + kageha_runtime::turn::estimate_tokens(&request.messages);
+        let suppress_freehand_turn0 = self.profile == Profile::Freehand
+            && previous.is_none()
+            && extra.as_deref().map_or(true, |s| s.trim().is_empty())
+            && !request.messages.iter().any(|m| m["role"] == "assistant");
+        if !suppress_freehand_turn0 && (previous.is_some() || (!request.tools.is_empty() && extra.is_some())) {
             if previous.is_some() { request.messages.pop(); }
             let budget = self.host.and_then(|h| h.request_budget());
-            let estimate = kageha_runtime::turn::estimate_tokens(&request.tools)
-                + kageha_runtime::turn::estimate_tokens(&request.messages);
             let mut meter = if let Some(budget) = budget {
                 kageha_runtime::execution::meter_line(
                     budget["used_model_calls"].as_u64().unwrap_or(0) + 1, estimate, self.context_window(),
@@ -313,7 +326,7 @@ impl ModelPort for BrowserModel<'_>{
                     estimate, self.context_window(), 0.0, &Value::Null))
             };
             meter.push_str(&format!(" tools={}/{total_tools}", request.tools.len()));
-            if self.profile == Profile::Lean {
+            if self.profile.editable_context() {
                 meter.push_str(&format!(" context_file={}", crate::ui_context_file::RELATIVE_PATH));
             }
             if let Some(extra) = extra.filter(|extra| !extra.trim().is_empty() && !meter.contains(extra.trim())) {
@@ -331,7 +344,15 @@ impl ModelPort for BrowserModel<'_>{
         }
         let tools_for_retry = request.tools.clone();
         let role_for_retry = request.role;
-        let reply = match self.model.complete(request, control) {
+        let run_metered = |req: ModelRequest, est: u64| -> io::Result<kageha_core::contracts::execution::AssistantMessage> {
+            let reserved = self.host.map(|h| h.reserve_model_attempt("", est)).transpose()?.flatten();
+            let res = self.model.complete(req, control);
+            if let (Some(h), Some((k, cb))) = (self.host, reserved) {
+                h.settle_model_attempt(&k, cb, &res.as_ref().map(|_| ()).map_err(|e| io::Error::new(e.kind(), e.to_string())));
+            }
+            res
+        };
+        let reply = match run_metered(request, estimate) {
             Ok(reply) => {
                 if let Some(ctx) = &self.context_file {
                     ctx.mark_accepted();
@@ -339,8 +360,9 @@ impl ModelPort for BrowserModel<'_>{
                 reply
             }
             Err(err)
-                if kageha_core::contracts::execution::model_failure(&err)
-                    .is_some_and(|mf| mf.is_transcript_rejection()) =>
+                if !self.context_synced_by_runtime
+                    && kageha_core::contracts::execution::model_failure(&err)
+                        .is_some_and(|mf| mf.is_transcript_rejection()) =>
             {
                 if let Some(mut restored) = self
                     .context_file
@@ -351,14 +373,13 @@ impl ModelPort for BrowserModel<'_>{
                         "role": "user",
                         "content": format!("[harness] Provider rejected edited {}; restored last accepted context ({err}).", crate::ui_context_file::RELATIVE_PATH)
                     }));
-                    let retry_reply = self.model.complete(
-                        ModelRequest {
-                            messages: restored,
-                            tools: tools_for_retry,
-                            role: role_for_retry,
-                        },
-                        control,
-                    )?;
+                    let retry_est = kageha_runtime::turn::estimate_tokens(&tools_for_retry)
+                        + kageha_runtime::turn::estimate_tokens(&restored);
+                    let retry_reply = run_metered(ModelRequest {
+                        messages: restored,
+                        tools: tools_for_retry,
+                        role: role_for_retry,
+                    }, retry_est)?;
                     if let Some(ctx) = &self.context_file {
                         ctx.mark_accepted();
                     }
@@ -378,7 +399,7 @@ impl ModelPort for BrowserModel<'_>{
                 return Err(err);
             }
         };
-        if self.profile == Profile::Lean && reply.tool_calls.is_empty() {
+        if self.profile.editable_context() && reply.tool_calls.is_empty() {
             if let (Some(ctx), Some(text)) = (&self.context_file, reply.content.as_str()) {
                 ctx.record_final_reply(text);
             }
@@ -412,14 +433,40 @@ pub(crate) fn prune_old_inline_images(messages: &mut [Value], keep_recent: usize
     prune_old_inline_images_over(messages, keep_recent, keep_recent)
 }
 
+fn sync_context_file(
+    ctx: &crate::ui_context_file::ContextFile,
+    messages: &mut Vec<Value>,
+) -> Option<String> {
+    if let Some(archive_rel) = ctx.take_archive_rel() {
+        if let Some(msg) = messages.iter_mut().find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("[harness] Earlier conversation turns were trimmed"))
+        }) {
+            msg["content"] = json!(format!(
+                "[harness] Earlier conversation turns were archived to `{archive_rel}` and trimmed after a context-window overflow. Inspect the archive via `read_file` if needed and continue."
+            ));
+        }
+    }
+    ctx.sync_and_reload(messages)
+}
+
 struct HostedTools<'a> {
     workspace: &'a Path,
     host: Option<&'a dyn ToolHost>,
     search_routes: Option<&'a kageha_models::native_search::Routes>,
+    context_file: Option<Arc<crate::ui_context_file::ContextFile>>,
     #[cfg(test)]
     model_call_limit: Option<u32>,
 }
 impl ToolPort for HostedTools<'_> {
+    fn sync_context(&self, messages: &mut Vec<Value>) -> Option<String> {
+        self.context_file.as_ref().and_then(|ctx| sync_context_file(ctx, messages))
+    }
+    fn rollback_context(&self) -> Option<Vec<Value>> {
+        self.context_file.as_ref().and_then(|ctx| ctx.rollback_after_rejection())
+    }
     fn persistence_policy(&self)->io::Result<Option<kageha_core::contracts::execution::PersistencePolicy>> {
         let policy = self.host.map_or(Ok(None), |host| host.persistence_policy())?;
         #[cfg(test)]
@@ -432,10 +479,10 @@ impl ToolPort for HostedTools<'_> {
     fn take_attachments(&self)->io::Result<Vec<Value>> {self.host.map_or(Ok(Vec::new()),|h|h.take_attachments())}
     fn accepts_unlisted(&self,name:&str)->Option<bool> {self.host.and_then(|h|h.accepts_unlisted(name))}
     fn meter_context(&self) -> Option<String> {
-        self.host.and_then(|h| h.meter_context())
+        None
     }
     fn auto_compact(&self) -> bool {
-        false
+        true
     }
     fn execute_batch(
         &self,
@@ -459,7 +506,7 @@ impl ToolPort for HostedTools<'_> {
     fn completion_check(&self, candidate:&str, control:&Control<'_>) -> io::Result<kageha_core::contracts::execution::CompletionCheck> {
         self.host.map_or_else(|| Ok(kageha_core::contracts::execution::CompletionCheck::default()), |host| host.completion_check(candidate, control))
     }
-    fn checkpoint(&self) -> io::Result<Vec<String>> {
+    fn checkpoint(&self) -> io::Result<Vec<Value>> {
         self.host
             .map(|h| h.steering())
             .unwrap_or_else(|| Ok(Vec::new()))
@@ -594,11 +641,16 @@ mod profile_filter_tests {
             json!({"role":"tool","tool_call_id":"discovery","content":json!({"results":receipts}).to_string()})];
         let flag = AtomicBool::new(false);
         let control = Control { cancelled: &flag, deadline: None };
-        for profile in [Profile::Lean, Profile::Guided] {
+        for profile in [Profile::Lean, Profile::Guided, Profile::Freehand] {
             let capture = Capture(Mutex::default());
-            let model = BrowserModel { model: &capture, host: None, profile, context_file: None };
+            let model = BrowserModel { model: &capture, host: None, profile, context_file: None, context_synced_by_runtime: false };
             model.complete(ModelRequest { messages: vec![], tools: catalog.clone(), role: Default::default() }, &control).unwrap();
-            assert_eq!(*capture.0.lock().unwrap(), ["discover_capabilities"]);
+            let expected: &[&str] = if profile == Profile::Freehand {
+                &["shell_job", "discover_capabilities"]
+            } else {
+                &["discover_capabilities"]
+            };
+            assert_eq!(*capture.0.lock().unwrap(), expected);
             model.complete(ModelRequest { messages: messages.clone(), tools: catalog.clone(), role: Default::default() }, &control).unwrap();
             for name in names { assert!(capture.0.lock().unwrap().iter().any(|n| n == name), "{profile:?}: {name}"); }
         }
@@ -619,7 +671,8 @@ mod profile_filter_tests {
         let model = kageha_runtime::test_support::ScriptedModel::new([kageha_runtime::test_support::text_reply("done"), kageha_runtime::test_support::text_reply("recovered")]);
         model.set_context_window(Some(128000));
         let routed = BrowserModel { model: &model, host: Some(&MeterHost), profile: Profile::Lean,
-            context_file: Some(crate::ui_context_file::ContextFile::for_workspace(directory.path())) };
+            context_file: Some(Arc::new(crate::ui_context_file::ContextFile::for_workspace(directory.path()))),
+            context_synced_by_runtime: false };
         let flag = AtomicBool::new(false);
         let control = Control { cancelled: &flag, deadline: None };
         routed.complete(ModelRequest { messages: vec![json!({"role":"user","content":"hello"}),
@@ -640,6 +693,49 @@ mod profile_filter_tests {
     }
 
     #[test]
+    fn freehand_profile_enables_editable_context_and_filters_to_six_primitives() {
+        let directory = tempfile::tempdir().unwrap();
+        let tools: Vec<Value> = [
+            "shell", "shell_job", "read_file", "write_file", "edit_file", "browser", "browser_secret",
+            "computer", "web_search", "memory_search", "memory_put", "scheduled_jobs",
+            "canvas", "ui", "ask_human", "task_plan", "discover_capabilities", "skill_read",
+            "integration_read", "mcp_call", "agent_spawn",
+        ]
+        .iter()
+        .map(|name| json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}))
+        .collect();
+        let model = kageha_runtime::test_support::ScriptedModel::new([kageha_runtime::test_support::text_reply("ok")]);
+        let routed = BrowserModel {
+            model: &model,
+            host: None,
+            profile: Profile::Freehand,
+            context_file: Some(Arc::new(crate::ui_context_file::ContextFile::for_workspace(directory.path()))),
+            context_synced_by_runtime: false,
+        };
+        let flag = AtomicBool::new(false);
+        let control = Control { cancelled: &flag, deadline: None };
+        routed
+            .complete(
+                ModelRequest {
+                    messages: vec![
+                        json!({"role":"user","content":"run kg ops"}),
+                        json!({"role":"system","content":"[meter] turn 1 | context 50 tokens"}),
+                    ],
+                    tools,
+                    role: Default::default(),
+                },
+                &control,
+            )
+            .unwrap();
+        let requests = model.requests();
+        assert_eq!(requests[0].tools.len(), 5);
+        let meter = requests[0].messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(meter.contains("tools=5/21"), "{meter}");
+        assert!(meter.contains("context_file=.kageha/context.jsonl"), "{meter}");
+        assert!(directory.path().join(crate::ui_context_file::RELATIVE_PATH).exists());
+    }
+
+    #[test]
     fn invalid_context_reaches_the_model_without_a_meter() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(crate::ui_context_file::RELATIVE_PATH);
@@ -647,7 +743,8 @@ mod profile_filter_tests {
         std::fs::write(&path, r#"{"role":"bad"}"#).unwrap();
         let model = kageha_runtime::test_support::ScriptedModel::new([kageha_runtime::test_support::text_reply("acknowledged")]);
         let routed = BrowserModel { model: &model, host: None, profile: Profile::Lean,
-            context_file: Some(crate::ui_context_file::ContextFile::for_workspace(directory.path())) };
+            context_file: Some(Arc::new(crate::ui_context_file::ContextFile::for_workspace(directory.path()))),
+            context_synced_by_runtime: false };
         routed.complete(ModelRequest { messages: vec![json!({"role":"user","content":"hello"})], tools: vec![], role: Default::default() },
             &Control { cancelled: &AtomicBool::new(false), deadline: None }).unwrap();
         let requests = model.requests();
@@ -665,7 +762,7 @@ mod profile_filter_tests {
             .map(|n| json!({"type":"function","function":{"name":n}}))
             .collect::<Vec<_>>();
         let lean_cap = Capture(Mutex::default());
-        BrowserModel { model: &lean_cap, host: None, profile: Profile::Lean, context_file: None }
+        BrowserModel { model: &lean_cap, host: None, profile: Profile::Lean, context_file: None, context_synced_by_runtime: false }
             .complete(ModelRequest { messages: vec![], tools: catalog.clone(), role: Default::default() }, &control)
             .unwrap();
         let lean_names = lean_cap.0.lock().unwrap().clone();
@@ -674,7 +771,7 @@ mod profile_filter_tests {
         assert!(!lean_names.contains(&"make_product_cutout_mask".to_string()));
 
         let guided_cap = Capture(Mutex::default());
-        BrowserModel { model: &guided_cap, host: None, profile: Profile::Guided, context_file: None }
+        BrowserModel { model: &guided_cap, host: None, profile: Profile::Guided, context_file: None, context_synced_by_runtime: false }
             .complete(ModelRequest { messages: vec![], tools: catalog, role: Default::default() }, &control)
             .unwrap();
         let guided_names = guided_cap.0.lock().unwrap().clone();
@@ -711,7 +808,7 @@ mod read_cache_tests {
         crate::ui_read_cache::initialize(&connection).unwrap();
         let host=Host{db:crate::agent_host::DatabaseState::open(connection).unwrap(),dispatched:Mutex::default()};
         let root=dir.path().to_path_buf();
-        let tools=HostedTools{workspace:&root,host:Some(&host),search_routes:None,model_call_limit:None};
+        let tools=HostedTools{workspace:&root,host:Some(&host),search_routes:None,context_file:None,model_call_limit:None};
         let flag=AtomicBool::new(false);let control=Control{cancelled:&flag,deadline:None};
         let run=|name:&str,arguments:Value|tools.execute(&ToolCall{id:"c".into(),name:name.into(),arguments},&control).unwrap();
         let first=run("web_search",json!({"query":"seequent"}));
@@ -751,7 +848,7 @@ mod spill_tests {
         let workspace = kageha_workspace::task::TaskWorkspace::open(&dir.path().join("chat")).unwrap();
         let host = Host { workspace, output, evidence: Mutex::default(), outcomes: Mutex::default() };
         let root = dir.path().to_path_buf();
-        let reply = HostedTools { workspace: &root, host: Some(&host), search_routes: None, model_call_limit: None }
+        let reply = HostedTools { workspace: &root, host: Some(&host), search_routes: None, context_file: None, model_call_limit: None }
             .execute(&ToolCall { id: "call-9".into(), name: "remote_exec".into(), arguments: json!({}) },
                 &Control { cancelled: &AtomicBool::new(false), deadline: None })
             .unwrap();
@@ -796,7 +893,7 @@ mod tool_error_tests {
     }
     fn execute(host: &Host, name: &str, cancel: &AtomicBool) -> io::Result<ToolReply> {
         let root = std::env::temp_dir();
-        HostedTools { workspace: &root, host: Some(host), search_routes: None, model_call_limit: None }
+        HostedTools { workspace: &root, host: Some(host), search_routes: None, context_file: None, model_call_limit: None }
             .execute(&ToolCall { id: "c1".into(), name: name.into(), arguments: json!({}) }, &Control { cancelled: cancel, deadline: None })
     }
     fn envelope(reply: &ToolReply) -> Value {

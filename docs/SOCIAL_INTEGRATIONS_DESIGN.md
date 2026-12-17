@@ -6,7 +6,7 @@ Use two official connection routes under one collapsible **Facebook & Instagram*
 
 Personal Instagram and Facebook profiles are a separate manual-content workflow: prepare content in a thread, copy the caption into Settings, and download it for manual publication. They are never presented as connected publishing destinations. No scraping-based login or personal-profile posting is implemented.
 
-Meta's [official Instagram collection](https://www.postman.com/meta/instagram/documentation/6yqw8pt/instagram-api) supplies the Page-token discovery and Instagram publishing sequence used here. Its [Facebook Login overview](https://www.postman.com/meta/instagram/folder/u4g5a2a/instagram-api-with-facebook-login) describes the linked-Page and professional-account requirements. The developer documentation endpoints returned HTTP 429 during research; live behavior must therefore still be verified on the deployment's own app. Hyperagent's observed OAuth URL shows a configured Facebook business login flow, but does not establish its permission approval or backend architecture.
+Meta's [official Instagram collection](https://www.postman.com/meta/instagram/documentation/6yqw8pt/instagram-api) supplies the Page-token discovery and Instagram publishing sequence used here. Its [Facebook Login overview](https://www.postman.com/meta/instagram/folder/u4g5a2a/instagram-api-with-facebook-login) describes the linked-Page and professional-account requirements. Verify live permissions and behavior on the deployment's own Meta app before publishing.
 
 ## Boundaries and storage
 

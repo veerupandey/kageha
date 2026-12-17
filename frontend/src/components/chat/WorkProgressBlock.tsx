@@ -6,7 +6,7 @@ import { AnsweredQuestionsCard } from "./QuestionCard";
 import { TaskPlanCard } from "./TaskPlanCard";
 import { ToolList } from "./ToolPill";
 import { Markdown } from "./Markdown";
-import { dedupeActivityLabel, filterVisibleTools, formatWorkedDuration, friendlyToolName, isFailureStatus, summarizeToolArgs, summarizeWorkActivity } from "./toolFormat";
+import { dedupeActivityLabel, filterVisibleTools, friendlyToolName, formatLiveToolActivity, formatWorkedDuration, isFailureStatus, summarizeWorkActivity } from "./toolFormat";
 
 interface DelegatedTaskItem {
   id: string;
@@ -103,6 +103,20 @@ function buildDelegatedTasks(tools: ToolCall[], workers: WorkerJob[] | undefined
   return items;
 }
 
+// A short activity log of actual dispatches when no explicit plan is available.
+// Never persist this as a plan or use it to infer task completion.
+function observedActions(tools: ToolCall[]): TaskPlan | null {
+  const recent = Array.from(new Map(tools.map(t => [t.id, t])).values()).slice(-5);
+  if (recent.length < 3) return null;
+  const steps: TaskPlan["steps"] = [];
+  for (const { id, name, status } of recent) {
+    if (status !== "done" && status !== "pending" && status !== "running" && status !== "failed" && status !== "skipped") return null;
+    steps.push({ id, label: friendlyToolName(name, status === "running"), status: status === "running" ? "in_progress" : status });
+  }
+  if (new Set(recent.map(t => t.name)).size === 1) return null;
+  return { revision: 0, steps, done: steps.filter(s => s.status === "done").length, total: steps.length };
+}
+
 function computeDurationSec(isLive: boolean, durationSec: number | undefined, plan: TaskPlan | null | undefined, tools: ToolCall[], startedAt: number | undefined, now: number): number | undefined {
   if (isLive) {
     const earliestToolMs = tools.reduce<number | undefined>((min, t) => {
@@ -126,6 +140,18 @@ function computeDurationSec(isLive: boolean, durationSec: number | undefined, pl
   return minStart !== undefined && maxEnd !== undefined && maxEnd > minStart ? maxEnd - minStart : undefined;
 }
 
+const GENERIC_ACTIVITY_RE = /^(?:thinking|working|starting|preparing(?:\s+\w+)?\s+action)[….]*$/i;
+
+function latestReasoningHeading(reasoning?: string): string | null {
+  if (!reasoning) return null;
+  let last: string | null = null;
+  for (const m of reasoning.matchAll(/^[ \t]*(?:\*\*([^*\n]{3,120})\*\*(?=\s|$)|#{1,6}[ \t]+([^\n]{3,120})$)/gm)) {
+    const cleaned = (m[1] ?? m[2]).replace(/[`*]/g, "").replace(/\s+/g, " ").trim();
+    if (cleaned) last = cleaned;
+  }
+  return last;
+}
+
 function LiveWorkingLabel({
   durationSec, plan, tools, startedAt, activity,
 }: { durationSec?: number; plan?: TaskPlan | null; tools: ToolCall[]; startedAt?: number; activity: string }) {
@@ -135,15 +161,12 @@ function LiveWorkingLabel({
     return () => window.clearInterval(id);
   }, []);
   const duration = computeDurationSec(true, durationSec, plan, tools, startedAt, now);
-  const durationText = formatWorkedDuration(duration ?? 0) || "0s";
-  const hasSpecificActivity = Boolean(activity && !/^working[….]*$/i.test(activity));
+  const durationText = formatWorkedDuration(duration ?? 0);
   return (
-    <span className="inline-flex min-w-0 items-center gap-2">
-      <span className="truncate kageha-shimmer-text motion-reduce:animate-none">
-        {hasSpecificActivity ? activity : "Working…"}
-      </span>
-      {" "}
-      <span className="shrink-0 tabular-nums text-[var(--text-muted)]">{durationText}</span>
+    <span className="flex min-w-0 items-center gap-2">
+      <Loader2 aria-hidden className="size-3.5 shrink-0 text-[var(--text-secondary)] motion-safe:animate-spin" />
+      <span className="truncate kageha-shimmer-text" title={activity}>{activity}</span>{" "}
+      {durationText && <span className="shrink-0 text-xs tabular-nums text-[var(--text-muted)]">{durationText}</span>}
     </span>
   );
 }
@@ -221,12 +244,12 @@ function StepNote({ text, repeat, sessionId }: { text: string; repeat: number; s
 }
 
 export const WorkProgressBlock = memo(function WorkProgressBlock({
-  mode, plan, tools, reasoning, timeline, answeredQuestions, hasLiveAnswer = false, workers, durationSec, startedAt, activityLabel, sessionId, children, failed = false, showPlanInline = false,
+  mode, plan, tools, reasoning, timeline, answeredQuestions, hasLiveAnswer = false, workers, durationSec, startedAt, activityLabel, sessionId, children, failed = false,
 }: {
   mode: "live" | "completed"; plan?: TaskPlan | null; tools: ToolCall[]; reasoning?: string;
   timeline?: WorkTimelineEntry[]; answeredQuestions?: AnsweredQuestionGroup[]; hasLiveAnswer?: boolean;
   workers?: WorkerJob[]; durationSec?: number; startedAt?: number; activityLabel?: string | null; sessionId?: string | null;
-  children?: ReactNode; failed?: boolean; showPlanInline?: boolean;
+  children?: ReactNode; failed?: boolean;
 }) {
   const isLive = mode === "live";
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
@@ -243,7 +266,7 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
     + delegatedTasks.filter((t) => normalizeWorkerStatus(t.status) === "failed").length
     + (plan?.steps.filter((s) => s.status === "failed").length ?? 0);
   const hasIssues = failed || issueCount > 0;
-  // Always collapsed by default (Antigravity style) — never explode raw tool/browser logs into chat.
+  // Always collapsed by default — never explode raw tool/browser logs into chat.
   const [open, setOpen] = useState(false);
   const [reasoningExpanded, setReasoningExpanded] = useState(false);
 
@@ -252,26 +275,48 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
   const stepCount = visibleTools.length || plan?.steps.length || 0;
   const activityPhrase = useMemo(() => summarizeWorkActivity(visibleTools), [visibleTools]);
   const issueTag = !isLive && issueCount > 0 ? ` · ${issueCount} ${issueCount === 1 ? "issue" : "issues"}` : "";
-  const completedLabel = activityPhrase
+  const tasksDone = plan && plan.total > 0 && plan.done === plan.total && !hasIssues;
+  const thoughtOnly = !stepCount && reasoning?.trim() && !hasTimelineNotes && !children && !delegatedTasks.length && !hasIssues;
+  const completedLabel = tasksDone
+    ? `${plan.total} ${plan.total === 1 ? "task" : "tasks"} completed${durationText ? ` in ${durationText}` : ""}`
+    : thoughtOnly
+    ? (durationText ? `Thought for ${durationText}` : "Thinking summary")
+    : activityPhrase
     ? `${activityPhrase}${issueTag}`
     : `${durationText ? `Worked for ${durationText}` : "Worked"}${stepCount ? ` · ${stepCount} ${stepCount === 1 ? "step" : "steps"}` : ""}${issueTag}`;
   const runningTool = visibleTools.findLast((t) => t.status === "running" || t.status === "pending");
-  const rawActivity = plan?.focus || plan?.steps.find((s) => s.status === "in_progress")?.label
-    || (runningTool ? [friendlyToolName(runningTool.name), summarizeToolArgs(runningTool)].filter(Boolean).join(" · ") : activityLabel);
-  const activity = dedupeActivityLabel(rawActivity);
+  const reasoningHeading = isLive ? latestReasoningHeading(reasoning) : null;
+  const label = dedupeActivityLabel(activityLabel);
+  const specific = label && !GENERIC_ACTIVITY_RE.test(label) ? label : null;
+  const actions = useMemo(() => isLive && !plan?.steps.length && !hasLiveAnswer && !open
+    ? observedActions(visibleTools) : null, [isLive, plan, hasLiveAnswer, open, visibleTools]);
+  const steps = plan?.steps ?? [];
+  const activeIndex = steps.findIndex((step) => step.status === "in_progress");
+  const normalized = (text: string) => text.toLowerCase().replace(/[.…]+$/, "").trim();
+  const detail = [plan?.focus, runningTool && formatLiveToolActivity(runningTool), specific, reasoningHeading]
+    .map(value => dedupeActivityLabel(value))
+    .find(value => value && !GENERIC_ACTIVITY_RE.test(value) && !(actions?.steps ?? steps).some(step => normalized(step.label) === normalized(value)));
+  const activity = hasLiveAnswer && !runningTool ? "Writing response"
+    : tasksDone && !runningTool ? "Preparing response"
+    : detail || (activeIndex >= 0 ? `Working on step ${activeIndex + 1} of ${steps.length}`
+      : !tools.length && !hasTimelineNotes && !reasoning ? "Reviewing your request" : "Thinking");
   const hasReasoning = Boolean(reasoning?.trim());
   const longReasoning = Boolean(reasoning && (reasoning.length > 420 || reasoning.split("\n").length > 6));
-  const inlinePlan = Boolean(plan && (isLive || showPlanInline));
-  const hasDetails = Boolean((plan && !inlinePlan) || visibleTools.length || hasReasoning || hasTimelineNotes || delegatedTasks.length || children);
-  const showLiveIntent = Boolean(isLive && !open && latestNote && !hasLiveAnswer);
+  const hasPlanSteps = Boolean(plan && plan.steps.length > 0);
+  const writing = isLive && hasLiveAnswer && !runningTool;
+  const inlinePlan = Boolean(hasPlanSteps && ((isLive && !writing) || (failed && (plan?.done ?? 0) < (plan?.total ?? 0))));
+  const hasDetails = Boolean((hasPlanSteps && !inlinePlan) || visibleTools.length || hasReasoning || hasTimelineNotes || delegatedTasks.length || children);
+  const showLiveIntent = Boolean(isLive && !open && latestNote && !hasLiveAnswer && latestNote.text.trim() !== activity);
   const hasAnsweredQuestions = Boolean(answeredQuestions && answeredQuestions.length > 0);
-  const showToggleRow = isLive || hasDetails || hasIssues || !hasAnsweredQuestions;
+  const showToggleRow = hasDetails || issueCount > 0 || (isLive && !hasLiveAnswer);
+  if (!showToggleRow && !inlinePlan && !hasAnsweredQuestions) return null;
 
   return (
     <div className="mb-2 space-y-2" data-testid="work-progress-block">
       {isLive && hasAnsweredQuestions && answeredQuestions!.map((group) => (
         <AnsweredQuestionsCard key={group.id} group={group} />
       ))}
+      {actions && <TaskPlanCard plan={actions} streaming title="Recent actions" />}
       {inlinePlan && plan && <TaskPlanCard plan={plan} streaming={isLive} />}
       {showToggleRow && (
         <button
@@ -281,10 +326,11 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
           aria-expanded={hasDetails ? open : undefined}
           className="group inline-flex max-w-full items-center gap-1.5 rounded-lg px-2 py-1 -ml-2 text-left text-[13px] text-[var(--text-muted)] transition enabled:hover:bg-[var(--surface-hover)] enabled:hover:text-[var(--text-secondary)]"
         >
+          {!isLive && tasksDone && <CheckCircle2 aria-hidden className="size-4 shrink-0 text-[var(--success)]" />}
           {!isLive && hasIssues && (
             <AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
           )}
-          <span className="min-w-0 truncate">
+          <span className="min-w-0 truncate text-[var(--text-secondary)]">
             {isLive
               ? <LiveWorkingLabel durationSec={durationSec} plan={plan} tools={tools} startedAt={startedAt} activity={activity} />
               : completedLabel}
@@ -297,7 +343,7 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
           type="button"
           onClick={() => setOpen(true)}
           data-testid="live-intent-caption"
-          className="block w-full border-l-2 border-[var(--border-strong)] pl-2.5 text-left text-[13px] leading-[1.5] text-[var(--text-secondary)] line-clamp-2 transition hover:border-[var(--text-muted)] hover:text-[var(--text)] kageha-fade-in"
+          className="w-full text-left text-sm leading-relaxed text-[var(--text)] line-clamp-3 hover:underline underline-offset-4"
         >
           {latestNote.text}
         </button>
@@ -315,7 +361,7 @@ export const WorkProgressBlock = memo(function WorkProgressBlock({
               {longReasoning && <button type="button" aria-expanded={reasoningExpanded} onClick={() => setReasoningExpanded(!reasoningExpanded)} className="mt-1 rounded-md text-[12px] text-[var(--text-muted)] hover:text-[var(--text)]">{reasoningExpanded ? "Show less" : "Show more"}</button>}
             </div>
           )}
-          {plan && !inlinePlan && <TaskPlanCard plan={plan} streaming={isLive} />}
+          {hasPlanSteps && !inlinePlan && plan && <TaskPlanCard plan={plan} streaming={isLive && !writing} />}
           {timelineSegments.map((seg) => seg.kind === "note"
             ? <StepNote key={seg.id} text={seg.text} repeat={seg.repeat} sessionId={sessionId} />
             : <ToolList key={seg.id} tools={seg.tools} sessionId={sessionId} historical={!isLive} />)}

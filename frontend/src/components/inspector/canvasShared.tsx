@@ -96,12 +96,19 @@ export function CopyButton({
   );
 }
 
+export type SurfaceActionHandler = (
+  blockId: string,
+  actionId: string,
+  payload?: unknown,
+) => Promise<{ ok: boolean; label?: string }>;
+
 export function useCanvasAction({
-  sessionId, blockId, version, turnId, confirmMs = 2200, defaultConfirm = "Sent",
+  sessionId, blockId, version, turnId, onSurfaceAction, confirmMs = 2200, defaultConfirm = "Sent",
   failureMessage = "Canvas action failed.",
   notStartedMessage = "The action could not start a turn. Try again when the conversation is ready.",
 }: {
   sessionId: string; blockId: string; version: number; turnId?: string;
+  onSurfaceAction?: SurfaceActionHandler;
   confirmMs?: number; defaultConfirm?: string; failureMessage?: string; notStartedMessage?: string;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -111,9 +118,28 @@ export function useCanvasAction({
   useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current); }, []);
 
   async function submit(actionId: string, payload?: unknown): Promise<boolean> {
+    if (busyId || !actionId) return false;
+    if (onSurfaceAction) {
+      setBusyId(actionId);
+      setError(undefined);
+      try {
+        const res = await onSurfaceAction(blockId, actionId, payload);
+        if (res.ok) {
+          setConfirmed({ id: actionId, text: res.label || defaultConfirm });
+          if (timerRef.current) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => setConfirmed(null), confirmMs);
+        }
+        return res.ok;
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : failureMessage);
+        return false;
+      } finally {
+        setBusyId(null);
+      }
+    }
     const authGen = getAuthGeneration();
     const state = useAppStore.getState();
-    if (busyId || !actionId || state.activeSessionId !== sessionId) return false;
+    if (state.activeSessionId !== sessionId) return false;
     setBusyId(actionId);
     setError(undefined);
     try {

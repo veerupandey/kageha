@@ -48,7 +48,7 @@ pub fn host_capabilities() -> Value {
             "input_api": "CGEvent",
             "capture_api": "ScreenCaptureKit",
             "media_stream": ["h264-videotoolbox", "jpeg-sse"],
-            "audio_capture": false,
+            "audio_capture": cfg!(all(target_os = "macos", feature = "native-macos")),
             "virtual_display": cfg!(feature = "virtual-display"),
             "native_enabled": cfg!(all(target_os = "macos", feature = "native-macos")),
         }),

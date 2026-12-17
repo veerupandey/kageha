@@ -110,7 +110,63 @@ fn valid_identifier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+pub struct LivePoll {
+    pub generation: u64,
+    pub stopped: bool,
+    pub elapsed_ms: f64,
+    pub yielding: bool,
+    pub quiet_ms: f64,
+}
+
+#[cfg(target_os = "macos")]
+pub struct InputMonitor(std::io::BufReader<std::os::unix::net::UnixStream>);
+#[cfg(target_os = "macos")]
+impl InputMonitor {
+    pub fn connect(journal: &Path) -> io::Result<Self> {
+        let path = ComputerClient::shared_socket_path(journal).map_err(io::Error::other)?;
+        if !is_private_owned(&std::fs::symlink_metadata(&path)?) { return Err(io::Error::other("Unsafe monitor socket")); }
+        let socket = std::os::unix::net::UnixStream::connect(path)?;
+        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+        socket.set_write_timeout(Some(Duration::from_millis(250)))?;
+        Ok(Self(std::io::BufReader::new(socket)))
+    }
+    pub fn live_poll(&mut self, working: bool, interrupt: bool) -> io::Result<LivePoll> {
+        writeln!(self.0.get_mut(), "{}", json!({"method":"input_generation","working":working,"interrupt":interrupt}))?;
+        let reply: Value = serde_json::from_slice(&read_frame(&mut self.0)?)?;
+        if let Some(generation) = reply.as_u64() {
+            return Ok(LivePoll { generation, stopped: false, elapsed_ms: 0.0, yielding: false, quiet_ms: 0.0 });
+        }
+        if let Some(arr) = reply.as_array() {
+            if arr.len() >= 3 {
+                let generation = arr[0].as_u64().ok_or_else(|| io::Error::other("Invalid generation"))?;
+                let stopped = arr[1].as_bool().unwrap_or(false);
+                let elapsed_ms = arr[2].as_f64().unwrap_or(0.0);
+                let yielding = arr.get(3).and_then(Value::as_bool).unwrap_or(false);
+                let quiet_ms = arr.get(4).and_then(Value::as_f64).unwrap_or(0.0);
+                return Ok(LivePoll { generation, stopped, elapsed_ms, yielding, quiet_ms });
+            }
+        }
+        Err(io::Error::other("Invalid live_poll reply"))
+    }
+    pub fn generation(&mut self, interrupt: bool) -> io::Result<u64> {
+        writeln!(self.0.get_mut(), "{}", json!({"method":"input_generation","interrupt":interrupt}))?;
+        serde_json::from_slice(&read_frame(&mut self.0)?).map_err(io::Error::other)
+    }
+}
+
 impl ComputerClient {
+    pub fn overlay_draw(&mut self, args: Value, id: &str) -> Result<Value, ClientError> {
+        self.call("overlay_draw", args, id)
+    }
+    pub fn overlay_clear(&mut self, id: &str) -> Result<Value, ClientError> {
+        self.call("overlay_clear", json!({}), id)
+    }
+    pub fn overlay_actions(&mut self, id: &str) -> Result<Value, ClientError> {
+        self.call("overlay_actions", json!({}), id)
+    }
+
     /// Start an explicit executable, never a PATH lookup or shell command.
     /// The journal must belong to this desktop controller; distinct untrusted
     /// tenants need distinct OS sessions, not merely different scope strings.
@@ -120,13 +176,7 @@ impl ComputerClient {
         workspace_id: &str,
         client_id: &str,
     ) -> Result<Self, ClientError> {
-        Self::launch_with_options(
-            binary,
-            journal,
-            workspace_id,
-            client_id,
-            ClientOptions::default(),
-        )
+        Self::launch_with_options(binary, journal, workspace_id, client_id, ClientOptions::default())
     }
 
     /// Host-only opt-in for a desktop whose input authority has already been
@@ -138,16 +188,8 @@ impl ComputerClient {
         workspace_id: &str,
         client_id: &str,
     ) -> Result<Self, ClientError> {
-        Self::launch_with_options(
-            binary,
-            journal,
-            workspace_id,
-            client_id,
-            ClientOptions {
-                allow_input: true,
-                ..ClientOptions::default()
-            },
-        )
+        let options = ClientOptions { allow_input: true, ..Default::default() };
+        Self::launch_with_options(binary, journal, workspace_id, client_id, options)
     }
 
     fn validate_args(
@@ -187,7 +229,27 @@ impl ComputerClient {
         Ok(())
     }
 
-    fn handshake(mut self, resume_control: bool) -> Result<Self, ClientError> {
+    fn handshake(transport: Transport, workspace_id: &str, client_id: &str, options: ClientOptions) -> Result<Self, ClientError> {
+        #[cfg(unix)]
+        let shared = matches!(&transport, Transport::Socket { .. });
+        #[cfg(not(unix))]
+        let shared = false;
+        let mut client = Self {
+            transport: Some(transport), shared, allow_input: options.allow_input, next_id: 1,
+            workspace_id: workspace_id.into(), client_id: client_id.into(),
+            epoch: String::new(), info: Value::Null, request_timeout: options.request_timeout,
+        };
+        client.refresh_info(shared && options.resume_control)?;
+        Ok(client)
+    }
+
+    /// Host-only operator gesture. Keep the shared socket and its owner identity alive.
+    pub fn resume_control(&mut self) -> Result<(), ClientError> {
+        if !self.shared { return Err(ClientError::InvalidArgument("Resume requires a shared helper")); }
+        self.refresh_info(true)
+    }
+
+    fn refresh_info(&mut self, resume_control: bool) -> Result<(), ClientError> {
         let info = self
             .exchange_with_host(
                 json!({"protocol":2,"workspace_id":self.workspace_id,"client_id":self.client_id,
@@ -213,7 +275,7 @@ impl ComputerClient {
         }
         self.epoch = info["service_epoch"].as_str().unwrap().to_owned();
         self.info = info;
-        Ok(self)
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -322,12 +384,8 @@ impl ComputerClient {
         let reader_stream = writer.try_clone().map_err(ClientError::Start)?;
         nonblocking(writer.as_raw_fd()).map_err(ClientError::Start)?;
         nonblocking(reader_stream.as_raw_fd()).map_err(ClientError::Start)?;
-        Self {
-            transport: Some(Transport::Socket { writer, reader: BufReader::new(reader_stream) }),
-            shared: true, allow_input: options.allow_input, next_id: 1,
-            workspace_id: workspace_id.to_owned(), client_id: client_id.to_owned(),
-            epoch: String::new(), info: Value::Null, request_timeout: options.request_timeout,
-        }.handshake(options.resume_control).map(Some)
+        let socket = Transport::Socket { writer, reader: BufReader::new(reader_stream) };
+        Self::handshake(socket, workspace_id, client_id, options).map(Some)
     }
 
     pub fn launch_with_options(
@@ -361,22 +419,7 @@ impl ComputerClient {
                 nonblocking(fd).map_err(ClientError::Start)?;
             }
         }
-        let client = Self {
-            transport: Some(Transport::Child {
-                child,
-                input,
-                output,
-            }),
-            shared: false,
-            allow_input: options.allow_input,
-            next_id: 1,
-            workspace_id: workspace_id.to_owned(),
-            client_id: client_id.to_owned(),
-            epoch: String::new(),
-            info: Value::Null,
-            request_timeout: options.request_timeout,
-        };
-        client.handshake(false)
+        Self::handshake(Transport::Child { child, input, output }, workspace_id, client_id, options)
     }
 
     pub fn is_closed(&self) -> bool {
@@ -665,7 +708,7 @@ impl<T> MaybeRawFd for T {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     read_frame_with(reader, Instant::now() + Duration::from_secs(60), || {
         Err(io::Error::from(io::ErrorKind::WouldBlock))

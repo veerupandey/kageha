@@ -12,24 +12,12 @@ final class VirtualDisplayManager {
 
   func acquire(width: Int, height: Int, ppi: Int = 144) -> [String: Any] {
     if activeDisplayID != 0 {
-      return [
-        "ok": true,
-        "display_id": Int(activeDisplayID),
-        "width": Int(activeSize.width),
-        "height": Int(activeSize.height),
-        "reused": true,
-      ]
+      return ["ok": true, "display_id": Int(activeDisplayID), "width": Int(activeSize.width), "height": Int(activeSize.height), "reused": true]
     }
-    guard
-      let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
-      let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type,
-      let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type
-    else {
-      return [
-        "ok": false,
-        "error": "CGVirtualDisplay runtime classes are unavailable on this macOS host",
-      ]
-    }
+    guard let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
+          let modeCls = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type,
+          let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type
+    else { return ["ok": false, "error": "CGVirtualDisplay runtime classes are unavailable on this macOS host"] }
 
     let w = max(640, min(3840, width))
     let h = max(480, min(2160, height))
@@ -76,23 +64,9 @@ final class VirtualDisplayManager {
     guard displayID != 0 else {
       return ["ok": false, "error": "Virtual display returned displayID 0"]
     }
-    activeDisplayObj = virtualDisplay
-    activeDisplayID = displayID
-    activeSize = CGSize(width: w, height: h)
-    return [
-      "ok": true,
-      "display_id": Int(displayID),
-      "width": w,
-      "height": h,
-      "reused": false,
-    ]
+    activeDisplayObj = virtualDisplay; activeDisplayID = displayID; activeSize = CGSize(width: w, height: h)
+    return ["ok": true, "display_id": Int(displayID), "width": w, "height": h, "reused": false]
   }
 
-  func release() {
-    activeDisplayObj = nil
-    activeDisplayID = 0
-    activeSize = .zero
-  }
-
-  var currentDisplayID: UInt32 { activeDisplayID }
+  func release() { activeDisplayObj = nil; activeDisplayID = 0; activeSize = .zero }
 }

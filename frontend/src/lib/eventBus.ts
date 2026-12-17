@@ -1,3 +1,4 @@
+import { watchStreamRecovery } from "./streamRecovery";
 import type { GlobalEventEnvelope } from "./types";
 
 type GlobalEventListener = (event: GlobalEventEnvelope) => void;
@@ -8,6 +9,7 @@ class GlobalEventBus {
   private cursor = 0;
   private stopped = true;
   private retryDelayMs = 1000;
+  private unwatch?: () => void;
   private retryTimer: number | null = null;
   private listeners = new Set<GlobalEventListener>();
 
@@ -16,22 +18,25 @@ class GlobalEventBus {
     this.cursor = initialSeq;
     this.stopped = false;
     this.connect();
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", this.handleVisibility);
-    }
+    this.unwatch = watchStreamRecovery((reason) => {
+      if (reason !== "resume" && !(reason === "foreground" && !this.source)) return;
+      if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      this.retryDelayMs = 1000;
+      this.connect();
+    });
   }
 
   stop() {
     this.stopped = true;
+    this.unwatch?.();
+    this.unwatch = undefined;
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
     this.source?.close();
     this.source = null;
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.handleVisibility);
-    }
   }
 
   subscribe(listener: GlobalEventListener): () => void {
@@ -40,15 +45,6 @@ class GlobalEventBus {
       this.listeners.delete(listener);
     };
   }
-
-  private handleVisibility = () => {
-    if (document.visibilityState === "visible" && !this.stopped && !this.source) {
-      this.retryDelayMs = 1000;
-      if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-      this.connect();
-    }
-  };
 
   private connect() {
     if (this.stopped || typeof EventSource === "undefined") return;

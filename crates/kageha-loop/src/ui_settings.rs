@@ -21,6 +21,14 @@ pub(crate) struct Provider {
     pub supported_reasoning_efforts: Vec<String>,
 }
 impl Provider {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.url == other.url
+            && self.model == other.model
+            && self.key == other.key
+            && self.source.as_ref().map(|s| s.id.as_str())
+                == other.source.as_ref().map(|s| s.id.as_str())
+    }
     fn validate(&self) -> std::io::Result<()> {
         kageha_models::Provider {
             url: self.url.clone(),
@@ -34,24 +42,37 @@ impl Provider {
 }
 use serde_json::{json, Value};
 use kageha_core::contracts::execution::{model_failure, Control, ModelFailureKind, ModelPort, ModelRequest};
-use std::{sync::{atomic::AtomicBool, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use crate::http::{Header, Method, Request, Response};
 static MODEL_ENV: OnceLock<kageha_models::catalog::Environment> = OnceLock::new();
 static MODELS_CACHE: OnceLock<Mutex<Option<(Instant, String, Value)>>> = OnceLock::new();
-const MODELS_CACHE_TTL: Duration = Duration::from_secs(120);
+static MODELS_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+static FALLBACK_CACHE: OnceLock<Mutex<HashMap<(String, u64, u64, String, String), (Instant, Vec<Provider>)>>> = OnceLock::new();
+static MODELS_REFRESHING: AtomicBool = AtomicBool::new(false);
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+const FALLBACK_CACHE_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) fn invalidate_models_cache() {
+    MODELS_CACHE_GEN.fetch_add(1, Ordering::AcqRel);
     if let Some(cache) = MODELS_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
             *guard = None;
         }
     }
+    if let Some(cache) = FALLBACK_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
-/// Pre-warms Codex inventories and the models cache on a background thread at startup
-/// so initial `/api/bootstrap` requests complete in milliseconds without blocking.
+/// Pre-warms the models cache, vault secret cache, and local model inventories on a
+/// background thread so initial requests and turns complete without cold stalls.
 pub(crate) fn warm_startup(db: Database) {
     std::thread::spawn(move || {
+        use kageha_workspace::secrets::SecretSource as _;
+        let _ = crate::ui_secret_scan::VaultSecrets::new(&db).values();
+        let _ = list_models_fast(&db);
         let _ = kageha_models::codex::inventory(false);
         for home in connections::codex_homes(&db) {
             let _ = kageha_models::codex::inventory_for(Some(&home), false);
@@ -323,17 +344,7 @@ pub(crate) fn connection_id(model: &str) -> Option<&str> {
     connections::connection_id(model)
 }
 
-pub(crate) fn codex_homes_conn(db: &rusqlite::Connection) -> Vec<std::path::PathBuf> {
-    connections::codex_homes_conn(db)
-}
-
-pub(crate) fn provider_connection_key(
-    db: &rusqlite::Connection,
-    provider: &str,
-    preferred_id: Option<&str>,
-) -> ApiResult<Option<String>> {
-    connections::provider_connection_key(db, provider, preferred_id)
-}
+pub(crate) use connections::{codex_homes_conn, provider_connection_key};
 
 pub(crate) fn uses_named_connection(provider: &Provider) -> bool {
     provider.source.as_ref().is_some_and(|source| connection_id(&source.id).is_some())
@@ -396,6 +407,25 @@ pub(crate) fn supported_reasoning_efforts(db: &rusqlite::Connection, model_id: &
     Ok(extract_reasoning_efforts(&record))
 }
 
+const REASONING_EFFORT_LADDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+fn off_reactor<T: Send>(f: impl FnOnce() -> T + Send) -> ApiResult<T> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| s.spawn(f).join()).map_err(|_| (500, "Model probe worker failed".into()))
+    } else { Ok(f()) }
+}
+
+fn parse_reasoning_efforts(value: &Value) -> ApiResult<Vec<String>> {
+    let mut ranks = std::collections::BTreeSet::new();
+    for item in value.as_array().ok_or((400, "Expected an array of reasoning effort tiers".into()))? {
+        let lower = item.as_str().map(|s| s.trim().to_ascii_lowercase())
+            .ok_or((400, "Reasoning effort tiers must be strings".into()))?;
+        ranks.insert(REASONING_EFFORT_LADDER.iter().position(|&t| t == lower)
+            .ok_or((400, "Invalid reasoning effort tier".into()))?);
+    }
+    Ok(ranks.into_iter().map(|r| REASONING_EFFORT_LADDER[r].to_owned()).collect())
+}
+
 /// Resolves a requested reasoning effort against a model's advertised effort list.
 /// Returns exact match if present; otherwise clamps to the closest supported tier
 /// along the canonical ladder, or `None` when the model advertises no efforts.
@@ -407,12 +437,11 @@ pub(crate) fn resolve_effort_for_model(supported: &[String], requested: Option<&
     if let Some(exact) = supported.iter().find(|s| s.as_str() == requested) {
         return Some(exact.clone());
     }
-    const LADDER: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-    let req_rank = LADDER.iter().position(|&tier| tier == requested)? as isize;
+    let req_rank = REASONING_EFFORT_LADDER.iter().position(|&tier| tier == requested)? as isize;
     supported
         .iter()
         .filter_map(|s| {
-            let rank = LADDER.iter().position(|&tier| tier == s.as_str())? as isize;
+            let rank = REASONING_EFFORT_LADDER.iter().position(|&tier| tier == s.as_str())? as isize;
             Some(((rank - req_rank).abs(), rank, s))
         })
         .min_by_key(|(dist, rank, _)| (*dist, *rank))
@@ -448,27 +477,49 @@ fn available(db: &rusqlite::Connection, model: &Value) -> ApiResult<bool> {
 }
 
 pub(crate) fn endpoint_ready(db: &rusqlite::Connection, model: &Value) -> ApiResult<bool> {
-    if model["base_url"].as_str().unwrap_or("").contains('$') {
+    endpoint_ready_with_key(db, model, None)
+}
+
+fn endpoint_ready_with_key(
+    db: &rusqlite::Connection,
+    model: &Value,
+    preloaded_key: Option<&str>,
+) -> ApiResult<bool> {
+    let base = model["base_url"].as_str().unwrap_or("");
+    if base.contains('$') {
         return Ok(false);
     }
     if let Some(id) = model["oauth_id"].as_str() {
-        return Ok(crate::ui_credentials::oauth_ready(db,id).unwrap_or(false));
+        return Ok(crate::ui_credentials::oauth_ready(db, id).unwrap_or(false));
     }
-    let base = model["base_url"].as_str().unwrap_or("");
-    let Ok(url) = kageha_models::catalog::completion_url(
-        base,
-        model["protocol"].as_str().unwrap_or("openai_compat"),
-    ) else {
+    let protocol = model["protocol"].as_str().unwrap_or("openai_compat");
+    let Ok(url) = kageha_models::catalog::completion_url(base, protocol) else {
         return Ok(false);
     };
-    let key = match model_key(db, model) {Ok(key)=>key,Err(_)=>return Ok(false)};
-    if key.is_empty() && model["connection_id"].is_string() { return Ok(false); }
-    if key.is_empty() && crate::ui_credentials::managed(db,model["provider"].as_str().unwrap_or("environment"))? {return Ok(false);}
+    let owned;
+    let key = match preloaded_key {
+        Some(key) => key,
+        None => {
+            owned = match model_key(db, model) {
+                Ok(key) => key,
+                Err(_) => return Ok(false),
+            };
+            &owned
+        }
+    };
+    if key.is_empty() && model["connection_id"].is_string() {
+        return Ok(false);
+    }
+    if key.is_empty()
+        && crate::ui_credentials::managed(db, model["provider"].as_str().unwrap_or("environment"))?
+    {
+        return Ok(false);
+    }
     if (Provider {
         url,
-        key: key.clone(),
+        key: key.to_owned(),
         model: model["model"].as_str().unwrap_or("unknown").into(),
-        protocol: model["protocol"].as_str().unwrap_or("openai_compat").into(),
+        protocol: protocol.into(),
         source: None,
         context_window: None,
         reasoning_effort: None,
@@ -510,12 +561,21 @@ pub(crate) fn selected_id(db: &rusqlite::Connection, requested: &str, role: &str
         .filter_map(Value::as_str)
     {
         if let Some(model) = store::get(db, "model", id).map_err(db_error)? {
-            if available(db, &model)? {
+            let ready = if model["protocol"] == "codex_app_server" {
+                let home = codex_home(db, &model)?;
+                model["provider"] == "openai-codex-app"
+                    && model["model"].as_str().is_some_and(|m| {
+                        kageha_models::codex::available_cached(home.as_deref(), m).unwrap_or(false)
+                    })
+            } else {
+                available(db, &model)?
+            };
+            if ready {
                 return Ok(id.into());
             }
         }
     }
-    let codex = kageha_models::codex::inventory(false);
+    let codex = kageha_models::codex::inventory_nonblocking(None, None);
     let (rows, codex_ids) = codex_catalog(db, &codex.models)?;
     if let Some(id) = codex_ids.into_iter().next() {
         return Ok(id);
@@ -544,6 +604,9 @@ pub(crate) fn selected_id(db: &rusqlite::Connection, requested: &str, role: &str
 pub(crate) fn models(db: &Database) -> ApiResult<Vec<Value>> {
     Ok(model_inventory(db, false, None)?.0)
 }
+pub(crate) fn models_nonblocking(db: &Database) -> ApiResult<Vec<Value>> {
+    Ok(model_inventory_mode(db, false, None, true)?.0)
+}
 
 fn model_inventory(db: &Database, refresh_codex: bool, refresh_connection: Option<&str>) -> ApiResult<(Vec<Value>, Value, Vec<Value>)> {
     model_inventory_mode(db, refresh_codex, refresh_connection, false)
@@ -567,10 +630,6 @@ fn model_inventory_mode(
     model_checks::apply(&*db.lock().map_err(db_error)?, &mut named_models)?;
     rows.extend(named_models);
     Ok((rows, codex, named_connections))
-}
-
-fn base_model_inventory(db: &Database, refresh_codex: bool) -> ApiResult<(Vec<Value>, Value)> {
-    base_model_inventory_mode(db, refresh_codex, false, None)
 }
 
 fn base_model_inventory_mode(
@@ -646,12 +705,22 @@ fn codex_catalog(db: &rusqlite::Connection, discovered: &[kageha_models::codex::
         if let Some(row) = rows.iter_mut().find(|row| {
             row["provider"] == "openai-codex-app" && row["protocol"] == "codex_app_server" && row["model"] == model.id
         }) {
+            let mut dirty = false;
+            if kageha_models::catalog::vision(row) != model.vision {
+                row["vision"] = json!(model.vision);
+                dirty = true;
+            }
             if !model.reasoning_efforts.is_empty()
                 && row["request_capabilities"]["reasoning_efforts"] != json!(model.reasoning_efforts)
             {
                 row["request_capabilities"] = json!({"reasoning_efforts": model.reasoning_efforts});
+                dirty = true;
+            }
+            if dirty {
                 if let Some(id) = row["id"].as_str().map(str::to_owned) {
-                    let _ = store::put(db, "model", &id, row.clone());
+                    if let Ok(saved) = store::put(db, "model", &id, row.clone()) {
+                        *row = saved;
+                    }
                 }
             }
             if let Some(id) = row["id"].as_str() { ids.push(id.to_owned()); }
@@ -689,18 +758,33 @@ pub(crate) fn configured_record_for(db: &Database, requested: &str, role: &str) 
 }
 
 pub(crate) fn configured(db: &Database, requested: &str, role: &str) -> ApiResult<Provider> {
-    configure_model(db, requested, role, false)
+    configure_model_with_id(db, requested, role, false).map(|(_, provider)| provider)
 }
 
 pub(crate) fn routable(db: &Database, requested: &str, role: &str) -> ApiResult<Provider> {
-    configure_model(db, requested, role, true)
+    configure_model_with_id(db, requested, role, true).map(|(_, provider)| provider)
 }
 
-fn configure_model(db: &Database, requested: &str, role: &str, reject_failed_check: bool) -> ApiResult<Provider> {
+fn configure_model_with_id(
+    db: &Database,
+    requested: &str,
+    role: &str,
+    reject_failed_check: bool,
+) -> ApiResult<(String, Provider)> {
     let connection = db.lock().map_err(db_error)?;
-    let id = selected_id(&connection, requested, role)?;
-    let id = id.as_str();
-    let model = model_record(&connection, id)?
+    let (connection, id) = match selected_id(&connection, requested, role) {
+        Ok(id) => (connection, id),
+        Err(_) if requested.is_empty() && kageha_models::codex::cached_inventory(None).is_none() => {
+            drop(connection);
+            let codex = kageha_models::codex::inventory(false);
+            let connection = db.lock().map_err(db_error)?;
+            let _ = codex_catalog(&connection, &codex.models)?;
+            let id = selected_id(&connection, requested, role)?;
+            (connection, id)
+        }
+        Err(error) => return Err(error),
+    };
+    let model = model_record(&connection, &id)?
         .ok_or((400, "The selected model is not configured".into()))?;
     if reject_failed_check && model_checks::rejected(&connection, &model)? {
         return Err((400, "The provider rejected this model’s credentials. Update or retest the connection in Models.".into()));
@@ -709,28 +793,57 @@ fn configure_model(db: &Database, requested: &str, role: &str, reject_failed_che
         if std::env::var("KAGEHA_DISABLE_LOCAL_CODEX").as_deref() == Ok("1") {
             return Err((400, "Local Codex is disabled on this instance".into()));
         }
-        if !available(&connection, &model)? {
-            let label = model["connection_label"].as_str().unwrap_or("local Codex account");
-            return Err((400, format!("This model is unavailable through {label}")));
-        }
-        let url = match codex_home(&connection, &model)? {
+        let home = codex_home(&connection, &model)?;
+        let name = model["model"].as_str().unwrap_or_default().to_owned();
+        let valid_provider = model["provider"] == "openai-codex-app" && !name.is_empty();
+        let label = model["connection_label"].as_str().unwrap_or("local Codex account").to_owned();
+        let cached = valid_provider
+            .then(|| kageha_models::codex::available_cached(home.as_deref(), &name))
+            .flatten();
+        let (model, home) = match cached {
+            Some(true) => (model, home),
+            Some(false) => return Err((400, format!("This model is unavailable through {label}"))),
+            None => {
+                drop(connection);
+                if !valid_provider || !kageha_models::codex::available_for(home.as_deref(), &name) {
+                    return Err((400, format!("This model is unavailable through {label}")));
+                }
+                let connection = db.lock().map_err(db_error)?;
+                let refreshed = model_record(&connection, &id)?
+                    .ok_or((400, "The selected model is not configured".into()))?;
+                let refreshed_home = codex_home(&connection, &refreshed)?;
+                if refreshed["protocol"] != "codex_app_server"
+                    || refreshed["provider"] != "openai-codex-app"
+                    || refreshed["model"].as_str() != Some(name.as_str())
+                    || refreshed_home != home
+                {
+                    return Err((400, format!("This model is unavailable through {label}")));
+                }
+                (refreshed, refreshed_home)
+            }
+        };
+        let url = match home {
             Some(home) => reqwest::Url::from_file_path(home).map_err(|_| (500, "Invalid Codex connection storage".into()))?.into(),
             None => "codex://local".into(),
         };
-        return Ok(Provider {
+        return Ok((id, Provider {
             url, key: String::new(),
-            model: model["model"].as_str().unwrap_or_default().into(),
+            model: name,
             protocol: "codex_app_server".into(), source: None,
             context_window: model_context_window(&model),
             reasoning_effort: None,
             supported_reasoning_efforts: extract_reasoning_efforts(&model),
-        });
+        }));
     }
+    let protocol = model["protocol"].as_str().unwrap_or("openai_compat");
+    let supported = kageha_models::catalog::supported(protocol);
     // Preserve the concrete vault error instead of masking it as a missing adapter.
-    if model["oauth_id"].as_str().is_none() && kageha_models::catalog::supported(model["protocol"].as_str().unwrap_or("openai_compat")) {
-        model_key(&connection, &model)?;
-    }
-    if !available(&connection, &model)? {
+    let preloaded_key = if model["oauth_id"].as_str().is_none() && supported {
+        Some(model_key(&connection, &model)?)
+    } else {
+        None
+    };
+    if !supported || !endpoint_ready_with_key(&connection, &model, preloaded_key.as_deref())? {
         if let Some(label) = model["connection_label"].as_str() {
             return Err((400, format!("Check the API key and model availability for {label}")));
         }
@@ -740,22 +853,32 @@ fn configure_model(db: &Database, requested: &str, role: &str, reject_failed_che
                 .into(),
         ));
     }
-    let key = model_key(&connection, &model)?;
-    let base = model["base_url"].as_str().unwrap_or("");
-    let protocol = model["protocol"].as_str().unwrap_or("openai_compat");
-    let base = valid_url(base, &key)?;
+    let key = match preloaded_key {
+        Some(key) => key,
+        None => model_key(&connection, &model)?,
+    };
+    let base = valid_url(model["base_url"].as_str().unwrap_or(""), &key)?;
     let url = kageha_models::catalog::completion_url(&base, protocol)
         .map_err(|e| (400, e.to_string()))?;
-    Ok(Provider {
-        source:Some(crate::ui_credentials::ModelSource{db:db.clone(),id:id.into(),provider:model["provider"].as_str().unwrap_or("environment").into(),model:model["model"].as_str().unwrap_or(id).into(),protocol:protocol.into(),url:url.clone(),destination:crate::ui_credentials::model_origin(&url)?}),
+    let model_name: String = model["model"].as_str().unwrap_or(&id).into();
+    Ok((id.clone(), Provider {
+        source: Some(crate::ui_credentials::ModelSource {
+            db: db.clone(),
+            id,
+            provider: model["provider"].as_str().unwrap_or("environment").into(),
+            model: model_name.clone(),
+            protocol: protocol.into(),
+            url: url.clone(),
+            destination: crate::ui_credentials::model_origin(&url)?,
+        }),
         url,
-        key:String::new(),
-        model: model["model"].as_str().unwrap_or(id).into(),
+        key: String::new(),
+        model: model_name,
         protocol: protocol.into(),
         context_window: model_context_window(&model),
         reasoning_effort: None,
         supported_reasoning_efforts: extract_reasoning_efforts(&model),
-    })
+    }))
 }
 /// The `context_window` of a configured model, from its `models.yaml` entry. `None` when the
 /// entry has none; the runtime then assumes a conservative default.
@@ -766,21 +889,7 @@ pub(crate) fn list_models(db: &Database) -> ApiResult<Value> {
     list_models_fast(db)
 }
 
-pub(crate) fn list_models_fast(db: &Database) -> ApiResult<Value> {
-    let db_path = {
-        let connection = db.lock().map_err(db_error)?;
-        connection.path().unwrap_or("").to_owned()
-    };
-    if !db_path.is_empty() {
-        let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some((loaded, cached_path, value)) = guard.as_ref() {
-                if *cached_path == db_path && loaded.elapsed() <= MODELS_CACHE_TTL {
-                    return Ok(value.clone());
-                }
-            }
-        }
-    }
+fn compute_models_fast(db: &Database, db_path: &str) -> ApiResult<Value> {
     let rows = model_inventory_mode(db, false, None, true)?.0;
     let (default, credentials_locked) = {
         let connection = db.lock().map_err(db_error)?;
@@ -789,12 +898,39 @@ pub(crate) fn list_models_fast(db: &Database) -> ApiResult<Value> {
     };
     let result = json!({"models":rows.iter().map(|v|v["id"].clone()).collect::<Vec<_>>(),"all":rows.into_iter().map(public_model).collect::<Vec<_>>(),"default":default,"default_model":default,"credentials_locked":credentials_locked});
     if !db_path.is_empty() {
-        let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some((Instant::now(), db_path, result.clone()));
+        if let Ok(mut guard) = MODELS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *guard = Some((Instant::now(), db_path.to_owned(), result.clone()));
         }
     }
     Ok(result)
+}
+
+pub(crate) fn list_models_fast(db: &Database) -> ApiResult<Value> {
+    let db_path = {
+        let connection = db.lock().map_err(db_error)?;
+        connection.path().unwrap_or("").to_owned()
+    };
+    if !db_path.is_empty() {
+        let cached = MODELS_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(_, p, _)| *p == db_path).map(|(t, _, v)| (t.elapsed(), v.clone())));
+        if let Some((age, value)) = cached {
+            if age > MODELS_CACHE_TTL && !MODELS_REFRESHING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let db = db.clone();
+                let path = db_path.clone();
+                if std::thread::Builder::new().name("models-refresh".into()).spawn(move || {
+                    let _ = compute_models_fast(&db, &path);
+                    MODELS_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+                }).is_err() {
+                    MODELS_REFRESHING.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            return Ok(value);
+        }
+    }
+    compute_models_fast(db, &db_path)
 }
 fn public_model(mut row: Value) -> Value {
     let default_harness = kageha_models::catalog::default_harness(&row);
@@ -897,7 +1033,7 @@ fn classify_test_failure(error: &std::io::Error, codex: bool) -> (&'static str, 
 fn probe_model_detailed(db: &Database, requested_id: &str, timeout_secs: u64) -> ApiResult<Value> {
     let started = store::now();
     let timer = Instant::now();
-    let (id, scope, meta) = {
+    let (id, scope, mut meta) = {
         let connection = db.lock().map_err(db_error)?;
         let id = selected_id(&connection, requested_id, "default")?;
         let row = model_record(&connection, &id)?
@@ -912,186 +1048,53 @@ fn probe_model_detailed(db: &Database, requested_id: &str, timeout_secs: u64) ->
         });
         (id, scope, meta)
     };
-    let cfg = match configured(db, &id, "default") {
-        Ok(cfg) => cfg,
-        Err((status, msg)) => {
-            let latency_ms = timer.elapsed().as_millis() as u64;
-            if let Some(scope) = scope.as_deref() {
-                let _ = model_checks::record_result(
-                    &*db.lock().map_err(db_error)?,
-                    &id,
-                    scope,
-                    started,
-                    "config_error",
-                    Some(status),
-                    latency_ms,
-                    Some(&msg),
-                    false,
-                );
-                invalidate_models_cache();
-            }
-            return Ok(json!({
-                "ok": false,
-                "model_id": id,
-                "provider": meta["provider"],
-                "protocol": meta["protocol"],
-                "connection_id": meta["connection_id"],
-                "connection_label": meta["connection_label"],
-                "display_name": meta["display_name"],
-                "status": "config_error",
-                "http_status": status,
-                "latency_ms": latency_ms,
-                "error": msg,
-                "raw_detail": msg,
-            }));
+    let mut codex = false;
+    let probe = configured(db, &id, "default")
+        .map_err(|(status, msg)| ("config_error", Some(status), msg.clone(), msg))
+        .and_then(|cfg| {
+            codex = cfg.protocol == "codex_app_server";
+            let request = ModelRequest {
+                messages: vec![json!({"role":"user","content":"Reply with OK."})],
+                tools: Vec::new(),
+                role: Default::default(),
+            };
+            crate::ui_credentials::model(vec![cfg])
+                .and_then(|model| model.complete(request, &Control {
+                    cancelled: &AtomicBool::new(false),
+                    deadline: Some(Instant::now() + Duration::from_secs(timeout_secs)),
+                }))
+                .map_err(|error| classify_test_failure(&error, codex))
+        });
+    let latency_ms = timer.elapsed().as_millis() as u64;
+    let (category, http_status, message, detail) = match probe {
+        Ok(reply) if reply.tool_calls.is_empty() && reply.content.as_str().is_some_and(|s| !s.trim().is_empty()) =>
+            ("ok", Some(200), "OK".to_owned(), String::new()),
+        Ok(_) => {
+            let msg = "This model did not return a text response. Try another chat model.";
+            ("unavailable", Some(502), msg.to_owned(), msg.to_owned())
         }
+        Err(failure) => failure,
     };
-    let codex = cfg.protocol == "codex_app_server";
-    let request = ModelRequest {
-        messages: vec![json!({"role":"user","content":"Reply with OK."})],
-        tools: Vec::new(),
-        role: Default::default(),
-    };
-    let model = match crate::ui_credentials::model(vec![cfg]) {
-        Ok(m) => m,
-        Err(error) => {
-            let latency_ms = timer.elapsed().as_millis() as u64;
-            let (category, http_status, msg, raw_detail) = classify_test_failure(&error, codex);
-            if let Some(scope) = scope.as_deref() {
-                let rejected = category == "auth_error" && !codex;
-                let _ = model_checks::record_result(
-                    &*db.lock().map_err(db_error)?,
-                    &id,
-                    scope,
-                    started,
-                    category,
-                    http_status,
-                    latency_ms,
-                    Some(&raw_detail),
-                    rejected,
-                );
-                invalidate_models_cache();
-            }
-            return Ok(json!({
-                "ok": false,
-                "model_id": id,
-                "provider": meta["provider"],
-                "protocol": meta["protocol"],
-                "connection_id": meta["connection_id"],
-                "connection_label": meta["connection_label"],
-                "display_name": meta["display_name"],
-                "status": category,
-                "http_status": http_status,
-                "latency_ms": latency_ms,
-                "error": msg,
-                "raw_detail": raw_detail,
-            }));
-        }
-    };
-    match model.complete(
-        request,
-        &Control {
-            cancelled: &AtomicBool::new(false),
-            deadline: Some(Instant::now() + Duration::from_secs(timeout_secs)),
-        },
-    ) {
-        Ok(message) => {
-            let latency_ms = timer.elapsed().as_millis() as u64;
-            if !message.tool_calls.is_empty()
-                || message.content.as_str().is_none_or(|t| t.trim().is_empty())
-            {
-                let msg = "This model did not return a text response. Try another chat model.";
-                if let Some(scope) = scope.as_deref() {
-                    let _ = model_checks::record_result(
-                        &*db.lock().map_err(db_error)?,
-                        &id,
-                        scope,
-                        started,
-                        "unavailable",
-                        Some(502),
-                        latency_ms,
-                        Some(msg),
-                        false,
-                    );
-                    invalidate_models_cache();
-                }
-                return Ok(json!({
-                    "ok": false,
-                    "model_id": id,
-                    "provider": meta["provider"],
-                    "protocol": meta["protocol"],
-                    "connection_id": meta["connection_id"],
-                    "connection_label": meta["connection_label"],
-                    "display_name": meta["display_name"],
-                    "status": "unavailable",
-                    "http_status": 502,
-                    "latency_ms": latency_ms,
-                    "error": msg,
-                    "raw_detail": msg,
-                }));
-            }
-            if let Some(scope) = scope.as_deref() {
-                let _ = model_checks::record_result(
-                    &*db.lock().map_err(db_error)?,
-                    &id,
-                    scope,
-                    started,
-                    "ok",
-                    Some(200),
-                    latency_ms,
-                    None,
-                    false,
-                );
-                invalidate_models_cache();
-            }
-            Ok(json!({
-                "ok": true,
-                "model_id": id,
-                "provider": meta["provider"],
-                "protocol": meta["protocol"],
-                "connection_id": meta["connection_id"],
-                "connection_label": meta["connection_label"],
-                "display_name": meta["display_name"],
-                "status": "ok",
-                "http_status": 200,
-                "latency_ms": latency_ms,
-                "message": "OK",
-            }))
-        }
-        Err(error) => {
-            let latency_ms = timer.elapsed().as_millis() as u64;
-            let (category, http_status, msg, raw_detail) = classify_test_failure(&error, codex);
-            let rejected = category == "auth_error" && !codex;
-            if let Some(scope) = scope.as_deref() {
-                let _ = model_checks::record_result(
-                    &*db.lock().map_err(db_error)?,
-                    &id,
-                    scope,
-                    started,
-                    category,
-                    http_status,
-                    latency_ms,
-                    Some(&raw_detail),
-                    rejected,
-                );
-                invalidate_models_cache();
-            }
-            Ok(json!({
-                "ok": false,
-                "model_id": id,
-                "provider": meta["provider"],
-                "protocol": meta["protocol"],
-                "connection_id": meta["connection_id"],
-                "connection_label": meta["connection_label"],
-                "display_name": meta["display_name"],
-                "status": category,
-                "http_status": http_status,
-                "latency_ms": latency_ms,
-                "error": msg,
-                "raw_detail": raw_detail,
-            }))
-        }
+    let ok = category == "ok";
+    if let Some(scope) = scope.as_deref() {
+        let _ = model_checks::record_result(
+            &*db.lock().map_err(db_error)?, &id, scope, started, category, http_status, latency_ms,
+            (!ok).then_some(detail.as_str()), category == "auth_error" && !codex,
+        );
+        invalidate_models_cache();
     }
+    meta["model_id"] = json!(id);
+    meta["ok"] = json!(ok);
+    meta["status"] = json!(category);
+    meta["http_status"] = json!(http_status);
+    meta["latency_ms"] = json!(latency_ms);
+    if ok {
+        meta["message"] = json!(message);
+    } else {
+        meta["error"] = json!(message);
+        meta["raw_detail"] = json!(detail);
+    }
+    Ok(meta)
 }
 
 fn key_models(db: &Database, provider: &str, key: &str) -> ApiResult<Vec<String>> {
@@ -1414,7 +1417,7 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
     if path == "/api/provider-setup/test" {
         if method != &Method::Post { return Err((405, "Method not allowed".into())); }
         let requested = payload["model_id"].as_str().unwrap_or("");
-        let result = probe_model_detailed(db, requested, 45)?;
+        let result = off_reactor(|| probe_model_detailed(db, requested, 45))??;
         if result["ok"] == true {
             if payload["make_default"] == true {
                 let connection = db.lock().map_err(db_error)?;
@@ -1438,16 +1441,11 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
         let payload = crate::ui_credentials::SecretJson::new(payload);
         let key = payload["api_key"].as_str().unwrap_or("").trim();
         let base = valid_url(payload["base_url"].as_str().unwrap_or(""), key)?;
-        let rows = kageha_models::discover_models(
-            &base,
-            key,
-            payload["protocol"].as_str().unwrap_or("openai_compat"),
-            &kageha_core::contracts::execution::Control {
-                cancelled: &AtomicBool::new(false),
-                deadline: None,
-            },
-        )
-        .map_err(discovery_error)?;
+        let protocol = payload["protocol"].as_str().unwrap_or("openai_compat");
+        let rows = off_reactor(|| kageha_models::discover_models(
+            &base, key, protocol,
+            &kageha_core::contracts::execution::Control { cancelled: &AtomicBool::new(false), deadline: None },
+        ))?.map_err(discovery_error)?;
         // Only model identifiers are needed here. The provider's response may
         // contain arbitrary metadata, including a reflection of the API key.
         let rows = rows.iter().filter_map(|row| row["id"].as_str())
@@ -1502,6 +1500,30 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
             if let Some(value)=item.get("vision").or_else(||payload.get("vision")) {
                 definition["vision"]=json!(value.as_bool().ok_or((400,"Expected a boolean vision capability".into()))?);
             }
+            if let Some(v) = item.get("display_name").or_else(|| payload.get("display_name")) {
+                definition["display_name"] = if v.is_null() { Value::Null } else {
+                    let s = v.as_str().map(str::trim)
+                        .filter(|s| s.chars().count() <= 128 && !s.chars().any(char::is_control))
+                        .ok_or((400, "Display name must be at most 128 characters".into()))?;
+                    if s.is_empty() { Value::Null } else { json!(s) }
+                };
+            }
+            if let Some(v) = item.get("context_window").or_else(|| payload.get("context_window")) {
+                definition["context_window"] = if v.is_null() { Value::Null } else {
+                    json!(v.as_u64().filter(|&n| (1024..=10_000_000).contains(&n))
+                        .ok_or((400, "Context window must be between 1,024 and 10,000,000 tokens".into()))?)
+                };
+            }
+            if let Some(v) = item.get("reasoning_efforts")
+                .or_else(|| item.pointer("/request_capabilities/reasoning_efforts"))
+                .or_else(|| payload.get("reasoning_efforts"))
+                .or_else(|| payload.pointer("/request_capabilities/reasoning_efforts"))
+            {
+                definition["request_capabilities"] = if v.is_null() { Value::Null } else {
+                    let efforts = parse_reasoning_efforts(v)?;
+                    if efforts.is_empty() { Value::Null } else { json!({"reasoning_efforts": efforts}) }
+                };
+            }
             definitions.push(definition);
         }
         {
@@ -1518,7 +1540,11 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
                 }
                 for (field,value) in definition.as_object().unwrap() {
                     if field=="api_key_env" && value.is_null() {continue;}
-                    saved[field]=value.clone();
+                    if matches!(field.as_str(), "display_name" | "context_window" | "request_capabilities") && value.is_null() {
+                        if let Some(obj) = saved.as_object_mut() { obj.remove(field); }
+                    } else {
+                        saved[field]=value.clone();
+                    }
                 }
                 store::put(
                     &tx,
@@ -1701,81 +1727,257 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &std::path:
     Ok(())
 }
 
+fn fallback_health_rank(
+    db: &rusqlite::Connection,
+    checks: &[Value],
+    row: &Value,
+) -> ApiResult<Option<u8>> {
+    let Some(check) = checks.iter().find(|check| check["id"] == row["id"]) else {
+        return Ok(Some(1));
+    };
+    let Some(expected) = check["scope"].as_str() else {
+        return Ok(Some(1));
+    };
+    if model_checks::scope(db, row)?.as_deref() != Some(expected) {
+        return Ok(Some(1));
+    }
+    if check["status"] == "unavailable"
+        || (check["rejected"] == true && row["protocol"] != "codex_app_server")
+    {
+        return Ok(None);
+    }
+    let rank = match check["status"].as_str() {
+        Some("ok") => 0,
+        Some("rate_limited") => 2,
+        Some(_) => 3,
+        None => 1,
+    };
+    Ok(Some(rank))
+}
+
+fn diversify_fallback_ids(
+    eligible: Vec<(u8, (String, String), u8, String)>,
+    primary_bucket: &(String, String),
+) -> Vec<String> {
+    use std::collections::{BTreeMap, VecDeque};
+    let mut grouped: BTreeMap<(u8, (String, String)), Vec<(u8, String)>> = BTreeMap::new();
+    for (tier, bucket, rank, id) in eligible {
+        grouped.entry((tier, bucket)).or_default().push((rank, id));
+    }
+    let mut buckets: Vec<VecDeque<String>> = {
+        let mut keyed: Vec<((u8, bool, u8, (String, String)), VecDeque<String>)> = grouped
+            .into_iter()
+            .map(|((tier, bucket), mut items)| {
+                items.sort_unstable();
+                let best_rank = items.first().map_or(1, |(rank, _)| *rank);
+                let is_primary = bucket == *primary_bucket;
+                let queue = items.into_iter().map(|(_, id)| id).collect();
+                ((tier, is_primary, best_rank, bucket), queue)
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        keyed.into_iter().map(|(_, q)| q).collect()
+    };
+    let mut ordered = Vec::new();
+    loop {
+        let mut progressed = false;
+        for bucket in &mut buckets {
+            if let Some(id) = bucket.pop_front() {
+                ordered.push(id);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    ordered
+}
+
 pub(crate) fn candidates(db: &Database, requested: &str, role: &str) -> ApiResult<Vec<Provider>> {
-    let first = configured(db, requested, role)?;
-    let identity = selected_id(&*db.lock().map_err(db_error)?, requested, role)?;
-    let connection = db.lock().map_err(db_error)?;
-    let policy = setting(
-        &connection,
-        "fallback",
-        json!({"enabled":true,"providers":{},"models":{}}),
-    )?;
-    drop(connection);
-    if policy["enabled"] == false {
-        return Ok(vec![first]);
-    }
-    let (rows, _, _) = model_inventory_mode(db, false, None, true)?;
-    let primary = rows.iter().find(|v| v["id"] == identity);
-    let provider = primary
-        .and_then(|v| v["provider"].as_str())
-        .unwrap_or("environment");
-    let identity = identity.as_str();
-    let outgoing = policy["models"][identity]["allow_fallback"]
-        .as_bool()
-        .or_else(|| policy["providers"][provider]["allow_fallback"].as_bool())
-        .unwrap_or(true);
-    let first_is_codex = first.protocol == "codex_app_server";
-    let first_model = first.model.clone();
-    let mut candidates = vec![first];
-    if !outgoing {
-        return Ok(candidates);
-    }
-    let mut eligible: Vec<(u8, String)> = rows
-        .iter()
-        .filter(|v| v["id"] != identity)
-        .filter(|v| v["ready"] == true)
-        .filter(|v| v["health"]["status"].as_str() != Some("unavailable"))
-        .filter_map(|v| {
-            let id = v["id"].as_str().unwrap_or("");
-            if id.is_empty() {
-                return None;
-            }
-            let is_codex = v["protocol"] == "codex_app_server";
-            if is_codex && (!first_is_codex || v["model"].as_str() != Some(first_model.as_str()) || connection_id(id).is_none()) {
-                return None;
-            }
-            let mode = policy["models"][id]["mode"]
-                .as_str()
-                .or_else(|| {
-                    policy["providers"][v["provider"].as_str().unwrap_or("")]["mode"].as_str()
-                })
-                .unwrap_or("normal");
-            if mode == "never" {
-                None
-            } else {
-                let tier = if is_codex {
-                    0
-                } else if mode == "last" {
-                    2
-                } else {
-                    1
-                };
-                Some((tier, id.to_owned()))
-            }
-        })
-        .collect();
-    eligible.sort();
-    for (_, id) in eligible.into_iter().take(7) {
-        if let Ok(config) = configured(db, &id, role) {
-            if !candidates
-                .iter()
-                .any(|known| known.protocol == config.protocol && known.url == config.url && known.model == config.model)
-            {
-                candidates.push(config);
+    let (identity, first) = configure_model_with_id(db, requested, role, false)?;
+    let mut all = vec![first];
+    all.extend(fallback_candidates(db, &identity, &all[0], role)?);
+    Ok(all)
+}
+
+pub(crate) fn fallback_candidates(
+    db: &Database,
+    identity: &str,
+    first: &Provider,
+    role: &str,
+) -> ApiResult<Vec<Provider>> {
+    let cache_key = db.events_key.as_ref().and_then(|db_key| {
+        let conn = db.lock().ok()?;
+        let vgen = crate::ui_credentials::vault_generation(&conn).ok()?;
+        let mgen = MODELS_CACHE_GEN.load(Ordering::Acquire);
+        Some((db_key.clone(), mgen, vgen, identity.to_owned(), role.to_owned()))
+    });
+    if let Some(ref key) = cache_key {
+        if let Ok(guard) = FALLBACK_CACHE.get_or_init(Default::default).lock() {
+            if let Some((at, cached)) = guard.get(key) {
+                if at.elapsed() < FALLBACK_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
             }
         }
     }
-    Ok(candidates)
+    let (eligible, primary_bucket, stale_codex_homes) = {
+        let connection = db.lock().map_err(db_error)?;
+        let policy = setting(
+            &connection,
+            "fallback",
+            json!({"enabled":true,"providers":{},"models":{}}),
+        )?;
+        if policy["enabled"] == false {
+            return Ok(Vec::new());
+        }
+        let primary_provider = model_record(&connection, identity)?
+            .and_then(|v| v["provider"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "environment".into());
+        let primary_bucket = (
+            primary_provider.clone(),
+            connection_id(identity).unwrap_or("").to_owned(),
+        );
+        let outgoing = policy["models"][identity]["allow_fallback"]
+            .as_bool()
+            .or_else(|| policy["providers"][&primary_provider]["allow_fallback"].as_bool())
+            .unwrap_or(true);
+        if !outgoing {
+            return Ok(Vec::new());
+        }
+        let base_models = store::list(&connection, "model").map_err(db_error)?;
+        let named_conns = store::list(&connection, "model-connection").map_err(db_error)?;
+        let checks = store::list(&connection, "model-connection-check").map_err(db_error)?;
+        let tier = |id: &str, provider: &str, codex: bool| -> Option<u8> {
+            if id.is_empty() || id == identity {
+                return None;
+            }
+            match policy["models"][id]["mode"]
+                .as_str()
+                .or_else(|| policy["providers"][provider]["mode"].as_str())
+            {
+                Some("never") => None,
+                _ if codex => Some(0),
+                Some("last") => Some(2),
+                _ => Some(1),
+            }
+        };
+        let mut eligible: Vec<(u8, (String, String), u8, String)> = Vec::new();
+        let mut stale_codex_homes = Vec::new();
+        let mut readiness = std::collections::HashMap::new();
+        for row in &base_models {
+            if row["protocol"] == "codex_app_server" {
+                continue;
+            }
+            let Some(id) = row["id"].as_str() else { continue };
+            let provider = row["provider"].as_str().unwrap_or("");
+            let Some(t) = tier(id, provider, false) else { continue };
+            let model_name = row["model"].as_str().unwrap_or("unknown");
+            let valid_name = !model_name.trim().is_empty()
+                && model_name.len() <= 256
+                && !model_name.chars().any(char::is_control);
+            let key = (
+                ["provider", "protocol", "base_url", "api_key_env", "oauth_id"]
+                    .map(|field| row[field].as_str().map(str::to_owned)),
+                valid_name,
+            );
+            let ready = match readiness.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(available(&connection, row)?)
+                }
+            };
+            if !ready {
+                continue;
+            }
+            let Some(rank) = fallback_health_rank(&connection, &checks, row)? else {
+                continue;
+            };
+            eligible.push((t, (provider.to_owned(), String::new()), rank, id.to_owned()));
+        }
+        for conn in &named_conns {
+            let Some(conn_id) = conn["id"].as_str() else { continue };
+            let prov = conn["provider"].as_str().unwrap_or("");
+            if prov == "openai-codex-app" {
+                if first.protocol != "codex_app_server" {
+                    continue;
+                }
+                let id = format!("connection/{conn_id}/openai-codex-app/{}", first.model);
+                let Some(t) = tier(&id, prov, true) else { continue };
+                let row = json!({
+                    "id": id,
+                    "protocol": "codex_app_server",
+                    "connection_id": conn_id,
+                    "model": first.model,
+                });
+                let Some(rank) = fallback_health_rank(&connection, &checks, &row)? else {
+                    continue;
+                };
+                let home = connections::codex_home(&connection, conn_id)?;
+                match kageha_models::codex::cached_inventory(Some(&home)) {
+                    Some(inv) if inv.models.iter().any(|m| m.id == first.model) => {
+                        eligible.push((t, (prov.to_owned(), conn_id.to_owned()), rank, id));
+                    }
+                    Some(_) => {}
+                    None => stale_codex_homes.push(home),
+                }
+            } else {
+                let mut secret_ready = None;
+                for base in base_models
+                    .iter()
+                    .filter(|row| connections::api_key_model_for_provider(prov, row))
+                {
+                    let Some(base_id) = base["id"].as_str() else { continue };
+                    let id = format!("connection/{conn_id}/{base_id}");
+                    let Some(t) = tier(&id, prov, false) else { continue };
+                    let ready = *secret_ready.get_or_insert_with(|| {
+                        secret(&connection, &connections::credential_id(conn_id))
+                            .is_ok_and(|key| !key.is_empty())
+                    });
+                    if !ready {
+                        break;
+                    }
+                    let rank = if checks.iter().any(|check| check["id"] == id) {
+                        let row = connections::variant(conn, base_id, base.clone());
+                        match fallback_health_rank(&connection, &checks, &row)? {
+                            Some(rank) => rank,
+                            None => continue,
+                        }
+                    } else {
+                        1
+                    };
+                    eligible.push((t, (prov.to_owned(), conn_id.to_owned()), rank, id));
+                }
+            }
+        }
+        (eligible, primary_bucket, stale_codex_homes)
+    };
+    let had_stale = !stale_codex_homes.is_empty();
+    for home in stale_codex_homes {
+        let _ = kageha_models::codex::inventory_nonblocking(Some(&home), None);
+    }
+    let mut fallbacks: Vec<Provider> = Vec::new();
+    for id in diversify_fallback_ids(eligible, &primary_bucket) {
+        if fallbacks.len() >= 7 {
+            break;
+        }
+        let Ok(config) = configured(db, &id, role) else { continue };
+        if !first.same_route(&config) && !fallbacks.iter().any(|known| known.same_route(&config)) {
+            fallbacks.push(config);
+        }
+    }
+    if !had_stale {
+        if let Some(key) = cache_key {
+            if let Ok(mut guard) = FALLBACK_CACHE.get_or_init(Default::default).lock() {
+                if guard.len() > 64 {
+                    guard.retain(|_, (at, _)| at.elapsed() < FALLBACK_CACHE_TTL);
+                }
+                guard.insert(key, (Instant::now(), fallbacks.clone()));
+            }
+        }
+    }
+    Ok(fallbacks)
 }
 
 pub(crate) fn advise(
@@ -1804,8 +2006,23 @@ pub(crate) fn advise(
         .or_else(|| policy["model"].as_str())
         .unwrap_or("");
     let config = configured(db, model, "default").ok()?;
-    let (catalog, _) = base_model_inventory(db, false).ok()?;
-    let ids: Vec<_> = catalog.iter().filter_map(|v| v["id"].as_str()).collect();
+    let ids: Vec<String> = {
+        let connection = db.lock().ok()?;
+        let mut ids: Vec<String> = store::list(&connection, "model")
+            .ok()?
+            .into_iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(codex) = kageha_models::codex::cached_inventory(None) {
+            for m in codex.models {
+                let id = format!("openai-codex-app/{}", m.id);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    };
     let objective = messages
         .iter()
         .rev()
@@ -1832,7 +2049,7 @@ pub(crate) fn advise(
         && confidence.is_finite()
         && confidence >= threshold
         && confidence <= 1.0
-        && ids.contains(&candidate.as_str());
+        && ids.iter().any(|id| id == &candidate);
     let _ = webui::emit(
         db,
         chat,
@@ -1970,6 +2187,13 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().any(|row| row["id"] == ids[0] && row["vision"] == true));
         assert_eq!(codex_catalog(&db, &inventory).unwrap(), (rows, ids));
+        // Updating vision capability reconciles the stored Codex row idempotently.
+        let updated = [
+            kageha_models::codex::ModelInfo { id: "known".into(), label: "Known model".into(), is_default: false, vision: true, context_window: None, reasoning_efforts: vec![] },
+        ];
+        let (rows2, _) = codex_catalog(&db, &updated).unwrap();
+        assert!(rows2.iter().any(|row| row["id"] == "legacy-codex" && row["vision"] == true));
+        assert_eq!(codex_catalog(&db, &updated).unwrap().0, rows2);
     }
 
     #[test]
@@ -2238,6 +2462,141 @@ mod tests {
         let disabled = candidates(&db, requested, "default").unwrap();
         assert_eq!(disabled.len(), 1);
         assert_eq!(disabled[0].model, "m-primary");
+    }
+
+    #[test]
+    fn fallback_candidates_diversify_across_providers_and_connections() {
+        let db = crate::agent_host::DatabaseState::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let alt_conn_id = "11111111222222223333333344444444";
+        {
+            let conn = db.lock().unwrap();
+            let mut models: Vec<Value> = (0..10)
+                .map(|i| {
+                    json!({
+                        "id": format!("cmd-model-{i:02}"),
+                        "provider": "commandcode",
+                        "model": format!("cc/model-{i:02}"),
+                        "base_url": "https://api.commandcode.ai/provider/v1",
+                        "protocol": "openai_compat",
+                    })
+                })
+                .collect();
+            models.push(json!({
+                "id": "cql/digby-dart-1",
+                "provider": "cql",
+                "model": "Digby-Dart-1",
+                "base_url": "http://127.0.0.1:2222/v1",
+                "protocol": "openai_compat",
+            }));
+            models.push(json!({
+                "id": "zai-glm-5.2",
+                "provider": "zai",
+                "model": "GLM-5.2",
+                "base_url": "http://127.0.0.1:3333/v1",
+                "protocol": "openai_compat",
+            }));
+            models.push(json!({
+                "id": "lmstudio/qwen",
+                "provider": "lmstudio",
+                "model": "qwen",
+                "base_url": "http://127.0.0.1:4444/v1",
+                "protocol": "openai_compat",
+            }));
+            let catalog = kageha_models::catalog::Catalog {
+                models,
+                roles: json!({"default":["cmd-model-00"]}),
+            };
+            sync_catalog(&conn, &catalog).unwrap();
+            crate::ui_credentials::save(&conn, "commandcode", "default-account-key").unwrap();
+            store::put(
+                &conn,
+                "model-connection",
+                alt_conn_id,
+                json!({"id": alt_conn_id, "provider": "commandcode", "default_label": "Alt Account"}),
+            )
+            .unwrap();
+            crate::ui_credentials::save(&conn, &connections::credential_id(alt_conn_id), "alt-account-key")
+                .unwrap();
+            store::put(
+                &conn,
+                "setting",
+                "fallback",
+                json!({
+                    "enabled": true,
+                    "providers": {
+                        "commandcode": {},
+                        "zai": {"mode": "last"},
+                        "lmstudio": {"mode": "last"}
+                    },
+                    "models": {}
+                }),
+            )
+            .unwrap();
+        }
+        let list = candidates(&db, "cmd-model-00", "default").unwrap();
+        // Primary + 7 diversified fallbacks.
+        assert_eq!(list.len(), 8);
+        assert_eq!(list[0].model, "cc/model-00");
+        // Must include the alternate commandcode account (same model/url, different credential),
+        // the other tier-1 provider (cql), and both last-tier providers (zai, lmstudio) —
+        // NOT 7 more models from the same default commandcode bucket.
+        let alt_prefix = format!("connection/{alt_conn_id}/");
+        let alt_pos = list
+            .iter()
+            .position(|p| p.source.as_ref().is_some_and(|s| s.id.starts_with(&alt_prefix)))
+            .expect("expected alternate commandcode connection in fallback chain");
+        let cql_pos = list
+            .iter()
+            .position(|p| p.model == "Digby-Dart-1")
+            .expect("expected cql provider in fallback chain");
+        let zai_pos = list
+            .iter()
+            .position(|p| p.model == "GLM-5.2")
+            .expect("expected last-tier zai provider in fallback chain");
+        let lms_pos = list
+            .iter()
+            .position(|p| p.model == "qwen")
+            .expect("expected last-tier lmstudio provider in fallback chain");
+        // Other tier-1 buckets come before repeating the primary bucket and before last-tier buckets.
+        assert!(alt_pos < zai_pos && cql_pos < zai_pos && cql_pos < lms_pos);
+        // Repeating the primary bucket happens after trying other tier-1 buckets.
+        let same_bucket_repeat = list[1..]
+            .iter()
+            .position(|p| p.url.starts_with("https://api.commandcode.ai/") && p.source.as_ref().is_none_or(|s| !s.id.starts_with(&alt_prefix)))
+            .map(|idx| idx + 1)
+            .expect("expected one same-bucket fallback for single-model errors");
+        assert!(alt_pos < same_bucket_repeat && cql_pos < same_bucket_repeat);
+    }
+
+    #[test]
+    fn connect_persists_generic_endpoint_capabilities_and_validates_inputs() {
+        let db = crate::agent_host::DatabaseState::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let connect = |body| operation(&db, std::path::Path::new("."), "/api/provider-setup/connect", &Method::Post, body);
+        let base = json!({"provider":"custom-lab","base_url":"https://api.example.test/v1","model":"flagship-1"});
+        assert_eq!(connect(json!({
+            "provider":"custom-lab","base_url":"https://api.example.test/v1","model":"flagship-1",
+            "display_name":"Flagship 1","context_window":1048576,"vision":true,"reasoning_efforts":["xhigh","low","none","low"],
+        })).unwrap()["id"], "custom-lab/flagship-1");
+        {
+            let conn = db.lock().unwrap();
+            let rec = model_record(&conn, "custom-lab/flagship-1").unwrap().unwrap();
+            assert_eq!((rec["display_name"].as_str(), kageha_models::catalog::context_window(&rec), kageha_models::catalog::vision(&rec)),
+                (Some("Flagship 1"), 1_048_576, true));
+            assert_eq!(supported_reasoning_efforts(&conn, "custom-lab/flagship-1").unwrap(), vec!["none", "low", "xhigh"]);
+        }
+        connect(json!({"provider":"custom-lab","base_url":"https://api.example.test/v1","model":"flagship-1","display_name":"","context_window":null,"reasoning_efforts":[]})).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            let rec = model_record(&conn, "custom-lab/flagship-1").unwrap().unwrap();
+            assert!(rec.get("display_name").is_none() && rec.get("context_window").is_none() && supported_reasoning_efforts(&conn, "custom-lab/flagship-1").unwrap().is_empty());
+        }
+        for bad in [json!({"reasoning_efforts":["turbo"]}), json!({"context_window":100})] {
+            let mut body = base.clone();
+            body.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            assert_eq!(connect(body).unwrap_err().0, 400);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(!rt.block_on(async { off_reactor(|| tokio::runtime::Handle::try_current().is_ok()).unwrap() }));
     }
 }
 

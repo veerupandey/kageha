@@ -48,6 +48,22 @@ fn rule_order_executor_then_planner_then_vision_model_then_none() {
     assert_eq!(choose(false, true, || Some("v")), Ok(true));
     assert_eq!(choose(false, false, || Some("v")), Err(Some("v")));
     assert_eq!(choose::<&str>(false, false, || None), Err(None));
+
+    let db = db();
+    {
+        let conn = db.lock().unwrap();
+        store::put(&conn, "model", "seen", json!({"id":"seen","model":"seen","protocol":"openai_compat","vision":true})).unwrap();
+        store::put(&conn, "model", "blind", json!({"id":"blind","model":"blind","protocol":"openai_compat","vision":false})).unwrap();
+    }
+    let mk = |name: &str| Provider {
+        url: "http://127.0.0.1:1/v1".into(), key: String::new(), model: name.into(),
+        protocol: "openai_compat".into(), source: None, context_window: None,
+        reasoning_effort: None, supported_reasoning_efforts: Vec::new(),
+    };
+    let (seen, blind) = (mk("seen"), mk("blind"));
+    assert_eq!(role_routing(&db, Some(&seen), Some(&blind), None), (false, true));
+    assert_eq!(role_routing(&db, Some(&blind), Some(&seen), None), (true, false));
+    assert_eq!(role_routing(&db, Some(&seen), Some(&seen), Some(&seen)), (false, false));
 }
 
 #[test]

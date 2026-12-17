@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ToolList, ToolPill } from "./ToolPill";
 import { api } from "../../lib/api";
-import { filterVisibleTools, friendlyToolName, QUIET_READ_TOOLS, summarizeToolArgs } from "./toolFormat";
+import { filterVisibleTools, friendlyToolName, summarizeToolArgs } from "./toolFormat";
 import type { ToolCall } from "../../lib/types";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -93,11 +93,10 @@ it.each(["open", "close", "focus", "layout", "toast"])("uses the UI %s action in
   expect(summarizeToolArgs({ id: "ui", name: "ui", status: "failed", args_preview: JSON.stringify({ action, surface: "files", path: "README.md" }) })).toBe(`${verb} files · README.md`);
 });
 
-it("includes browser tab operations and retains only supported read-tool names", () => {
+it("includes browser tab operations and friendly tool names", () => {
   expect(summarizeToolArgs({ id: "b", name: "browser", status: "done", args_preview: '{"action":"tab","tab_op":"select"}' })).toBe("tab · select");
   expect(friendlyToolName("shell")).toBe("Ran command");
   expect(friendlyToolName("load_skill")).toBe("Read skill");
-  for (const name of ["search_files", "grep", "news_search", "browser_tabs", "browser_preview_status"]) expect(QUIET_READ_TOOLS.has(name)).toBe(false);
 });
 
 it.each(["running", "cancelled", "interrupted"])("keeps historical %s tools visibly failed instead of spinning", (status) => {
@@ -106,7 +105,7 @@ it.each(["running", "cancelled", "interrupted"])("keeps historical %s tools visi
   expect(screen.queryByLabelText("Running")).toBeNull();
 });
 
-it("collapses consecutive browser actions into an Antigravity-style summary and expands on click", () => {
+it("collapses consecutive browser actions into a compact summary and expands on click", () => {
   const tools: ToolCall[] = [
     { id: "r1", name: "read_file", status: "done", args_preview: '{"path":"notes.md"}' },
     { id: "b1", name: "browser", status: "done", args_preview: '{"action":"navigate","url":"https://www.bareandfair.com/shop"}' },

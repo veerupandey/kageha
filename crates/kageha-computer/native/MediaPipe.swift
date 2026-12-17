@@ -5,309 +5,128 @@ import Foundation
 import VideoToolbox
 
 struct EncodedH264Sample {
-  let seq: UInt64
-  let keyframe: Bool
-  let width: Int
-  let height: Int
-  let timestampMs: Double
-  let sampleBase64: String
-  let avccBase64: String?
-  let codecString: String
+  let seq: UInt64, keyframe: Bool, width: Int, height: Int, timestampMs: Double
+  let sampleBase64: String, avccBase64: String?, codecString: String
 }
 
 /// Hardware VideoToolbox H.264 encoder producing AVCC samples + ISO-BMFF `avcC`
 /// configuration descriptions compatible directly with browser WebCodecs `VideoDecoder`.
 final class H264StreamEncoder {
-  private let lock = NSLock()
-  private var session: VTCompressionSession?
-  private var width = 0
-  private var height = 0
-  private var fps = 30
-  private var seq: UInt64 = 0
-  private var lastAvccBase64: String?
-  private var ring: [EncodedH264Sample] = []
-  private var ptsCounter: Int64 = 0
-  private let maxRing = 32
+  private let lock = NSLock(), maxRing = 32
+  private var session: VTCompressionSession?, width = 0, height = 0, fps = 30
+  private var seq: UInt64 = 0, lastAvccBase64: String?, ring: [EncodedH264Sample] = [], ptsCounter: Int64 = 0
 
   func configure(width: Int, height: Int, fps: Int) -> Bool {
     // H.264 encoder requires even positive dimensions.
-    let evenW = max(64, width & ~1)
-    let evenH = max(64, height & ~1)
-    let boundedFps = max(1, min(60, fps))
-
-    lock.lock()
-    if self.session != nil && self.width == evenW && self.height == evenH && self.fps == boundedFps {
-      lock.unlock()
+    let evenW = max(64, width & ~1), evenH = max(64, height & ~1), boundedFps = max(1, min(60, fps))
+    return lock.withLock {
+      if self.session != nil && self.width == evenW && self.height == evenH && self.fps == boundedFps { return true }
+      if let old = self.session { VTCompressionSessionInvalidate(old); self.session = nil }
+      self.width = evenW; self.height = evenH; self.fps = boundedFps
+      self.ring.removeAll(); self.lastAvccBase64 = nil; self.ptsCounter = 0
+      var created: VTCompressionSession?
+      let status = VTCompressionSessionCreate(
+        allocator: kCFAllocatorDefault, width: Int32(evenW), height: Int32(evenH), codecType: kCMVideoCodecType_H264,
+        encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+        outputCallback: vtOutputCallback, refcon: Unmanaged.passUnretained(self).toOpaque(), compressionSessionOut: &created)
+      guard status == noErr, let vt = created else { return false }
+      let bitrate = max(800_000, min(12_000_000, evenW * evenH * 3))
+      let props: [(CFString, CFTypeRef)] = [
+        (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+        (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+        (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel),
+        (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: max(15, boundedFps * 2))),
+        (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate)),
+      ]
+      for (k, v) in props { VTSessionSetProperty(vt, key: k, value: v) }
+      VTCompressionSessionPrepareToEncodeFrames(vt)
+      self.session = vt
       return true
     }
-    if let old = self.session {
-      VTCompressionSessionInvalidate(old)
-      self.session = nil
-    }
-    self.width = evenW
-    self.height = evenH
-    self.fps = boundedFps
-    self.ring.removeAll()
-    self.lastAvccBase64 = nil
-    self.ptsCounter = 0
-
-    var created: VTCompressionSession?
-    let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-    let status = VTCompressionSessionCreate(
-      allocator: kCFAllocatorDefault,
-      width: Int32(evenW),
-      height: Int32(evenH),
-      codecType: kCMVideoCodecType_H264,
-      encoderSpecification: nil,
-      imageBufferAttributes: nil,
-      compressedDataAllocator: nil,
-      outputCallback: vtOutputCallback,
-      refcon: selfPtr,
-      compressionSessionOut: &created
-    )
-    guard status == noErr, let vt = created else {
-      lock.unlock()
-      return false
-    }
-    VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-    VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-    VTSessionSetProperty(
-      vt, key: kVTCompressionPropertyKey_ProfileLevel,
-      value: kVTProfileLevel_H264_Baseline_AutoLevel)
-    VTSessionSetProperty(
-      vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
-      value: NSNumber(value: max(15, boundedFps * 2)))
-    let bitrate = max(800_000, min(12_000_000, evenW * evenH * 3))
-    VTSessionSetProperty(
-      vt, key: kVTCompressionPropertyKey_AverageBitRate,
-      value: NSNumber(value: bitrate))
-    VTCompressionSessionPrepareToEncodeFrames(vt)
-    self.session = vt
-    lock.unlock()
-    return true
   }
 
   func stop() {
-    lock.lock()
-    let current = session
-    session = nil
-    lock.unlock()
+    let current = lock.withLock { let s = session; session = nil; return s }
     if let current {
       VTCompressionSessionCompleteFrames(current, untilPresentationTimeStamp: .invalid)
       VTCompressionSessionInvalidate(current)
     }
-    lock.lock()
-    ring.removeAll()
-    lastAvccBase64 = nil
-    lock.unlock()
+    lock.withLock { ring.removeAll(); lastAvccBase64 = nil }
   }
 
-  func encode(sampleBuffer: CMSampleBuffer, redactions: [CGRect], windowRect: CGRect) {
+  func encode(sampleBuffer: CMSampleBuffer) {
     guard let rawPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-    let w = CVPixelBufferGetWidth(rawPixelBuffer)
-    let h = CVPixelBufferGetHeight(rawPixelBuffer)
-    lock.lock()
-    let currentFps = fps
-    lock.unlock()
-    guard configure(width: w, height: h, fps: currentFps) else { return }
-
-    let bufferToEncode: CVPixelBuffer
-    if redactions.isEmpty {
-      bufferToEncode = rawPixelBuffer
-    } else if let masked = makeRedactedPixelBuffer(from: rawPixelBuffer, windowRect: windowRect, redactions: redactions) {
-      bufferToEncode = masked
-    } else {
-      return
-    }
-
-    lock.lock()
-    guard let vt = session else {
-      lock.unlock()
-      return
-    }
-    ptsCounter += 1
-    let pts = CMTime(value: ptsCounter, timescale: CMTimeScale(max(1, fps)))
-    let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-    let forceKey = ptsCounter == 1 || seq == 0
-    lock.unlock()
-
-    var frameProps: CFDictionary?
-    if forceKey {
-      frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary
-    }
-    VTCompressionSessionEncodeFrame(
-      vt,
-      imageBuffer: bufferToEncode,
-      presentationTimeStamp: pts,
-      duration: dur,
-      frameProperties: frameProps,
-      sourceFrameRefcon: nil,
-      infoFlagsOut: nil
-    )
+    let w = CVPixelBufferGetWidth(rawPixelBuffer), h = CVPixelBufferGetHeight(rawPixelBuffer)
+    guard configure(width: w, height: h, fps: lock.withLock { fps }) else { return }
+    guard let (vt, pts, dur, forceKey) = lock.withLock({ () -> (VTCompressionSession, CMTime, CMTime, Bool)? in
+      guard let vt = session else { return nil }
+      ptsCounter += 1
+      let scale = CMTimeScale(max(1, fps))
+      return (vt, CMTime(value: ptsCounter, timescale: scale), CMTime(value: 1, timescale: scale), ptsCounter == 1 || seq == 0)
+    }) else { return }
+    let frameProps = forceKey ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary) : nil
+    VTCompressionSessionEncodeFrame(vt, imageBuffer: rawPixelBuffer, presentationTimeStamp: pts, duration: dur,
+                                    frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
   }
 
   fileprivate func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {
-    guard CMSampleBufferIsValid(sampleBuffer),
-      let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer)
-    else { return }
-
+    guard CMSampleBufferIsValid(sampleBuffer), let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
     var isKeyframe = true
     if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
-      let first = attachments.first,
-      let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool
-    {
-      isKeyframe = !notSync
+       let notSync = attachments.first?[kCMSampleAttachmentKey_NotSync] as? Bool { isKeyframe = !notSync }
+    let totalLen = CMBlockBufferGetDataLength(dataBuffer)
+    guard totalLen > 0 else { return }
+    var sampleData = Data(count: totalLen)
+    let copied = sampleData.withUnsafeMutableBytes { raw in
+      guard let base = raw.baseAddress else { return OSStatus(-1) }
+      return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLen, destination: base)
     }
-
-    var totalLen = 0
-    var dataPtr: UnsafeMutablePointer<Int8>?
-    guard CMBlockBufferGetDataPointer(
-      dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr
-    ) == noErr, let ptr = dataPtr, totalLen > 0 else { return }
-
-    let sampleData = Data(bytes: ptr, count: totalLen)
+    guard copied == kCMBlockBufferNoErr else { return }
+    let sampleB64 = sampleData.base64EncodedString()
     let avccInfo = isKeyframe ? buildAvccDescription(from: sampleBuffer) : nil
-
-    lock.lock()
-    seq &+= 1
-    let currentSeq = seq
-    if let avccInfo {
-      lastAvccBase64 = avccInfo.base64
+    lock.withLock {
+      seq &+= 1
+      if let avccInfo { lastAvccBase64 = avccInfo.base64 }
+      ring.append(EncodedH264Sample(
+        seq: seq, keyframe: isKeyframe, width: width, height: height, timestampMs: Date().timeIntervalSince1970 * 1000.0,
+        sampleBase64: sampleB64, avccBase64: isKeyframe ? (avccInfo?.base64 ?? lastAvccBase64) : nil,
+        codecString: avccInfo?.codec ?? "avc1.42E01F"))
+      if ring.count > maxRing { ring.removeFirst(ring.count - maxRing) }
     }
-    let resolvedAvcc = isKeyframe ? (avccInfo?.base64 ?? lastAvccBase64) : nil
-    let entry = EncodedH264Sample(
-      seq: currentSeq,
-      keyframe: isKeyframe,
-      width: width,
-      height: height,
-      timestampMs: Date().timeIntervalSince1970 * 1000.0,
-      sampleBase64: sampleData.base64EncodedString(),
-      avccBase64: resolvedAvcc,
-      codecString: avccInfo?.codec ?? "avc1.42E01F"
-    )
-    ring.append(entry)
-    if ring.count > maxRing {
-      ring.removeFirst(ring.count - maxRing)
-    }
-    lock.unlock()
   }
 
   func drainFrames(afterSeq: UInt64) -> ([EncodedH264Sample], UInt64) {
-    lock.lock()
-    defer { lock.unlock() }
-    let items = ring.filter { $0.seq > afterSeq }
-    return (items, seq)
+    lock.withLock { (ring.filter { $0.seq > afterSeq }, seq) }
   }
 }
 
-private let vtOutputCallback: VTCompressionOutputCallback = {
-  refcon, _, status, _, sampleBuffer in
+private let vtOutputCallback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
   guard status == noErr, let refcon, let sampleBuffer else { return }
-  let encoder = Unmanaged<H264StreamEncoder>.fromOpaque(refcon).takeUnretainedValue()
-  encoder.handleEncodedSample(sampleBuffer)
+  Unmanaged<H264StreamEncoder>.fromOpaque(refcon).takeUnretainedValue().handleEncodedSample(sampleBuffer)
 }
 
 private func buildAvccDescription(from sampleBuffer: CMSampleBuffer) -> (base64: String, codec: String)? {
   guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return nil }
-  var paramCount = 0
-  var nalUnitHeaderLen: Int32 = 4
-  guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-    desc, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
-    parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalUnitHeaderLen
-  ) == noErr, paramCount >= 2 else { return nil }
-
-  var spsPtr: UnsafePointer<UInt8>?
-  var spsSize = 0
-  var ppsPtr: UnsafePointer<UInt8>?
-  var ppsSize = 0
-  guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-    desc, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize,
-    parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
-  ) == noErr,
-    CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-      desc, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize,
-      parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
-    ) == noErr,
-    let sps = spsPtr, spsSize >= 4, let pps = ppsPtr, ppsSize >= 1
-  else { return nil }
-
-  var avcc = Data()
-  avcc.append(0x01) // configurationVersion
-  avcc.append(sps[1]) // AVCProfileIndication
-  avcc.append(sps[2]) // profile_compatibility
-  avcc.append(sps[3]) // AVCLevelIndication
-  avcc.append(0xFC | UInt8(max(0, min(3, Int(nalUnitHeaderLen) - 1)))) // lengthSizeMinusOne
-  avcc.append(0xE1) // numOfSequenceParameterSets = 1
-  avcc.append(UInt8((spsSize >> 8) & 0xFF))
-  avcc.append(UInt8(spsSize & 0xFF))
+  var paramCount = 0, nalUnitHeaderLen: Int32 = 4, spsPtr: UnsafePointer<UInt8>?, ppsPtr: UnsafePointer<UInt8>?
+  var spsSize = 0, ppsSize = 0
+  guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalUnitHeaderLen) == noErr,
+        paramCount >= 2,
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(desc, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+        let sps = spsPtr, spsSize >= 4, let pps = ppsPtr, ppsSize >= 1 else { return nil }
+  var avcc = Data([0x01, sps[1], sps[2], sps[3], 0xFC | UInt8(max(0, min(3, Int(nalUnitHeaderLen) - 1))),
+                   0xE1, UInt8((spsSize >> 8) & 0xFF), UInt8(spsSize & 0xFF)])
   avcc.append(sps, count: spsSize)
-  avcc.append(0x01) // numOfPictureParameterSets = 1
-  avcc.append(UInt8((ppsSize >> 8) & 0xFF))
-  avcc.append(UInt8(ppsSize & 0xFF))
+  avcc.append(contentsOf: [0x01, UInt8((ppsSize >> 8) & 0xFF), UInt8(ppsSize & 0xFF)])
   avcc.append(pps, count: ppsSize)
-
-  let codec = String(format: "avc1.%02X%02X%02X", sps[1], sps[2], sps[3])
-  return (avcc.base64EncodedString(), codec)
-}
-
-private func makeRedactedPixelBuffer(
-  from pixelBuffer: CVPixelBuffer,
-  windowRect: CGRect,
-  redactions: [CGRect]
-) -> CVPixelBuffer? {
-  let w = CVPixelBufferGetWidth(pixelBuffer)
-  let h = CVPixelBufferGetHeight(pixelBuffer)
-  let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
-  CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-  defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-  guard let src = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
-  let raw = Data(bytes: src, count: bpr * h)
-  guard let provider = CGDataProvider(data: raw as CFData),
-    let rawImage = CGImage(
-      width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bpr,
-      space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGBitmapInfo(
-        rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
-    )
-  else { return nil }
-
-  guard let redacted = redactCGImageIfNeeded(rawImage, windowRect: windowRect, redactions: redactions) else { return nil }
-  var outBuffer: CVPixelBuffer?
-  let attrs = [
-    kCVPixelBufferCGImageCompatibilityKey: kCFBooleanTrue!,
-    kCVPixelBufferCGBitmapContextCompatibilityKey: kCFBooleanTrue!,
-  ] as CFDictionary
-  guard CVPixelBufferCreate(
-    kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs, &outBuffer
-  ) == kCVReturnSuccess, let dst = outBuffer else { return nil }
-
-  CVPixelBufferLockBaseAddress(dst, [])
-  defer { CVPixelBufferUnlockBaseAddress(dst, []) }
-  if let dstBase = CVPixelBufferGetBaseAddress(dst),
-    let ctx = CGContext(
-      data: dstBase, width: w, height: h, bitsPerComponent: 8,
-      bytesPerRow: CVPixelBufferGetBytesPerRow(dst), space: CGColorSpaceCreateDeviceRGB(),
-      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-    )
-  {
-    ctx.draw(redacted, in: CGRect(x: 0, y: 0, width: w, height: h))
-  }
-  return dst
+  return (avcc.base64EncodedString(), String(format: "avc1.%02X%02X%02X", sps[1], sps[2], sps[3]))
 }
 
 func openMacPermissionPane(_ kind: String) -> Bool {
-  let pane: String
-  switch kind {
-  case "accessibility":
-    pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-  case "screen_recording":
-    pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-  case "input_monitoring":
-    pane = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
-  default:
-    return false
-  }
-  guard let url = URL(string: pane) else { return false }
-  return NSWorkspace.shared.open(url)
+  let panes = [
+    "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    "input_monitoring": "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+  ]
+  return panes[kind].flatMap(URL.init(string:)).map(NSWorkspace.shared.open) ?? false
 }

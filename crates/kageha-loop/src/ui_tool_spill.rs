@@ -11,6 +11,8 @@ use std::{fs, io};
 
 /// Results larger than this are spilled. Equal to the runtime's per-result context cap.
 pub(crate) const SPILL_BYTES: usize = kageha_runtime::turn::TOOL_RESULT_BYTES;
+/// Bounded free-text preview budget inside a spilled excerpt (keeps multi-hour context lean).
+const PREVIEW_BUDGET_BYTES: usize = 4096;
 /// Workspace-relative directory of spill files.
 pub(crate) const SPILL_DIR: &str = ".kageha/tool-output/";
 const FAILED: &str = "Tool failed: ";
@@ -130,7 +132,7 @@ pub(crate) fn excerpt(content: &str, spilled_path: &str) -> String {
         }
     }
     // JSON escaping can expand the preview, so shrink it until the envelope fits.
-    let mut budget = SPILL_BYTES;
+    let mut budget = PREVIEW_BUDGET_BYTES.min(SPILL_BYTES);
     loop {
         let preview = head_and_tail(body, budget);
         let preview_bytes = serde_json::to_string(&preview).map_or(0, |text| text.len());

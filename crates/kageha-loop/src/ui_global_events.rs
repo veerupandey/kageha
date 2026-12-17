@@ -1,6 +1,6 @@
 //! Lightweight in-memory global SSE event bus for the Web UI.
 //! Replaces periodic frontend polling with instant invalidation signals.
-use crate::{server, ui_session_events::write_sse_feed};
+use crate::{server, ui_session_events::serve_sse};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -160,18 +160,7 @@ pub(crate) fn stream(request: Request, after: u64) -> io::Result<()> {
         reader.cursor = guard.seq;
         reader.bytes = io::Cursor::new(initial_chunk(&guard, after).into_bytes());
     }
-    let mut writer = request.into_stream_writer(
-        200,
-        &[
-            ("Content-Type", "text/event-stream"),
-            ("Cache-Control", "no-cache, no-store"),
-            ("X-Accel-Buffering", "no"),
-        ],
-    );
-    match write_sse_feed(&mut reader, &mut writer) {
-        Err(error) if server::client_disconnected(&error) => Ok(()),
-        result => result,
-    }
+    serve_sse(request, &mut reader)
 }
 
 #[cfg(test)]

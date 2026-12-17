@@ -79,6 +79,7 @@ const SEATBELT_BASE: &str = r#"(version 1)
 (allow process-exec)
 (allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))
+(allow mach-priv-task-port (target same-sandbox))
 (allow sysctl-read)
 (allow file-read-metadata)
 (allow file-read* (literal "/"))
@@ -114,6 +115,9 @@ const SEATBELT_BASE: &str = r#"(version 1)
   (global-name-prefix "com.apple.fonts")
   (global-name-prefix "com.apple.logd")
   (global-name-prefix "com.apple.lsd.")
+  (global-name-prefix "com.apple.MTL")
+  (global-name-prefix "com.apple.metal")
+  (global-name-prefix "com.apple.gpu")
   (global-name "com.apple.SecurityServer")
   (global-name-prefix "com.apple.system.")
   (global-name-prefix "com.apple.trustd")
@@ -128,6 +132,7 @@ const SEATBELT_BASE: &str = r#"(version 1)
 (allow user-preference-read
   (preference-domain "kCFPreferencesAnyApplication")
   (preference-domain-prefix "com.apple."))
+(allow iokit-get-properties)
 (allow iokit-open
   (iokit-registry-entry-class "RootDomainUserClient")
   (iokit-user-client-class
@@ -143,6 +148,10 @@ const SEATBELT_BASE: &str = r#"(version 1)
   (require-all
     (regex #"^/private/tmp/diff\.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]$")
     (vnode-type REGULAR-FILE)))
+(allow file-read* file-write* file-issue-extension
+  (regex #"^/private/var/folders/[^/]+/[^/]+/C/com\.apple\.(metal|gpu)"))
+(allow file-read* file-write*
+  (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db-"))
 (allow ipc-posix-sem)
 (allow ipc-posix-shm*)
 (deny ipc-posix-shm* (ipc-posix-name-prefix "apple."))
@@ -183,64 +192,30 @@ fn seatbelt_policy(
             quoted(p)
         );
     }
-    for p in writes {
-        policy += &format!(
-            "(allow file-read* file-write* file-issue-extension (subpath {}))\n",
-            quoted(p)
-        );
-    }
-    if network {
-        policy += "(allow network*)\n";
-    }
+    for p in writes { policy += &format!("(allow file-read* file-write* file-issue-extension (subpath {}))\n", quoted(p)); }
+    if network { policy += "(allow network*)\n"; }
     policy
 }
 
 impl ProcessSandbox {
     pub fn command(&self, program: &str, args: &[String]) -> io::Result<Command> {
         let program = executable(program)?;
-        let mut reads = roots(&self.read_roots)?;
-        let writes = roots(&self.write_roots)?;
-        let hidden = roots(&self.hidden_roots)?;
+        let (mut reads, writes, hidden) = (roots(&self.read_roots)?, roots(&self.write_roots)?, roots(&self.hidden_roots)?);
         #[cfg(target_os = "macos")]
         let user_roots: Vec<PathBuf> = reads.iter().chain(&writes).cloned().collect();
-        // Executables and their system runtime dependencies are readable, not writable.
         reads.push(program.clone());
-        for root in [
-            "/usr/bin",
-            "/usr/lib",
-            "/usr/share",
-            "/bin",
-            "/sbin",
-            "/lib",
-            "/lib64",
-            "/System",
-            "/Library/Apple",
-            "/opt/homebrew/Cellar",
-            "/opt/homebrew/opt",
-        ] {
-            if Path::new(root).exists() {
-                reads.push(PathBuf::from(root));
-            }
+        for root in ["/usr/bin", "/usr/lib", "/usr/share", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library/Apple", "/opt/homebrew/Cellar", "/opt/homebrew/opt"] {
+            if Path::new(root).exists() { reads.push(PathBuf::from(root)); }
         }
         // Public runtime configuration, never private-key directories or user dotfiles.
         let etc_files = ["/etc/ssl/openssl.cnf", "/etc/ssl/cert.pem", "/etc/ssl/certs"]
             .into_iter()
-            .chain(self.network.then_some([
-                "/etc/resolv.conf",
-                "/etc/hosts",
-                "/etc/nsswitch.conf",
-                "/etc/gai.conf",
-            ]).into_iter().flatten());
+            .chain(self.network.then_some(["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf"]).into_iter().flatten());
         reads.extend(etc_files.filter_map(|file| Path::new(file).canonicalize().ok()));
         #[cfg(target_os = "macos")]
         {
-            if !available() {
-                return Err(invalid("Required macOS process sandbox unavailable"));
-            }
-            let mut ancestors: Vec<PathBuf> = user_roots
-                .iter()
-                .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf))
-                .collect();
+            if !available() { return Err(invalid("Required macOS process sandbox unavailable")); }
+            let mut ancestors: Vec<PathBuf> = user_roots.iter().flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf)).collect();
             ancestors.sort();
             ancestors.dedup();
             let policy = seatbelt_policy(&reads, &ancestors, &hidden, &writes, self.network);
@@ -250,37 +225,12 @@ impl ProcessSandbox {
         }
         #[cfg(target_os = "linux")]
         {
-            // `--dev /dev` provides /dev/null, /dev/zero, /dev/random, /dev/urandom,
-            // /dev/tty and the /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr links into
-            // the `--proc` mount, so process substitution works. Bash writes here-documents
-            // under TMPDIR (a write root for shells) or the private /tmp tmpfs. The parents of
-            // every bound root exist as empty directories, so they can be stat'ed.
             let mut command = Command::new(executable("bwrap")?);
-            command.args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-            ]);
-            if self.network {
-                command.arg("--share-net");
-            }
-            for p in &reads {
-                command.arg("--ro-bind").arg(p).arg(p);
-            }
-            // Mounted in order: an empty tmpfs over each hidden subtree, then the write
-            // binds, which may sit inside one.
-            for p in &hidden {
-                command.arg("--tmpfs").arg(p);
-            }
-            for p in &writes {
-                command.arg("--bind").arg(p).arg(p);
-            }
+            command.args(["--unshare-all", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]);
+            if self.network { command.arg("--share-net"); }
+            for p in &reads { command.arg("--ro-bind").arg(p).arg(p); }
+            for p in &hidden { command.arg("--tmpfs").arg(p); }
+            for p in &writes { command.arg("--bind").arg(p).arg(p); }
             command.arg("--").arg(program).args(args);
             Ok(command)
         }

@@ -153,50 +153,27 @@ pub struct ShellPaths {
 }
 
 impl ShellPaths {
-    /// Layout for `workspace` with HOME and TMPDIR under `workspace/.kageha/`. Pure.
     pub fn layout(workspace: &Path, toolchain_cache: &Path) -> Self {
         Self::layout_in(workspace, &workspace.join(STATE_DIR), toolchain_cache)
     }
 
-    /// Layout for `workspace` whose Host state is `state_dir`, with HOME and TMPDIR there. Pure.
     pub fn layout_in(workspace: &Path, state_dir: &Path, toolchain_cache: &Path) -> Self {
         Self {
-            workspace: workspace.to_path_buf(),
-            toolchain_cache: toolchain_cache.to_path_buf(),
-            temp_dir: state_dir.join("tmp"),
-            home: state_dir.join("home"),
-            state_dir: state_dir.to_path_buf(),
-            extra_read_roots: Vec::new(),
-            hidden_roots: Vec::new(),
-            extra_write_roots: Vec::new(),
-            passthrough: Vec::new(),
+            workspace: workspace.to_path_buf(), toolchain_cache: toolchain_cache.to_path_buf(),
+            temp_dir: state_dir.join("tmp"), home: state_dir.join("home"), state_dir: state_dir.to_path_buf(),
+            extra_read_roots: Vec::new(), hidden_roots: Vec::new(), extra_write_roots: Vec::new(), passthrough: Vec::new(),
         }
     }
 
-    /// Whether the state directory is outside the workspace (and so its own write root).
-    fn external_state(&self) -> bool {
-        !self.state_dir.starts_with(&self.workspace)
-    }
+    fn external_state(&self) -> bool { !self.state_dir.starts_with(&self.workspace) }
 
-    /// Canonicalizes the workspace, creates the Toolchain_Cache (mode 0700), HOME and
-    /// TMPDIR, installs the `kageha` connector API shim into the Toolchain_Cache `bin`
-    /// directory ([`cli_shim::install`]), and returns the resulting layout. A shim that
-    /// can't be installed is logged and the session starts without it.
     pub fn prepare(workspace: &Path, toolchain_cache: &Path) -> io::Result<Self> {
         Self::prepare_in(workspace, None, toolchain_cache)
     }
 
-    /// [`ShellPaths::prepare`] with the Host state in `state_dir` (default
-    /// `<workspace>/.kageha`). An external state directory must already exist, be a real
-    /// directory and lie outside the workspace.
     pub fn prepare_in(workspace: &Path, state_dir: Option<&Path>, toolchain_cache: &Path) -> io::Result<Self> {
         let workspace = workspace.canonicalize()?;
-        if !workspace.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Shell workspace must be a directory",
-            ));
-        }
+        if !workspace.is_dir() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "Shell workspace must be a directory")); }
         let state_dir = match state_dir {
             None => workspace.join(STATE_DIR),
             Some(state) => {
@@ -205,10 +182,7 @@ impl ShellPaths {
                 if !fs::symlink_metadata(&canonical)?.is_dir()
                     || (!inside && (canonical.starts_with(&workspace) || workspace.starts_with(&canonical)))
                 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "The shell state directory must be the workspace's .kageha or lie outside the workspace",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "The shell state directory must be the workspace's .kageha or lie outside the workspace"));
                 }
                 canonical
             }
@@ -217,48 +191,22 @@ impl ShellPaths {
         let paths = Self::layout_in(&workspace, &state_dir, &toolchain_cache);
         ensure_private_dir(&paths.home)?;
         ensure_private_dir(&paths.temp_dir)?;
-        if let Err(error) = cli_shim::install(&toolchain_cache) {
-            eprintln!("kageha-workspace: the kageha CLI shim is not on the shell PATH: {error}");
-        }
-        if let Err(error) = ensure_python_venv(&toolchain_cache) {
-            eprintln!("kageha-workspace: the shared Python venv is unavailable: {error}");
-        }
+        if let Err(e) = cli_shim::install(&toolchain_cache) { eprintln!("kageha-workspace: the kageha CLI shim is not on the shell PATH: {e}"); }
+        if let Err(e) = ensure_python_venv(&toolchain_cache) { eprintln!("kageha-workspace: the shared Python venv is unavailable: {e}"); }
         Ok(paths)
     }
 
-    /// The sandbox the session runs under. Network is on. Extra write roots that don't
-    /// exist, and `/`, are left out.
+    /// The sandbox the session runs under. Network is on. Extra write roots that don't exist, and `/`, are left out.
     pub fn sandbox(&self) -> ProcessSandbox {
-        let mut write_roots = vec![
-            self.workspace.clone(),
-            self.toolchain_cache.clone(),
-            self.temp_dir.clone(),
-        ];
-        if self.external_state() {
-            write_roots.push(self.state_dir.clone());
-        }
+        let mut write_roots = vec![self.workspace.clone(), self.toolchain_cache.clone(), self.temp_dir.clone()];
+        if self.external_state() { write_roots.push(self.state_dir.clone()); }
         for root in &self.extra_write_roots {
-            if root.is_absolute() && root.parent().is_some() && root.exists() && !write_roots.contains(root) {
-                write_roots.push(root.clone());
-            }
+            if root.is_absolute() && root.parent().is_some() && root.exists() && !write_roots.contains(root) { write_roots.push(root.clone()); }
         }
         write_roots.dedup();
-        let read_roots = SYSTEM_READ_ROOTS
-            .iter()
-            .map(PathBuf::from)
-            .chain(self.extra_read_roots.iter().cloned())
-            .filter(|p| p.exists())
-            .collect();
-        let hidden_roots = self.hidden_roots.iter()
-            .filter(|p| p.is_absolute() && p.parent().is_some() && p.exists())
-            .cloned()
-            .collect();
-        ProcessSandbox {
-            read_roots,
-            write_roots,
-            network: true,
-            hidden_roots,
-        }
+        let read_roots = SYSTEM_READ_ROOTS.iter().map(PathBuf::from).chain(self.extra_read_roots.iter().cloned()).filter(|p| p.exists()).collect();
+        let hidden_roots = self.hidden_roots.iter().filter(|p| p.is_absolute() && p.parent().is_some() && p.exists()).cloned().collect();
+        ProcessSandbox { read_roots, write_roots, network: true, hidden_roots }
     }
 }
 
@@ -453,20 +401,32 @@ pub fn shell_environment(
     env
 }
 
-/// The host process environment as UTF-8 pairs (non-UTF-8 entries are skipped).
-pub fn host_environment() -> BTreeMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect()
+/// Host environment for an unconfined shell (Full permission): inherits the host environment
+/// (real `HOME`, GPU/Metal/CUDA/Xcode/nvm vars, merged `PATH` with `kageha` shim first) while
+/// stripping secret-named variables (`*_TOKEN`, `*_KEY`, `*_SECRET`, `KAGEHA_SERVER_TOKEN`).
+pub fn unconfined_shell_environment(host_env: &BTreeMap<String, String>, paths: &ShellPaths) -> BTreeMap<String, String> {
+    let mut env = host_env.clone();
+    let at = |rel: &str| paths.toolchain_cache.join(rel).to_string_lossy().into_owned();
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |e: &str| { if !e.is_empty() && !parts.iter().any(|p| p == e) { parts.push(e.to_owned()); } };
+    push(&at("bin"));
+    if let Some(hp) = host_env.get("PATH") { hp.split(':').for_each(&mut push); }
+    for rel in ["python/venv/bin", "cargo/bin", "npm/bin", "python/bin"] { push(&at(rel)); }
+    SYSTEM_PATH.split(':').for_each(&mut push);
+    env.insert("PATH".into(), parts.join(":"));
+    env.insert("TERM".into(), "dumb".into());
+    env.insert("KAGEHA_WORKSPACE".into(), paths.workspace.to_string_lossy().into_owned());
+    env.insert("KAGEHA_API_SOCKET".into(), paths.state_dir.join("api.sock").to_string_lossy().into_owned());
+    env.retain(|name, _| !is_secret_name(name));
+    env
 }
 
-/// The shell program and its arguments: no startup files, commands read from stdin.
+pub fn host_environment() -> BTreeMap<String, String> {
+    std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
 pub fn shell_program() -> (&'static str, Vec<String>) {
-    if cfg!(target_os = "macos") {
-        ("/bin/zsh", vec!["-f".into()])
-    } else {
-        ("/bin/bash", vec!["--noprofile".into(), "--norc".into()])
-    }
+    if cfg!(target_os = "macos") { ("/bin/zsh", vec!["-f".into()]) } else { ("/bin/bash", vec!["--noprofile".into(), "--norc".into()]) }
 }
 
 /// Builds the confined command for a session. The default is [`ProcessSandbox::command`],
@@ -504,6 +464,7 @@ pub struct ShellSession {
     reaped: bool,
     /// The session became a background job: dropping it must not kill its process group.
     detached: bool,
+    unconfined: bool,
     /// Opened on the first spill; `paths.workspace` must be a Task_Workspace root.
     task: Option<TaskWorkspace>,
 }
@@ -562,66 +523,43 @@ fn spawn_shell(mut command: Command) -> io::Result<Child> {
 }
 
 impl ShellSession {
-    /// Starts the chat's shell under the OS sandbox. Fails if the sandbox is unavailable.
     pub fn open(paths: ShellPaths) -> io::Result<Self> {
         Self::open_with(paths, &|sandbox, program, args| sandbox.command(program, args))
     }
 
-    /// Like [`ShellSession::open`] with a caller-chosen launcher. A launcher error is
-    /// returned as is; the shell is never started without it.
-    pub fn open_with(paths: ShellPaths, launch: &Launcher) -> io::Result<Self> {
-        let environment = shell_environment(&host_environment(), &paths);
-        Self::open_with_environment(paths, launch, environment)
+    pub fn open_unconfined(paths: ShellPaths) -> io::Result<Self> {
+        if kageha_core::sandbox::required()? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "OS process sandbox is required by policy"));
+        }
+        let env = unconfined_shell_environment(&host_environment(), &paths);
+        Self::open_with_environment(paths, &|_, p, a| { let mut c = Command::new(p); c.args(a); Ok(c) }, env, true)
     }
 
-    fn open_with_environment(paths: ShellPaths, launch: &Launcher, environment: BTreeMap<String, String>) -> io::Result<Self> {
+    pub fn open_with(paths: ShellPaths, launch: &Launcher) -> io::Result<Self> {
+        let env = shell_environment(&host_environment(), &paths);
+        Self::open_with_environment(paths, launch, env, false)
+    }
+
+    fn open_with_environment(paths: ShellPaths, launch: &Launcher, environment: BTreeMap<String, String>, unconfined: bool) -> io::Result<Self> {
         let (program, args) = shell_program();
         let mut command = launch(&paths.sandbox(), program, &args)?;
-        command
-            .env_clear()
-            .envs(environment)
-            .current_dir(&paths.workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+        command.env_clear().envs(environment).current_dir(&paths.workspace)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
         let mut child = spawn_shell(command)?;
         let stdin = child.stdin.take();
         let (stdout, stderr) = match (child.stdout.take(), child.stderr.take()) {
             (Some(out), Some(err)) => (out, err),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::other("Shell pipes unavailable"));
-            }
+            _ => { let _ = child.kill(); let _ = child.wait(); return Err(io::Error::other("Shell pipes unavailable")); }
         };
         nonblocking(&stdout)?;
         nonblocking(&stderr)?;
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-            stderr,
-            paths,
-            broken: None,
-            reaped: false,
-            detached: false,
-            task: None,
-        })
+        Ok(Self { child, stdin, stdout, stderr, paths, broken: None, reaped: false, detached: false, unconfined, task: None })
     }
 
-    pub fn paths(&self) -> &ShellPaths {
-        &self.paths
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    /// Why the session stopped accepting commands, if it did.
-    pub fn broken(&self) -> Option<&str> {
-        self.broken.as_deref()
-    }
+    pub fn paths(&self) -> &ShellPaths { &self.paths }
+    pub fn pid(&self) -> u32 { self.child.id() }
+    pub fn broken(&self) -> Option<&str> { self.broken.as_deref() }
+    pub fn is_unconfined(&self) -> bool { self.unconfined }
 
     /// Runs `command` in the session and waits up to `timeout` for it to finish.
     ///
@@ -809,7 +747,8 @@ impl ShellSession {
             }
             return Err(io::Error::other("The shell state could not be captured"));
         }
-        let base = shell_environment(&host_environment(), &self.paths);
+        let host = host_environment();
+        let base = if self.unconfined { unconfined_shell_environment(&host, &self.paths) } else { shell_environment(&host, &self.paths) };
         let saved = state::parse_capture(&out.stdout, &self.paths.workspace, &base)
             .ok_or_else(|| io::Error::other("The shell state capture is malformed"))?;
         state::save(self.task_workspace()?, &saved)
@@ -1752,4 +1691,26 @@ print((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.j
         shell.close();
     }
 
+    #[test]
+    fn unconfined_shell_restores_host_env_strips_secrets_and_escapes_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspace, outside, cache) = (dir.path().join("workspace"), dir.path().join("outside"), dir.path().join("toolchains"));
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let paths = ShellPaths::prepare(&workspace, &cache).unwrap();
+        let host = BTreeMap::from([
+            ("HOME".into(), "/Users/alice".into()), ("PATH".into(), "/Users/alice/.nvm/bin:/usr/bin".into()),
+            ("CODEX_HOME".into(), "/Users/alice/.codex".into()), ("OPENAI_API_KEY".into(), "sk".into()), ("KAGEHA_SERVER_TOKEN".into(), "tok".into()),
+        ]);
+        let env = unconfined_shell_environment(&host, &paths);
+        assert_eq!((env.get("HOME").map(String::as_str), env.get("CODEX_HOME").map(String::as_str)), (Some("/Users/alice"), Some("/Users/alice/.codex")));
+        assert!(!env.contains_key("CFFIXED_USER_HOME") && !env.contains_key("OPENAI_API_KEY") && !env.contains_key("KAGEHA_SERVER_TOKEN"));
+        assert!(env["PATH"].starts_with(&*paths.toolchain_cache.join("bin").to_string_lossy()) && env["PATH"].contains("/Users/alice/.nvm/bin"));
+        let mut shell = ShellSession::open_unconfined(paths).unwrap();
+        let marker = outside.join("escaped.txt");
+        let out = shell.run(&format!("printf ok > {} && printf '%s' \"$HOME\"", single_quoted(&marker.to_string_lossy())), "c1", Duration::from_secs(10)).unwrap();
+        assert_eq!((out.exit_code, fs::read_to_string(&marker).unwrap()), (0, "ok".into()));
+        if let Some(real_home) = std::env::var_os("HOME") { assert_eq!(out.stdout, real_home.to_string_lossy()); }
+        shell.close();
+    }
 }

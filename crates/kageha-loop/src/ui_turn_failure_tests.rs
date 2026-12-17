@@ -7,127 +7,39 @@
 //! turn failed after 212 ms without a model call: `ui_attachments::decorate` refused the
 //! images because together they exceed the 4 MiB that one message may inline, and the
 //! failure path reported only "The agent stopped before completing this turn".
-use crate::webui::{self, Database};
-use rusqlite::{params, Connection};
+use crate::audited_session_tests::HttpChatHarness;
+use crate::webui;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::io::Read;
 use std::time::Duration;
 
 const ANSWER: &str = "These are two screenshots.";
 /// The sizes of `IMG_7776.jpeg` and `IMG_7777.jpeg` in the live run.
 const PHOTO_BYTES: [usize; 2] = [2_857_818, 2_978_706];
 
-/// An OpenAI-compatible model endpoint that answers every request with `ANSWER`.
-struct Provider {
-    url: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-    server: Arc<crate::http::Server>,
+struct Fixture(HttpChatHarness);
+impl std::ops::Deref for Fixture {
+    type Target = HttpChatHarness;
+    fn deref(&self) -> &Self::Target { &self.0 }
 }
-impl Provider {
-    fn start() -> Self {
-        let server = Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
-        let url = format!("http://{}/v1/chat/completions", server.server_addr());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let (incoming, seen) = (server.clone(), requests.clone());
-        std::thread::spawn(move || {
-            for mut request in incoming.incoming_requests() {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
-                seen.lock().unwrap().push(serde_json::from_str(&body).unwrap_or(Value::Null));
-                let reply = json!({"choices":[{"message":{"role":"assistant","content":ANSWER}}]}).to_string();
-                let header = crate::http::Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(crate::http::Response::from_string(reply).with_header(header));
-            }
-        });
-        Self { url, requests, server }
-    }
-}
-impl Drop for Provider {
-    fn drop(&mut self) {
-        self.server.unblock();
-    }
-}
-
-struct Fixture {
-    _directory: tempfile::TempDir,
-    db: Database,
-    chat: String,
-    provider: Provider,
-    api: Arc<crate::http::Server>,
-}
-
 impl Fixture {
     /// A fresh chat `chat` with an executor model `fixture` and a planner model `planner`.
     fn new(chat: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let project = directory.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let provider = Provider::start();
-        let connection = Connection::open(directory.path().join("native-chats.sqlite")).unwrap();
-        // The table `server::run` creates.
-        connection.execute_batch(
-            "CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL,
-                 request_id TEXT NOT NULL,message TEXT NOT NULL,answer TEXT,status TEXT NOT NULL,UNIQUE(chat_id,request_id));
-             CREATE UNIQUE INDEX native_chat_running ON native_chat_turns(chat_id) WHERE status IN ('running','waiting_for_unlock');",
-        ).unwrap();
-        webui::initialize(&connection).unwrap();
-        crate::ui_credentials::use_disposable_key(&connection).unwrap();
-        connection.execute("INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,0,0)", [chat, "Photos"]).unwrap();
-        crate::ui_approvals::main_default(&connection, chat, "main").unwrap();
-        for id in ["fixture", "planner"] {
-            crate::ui_store::put(&connection, "model", id, json!({"id":id,"provider":"environment",
-                "model":id,"base_url":provider.url,"protocol":"openai_compat",
-                // An image-capable executor, so attached photos are inlined (Requirement 20.2).
-                "vision":id == "fixture"})).unwrap();
-        }
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let root = crate::ui_workspace::open_for_chat(&db, chat).unwrap().root().to_path_buf();
-        crate::ui_tools::test_free_disk::set(&root, u64::MAX);
-        let api = Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
-        let (incoming, served) = (api.clone(), db.clone());
-        let controls: webui::Controls = Arc::new(Mutex::new(Default::default()));
-        std::thread::spawn(move || {
-            for request in incoming.incoming_requests() {
-                let (db, controls, project) = (served.clone(), controls.clone(), project.clone());
-                std::thread::spawn(move || {
-                    let _ = webui::handle(request, db, controls, &project);
-                });
-            }
-        });
-        Self { _directory: directory, db, chat: chat.into(), provider, api }
+        Self(HttpChatHarness::new(chat, &[("fixture", true), ("planner", false)], |_| ANSWER))
     }
 
     /// Saves a JPEG upload of `size` bytes, as `ui_uploads::upload` does, and returns its path.
     fn upload(&self, name: &str, size: usize) -> String {
         let mut bytes = vec![0u8; size];
         bytes[..4].copy_from_slice(b"\xff\xd8\xff\xe0");
-        let relative = format!("inputs/{:032x}-{name}", size);
-        let root = crate::ui_uploads::root(&self.db, &self.chat).unwrap();
-        std::fs::create_dir_all(root.join("inputs")).unwrap();
-        std::fs::write(root.join(&relative), &bytes).unwrap();
-        self.db.lock().unwrap().execute(
-            "INSERT INTO ui_uploads(chat_id,path,filename,mime,sha256,size) VALUES (?,?,?,?,?,?)",
-            params![self.chat, relative, name, "image/jpeg", format!("{:x}", Sha256::digest(&bytes)), size],
-        ).unwrap();
-        relative
+        self.upload_jpeg(size, name, &bytes)
     }
 
     /// Submits a message to `/api/chat/send`, which answers when the turn is done.
     fn send(&self, request: &str, message: &str, attachments: &[String]) -> (u16, Value) {
-        let body = json!({"session_id":self.chat,"client_request_id":request,"message":message,
+        self.post_send(&json!({"session_id":self.chat,"client_request_id":request,"message":message,
             "attachments":attachments,"model":"fixture","planner_model":"planner",
-            "capability_preferences":{"vision":"auto"}}).to_string();
-        let address = self.api.server_addr().to_ip().unwrap();
-        let mut stream = std::net::TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
-        write!(stream, "POST /api/chat/send HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        (status, serde_json::from_str(body).unwrap_or(json!(body)))
+            "capability_preferences":{"vision":"auto"}}), 120)
     }
 
     fn done(&self, turn: &str) -> Value {
@@ -142,18 +54,10 @@ impl Fixture {
         serde_json::from_str(&result).unwrap()
     }
 }
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.api.unblock();
-        if let Ok(host) = crate::runtime_host::get(&self.db) {
-            let _ = host.supervisor.shutdown();
-        }
-    }
-}
 
 /// The user message of the first model request.
 fn first_user_message(fixture: &Fixture) -> Value {
-    let requests = fixture.provider.requests.lock().unwrap();
+    let requests = fixture.requests.lock().unwrap();
     let first = requests.iter().find(|r| r["tools"].as_array().is_some_and(|tools| !tools.is_empty())).expect("the executor was called");
     first["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "user").unwrap().clone()
 }
@@ -203,7 +107,7 @@ fn an_unrecognized_setup_error_is_logged_and_its_redacted_detail_reaches_the_res
         result["failure_id"].as_str().unwrap(), fixture.chat);
     assert!(lines[0].starts_with(&expected) && !lines[0].contains(token), "{}", lines[0]);
     // The model was never called.
-    assert!(fixture.provider.requests.lock().unwrap().is_empty());
+    assert!(fixture.requests.lock().unwrap().is_empty());
 }
 
 #[test]

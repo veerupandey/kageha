@@ -96,7 +96,7 @@ it.each([
   ['Something went wrong. Please say "continue" to try again.', "Couldn’t finish this turn."],
   ["Provider unavailable: send 'continue' to resume", "Provider/auth · Provider unavailable"],
   ["authorization_required", "Provider/auth · Access unavailable"],
-  ["runtime_disconnected", "Network · Connection lost"],
+  ["runtime_disconnected", "Interrupted before finishing."],
   ["Kageha reached its step limit. Say continue to resume.", "Budget · Request limit reached"],
   ["Conversation exceeds the local Codex input limit", "Context · Input limit reached"],
   ["deadline_exceeded", "Budget · Request limit reached"],

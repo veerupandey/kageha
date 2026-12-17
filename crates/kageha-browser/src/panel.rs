@@ -52,16 +52,6 @@ pub struct Viewport {
     context: u64,
 }
 
-// Use Chromium's native background-link gesture. Leave buttons, downloads and
-// links that load the current tab on their normal click path.
-pub(crate) const BACKGROUND_LINK_MODIFIER: &str = r#"function(node) {
-    const link = node?.closest('a[href]');
-    if (!link || link.hasAttribute('download') || link.isContentEditable
-        || link.target.toLowerCase() !== '_blank'
-        || !/^(https?:|about:blank$)/i.test(link.href)) return 0;
-    return /Mac/i.test(navigator.platform) ? 4 : 2;
-}"#;
-
 impl Viewport {
     pub(crate) fn from_size_for_stream(size: Size) -> Self {
         Self {
@@ -298,29 +288,19 @@ pub enum Input {
         #[serde(default)]
         modifiers: u64,
     },
-    Drag {
-        x: f64,
-        y: f64,
-        to_x: f64,
-        to_y: f64,
-    },
     Type {
         text: String,
     },
     Press {
         key: String,
     },
-    #[serde(rename = "keyup")]
-    KeyUp {
-        key: String,
-    },
+    Copy,
     Navigate {
         url: String,
     },
     Reload,
     Back,
     Forward,
-    Focus,
     /// Focus the page's single one-time-code field, so a code the person gave
     /// can be typed into it with `Type`.
     FocusCode,
@@ -329,12 +309,53 @@ pub enum Input {
         batch: String,
         names: Vec<String>,
     },
-    TabNew,
-    TabClose,
     Layout {
         size: Option<Size>,
     },
 }
+
+const READ_SELECTION_JS: &str = r#"(() => {
+  const el = document.activeElement;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+    if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') return '';
+    const start = el.selectionStart, end = el.selectionEnd;
+    return typeof start === 'number' && typeof end === 'number' && end > start ? el.value.slice(start, end) : '';
+  }
+  const sel = window.getSelection();
+  return sel ? sel.toString() : '';
+})()"#;
+
+const SCROLL_AT_POINT_JS: &str = r#"((x, y, dx, dy, mods) => {
+  let el = document.elementFromPoint(x, y);
+  while (el && el.shadowRoot) {
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  const target = el || document.scrollingElement || document.documentElement;
+  if (target) {
+    const ev = new WheelEvent('wheel', {
+      bubbles: true, cancelable: true, composed: true,
+      clientX: x, clientY: y, deltaX: dx, deltaY: dy, deltaMode: 0,
+      altKey: !!(mods & 1), ctrlKey: !!(mods & 2), metaKey: !!(mods & 4), shiftKey: !!(mods & 8),
+    });
+    if (!target.dispatchEvent(ev)) return true;
+  }
+  let cur = target;
+  while (cur && cur !== document.documentElement && cur !== document.body) {
+    const cs = getComputedStyle(cur);
+    const canY = dy !== 0 && cur.scrollHeight > cur.clientHeight + 1 && /(auto|scroll|overlay)/.test(cs.overflowY);
+    const canX = dx !== 0 && cur.scrollWidth > cur.clientWidth + 1 && /(auto|scroll|overlay)/.test(cs.overflowX);
+    if (canY || canX) {
+      const by = cur.scrollTop, bx = cur.scrollLeft;
+      cur.scrollBy(canX ? dx : 0, canY ? dy : 0);
+      if (cur.scrollTop !== by || cur.scrollLeft !== bx) return true;
+    }
+    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+  }
+  (document.scrollingElement || window).scrollBy(dx, dy);
+  return true;
+})"#;
 
 impl Input {
     pub async fn dispatch(
@@ -343,10 +364,8 @@ impl Input {
         session: &str,
         viewport: &Viewport,
         dispatched: &AtomicBool,
-        document: Option<&str>,
-        private_target: Option<&str>,
-        bring_to_front: bool,
-    ) -> Result<()> {
+        prefer_dom_wheel: bool,
+    ) -> Result<(Option<String>, bool)> {
         let click = matches!(&self, Self::Click { .. });
         let (method, params) = match self {
             Self::AttachFiles { .. } => return Err("file_chooser_unavailable"),
@@ -354,26 +373,9 @@ impl Input {
             | Self::MouseDown { x, y, button, click_count, modifiers } => {
                 viewport.point(x, y)?;
                 let count = click_count.clamp(1, 3);
-                let user_modifiers = modifiers & 0x0f;
-                // Only probe BACKGROUND_LINK_MODIFIER on single-shot synthetic Clicks
-                // with no user modifiers; interactive MouseDown dispatches directly in 1 RTT
-                // without stalling on a synchronous Runtime.evaluate before mousePressed.
-                let effective_modifiers = if click && user_modifiers == 0 && matches!(button, Button::Left) {
-                    cdp.evaluate(
-                        session,
-                        Some(viewport.context),
-                        format!("({BACKGROUND_LINK_MODIFIER})(document.elementFromPoint({x},{y}))"),
-                        json!({}),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|hit| hit["result"]["value"].as_u64())
-                    .unwrap_or(0)
-                } else {
-                    user_modifiers
-                };
-                let down = |count| mouse_button_event("mousePressed", x, y, button.name(), count, button.mask(), effective_modifiers);
-                let up = |count| mouse_button_event("mouseReleased", x, y, button.name(), count, 0, effective_modifiers);
+                let mods = modifiers & 0x0f;
+                let down = |count| mouse_button_event("mousePressed", x, y, button.name(), count, button.mask(), mods);
+                let up = |count| mouse_button_event("mouseReleased", x, y, button.name(), count, 0, mods);
                 if click {
                     dispatched.store(true, Ordering::Relaxed);
                     for c in 1..count {
@@ -381,7 +383,6 @@ impl Input {
                         cdp.call(Some(session), "Input.dispatchMouseEvent", up(c)).await?;
                     }
                     cdp.call(Some(session), "Input.dispatchMouseEvent", down(count)).await?;
-                    check_document(cdp, session, document).await?;
                     ("Input.dispatchMouseEvent", up(count))
                 } else {
                     ("Input.dispatchMouseEvent", down(count))
@@ -418,37 +419,11 @@ impl Input {
                 let delta_x = delta_x.clamp(-2000.0, 2000.0);
                 let delta_y = delta_y.clamp(-2000.0, 2000.0);
                 if delta_x == 0.0 && delta_y == 0.0 {
-                    return Ok(());
+                    return Ok((None, false));
                 }
-                if let Some(target) = private_target {
-                    // Headless Chromium can stall waiting for a raw wheel event's ACK.
-                    // Gesture distances use the opposite sign to DOM wheel deltas.
-                    // Kageha opens tabs in the background, where a gesture can ACK
-                    // without scrolling. Activate only the selected private tab.
-                    if bring_to_front {
-                        cdp.command(Some(session), "Page.bringToFront").await?;
-                    }
-                    check_document(cdp, session, document).await?;
-                    let gesture = scroll_gesture(x, y, delta_x, delta_y);
-                    dispatched.store(true, Ordering::Relaxed);
-                    match cdp.call(Some(session), "Input.synthesizeScrollGesture", gesture.clone()).await {
-                        Ok(_) => return Ok(()),
-                        // Chromium can reject a point in the emulated viewport
-                        // when it falls outside the headless native window.
-                        // This specific rejection happens before any gesture.
-                        Err("cdp_input_position_out_of_bounds") => {
-                            dispatched.store(false, Ordering::Relaxed);
-                            let window = cdp.call(None, "Browser.getWindowForTarget", json!({"targetId":target})).await?;
-                            let window_id = window["windowId"].as_u64().ok_or("cdp_invalid_reply")?;
-                            cdp.call(None, "Browser.setContentsSize", json!({
-                                "windowId":window_id, "width":viewport.size.width, "height":viewport.size.height,
-                            })).await?;
-                            check_document(cdp, session, document).await?;
-                            ("Input.synthesizeScrollGesture", gesture)
-                        }
-                        Err(error) => return Err(error),
-                    }
-                } else {
+                let mods = modifiers & 0x0f;
+                dispatched.store(true, Ordering::Relaxed);
+                if !prefer_dom_wheel {
                     let mut params = json!({
                         "type": "mouseWheel",
                         "button": "none",
@@ -457,12 +432,29 @@ impl Input {
                         "deltaX": delta_x,
                         "deltaY": delta_y
                     });
-                    let mods = modifiers & 0x0f;
                     if mods != 0 {
                         params["modifiers"] = json!(mods);
                     }
-                    ("Input.dispatchMouseEvent", params)
+                    if let Ok(res) = tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        cdp.call(Some(session), "Input.dispatchMouseEvent", params),
+                    )
+                    .await
+                    {
+                        res?;
+                        return Ok((None, false));
+                    }
                 }
+                // Hidden, minimized, or background Chromium windows pause compositor vsync
+                // and never ack mouseWheel; fall back to targeted DOM + WheelEvent scroll.
+                cdp.evaluate(
+                    session,
+                    Some(viewport.context),
+                    format!("{SCROLL_AT_POINT_JS}({x},{y},{delta_x},{delta_y},{mods})"),
+                    json!({"userGesture": true}),
+                )
+                .await?;
+                return Ok((None, true));
             }
             Self::Move { x, y, buttons, modifiers } => {
                 viewport.point(x, y)?;
@@ -485,46 +477,21 @@ impl Input {
                 }
                 ("Input.dispatchMouseEvent", params)
             }
-            Self::Drag { x, y, to_x, to_y } => {
-                viewport.point(x, y)?;
-                viewport.point(to_x, to_y)?;
-                dispatched.store(true, Ordering::Relaxed);
-                cdp.call(Some(session), "Input.dispatchMouseEvent", json!({
-                    "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1,
-                })).await?;
-                for step in 1..=8 {
-                    check_document(cdp, session, document).await?;
-                    let progress = step as f64 / 8.0;
-                    cdp.call(
-                        Some(session),
-                        "Input.dispatchMouseEvent",
-                        json!({
-                            "type": "mouseMoved", "x": x + (to_x - x) * progress,
-                            "y": y + (to_y - y) * progress, "button": "left", "buttons": 1,
-                        }),
-                    )
-                    .await?;
-                }
-                check_document(cdp, session, document).await?;
-                (
-                    "Input.dispatchMouseEvent",
-                    json!({"type": "mouseReleased", "x": to_x, "y": to_y,
-                    "button": "left", "buttons": 0, "clickCount": 1}),
-                )
-            }
-            Self::Type { text } if !text.is_empty() && text.len() <= 4096 => {
+            Self::Type { text } if !text.is_empty() && text.len() <= 65_536 => {
                 ("Input.insertText", json!({"text": text}))
             }
             Self::Press { key } => {
                 let key = Key::parse(&key)?;
                 dispatched.store(true, Ordering::Relaxed);
                 key.send(cdp, session, true).await?;
-                return key.send(cdp, session, false).await;
+                key.send(cdp, session, false).await?;
+                return Ok((None, false));
             }
-            Self::KeyUp { key } => {
-                let key = Key::parse(&key)?;
+            Self::Copy => {
                 dispatched.store(true, Ordering::Relaxed);
-                return key.send(cdp, session, false).await;
+                let reply = cdp.evaluate(session, Some(viewport.context), READ_SELECTION_JS, json!({"userGesture": true})).await?;
+                let text = reply["result"]["value"].as_str().unwrap_or("").to_owned();
+                return Ok(((!text.is_empty()).then_some(text), false));
             }
             Self::Navigate { url } => {
                 let trimmed = url.trim();
@@ -560,15 +527,14 @@ impl Input {
                     .get((index + offset) as usize)
                     .and_then(|e| e["id"].as_i64());
                 let Some(entry) = entry else {
-                    return Ok(());
+                    return Ok((None, false));
                 };
                 ("Page.navigateToHistoryEntry", json!({"entryId": entry}))
             }
-            Self::Focus => ("Page.bringToFront", json!({})),
             Self::FocusCode => {
                 dispatched.store(true, Ordering::Relaxed);
                 let reply = cdp.evaluate(session, Some(viewport.context), FOCUS_CODE_FIELD, json!({})).await?;
-                return if reply["result"]["value"] == true { Ok(()) } else { Err("verification_field_missing") };
+                return if reply["result"]["value"] == true { Ok((None, false)) } else { Err("verification_field_missing") };
             }
             _ => return Err("invalid_params"),
         };
@@ -577,39 +543,21 @@ impl Input {
         if reply.get("errorText").is_some() {
             return Err("panel_navigation_failed");
         }
-        Ok(())
+        Ok((None, false))
     }
-}
-
-pub(crate) fn mouse_click(kind: &str, x: f64, y: f64, button: &str, count: u64, modifiers: u64) -> serde_json::Value {
-    let mut params = json!({"type":kind,"x":x,"y":y,"button":button,"clickCount":count});
-    if modifiers != 0 {
-        params["modifiers"] = json!(modifiers);
-        params["buttons"] = json!(if kind == "mousePressed" { 1 } else { 0 });
-    }
-    params
 }
 
 pub(crate) fn mouse_button_event(kind: &str, x: f64, y: f64, button: &str, count: u64, buttons: u64, modifiers: u64) -> serde_json::Value {
-    let mut params = mouse_click(kind, x, y, button, count, modifiers);
-    params["buttons"] = json!(buttons);
+    let mut params = json!({"type":kind,"x":x,"y":y,"button":button,"clickCount":count,"buttons":buttons});
+    if modifiers != 0 {
+        params["modifiers"] = json!(modifiers);
+    }
     params
 }
 
 pub(crate) fn scroll_gesture(x: f64, y: f64, dx: f64, dy: f64) -> serde_json::Value {
     json!({"x":x, "y":y, "xDistance":-dx, "yDistance":-dy,
         "gestureSourceType":"mouse", "preventFling":true, "speed":100000})
-}
-
-async fn check_document(cdp: &mut Cdp, session: &str, document: Option<&str>) -> Result<()> {
-    if let Some(document) = document {
-        let frame = cdp.command(Some(session), "Page.getFrameTree")
-            .await?;
-        if frame["frameTree"]["frame"]["loaderId"] != document {
-            return Err("document_changed");
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -652,8 +600,10 @@ mod tests {
         assert!(matches!(mv, Input::Move { buttons: 0, modifiers: 2, .. }));
         let wheel: Input = serde_json::from_value(json!({"action": "wheel", "x": 10, "y": 20, "delta_x": 0, "delta_y": 120, "modifiers": 1})).unwrap();
         assert!(matches!(wheel, Input::Wheel { modifiers: 1, .. }));
-        let keyup: Input = serde_json::from_value(json!({"action": "keyup", "key": "Shift"})).unwrap();
-        assert!(matches!(keyup, Input::KeyUp { .. }));
+        let copy: Input = serde_json::from_value(json!({"action": "copy"})).unwrap();
+        assert!(matches!(copy, Input::Copy));
+        assert!(serde_json::from_value::<Input>(json!({"action": "cut"})).is_err());
+        assert!(serde_json::from_value::<Input>(json!({"action": "keyup", "key": "Shift"})).is_err());
     }
 
     #[test]

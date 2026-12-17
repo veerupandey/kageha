@@ -5,7 +5,7 @@ use super::*;
         use kageha_runtime::test_support::{ScriptedModel, text_reply, tool_call, tool_calls_reply};
         let fixture = Fixture::for_turn("lean-autonomous", "Read missing.txt and report the result", 2);
         let host = fixture.tools(main_persona(Value::Null));
-        let prompt = crate::ui_prompt::for_turn_with_profile(&host, Profile::Lean).unwrap().unwrap();
+        let prompt = crate::ui_prompt::for_turn(&host, Profile::Lean).unwrap();
         let model = ScriptedModel::new([
             tool_calls_reply([tool_call("missing", "read_file", json!({"path":"missing.txt"}))]),
             text_reply("missing.txt does not exist."),
@@ -61,7 +61,7 @@ use super::*;
         use kageha_runtime::test_support::{ScriptedModel, text_reply, tool_call, tool_calls_reply};
         let fixture = Fixture::for_turn("guided-autonomy", "Discover tools and write a note", 4);
         let host = fixture.tools(main_persona(Value::Null));
-        let prompt = crate::ui_prompt::for_turn_with_profile(&host, Profile::Guided).unwrap().unwrap();
+        let prompt = crate::ui_prompt::for_turn(&host, Profile::Guided).unwrap();
         let model = ScriptedModel::new([
             tool_calls_reply([tool_call("discover", "discover_capabilities", json!({"query":"knowledge_list"}))]),
             tool_calls_reply([tool_call("write", "write_file", json!({"path":"outputs/note.md","content":"Authorized note"}))]),
@@ -80,7 +80,9 @@ use super::*;
         assert!(offered.iter().all(ui_prompt_budget::guided_core_tool));
         let full = host.specs();
         assert!(offered.len() < full.iter().filter(|tool| ui_prompt_budget::core_tool(tool)).count());
-        assert_eq!(offered.len(), full.iter().filter(|tool| ui_prompt_budget::guided_core_tool(tool)).count());
+        assert!(offered.len() < full.iter().filter(|tool| ui_prompt_budget::guided_core_tool(tool)).count());
+        assert!(offered.iter().any(|tool| tool["function"]["name"] == "write_file"));
+        assert!(!offered.iter().any(|tool| tool["function"]["name"] == "browser"));
         for request in &requests {
             let systems: Vec<_> = request.messages.iter().filter(|message| message["role"] == "system").collect();
             assert_eq!(systems.iter().filter(|message| message["content"].as_str().unwrap().contains(crate::ui_prompt::GUIDED_NOTE)).count(), 1);
@@ -256,6 +258,24 @@ use super::*;
         crate::agent_host::DatabaseState::open(connection).unwrap()
     }
 
+    #[cfg(all(feature = "computer", target_os = "macos"))]
+    #[test]
+    fn live_messages_project_one_pair_even_when_input_transcription_arrives_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = events_db_from(Connection::open(dir.path().join("chat.sqlite")).unwrap());
+        db.lock().unwrap().execute_batch("CREATE UNIQUE INDEX live_request ON native_chat_turns(chat_id,request_id)").unwrap();
+        let persona = json!({"id":"main","name":"Kageha"});
+        live_message(&db, "chat", "live-test", &persona, "assistant", "Done").unwrap();
+        live_message(&db, "chat", "live-test", &persona, "user", "Switch tabs").unwrap();
+        let conn = db.lock().unwrap();
+        let snapshot = session(&conn, "chat").unwrap().unwrap();
+        assert_eq!(snapshot["messages"][0]["text"], "Switch tabs");
+        assert_eq!(snapshot["messages"][1]["text"], "Done");
+        assert_eq!(snapshot["messages"][1]["speaker"]["id"], "main");
+        assert_eq!(snapshot["turns"].as_array().unwrap().len(), 1);
+        assert!(snapshot["active_turn"].is_null());
+    }
+
     #[test]
     fn startup_backfills_only_missing_terminal_events() {
         let db = events_db();
@@ -356,12 +376,12 @@ use super::*;
         {
             let c = db.lock().unwrap();
             c.execute("INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES ('chat','request','Original request','running')", []).unwrap();
-            for id in ["received", "pending"] {
-                c.execute("INSERT INTO ui_runtime_steering VALUES ('run',?,?,'Repeated follow-up')", params![id, turn]).unwrap();
+            for (id, atts) in [("received", r#"["inputs/a.png"]"#), ("pending", r#"["inputs/b.png"]"#)] {
+                c.execute("INSERT INTO ui_runtime_steering(run,id,turn,body,attachments) VALUES ('run',?,?,'Repeated follow-up',?)", params![id, turn, atts]).unwrap();
             }
         }
         for id in ["received", "before-publication"] {
-            emit(&db, "chat", &turn, "event", json!({"kind":"user_inject","payload":{"message_id":id,"message":"Repeated follow-up"}})).unwrap();
+            emit(&db, "chat", &turn, "event", json!({"kind":"user_inject","payload":{"message_id":id,"message":"Repeated follow-up","attachments":["inputs/a.png"]}})).unwrap();
         }
         let c = db.lock().unwrap();
         for status in ["running", "failed"] {
@@ -371,8 +391,8 @@ use super::*;
             let snapshot = session(&c, "chat").unwrap().unwrap();
             let rows = snapshot["messages"].as_array().unwrap();
             assert_eq!(rows[0]["text"], "Original request");
-            let followups: Vec<_> = rows.iter().filter(|r| r["steering"].is_string()).map(|r| (r["message_id"].as_str().unwrap(), r["steering"].as_str().unwrap())).collect();
-            assert_eq!(followups, [("received","applied"),("before-publication","applied"),("pending","pending")]);
+            let followups: Vec<_> = rows.iter().filter(|r| r["steering"].is_string()).map(|r| (r["message_id"].as_str().unwrap(), r["steering"].as_str().unwrap(), r["attachments"][0].as_str().unwrap())).collect();
+            assert_eq!(followups, [("received","applied","inputs/a.png"),("before-publication","applied","inputs/a.png"),("pending","pending","inputs/b.png")]);
             if status == "running" {
                 assert_eq!(snapshot["live_user_message"], "Original request");
                 assert_eq!(rows.len(), 4);

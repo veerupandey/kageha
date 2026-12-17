@@ -35,7 +35,8 @@ function widgetAssetUrl(ref: string, sessionId: string): string | null {
   const raw = decoder.value.trim();
   try {
     const url = new URL(raw, `${window.location.origin}/`);
-    if (url.origin === window.location.origin && /^\/api\/(?:sessions\/[^/]+\/files\/|project\/file(?:$|\/))/.test(url.pathname)) {
+    const ownSession = `/api/sessions/${encodeURIComponent(sessionId)}/files/`;
+    if (url.origin === window.location.origin && (url.pathname.startsWith(ownSession) || /^\/api\/project\/file(?:$|\/)/.test(url.pathname))) {
       return `${url.pathname}${url.search}`;
     }
   } catch { return null; }
@@ -177,26 +178,18 @@ export function SandboxedWidgetFrame({
   const initialHeight = typeof data.height === "number" ? Math.max(80, Math.min(maxHeight, data.height)) : inline ? 260 : 360;
   const [measuredHeight, setMeasuredHeight] = useState<number>(initialHeight);
 
-  const actions = useMemo<DeclaredAction[]>(() => {
-    return (Array.isArray(data.actions) ? data.actions : []).flatMap((item) => {
-      if (!item || typeof item !== "object") return [];
-      const rec = item as Record<string, unknown>;
-      const id = typeof rec.id === "string" ? rec.id : "";
-      const label = typeof rec.label === "string" ? rec.label : "";
-      return /^[\w-]{1,64}$/.test(id) && label
-        ? [{ id, label, style: typeof rec.style === "string" ? rec.style : undefined }]
-        : [];
-    });
-  }, [data.actions]);
+  const actions = useMemo<DeclaredAction[]>(() => (Array.isArray(data.actions) ? data.actions : []).flatMap((item) => {
+    const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+    const id = typeof rec?.id === "string" ? rec.id : "", label = typeof rec?.label === "string" ? rec.label : "";
+    return /^[\w-]{1,64}$/.test(id) && label ? [{ id, label, style: typeof rec?.style === "string" ? rec.style : undefined }] : [];
+  }), [data.actions]);
 
   const assetsKey = useMemo(() => {
     const normalized: DeclaredAsset[] = (Array.isArray(data.assets) ? data.assets : []).flatMap((item) => {
-      if (!item || typeof item !== "object") return [];
-      const rec = item as Record<string, unknown>;
-      return typeof rec.key === "string" && typeof rec.path === "string" ? [{ key: rec.key, path: rec.path }] : [];
+      const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
+      return typeof rec?.key === "string" && typeof rec?.path === "string" ? [{ key: rec.key, path: rec.path }] : [];
     });
-    const inline = localMediaRefs(html, sessionId).map((ref) => ({ key: `ref:${ref}`, path: ref }));
-    return JSON.stringify([...normalized, ...inline]);
+    return JSON.stringify([...normalized, ...localMediaRefs(html, sessionId).map((ref) => ({ key: `ref:${ref}`, path: ref }))]);
   }, [data.assets, html, sessionId]);
 
   const hasDeclaredAssets = assetsKey !== "[]";
@@ -211,48 +204,36 @@ export function SandboxedWidgetFrame({
       return;
     }
     let cancelled = false;
-    const controller = new AbortController();
-    const createdUrls: string[] = [];
+    const controller = new AbortController(), createdUrls: string[] = [];
     const requests = new Map<string, Promise<string | null>>();
-    void Promise.all(
-      list.map(async (asset) => {
-        const url = widgetAssetUrl(asset.path, sessionId) ?? resolveSessionAssetUrl(asset.path, sessionId);
-        if (!url) return null;
-        let pending = requests.get(url);
-        if (!pending) {
-          pending = (async () => {
-            try {
-              const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
-              if (!res.ok) return null;
-              const blob = await res.blob();
-              if (cancelled) return null;
-              if (blob.size <= MAX_INLINE_DATA_URL_BYTES) {
-                const dataUrl = await blobToDataUrl(blob, res.headers.get("content-type"));
-                return cancelled ? null : dataUrl;
-              }
-              const blobUrl = URL.createObjectURL(blob);
-              createdUrls.push(blobUrl);
-              return blobUrl;
-            } catch { return null; }
-          })();
-          requests.set(url, pending);
-        }
-        const blobUrl = await pending;
-        return blobUrl ? [asset.key, blobUrl] as const : null;
-      }),
-    ).then((entries) => {
-      if (cancelled) {
-        createdUrls.forEach((u) => URL.revokeObjectURL(u));
-        return;
+    void Promise.all(list.map(async (asset) => {
+      const url = widgetAssetUrl(asset.path, sessionId) ?? resolveSessionAssetUrl(asset.path, sessionId);
+      if (!url) return { key: asset.key, path: asset.path, url: null };
+      let pending = requests.get(url);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            const res = await fetch(url, { credentials: "same-origin", signal: controller.signal });
+            if (!res.ok) return null;
+            const blob = await res.blob();
+            if (cancelled) return null;
+            if (blob.size <= MAX_INLINE_DATA_URL_BYTES) return await blobToDataUrl(blob, res.headers.get("content-type"));
+            const blobUrl = URL.createObjectURL(blob);
+            createdUrls.push(blobUrl);
+            return blobUrl;
+          } catch { return null; }
+        })();
+        requests.set(url, pending);
       }
-      setResolvedAssets(Object.fromEntries(entries.filter((e): e is readonly [string, string] => Boolean(e))));
+      return { key: asset.key, path: asset.path, url: await pending };
+    })).then((entries) => {
+      if (cancelled) { createdUrls.forEach((u) => URL.revokeObjectURL(u)); return; }
+      const failed = entries.filter((e) => !e.url).map((e) => e.path);
+      setResolvedAssets(Object.fromEntries(entries.filter((e): e is { key: string; path: string; url: string } => Boolean(e.url)).map((e) => [e.key, e.url])));
+      if (failed.length) setWidgetError(`Failed to load asset: ${failed.slice(0, 3).join(", ")}`);
       setAssetsHydratedKey(hydrationKey);
     });
-    return () => {
-      cancelled = true;
-      controller.abort();
-      createdUrls.forEach((u) => URL.revokeObjectURL(u));
-    };
+    return () => { cancelled = true; controller.abort(); createdUrls.forEach((u) => URL.revokeObjectURL(u)); };
   }, [assetsKey, sessionId, hydrationKey]);
 
   const assetsReady = !hasDeclaredAssets || assetsHydratedKey === hydrationKey;

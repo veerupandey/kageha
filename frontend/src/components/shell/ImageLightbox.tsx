@@ -1,16 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Download, ExternalLink, X, ZoomIn, ZoomOut } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 
 export function ImageLightbox() {
   const image = useAppStore((s) => s.lightboxImage);
-  const close = useAppStore((s) => s.closeLightbox);
+  const closeLightbox = useAppStore((s) => s.closeLightbox);
   const [zoomed, setZoomed] = useState(false);
   const [svgScale, setSvgScale] = useState<number | null>(null);
   const [loadError, setLoadError] = useState(false);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const svgHostRef = useRef<HTMLDivElement>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  // Replacing the embedded SVG on zoom discards the node being resized.
+  const markup = useMemo(() => image?.svg ? { __html: image.svg } : undefined, [image?.svg]);
+  const close = useCallback(() => {
+    setZoomed(false);
+    setSvgScale(null);
+    closeLightbox();
+  }, [closeLightbox]);
 
   const stepSvgZoom = (delta: number) =>
     setSvgScale((s) => Math.min(4, Math.max(0.5, Number(((s ?? 1) + delta).toFixed(2)))));
@@ -25,8 +33,6 @@ export function ImageLightbox() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        setZoomed(false);
-        setSvgScale(null);
         close();
       } else if (image.svg && (event.key === "+" || event.key === "=")) {
         event.preventDefault();
@@ -75,11 +81,7 @@ export function ImageLightbox() {
       aria-modal="true"
       aria-label={title}
       className="fixed inset-0 z-50 flex flex-col bg-[var(--bg)]/95 text-[var(--text)] backdrop-blur-sm"
-      onClick={() => {
-        setZoomed(false);
-        setSvgScale(null);
-        close();
-      }}
+      onClick={close}
     >
       <header
         className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg-subtle)] px-4 py-2.5"
@@ -155,11 +157,7 @@ export function ImageLightbox() {
           <button
             ref={closeBtnRef}
             type="button"
-            onClick={() => {
-              setZoomed(false);
-              setSvgScale(null);
-              close();
-            }}
+            onClick={close}
             aria-label="Close fullscreen preview"
             title="Close (Esc)"
             className="ml-1 flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--text)] transition hover:bg-[var(--surface-hover)]"
@@ -186,7 +184,7 @@ export function ImageLightbox() {
             className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 shadow-2xl ${
               svgScale === null ? "flex h-full w-full items-center justify-center" : "m-auto w-max"
             }`}
-            dangerouslySetInnerHTML={{ __html: image.svg }}
+            dangerouslySetInnerHTML={markup}
           />
         ) : loadError ? (
           <div

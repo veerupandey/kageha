@@ -115,22 +115,41 @@ impl Registry {
         let db = Connection::open(path).map_err(sql)?;
         db.busy_timeout(std::time::Duration::from_secs(2))
             .map_err(sql)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS skill_schema(version INTEGER NOT NULL);")
+        db.execute_batch("PRAGMA synchronous=FULL;").map_err(sql)?;
+        let has_schema: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_schema')",
+                [],
+                |r| r.get(0),
+            )
             .map_err(sql)?;
-        let version: Option<u64> = db
-            .query_row("SELECT version FROM skill_schema LIMIT 1", [], |r| r.get(0))
-            .optional()
-            .map_err(sql)?;
+        let version: Option<i64> = if has_schema {
+            db.query_row("SELECT version FROM skill_schema LIMIT 1", [], |r| r.get(0))
+                .optional()
+                .map_err(sql)?
+        } else {
+            None
+        };
         if version.is_some_and(|v| v != 1) {
             return Err(error("Unsupported skill registry version"));
         }
-        db.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;BEGIN IMMEDIATE;
-        INSERT INTO skill_schema SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM skill_schema);
-        CREATE TABLE IF NOT EXISTS skills(name TEXT PRIMARY KEY,revision INTEGER NOT NULL,body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS skill_versions(name TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(name,revision));
-        CREATE TABLE IF NOT EXISTS skill_resources(name TEXT NOT NULL,revision INTEGER NOT NULL,path TEXT NOT NULL,hash TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(name,revision,path));
-        CREATE TABLE IF NOT EXISTS skill_imports(source TEXT NOT NULL,name TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(source,name));
-        CREATE TABLE IF NOT EXISTS skill_import_snapshots(source TEXT NOT NULL,name TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(source,name));COMMIT;").map_err(sql)?;
+        if version != Some(1) {
+            db.execute_batch("PRAGMA journal_mode=WAL;BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS skill_schema(version INTEGER NOT NULL);
+            INSERT INTO skill_schema SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM skill_schema);
+            CREATE TABLE IF NOT EXISTS skills(name TEXT PRIMARY KEY,revision INTEGER NOT NULL,body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS skill_versions(name TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,PRIMARY KEY(name,revision));
+            CREATE TABLE IF NOT EXISTS skill_resources(name TEXT NOT NULL,revision INTEGER NOT NULL,path TEXT NOT NULL,hash TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(name,revision,path));
+            CREATE TABLE IF NOT EXISTS skill_imports(source TEXT NOT NULL,name TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(source,name));
+            CREATE TABLE IF NOT EXISTS skill_import_snapshots(source TEXT NOT NULL,name TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(source,name));COMMIT;").map_err(sql)?;
+            let post: Option<i64> = db
+                .query_row("SELECT version FROM skill_schema LIMIT 1", [], |r| r.get(0))
+                .optional()
+                .map_err(sql)?;
+            if post != Some(1) {
+                return Err(error("Unsupported skill registry version"));
+            }
+        }
         Ok(Self { db })
     }
     pub fn get(&self, name: &str) -> io::Result<Option<Record>> {
@@ -150,6 +169,34 @@ impl Registry {
             return Err(error("Skill registry exceeds catalog limits"));
         }
         Ok(records.into_iter().filter(|r| !r.deleted).collect())
+    }
+    /// Returns non-deleted skills that are pinned globally or named in `extra_names`,
+    /// avoiding full-catalog deserialization on the turn hot path.
+    pub fn list_pinned(&self, extra_names: &[&str]) -> io::Result<Vec<Record>> {
+        let mut q = self
+            .db
+            .prepare("SELECT body FROM skills WHERE json_extract(body, '$.pinned') = 1 ORDER BY name LIMIT 1025")
+            .map_err(sql)?;
+        let mut records: Vec<Record> = q
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql)?
+            .map(|v| serde_json::from_str(&v.map_err(sql)?).map_err(sql))
+            .collect::<io::Result<Vec<Record>>>()?
+            .into_iter()
+            .filter(|r| !r.deleted)
+            .collect();
+        for name in extra_names {
+            if records.iter().any(|r| r.skill.name == *name) {
+                continue;
+            }
+            if let Some(record) = record_at(&self.db, name).map_err(sql)? {
+                if !record.deleted {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|a, b| a.skill.name.cmp(&b.skill.name));
+        Ok(records)
     }
     pub fn install(
         &mut self,

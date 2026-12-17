@@ -1,9 +1,7 @@
 import { create } from "zustand";
 import { api, ApiError, makeClientRequestId } from "../lib/api";
 import {
-  clearComposerRecovery, consumeLogoutCookie, flushComposerDraftPersistence, hasNewLogoutBroadcast,
-  isComposerAttemptPersisted, LOGOUT_BROADCAST_KEY, persistComposerDrafts, restoreComposerDrafts,
-  schedulePersistComposerDrafts, type StoredAttempt,
+  clearComposerRecovery, consumeLogoutCookie, persistComposerDrafts, restoreComposerDrafts,
 } from "../lib/composerDraftStorage";
 import { globalEventBus } from "../lib/eventBus";
 import { SessionStream } from "../lib/sessionStream";
@@ -106,8 +104,12 @@ function meterFromBudget(payload: Record<string, unknown>, turnId?: string): Tur
   const number = (key: string) => typeof payload[key] === "number" && Number.isFinite(payload[key]) ? Math.max(0, payload[key] as number) : undefined;
   return {
     turnId, modelCalls: number("used_model_calls") ?? 0, maxModelCalls: number("max_model_calls"),
-    inputTokens: number("reported_input_tokens") ?? 0, outputTokens: number("reported_output_tokens") ?? 0,
-    cachedTokens: number("cached_tokens") ?? 0, contextTokens: number("last_call_input_tokens"),
+    inputReports: number("input_usage_calls"), outputReports: number("output_usage_calls"),
+    cacheReports: number("cache_usage_calls"),
+    inputTokens: number("input_usage_calls") === 0 ? undefined : number("reported_input_tokens"),
+    outputTokens: number("output_usage_calls") === 0 ? undefined : number("reported_output_tokens"),
+    cachedTokens: number("cache_usage_calls") === 0 ? undefined : number("cached_tokens"),
+    contextTokens: number("last_call_input_tokens"),
     costUsd: number("cost_usd"), activeMs: number("active_duration_ms"), updatedAt: Date.now(),
   };
 }
@@ -211,7 +213,7 @@ function classifyToolForRightPanel(card: ToolCall, currentLiveMode: LiveMode): {
 }
 
 function buildTracesFromEvents(events: Array<Record<string, unknown>>): Record<string, TurnTrace> {
-  const byTurn: Record<string, { toolsById: Record<string, ToolCall>; toolOrder: string[]; timeline: WorkTimelineEntry[]; reasoning: string; minStart?: number; maxEnd?: number; taskPlan?: TaskPlan }> = {};
+  const byTurn: Record<string, { toolsById: Record<string, ToolCall>; toolOrder: string[]; timeline: WorkTimelineEntry[]; reasoning: string; durationSec?: number; taskPlan?: TaskPlan }> = {};
   const ensure = (turnId: string) => (byTurn[turnId] ??= { toolsById: {}, toolOrder: [], timeline: [], reasoning: "" });
 
   for (const ev of events) {
@@ -227,9 +229,10 @@ function buildTracesFromEvents(events: Array<Record<string, unknown>>): Record<s
         b.timeline.push({ kind: "tool", id: card.id });
       }
       b.toolsById[card.id] = { ...b.toolsById[card.id], ...card };
-      if (typeof card.started_at === "number") b.minStart = b.minStart === undefined ? card.started_at : Math.min(b.minStart, card.started_at);
-      const endTs = card.finished_at ?? card.started_at;
-      if (typeof endTs === "number") b.maxEnd = b.maxEnd === undefined ? endTs : Math.max(b.maxEnd, endTs);
+    } else if (kind === "request_budget") {
+      // Tool timestamps only cover tool execution, not the whole turn.
+      const ms = (ev.payload as { active_duration_ms?: unknown } | null)?.active_duration_ms;
+      if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) ensure(turnId).durationSec = ms / 1000;
     } else if (kind === "assistant_progress" && ev.payload && typeof ev.payload === "object") {
       const payload = ev.payload as Record<string, unknown>;
       const text = typeof payload.text === "string" ? payload.text.trim() : "";
@@ -256,8 +259,8 @@ function buildTracesFromEvents(events: Array<Record<string, unknown>>): Record<s
   const out: Record<string, TurnTrace> = {};
   for (const [turnId, b] of Object.entries(byTurn)) {
     const tools = b.toolOrder.map((id) => b.toolsById[id]).filter(Boolean);
-    const durationSec = b.minStart !== undefined && b.maxEnd !== undefined && b.maxEnd > b.minStart ? b.maxEnd - b.minStart : undefined;
-    if (tools.length > 0 || b.reasoning.trim() || b.timeline.length > 0 || b.taskPlan) {
+    const durationSec = b.durationSec;
+    if (tools.length > 0 || b.reasoning.trim() || b.timeline.length > 0 || b.taskPlan || durationSec) {
       out[turnId] = { tools, reasoning: b.reasoning, ...(b.timeline.length > 0 ? { timeline: b.timeline } : {}), durationSec, taskPlan: b.taskPlan };
     }
   }
@@ -296,13 +299,13 @@ function recordAnsweredInDetail(
 }
 
 const approvalsFor = (run: SessionRun) => run.pendingApprovals ?? (run.pendingApproval ? [run.pendingApproval] : []);
+const findApproval = (run: SessionRun, id: string) => approvalsFor(run).find((a) => a.approval_id === id) ?? null;
+const isStaleApiError = (err: unknown): err is ApiError => err instanceof ApiError && (err.status === 404 || err.status === 409);
 
 function withApprovals(run: SessionRun, approvals: ApprovalRequest[]): SessionRun {
   const blocking = approvals.find((a) => a.nonblocking !== true);
   return {
-    ...run,
-    pendingApprovals: approvals,
-    pendingApproval: blocking ?? approvals[0] ?? null,
+    ...run, pendingApprovals: approvals, pendingApproval: blocking ?? approvals[0] ?? null,
     status: blocking ? "waiting_approval" : run.status === "waiting_approval" ? (run.turnId ? "streaming" : "idle") : run.status,
   };
 }
@@ -311,22 +314,15 @@ function runFromDetail(run: SessionRun, detail: SessionDetail) {
   const turnId = detail.active_turn?.turn_id ?? null;
   const sameTurn = turnId === run.turnId;
   const approval = detail.pending_approval;
-  const approvals = approvalsFor(run).filter((item) => item.approval_id !== approval?.approval_id);
-  if (approval) approvals.push(approval);
+  const approvals = approval ? [...(sameTurn && turnId ? approvalsFor(run).filter((a) => a.approval_id !== approval.approval_id && (!a.turn_id || a.turn_id === turnId)) : []), approval] : [];
   return withApprovals({
-    ...run,
-    turnId,
-    status: detail.active || turnId ? "streaming" : "idle",
+    ...run, turnId, status: detail.active || turnId ? "streaming" : "idle",
     startedAt: turnId ? (sameTurn && run.startedAt ? run.startedAt : Date.now()) : undefined,
     activityLabel: turnId && sameTurn ? run.activityLabel : null,
     liveText: turnId ? detail.live_message || (sameTurn ? run.liveText : "") : "",
     liveThinking: turnId && sameTurn ? run.liveThinking : "",
-    tools: turnId && sameTurn ? run.tools : {},
-    toolOrder: turnId && sameTurn ? run.toolOrder : [],
-    timeline: turnId && sameTurn ? (run.timeline ?? []) : [],
-    browserHandoff: turnId && !sameTurn
-      ? (run.browserHandoff?.turn_id === turnId ? run.browserHandoff : null)
-      : (run.browserHandoff ?? null),
+    tools: turnId && sameTurn ? run.tools : {}, toolOrder: turnId && sameTurn ? run.toolOrder : [], timeline: turnId && sameTurn ? (run.timeline ?? []) : [],
+    browserHandoff: turnId && !sameTurn ? (run.browserHandoff?.turn_id === turnId ? run.browserHandoff : null) : (run.browserHandoff ?? null),
     computerHandoff: turnId && !sameTurn ? null : (run.computerHandoff ?? null),
     taskPlan: detail.task_plan ?? run.taskPlan,
     inlineWidgets: turnId ? (detail.inline_widgets?.[turnId] ?? (sameTurn ? run.inlineWidgets : null)) : null,
@@ -339,10 +335,12 @@ const addApproval = (run: SessionRun, approval: ApprovalRequest) =>
   withApprovals(run, [...approvalsFor(run).filter((item) => item.approval_id !== approval.approval_id), approval]);
 
 const resolveApproval = (run: SessionRun, id: string) =>
-  withApprovals(
-    { ...run, workers: run.workers.map((w) => (w.pending_approval?.approval_id === id ? { ...w, pending_approval: null } : w)) },
-    approvalsFor(run).filter((a) => a.approval_id !== id),
-  );
+  withApprovals({ ...run, workers: run.workers.map((w) => (w.pending_approval?.approval_id === id ? { ...w, pending_approval: null } : w)) }, approvalsFor(run).filter((a) => a.approval_id !== id));
+
+const dismissApprovalInState = (s: AppState, sid: string, id: string): Partial<AppState> => ({
+  ...(s.runsById[sid] ? { runsById: { ...s.runsById, [sid]: resolveApproval(s.runsById[sid], id) } } : {}),
+  ...updateDetail(s, sid, (d) => (d.pending_approval?.approval_id === id ? { ...d, pending_approval: null } : d)),
+});
 
 function beginTurnPatch(r: SessionRun, turnId?: string) {
   const isNewTurn = Boolean(turnId && turnId !== r.turnId);
@@ -404,6 +402,14 @@ function initialSidebarOpen(): boolean {
   return true;
 }
 
+function initialHarnessMode(): "auto" | "freehand" {
+  try {
+    return localStorage.getItem("kageha.harnessMode") === "freehand" ? "freehand" : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
 function sessionIdFromLocation(): string | null {
   if (typeof window === "undefined") return null;
   const match = window.location.pathname.match(/^\/t\/([a-zA-Z0-9_-]+)/);
@@ -444,27 +450,6 @@ const traceRequests = new Map<string, symbol>();
 const traceCursors = new Map<string, number>();
 
 export const getAuthGeneration = () => authGeneration;
-
-function looksLikeVerificationCode(rawMessage: string): boolean {
-  let msg = rawMessage;
-  const trimmedStart = msg.replace(/^\p{White_Space}+/u, "");
-  const firstToken = trimmedStart.split(/\p{White_Space}+/u, 1)[0];
-  if (firstToken && firstToken.toLowerCase() === "/machine") {
-    msg = trimmedStart.slice("/machine".length).replace(/^\p{White_Space}+/u, "");
-  }
-  const line = msg.split(/\r?\n/).map((l) => l.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")).find((l) => l.length > 0);
-  if (!line) return false;
-  const lower = line.toLowerCase();
-  const prefix = ["the code is", "verification code:", "verification code", "code is", "code:", "code"]
-    .find((p) => lower.startsWith(p));
-  const rest = (prefix ? line.slice(prefix.length) : line)
-    .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
-    .replace(/\.+$/, "");
-  const grouped = rest.includes(" ") || rest.includes("-");
-  const compact = rest.replace(/[ -]/g, "");
-  return compact.length >= 4 && compact.length <= 12 && /[0-9]/.test(compact)
-    && (grouped ? /^[0-9]+$/.test(compact) : /^[a-zA-Z0-9]+$/.test(compact));
-}
 
 // Share reads only while pending; server events and explicit refreshes remain fresh.
 function sharedRead<T>(key: string, read: () => Promise<T>): Promise<T> {
@@ -522,8 +507,6 @@ function detachSessionStream() {
   stream?.stop();
 }
 
-export type ComposerAttempt = StoredAttempt;
-
 export interface ComposerDraft {
   owner: string;
   revision: number;
@@ -532,13 +515,8 @@ export interface ComposerDraft {
   uploads: number;
   submitting: boolean;
   operation?: string;
-  requestId?: string;
-  attempt?: ComposerAttempt;
   sendError?: string;
-  attachmentsOmitted?: boolean;
-  textOmitted?: boolean;
   deleting?: boolean;
-  recoveryExpiresAt?: number;
 }
 
 export const EMPTY_COMPOSER_DRAFT: ComposerDraft = {
@@ -556,32 +534,9 @@ function makeEmptyDraft(): ComposerDraft {
 
 function restoredComposerDrafts(): Record<string, ComposerDraft> {
   if (typeof window === "undefined") return {};
-  if (consumeLogoutCookie()) return {};
-  const saved = restoreComposerDrafts();
-  const out: Record<string, ComposerDraft> = {};
-  for (const [key, entry] of Object.entries(saved)) {
-    out[key] = {
-      owner: nextDraftOwner(),
-      revision: entry.revision ?? 0,
-      text: entry.text ?? "",
-      attachments: [],
-      uploads: 0,
-      submitting: false,
-      attachmentsOmitted: Boolean(entry.attachmentsOmitted),
-      textOmitted: Boolean(entry.textOmitted),
-      ...(entry.attempt ? { attempt: entry.attempt, requestId: entry.attempt.id } : {}),
-      recoveryExpiresAt: entry.expiresAt,
-    };
-  }
-  return out;
-}
-
-function syncDraftPersistence(drafts: Record<string, ComposerDraft>, urgent: boolean, onFailure: () => void): void {
-  if (urgent) {
-    if (!persistComposerDrafts(drafts)) onFailure();
-  } else {
-    schedulePersistComposerDrafts(drafts, onFailure);
-  }
+  return Object.fromEntries(
+    Object.entries(restoreComposerDrafts()).map(([key, text]) => [key, { ...makeEmptyDraft(), text }]),
+  );
 }
 
 export interface AppState {
@@ -593,13 +548,9 @@ export interface AppState {
   detailsById: Record<string, SessionDetail>; tracesBySession: Record<string, Record<string, TurnTrace>>;
   meterBySession: Record<string, TurnMeter>; uiCommandSeqBySession: Record<string, number>;
   previewBySession: Record<string, SessionPreview | null>; runsById: Record<string, SessionRun>;
-  activeSessionId: string | null; selectedModel: string | null; selectedReasoningEffort: string | null; selectedPersonaId: string;
+  activeSessionId: string | null; selectedModel: string | null; selectedReasoningEffort: string | null; selectedPersonaId: string; harnessMode: "auto" | "freehand";
   composerDrafts: Record<string, ComposerDraft>;
-  draftStorageAvailable: boolean;
-  allowSendWithoutStorage: boolean;
   updateComposerDraft: (sessionId: string | null, update: (draft: ComposerDraft) => ComposerDraft) => void;
-  unlockComposerAttempt: (sessionId: string) => void;
-  enableSendWithoutStorage: () => void;
   notifications: NotificationItem[]; workInbox: WorkInboxSnapshot;
   artifactVersion: number; liveVersion: number; toasts: ToastItem[];
   theme: ThemeMode; sidebarOpen: boolean; sidebarWidth: number; inspectorOpen: boolean; inspectorTab: InspectorTab;
@@ -626,9 +577,11 @@ export interface AppState {
   importSession: (file: File) => Promise<string | null>;
   setSessionModel: (model: string | null) => Promise<void>;
   setSessionReasoningEffort: (effort: string | null) => Promise<void>;
+  setHarnessMode: (mode: "auto" | "freehand") => void;
   setSelectedPersona: (personaId: string) => void;
   sendMessage: (text: string, opts?: { attachments?: Attachment[]; mode?: string | null; sessionId?: string; clientRequestId?: string; textRevision?: number }) => Promise<boolean>;
-  steerMessage: (text: string) => Promise<void>;
+  resumeTurn: (sessionId: string, turnId: string, opts?: { label?: string; taskPlan?: TaskPlan | null }) => Promise<boolean>;
+  steerMessage: (text: string, opts?: { attachments?: Attachment[]; messageId?: string }) => Promise<void>;
   cancelTurn: () => Promise<void>;
   decideApproval: (approvalId: string, approved: boolean, scope?: "once" | "session" | "full", reason?: string) => Promise<void>;
   answerQuestion: (
@@ -666,6 +619,7 @@ function attachSessionStream(
   set: (fn: (s: AppState) => Partial<AppState>) => void,
   get: () => AppState,
   generation = sessionGeneration,
+  fromSnapshot = false,
 ) {
   if (generation !== sessionGeneration || get().activeSessionId !== sessionId) return;
   if (activeStreamSessionId === sessionId && activeStream) return;
@@ -737,7 +691,15 @@ function attachSessionStream(
     },
     onActivity: (label, turnId) => {
       if (!matchesTurn(turnId)) return;
-      updateRun((r) => ({ ...r, activityLabel: label, status: r.status === "idle" && label?.toLowerCase().startsWith("continuing") ? "streaming" : r.status }));
+      updateRun((r) => {
+        const resuming = r.status === "idle" && Boolean(label && /^(continuing|resuming)/i.test(label));
+        if (!resuming) return { ...r, activityLabel: label };
+        const t = beginTurnPatch(r, turnId);
+        return {
+          ...r, status: "streaming", turnId: t.turnId, startedAt: t.startedAt, activityLabel: label,
+          ...(t.isNewTurn ? { liveText: "", liveThinking: "", tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null } : {}),
+        };
+      });
     },
     onToolCard: (card: ToolCall, turnId) => {
       if (!matchesTurn(turnId)) return;
@@ -779,7 +741,16 @@ function attachSessionStream(
     },
     onTaskPlan: (plan: TaskPlan) => {
       if (!matchesTurn(plan.turn_id)) return;
-      updateRun((r) => (r.taskPlan && r.taskPlan.turn_id === plan.turn_id && plan.revision < r.taskPlan.revision ? r : { ...r, taskPlan: plan }));
+      updateRun((r) => {
+        if (r.taskPlan && r.taskPlan.turn_id === plan.turn_id && plan.revision < r.taskPlan.revision) return r;
+        const starting = r.status === "idle" && Boolean(plan.turn_id && plan.turn_id !== r.turnId && plan.steps.some((s) => s.status === "in_progress"));
+        if (!starting) return { ...r, taskPlan: plan };
+        const t = beginTurnPatch(r, plan.turn_id);
+        return {
+          ...r, status: "streaming", turnId: t.turnId, startedAt: t.startedAt, taskPlan: plan,
+          ...(t.isNewTurn ? { liveText: "", liveThinking: "", tools: {}, toolOrder: [], timeline: [], error: null, failure_code: null, failure_detail: null } : {}),
+        };
+      });
     },
     onApproval: (approval) => updateRun((r) => addApproval(r, approval)),
     onApprovalResolved: (id, summary, turnId) => {
@@ -858,16 +829,17 @@ function attachSessionStream(
     onWarning: (kind, payload) => {
       if (current()) get().pushToast({ title: kind === "disk_low" ? "Disk space low" : "Component unavailable", body: String(payload.detail ?? payload.message ?? payload.reason ?? payload.component ?? ""), tone: "warning", sessionId });
     },
-    onUserInject: (message, messageId, turnId) => {
+    onUserInject: (message, messageId, turnId, attachments) => {
       if (!current()) return;
       set((s) => updateDetail(s, sessionId, (detail) => {
         const msgs = detail.messages ?? [];
         const matchIdx = msgs.findIndex(
-          (m) => m.role === "user" && ((messageId && (m.id === messageId || m.message_id === messageId)) || (m.steering === "pending" && m.text === message)),
+          (m) => m.role === "user" && (messageId ? (m.id === messageId || m.message_id === messageId) : (m.steering === "pending" && m.text === message)),
         );
+        const attPatch = attachments?.length ? { attachments } : {};
         const nextMessages = matchIdx >= 0
-          ? msgs.map((m, i) => (i === matchIdx ? { ...m, steering: "applied" as const, ...(messageId ? { message_id: messageId } : {}) } : m))
-          : [...msgs, { id: messageId ?? `inject-${Date.now()}`, message_id: messageId, turn_id: turnId, role: "user" as const, text: message, steering: "applied" as const }];
+          ? msgs.map((m, i) => (i === matchIdx ? { ...m, steering: "applied" as const, ...(messageId ? { message_id: messageId } : {}), ...attPatch } : m))
+          : [...msgs, { id: messageId ?? `inject-${Date.now()}`, message_id: messageId, turn_id: turnId, role: "user" as const, text: message, ...attPatch, steering: "applied" as const }];
         return { ...detail, messages: nextMessages };
       }));
     },
@@ -886,7 +858,10 @@ function attachSessionStream(
       const liveReasoning = finishing?.liveThinking ?? "";
       const liveTimeline = finishing?.timeline ?? [];
       const livePlan = finishing?.taskPlan?.turn_id === turnId ? finishing.taskPlan : undefined;
-      const liveDurationSec = finishing?.startedAt ? Math.max(0, (Date.now() - finishing.startedAt) / 1000) : undefined;
+      const meter = get().meterBySession[sessionId];
+      const liveDurationSec = meter?.turnId === turnId && meter.activeMs
+        ? meter.activeMs / 1000
+        : finishing?.startedAt ? Math.max(0, (Date.now() - finishing.startedAt) / 1000) : undefined;
       const payloadText = [payload?.message, payload?.answer, payload?.text].find((v): v is string => typeof v === "string" && v.length > 0) ?? "";
       const failure = {
         failure_code: typeof payload.failure_code === "string" ? payload.failure_code : null,
@@ -910,12 +885,13 @@ function attachSessionStream(
         const committedQuestions = prevRun.answeredQuestions?.length
           ? prevRun.answeredQuestions
           : prevDetail?.answered_questions?.[turnId];
-        const nextRun: SessionRun = {
-          ...prevRun, ...failure, status: hasBlockingApproval ? "waiting_approval" : "idle",
+        const waitingInput = resultStatus === "waiting_input";
+        const nextRun: SessionRun = withApprovals({
+          ...prevRun, ...failure, status: waitingInput && hasBlockingApproval ? "waiting_approval" : "idle",
           activityLabel: null, startedAt: undefined, liveText: "", liveThinking: "",
           inlineWidgets: null, answeredQuestions: [], tools: {}, toolOrder: [], timeline: [],
           ...(resultStatus === "cancelled" ? { browserHandoff: null } : {}),
-        };
+        }, waitingInput ? approvalsFor(prevRun) : []);
 
         let nextDetailsById = s.detailsById;
         if (prevDetail && (finalText || optimisticTrace || committedWidgets || committedQuestions?.length || failure.failure_code || failure.failure_detail || ["cancelled", "error", "failed", "interrupted"].includes(resultStatus))) {
@@ -999,7 +975,7 @@ function attachSessionStream(
   })());
 
   activeStream = stream;
-  stream.start(true);
+  stream.start(true, fromSnapshot);
 }
 
 async function openCreatedSession(
@@ -1023,10 +999,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   models: { models: [], all: [], default: "" }, agents: [],
   sessionsById: {}, sessionOrder: [], sessionsNextOffset: null, loadingMoreSessions: false,
   detailsById: {}, tracesBySession: {}, meterBySession: {}, uiCommandSeqBySession: {}, previewBySession: {}, runsById: {},
-  activeSessionId: null, selectedModel: null, selectedReasoningEffort: null, selectedPersonaId: "main",
+  activeSessionId: null, selectedModel: null, selectedReasoningEffort: null, selectedPersonaId: "main", harnessMode: initialHarnessMode(),
   composerDrafts: restoredComposerDrafts(),
-  draftStorageAvailable: true,
-  allowSendWithoutStorage: false,
   notifications: [], workInbox: { attention: [], recent: [] }, artifactVersion: 0, liveVersion: 0, toasts: [],
   theme: initialTheme(), sidebarOpen: initialSidebarOpen(), sidebarWidth: initialSidebarWidth(),
   inspectorOpen: false, inspectorTab: "live", liveMode: "browser", ...RESET_SESSION_UI,
@@ -1035,7 +1009,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   boot() {
     if (consumeLogoutCookie()) {
-      set({ composerDrafts: {}, draftStorageAvailable: true });
+      set({ composerDrafts: {} });
     }
     if (bootInFlight) return bootInFlight;
     if (get().booted && !get().bootError && busUnsubscribe) return Promise.resolve();
@@ -1054,8 +1028,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const runsById: Record<string, SessionRun> = {};
         let activeSessionId: string | null = null;
         const provisional = get().composerDrafts[""];
-        const restoringNewDraft = !sessionIdFromLocation()
-          && Boolean(provisional?.text || provisional?.attachmentsOmitted || provisional?.textOmitted || provisional?.attempt);
+        const restoringNewDraft = !sessionIdFromLocation() && Boolean(provisional?.text);
         if (data.active_session && !restoringNewDraft) {
           const d = data.active_session;
           activeSessionId = d.session_id;
@@ -1137,7 +1110,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             const history = get().loadSessionTraces(activeSessionId);
             if (!surfaceFocus.has(activeSessionId)) await history;
             if (generation !== sessionGeneration || request !== bootRequest) return;
-            attachSessionStream(activeSessionId, 0, set, get, generation);
+            const d = get().detailsById[activeSessionId];
+            attachSessionStream(activeSessionId, 0, set, get, generation, Boolean(d && !d.active && !d.active_turn));
             void get().syncSessionEnvironment(activeSessionId, { autoOpen: true });
           }
         }
@@ -1327,7 +1301,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         const history = get().loadSessionTraces(sessionId);
         if (!surfaceFocus.has(sessionId)) await history;
         if (generation !== sessionGeneration) return;
-        attachSessionStream(sessionId, get().runsById[sessionId]?.cursor ?? 0, set, get, generation);
+        attachSessionStream(sessionId, get().runsById[sessionId]?.cursor ?? 0, set, get, generation, !detail.active && !detail.active_turn);
         void get().syncSessionEnvironment(sessionId, { autoOpen: true });
       } catch (err) {
         if (generation !== sessionGeneration) return;
@@ -1367,7 +1341,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (selected) { detachSessionStream(); sessionGeneration += 1; }
         let chosenModel: string | null = null;
         let chosenEffort: string | null = null;
-        let urgentPersist = false;
         set((s) => {
           chosenModel = selected ? s.selectedModel : null;
           chosenEffort = selected ? s.selectedReasoningEffort : null;
@@ -1375,15 +1348,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           const hasProvisional = Boolean(
             provisional && (
               provisional.text || provisional.attachments.length || provisional.uploads
-              || provisional.submitting || provisional.requestId || provisional.attempt
-              || provisional.sendError || provisional.attachmentsOmitted || provisional.textOmitted
+              || provisional.submitting || provisional.sendError
             ),
           );
           let nextDrafts = s.composerDrafts;
           if (selected && (hasProvisional || carryPendingDraft) && provisional) {
             const { "": _drop, ...rest } = s.composerDrafts;
             nextDrafts = { ...rest, [sid]: provisional };
-            urgentPersist = Boolean(provisional.attempt || provisional.sendError);
           }
           return {
             sessionsById: {
@@ -1413,7 +1384,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             } : {}),
           };
         });
-        syncDraftPersistence(get().composerDrafts, urgentPersist, () => set({ draftStorageAvailable: false }));
+        persistComposerDrafts(get().composerDrafts);
         if (selected) {
           const needsModelSave = Boolean(chosenModel && chosenModel !== created.model_override);
           const needsEffortSave = Boolean(chosenEffort && chosenEffort !== (created.reasoning_effort ?? null));
@@ -1481,8 +1452,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   async deleteSession(sessionId, opts) {
-    if (get().composerDrafts[sessionId]?.attempt || admissions.has(sessionId)) {
-      get().pushToast({ title: "Could not delete thread", body: "Submission status is uncertain. Unlock or wait for the current request first.", tone: "warning", sessionId });
+    if (admissions.has(sessionId)) {
+      get().pushToast({ title: "Could not delete thread", body: "Wait for the current request to finish first.", tone: "warning", sessionId });
       return;
     }
     const authGen = authGeneration;
@@ -1629,6 +1600,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (modelSaves.get(sid) === promise) modelSaves.delete(sid);
   },
 
+  setHarnessMode: (harnessMode) => {
+    try { localStorage.setItem("kageha.harnessMode", harnessMode); } catch { /* ignore */ }
+    set({ harnessMode });
+  },
   setSelectedPersona: (selectedPersonaId) => set({ selectedPersonaId }),
 
   async sendMessage(text, opts) {
@@ -1639,23 +1614,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     let sessionId = get().activeSessionId;
     const isAlternateCaller = typeof opts?.textRevision !== "number";
     const hasDraftContent = (d?: ComposerDraft) => Boolean(d && (d.text || d.attachments.length || d.uploads));
+    const checkDraftBlocked = (d: ComposerDraft | undefined, toastSid?: string): boolean => {
+      if (d?.deleting) return true;
+      if (isAlternateCaller && hasDraftContent(d)) {
+        get().pushToast({ title: "Clear or send your current composer draft first", tone: "info", ...(toastSid ? { sessionId: toastSid } : {}) });
+        return true;
+      }
+      return false;
+    };
     if (opts?.sessionId && opts.sessionId !== sessionId) return false;
     if (!sessionId) {
-      const provisional = get().composerDrafts[""];
-      if (provisional?.attempt || provisional?.attachmentsOmitted || provisional?.deleting) return false;
-      if (isAlternateCaller && hasDraftContent(provisional)) {
-        get().pushToast({ title: "Clear or send your current composer draft first", tone: "info" });
-        return false;
-      }
+      if (checkDraftBlocked(get().composerDrafts[""])) return false;
       sessionId = await get().createSession({ personaId: selectedPersonaId, carryComposerDraft: true });
       if (authGen !== authGeneration || !sessionId || get().activeSessionId !== sessionId) return false;
     }
-    const existingDraft = get().composerDrafts[sessionId];
-    if (existingDraft?.attempt || existingDraft?.attachmentsOmitted || existingDraft?.deleting) return false;
-    if (isAlternateCaller && hasDraftContent(existingDraft)) {
-      get().pushToast({ title: "Clear or send your current composer draft first", tone: "info", sessionId });
-      return false;
-    }
+    if (checkDraftBlocked(get().composerDrafts[sessionId], sessionId)) return false;
     const generation = sessionGeneration;
     const current = () => authGen === authGeneration && generation === sessionGeneration && get().activeSessionId === sessionId;
     const waiting = get().runsById[sessionId]?.status;
@@ -1663,51 +1636,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     admissions.add(sessionId);
     const sid = sessionId;
     const prior = get().runsById[sid] ?? emptyRun(sid);
-    let hadBrowserHandoff = Boolean(prior.browserHandoff);
 
     try {
       while (modelSaves.has(sid)) await modelSaves.get(sid);
       if (!current()) return false;
       const postWaitDraft = get().composerDrafts[sid];
-      if (postWaitDraft?.attempt || postWaitDraft?.attachmentsOmitted || postWaitDraft?.deleting) return false;
-      if (isAlternateCaller && hasDraftContent(postWaitDraft)) {
-        get().pushToast({ title: "Clear or send your current composer draft first", tone: "info", sessionId: sid });
-        return false;
-      }
+      if (checkDraftBlocked(postWaitDraft, sid)) return false;
       const status = get().runsById[sid]?.status;
       if (status === "streaming" || status === "waiting_approval") return false;
 
-      const requestId = opts?.clientRequestId || postWaitDraft?.requestId || makeClientRequestId();
+      const requestId = opts?.clientRequestId || makeClientRequestId();
       const seededFromCall = isAlternateCaller && !hasDraftContent(postWaitDraft);
       let lockedRevision = opts?.textRevision ?? postWaitDraft?.revision ?? 0;
-      const attempt: ComposerAttempt = { id: requestId, textRevision: lockedRevision, kind: "turn" };
-      hadBrowserHandoff = Boolean(get().runsById[sid]?.browserHandoff);
 
-      get().updateComposerDraft(sid, (d) => {
-        const shouldSeed = seededFromCall && !hasDraftContent(d);
-        const nextText = shouldSeed ? text : d.text;
-        const nextRevision = nextText !== d.text ? d.revision + 1 : d.revision;
-        lockedRevision = typeof opts?.textRevision === "number" ? opts.textRevision : nextRevision;
-        attempt.textRevision = lockedRevision;
-        return {
-          ...d,
-          text: nextText,
-          attachments: shouldSeed ? (opts?.attachments ?? []) : d.attachments,
-          attempt,
-          requestId,
-          sendError: "",
-        };
-      });
-      if (!isComposerAttemptPersisted(sid, attempt) && !get().allowSendWithoutStorage) {
-        get().updateComposerDraft(sid, (d) => (d.attempt?.id === attempt.id ? { ...d, attempt: undefined } : d));
-        set({ draftStorageAvailable: false });
-        get().pushToast({
-          title: "Browser draft storage is unavailable",
-          body: "Safe sending is paused until recovery storage works or you choose fallback send.",
-          tone: "warning",
-          sessionId: sid,
+      if (seededFromCall) {
+        get().updateComposerDraft(sid, (d) => {
+          if (hasDraftContent(d)) return d;
+          lockedRevision = text !== d.text ? d.revision + 1 : d.revision;
+          return { ...d, text, attachments: opts?.attachments ?? [], sendError: "" };
         });
-        return false;
       }
 
       detachSessionStream();
@@ -1739,6 +1686,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const res = await api.startTurn({
         session_id: sid, message, model: get().selectedModel,
         ...(get().selectedReasoningEffort ? { reasoning_effort: get().selectedReasoningEffort } : {}),
+        ...(get().harnessMode !== "auto" ? { harness_mode: get().harnessMode } : {}),
         persona_id: get().selectedPersonaId,
         attachments: opts?.attachments, mode: opts?.mode ?? null, client_request_id: requestId,
       });
@@ -1756,10 +1704,6 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...cur,
           text: matched ? "" : cur.text,
           attachments: matched ? cur.attachments.filter((a) => !opts?.attachments?.includes(a)) : cur.attachments,
-          requestId: undefined,
-          attempt: undefined,
-          attachmentsOmitted: false,
-          textOmitted: false,
           sendError: "",
         };
         if (!next.text && !next.attachments.length && !next.uploads && !next.submitting) {
@@ -1776,9 +1720,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       if (res.answered_question) {
         const qid = res.answered_question;
-        const asked = previous.pendingApproval?.approval_id === qid
-          ? previous.pendingApproval
-          : (previous.pendingApprovals ?? []).find((a) => a.approval_id === qid) ?? null;
+        const asked = findApproval(previous, qid);
         const resolved = asked ? resolveApproval(previous, qid) : previous;
         const turnId = res.turn_id || resolved.turnId || undefined;
         const summary = res.summary ?? (message.trim() ? {
@@ -1831,10 +1773,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
           runsById: {
             ...s.runsById,
-            [sid]: {
+            [sid]: withApprovals({
               ...(s.runsById[sid] ?? emptyRun(sid)),
               turnId, cursor, answeredQuestions: [], browserHandoff: null, computerHandoff: null,
-            },
+            }, []),
           },
         };
       });
@@ -1844,35 +1786,24 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       if (authGen !== authGeneration || (err instanceof ApiError && err.status === 401)) return false;
       const error = err instanceof Error ? err.message : "Failed to send message";
-      const reliableRejection = err instanceof ApiError
-        && !hadBrowserHandoff
-        && !looksLikeVerificationCode(message)
-        && ((err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 408 && err.status !== 429)
-          || (err.status === 503 && err.admission === "rejected"));
       const restoredRun: SessionRun = prior.status === "streaming" ? { ...prior, status: "idle" } : prior;
       set((s) => {
         const existing = s.composerDrafts[sid];
         const cur = existing ?? makeEmptyDraft();
         const shouldSeed = !existing && typeof opts?.textRevision !== "number";
         const seededText = shouldSeed ? text : cur.text;
-        const seededAtts = shouldSeed ? (opts?.attachments ?? []) : cur.attachments;
         const nextDraft: ComposerDraft = {
           ...cur,
           text: seededText,
           revision: seededText !== cur.text ? cur.revision + 1 : cur.revision,
-          attachments: seededAtts,
+          attachments: shouldSeed ? (opts?.attachments ?? []) : cur.attachments,
           sendError: error,
-          ...(reliableRejection ? { attempt: undefined, requestId: undefined, recoveryExpiresAt: Date.now() + 24 * 60 * 60 * 1000 } : {}),
         };
-        const optPrefix = `optimistic-req-${cur.requestId ?? opts?.clientRequestId ?? ""}`;
         const prevDetail = s.detailsById[sid];
         const nextDetailsById = prevDetail && prevDetail.messages.some((m) => m.id?.startsWith("optimistic-req-"))
           ? {
               ...s.detailsById,
-              [sid]: {
-                ...prevDetail,
-                messages: prevDetail.messages.filter((m) => m.id !== optPrefix && !m.id?.startsWith("optimistic-req-")),
-              },
+              [sid]: { ...prevDetail, messages: prevDetail.messages.filter((m) => !m.id?.startsWith("optimistic-req-")) },
             }
           : s.detailsById;
         return {
@@ -1881,31 +1812,87 @@ export const useAppStore = create<AppState>((set, get) => ({
           runsById: { ...s.runsById, [sid]: restoredRun },
         };
       });
-      if (!persistComposerDrafts(get().composerDrafts)) set({ draftStorageAvailable: false });
+      persistComposerDrafts(get().composerDrafts);
       if (current()) attachSessionStream(sid, prior.cursor, set, get, generation);
-      get().pushToast({ title: reliableRejection ? "Send rejected" : "Send failed", body: error, tone: "error", sessionId: sid });
+      get().pushToast({ title: "Send failed", body: error, tone: "error", sessionId: sid });
       return false;
     } finally {
       admissions.delete(sid);
     }
   },
 
-  async steerMessage(text) {
+  async resumeTurn(sessionId, turnId, opts) {
+    const authGen = authGeneration, generation = sessionGeneration;
+    const current = () => authGen === authGeneration && generation === sessionGeneration && get().activeSessionId === sessionId;
+    const status = get().runsById[sessionId]?.status;
+    if (!current() || openingSessions.has(sessionId) || admissions.has(sessionId) || status === "streaming" || status === "waiting_approval") return false;
+    admissions.add(sessionId);
+    const prior = get().runsById[sessionId] ?? emptyRun(sessionId);
+    const label = opts?.label?.trim() || "Continue from checkpoint";
+    const srcPlan = opts?.taskPlan?.steps?.length ? opts.taskPlan : null;
+    const carriedPlan: TaskPlan | null = srcPlan ? (() => {
+      const steps = srcPlan.steps.map((s) => (s.status === "failed" ? { ...s, status: "in_progress" as const } : { ...s }));
+      if (!steps.some((s) => s.status === "in_progress")) {
+        const idx = steps.findIndex((s) => s.status === "pending");
+        if (idx >= 0) steps[idx] = { ...steps[idx], status: "in_progress" };
+      }
+      const active = steps.find((s) => s.status === "in_progress");
+      return {
+        ...srcPlan, turn_id: undefined, revision: (srcPlan.revision ?? 0) + 1, steps, total: steps.length,
+        done: steps.filter((s) => s.status === "done").length, focus: active ? `Resuming: ${active.label}` : srcPlan.focus, finished_ms: null,
+      };
+    })() : null;
+    try {
+      detachSessionStream();
+      bumpEnvSyncEpoch(sessionId);
+      set((s) => ({ runsById: { ...s.runsById, [sessionId]: {
+        ...prior, status: "streaming", turnId: null, startedAt: Date.now(), liveText: "", liveThinking: "",
+        activityLabel: carriedPlan?.focus || "Resuming from checkpoint…", taskPlan: carriedPlan,
+        inlineWidgets: null, tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null,
+      } } }));
+      const res = await api.startTurn({
+        session_id: sessionId, message: label, resume_turn_id: turnId, model: get().selectedModel,
+        ...(get().selectedReasoningEffort ? { reasoning_effort: get().selectedReasoningEffort } : {}),
+        ...(get().harnessMode !== "auto" ? { harness_mode: get().harnessMode } : {}),
+        persona_id: get().selectedPersonaId,
+      });
+      if (authGen !== authGeneration || !res.turn_id) return false;
+      const cursor = res.after_sequence ?? prior.cursor, nextTurnId = res.turn_id;
+      set((s) => {
+        const cur = s.runsById[sessionId] ?? emptyRun(sessionId);
+        return { runsById: { ...s.runsById, [sessionId]: withApprovals({
+          ...cur, turnId: nextTurnId, cursor, answeredQuestions: [],
+          taskPlan: cur.taskPlan ? { ...cur.taskPlan, turn_id: nextTurnId } : null,
+        }, []) } };
+      });
+      if (current()) attachSessionStream(sessionId, cursor, set, get, generation);
+      return true;
+    } catch (err) {
+      if (authGen !== authGeneration) return false;
+      set((s) => ({ runsById: { ...s.runsById, [sessionId]: { ...prior, status: "idle" } } }));
+      get().pushToast({ title: "Could not resume", body: err instanceof Error ? err.message : "Could not resume task", tone: "error", sessionId });
+      if (current()) attachSessionStream(sessionId, prior.cursor, set, get, generation, true);
+      return false;
+    } finally { admissions.delete(sessionId); }
+  },
+
+  async steerMessage(text, opts) {
     const authGen = authGeneration;
     const sid = get().activeSessionId;
     const trimmed = text.trim();
-    if (!sid || !trimmed) return;
+    const attachments = opts?.attachments ?? [];
+    if (!sid || (!trimmed && !attachments.length)) return;
     const turnId = get().runsById[sid]?.turnId ?? null;
-    const clientMsgId = makeClientRequestId();
+    const clientMsgId = opts?.messageId || makeClientRequestId();
     set((s) => updateDetail(s, sid, (detail) => ({
       ...detail,
       messages: [...(detail.messages ?? []), {
         id: clientMsgId, message_id: clientMsgId, turn_id: turnId ?? undefined,
-        role: "user", text: trimmed, steering: "pending",
+        role: "user", text: trimmed, ...(attachments.length ? { attachments } : {}), steering: "pending",
       }],
     })));
     try {
-      const res = await api.steerTurn(sid, trimmed, turnId, clientMsgId);
+      const res = await api.steerTurn(sid, trimmed, turnId, clientMsgId, attachments);
       if (authGen !== authGeneration) return;
       const messageId = res.message_id ?? clientMsgId;
       if (messageId !== clientMsgId) {
@@ -1916,10 +1903,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } catch (err) {
       if (authGen === authGeneration) {
-        set((s) => updateDetail(s, sid, (detail) => ({
-          ...detail,
-          messages: (detail.messages ?? []).filter((m) => m.id !== clientMsgId),
-        })));
+        set((s) => updateDetail(s, sid, (detail) => ({ ...detail, messages: (detail.messages ?? []).filter((m) => m.id !== clientMsgId) })));
       }
       throw err;
     }
@@ -1937,28 +1921,34 @@ export const useAppStore = create<AppState>((set, get) => ({
   async decideApproval(approvalId, approved, scope = "once", reason) {
     const sid = get().activeSessionId;
     const prevRun = sid ? get().runsById[sid] : undefined;
-    if (sid && prevRun) {
-      set((s) => (s.runsById[sid] ? { runsById: { ...s.runsById, [sid]: resolveApproval(s.runsById[sid], approvalId) } } : {}));
-    }
+    if (sid && prevRun) set((s) => (s.runsById[sid] ? { runsById: { ...s.runsById, [sid]: resolveApproval(s.runsById[sid], approvalId) } } : {}));
     try {
       await api.decideApproval(approvalId, approved, scope, reason);
     } catch (err) {
-      if (sid && prevRun) {
-        set((s) => ({ runsById: { ...s.runsById, [sid]: prevRun } }));
+      if (isStaleApiError(err)) {
+        if (sid) set((s) => dismissApprovalInState(s, sid, approvalId));
+        get().pushToast({ title: err.message || "This approval is no longer pending", tone: "info", sessionId: sid ?? undefined });
+        return;
       }
+      if (sid && prevRun) set((s) => ({ runsById: { ...s.runsById, [sid]: prevRun } }));
       throw err;
     }
   },
 
   async answerQuestion(sessionId, questionId, payload) {
     const authGen = authGeneration;
-    const res = await api.answerQuestion(sessionId, questionId, payload);
+    let res;
+    try { res = await api.answerQuestion(sessionId, questionId, payload); } catch (err) {
+      if (authGen === authGeneration && isStaleApiError(err)) {
+        set((s) => dismissApprovalInState(s, sessionId, questionId));
+        if (payload.skip) return;
+      }
+      throw err;
+    }
     if (authGen !== authGeneration) return;
     set((s) => {
       const run = s.runsById[sessionId] ?? emptyRun(sessionId);
-      const asked = run.pendingApproval?.approval_id === questionId
-        ? run.pendingApproval
-        : (run.pendingApprovals ?? []).find((a) => a.approval_id === questionId) ?? null;
+      const asked = findApproval(run, questionId);
       const nextRun = resolveApproval(run, questionId);
       const turnId = res.turn_id || run.turnId || asked?.turn_id || undefined;
       const summary = res.summary ?? null;
@@ -2075,14 +2065,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => ({
         ...(target ? routeSurface(s, target, "agent", turnId) : { inspectorOpen: true }),
         ...(s.activeSessionId && command.preview ? { previewBySession: { ...s.previewBySession, [s.activeSessionId]: command.preview } } : {}),
-        ...(path ? { selectedFilePath: path, selectedFileLine: line ?? null } : {}),
-        ...(block_id ? { selectedCanvasCardId: block_id, canvasFocusNonce: s.canvasFocusNonce + 1 } : {}),
+        ...(target === "files" && path ? { selectedFilePath: path, selectedFileLine: line ?? null, artifactVersion: s.artifactVersion + 1 } : {}),
+        ...(target === "canvas" && block_id ? { selectedCanvasCardId: block_id, canvasFocusNonce: s.canvasFocusNonce + 1 } : {}),
         ...(inspectorMode === "wide" && collapseSidebar(1700) ? { sidebarOpen: false } : {}),
         ...layout,
       }));
-    }
-    if (sessionId && action !== "close" && (surface === "preview" || command.preview || command.preview_dir || command.preview_port)) {
-      void get().loadSessionPreview(sessionId);
+      if (sessionId && (target === "preview" || command.preview || command.preview_dir || command.preview_port)) {
+        void get().loadSessionPreview(sessionId);
+      }
     }
   },
   openFileInInspector: (path, line = null) => set((s) => ({ ...routeSurface(s, "files"), selectedFilePath: path, selectedFileLine: line })),
@@ -2091,39 +2081,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   setActiveView: (activeView) => set({ activeView }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
-  setComposerDraft: (text) => get().updateComposerDraft(get().activeSessionId, (d) => ({ ...d, text: text ?? "", requestId: undefined, sendError: "" })),
+  setComposerDraft: (text) => get().updateComposerDraft(get().activeSessionId, (d) => ({ ...d, text: text ?? "", sendError: "" })),
   updateComposerDraft(sessionId, update) {
     const key = sessionId ?? "";
-    let urgent = false;
     set((s) => {
       const prev = s.composerDrafts[key] ?? makeEmptyDraft();
       const updated = update(prev);
-      const edited = updated.text !== prev.text || updated.attachments !== prev.attachments;
-      const unlocked = Boolean(prev.attempt) && !updated.attempt;
       const revision = updated.text !== prev.text ? prev.revision + 1 : updated.revision;
-      const next: ComposerDraft = {
-        ...updated,
-        owner: updated.owner || prev.owner || nextDraftOwner(),
-        revision,
-        ...((edited || unlocked) ? { recoveryExpiresAt: Date.now() + 24 * 60 * 60 * 1000 } : {}),
-      };
-      urgent = Boolean(next.attempt) !== Boolean(prev.attempt)
-        || next.sendError !== prev.sendError
-        || next.deleting !== prev.deleting
-        || Boolean(prev.attachmentsOmitted && !next.attachmentsOmitted);
-      const isEmpty = !next.attempt && !next.text && !next.attachments.length && !next.uploads
-        && !next.submitting && !next.requestId && !next.attachmentsOmitted && !next.textOmitted && !next.sendError && !next.deleting;
+      const next: ComposerDraft = { ...updated, owner: updated.owner || prev.owner || nextDraftOwner(), revision };
+      const isEmpty = !next.text && !next.attachments.length && !next.uploads && !next.submitting && !next.sendError && !next.deleting;
       return {
         composerDrafts: isEmpty ? withoutEntry(s.composerDrafts, key) : { ...s.composerDrafts, [key]: next },
       };
     });
-    syncDraftPersistence(get().composerDrafts, urgent, () => set({ draftStorageAvailable: false }));
-  },
-  unlockComposerAttempt(sessionId) {
-    get().updateComposerDraft(sessionId, (d) => ({ ...d, attempt: undefined, requestId: undefined, sendError: "" }));
-  },
-  enableSendWithoutStorage() {
-    set({ allowSendWithoutStorage: true });
+    persistComposerDrafts(get().composerDrafts);
   },
   pushToast(toast) {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2167,18 +2138,9 @@ function invalidateAuthState() {
   openingSessions.clear();
   admissions.clear();
   clearComposerRecovery();
-  useAppStore.setState({ composerDrafts: {}, loadingSessionId: null, draftStorageAvailable: true });
+  useAppStore.setState({ composerDrafts: {}, loadingSessionId: null });
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("pagehide", flushComposerDraftPersistence);
-  window.addEventListener("beforeunload", flushComposerDraftPersistence);
   window.addEventListener("kageha-auth-changed", invalidateAuthState);
-  window.addEventListener("storage", (event) => {
-    if (event.key === LOGOUT_BROADCAST_KEY && event.newValue && hasNewLogoutBroadcast()) invalidateAuthState();
-  });
-  window.addEventListener("focus", () => { if (hasNewLogoutBroadcast()) invalidateAuthState(); });
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && hasNewLogoutBroadcast()) invalidateAuthState();
-  });
 }

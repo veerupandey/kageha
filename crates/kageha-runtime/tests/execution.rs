@@ -523,6 +523,16 @@ fn steering_discards_an_obsolete_tool_reply_before_dispatch() {
         model.requests()[1].messages.last().unwrap()["content"],
         "new direction"
     );
+    // Exhausted model budget must not drain steering without another model step.
+    let model = ScriptedModel::from_json(vec![json!({"content":"final"})]);
+    let tools = FakeTools::new();
+    tools.queue_steering(vec![]);
+    tools.queue_steering(vec![]);
+    tools.queue_steering(vec!["late steer".into()]);
+    let mut one_step = start();
+    one_step.max_model_calls = 1;
+    assert_eq!(execute_turn(one_step, &model, &tools, &Control { cancelled: &cancel, deadline: None }, |_| Ok(())).unwrap(), "final");
+    assert_eq!(tools.checkpoint().unwrap()[0]["content"], "late steer");
 }
 #[test]
 fn repeated_tool_ids_cannot_dispatch_twice() {
@@ -1163,4 +1173,42 @@ fn persistence_enforces_its_call_cap_and_preserves_the_active_budget_clock() {
         assert_eq!(model.inner.requests().len(), 2);
         assert_eq!(tools.call_ids(), ["a", "b"]);
     }
+}
+
+#[test]
+fn empty_model_replies_retry_up_to_three_times_and_fail_honestly_on_exhaustion() {
+    let tools = tools();
+    let cancelled = AtomicBool::new(false);
+    let control = Control { cancelled: &cancelled, deadline: None };
+
+    // Recovers cleanly after 2 consecutive empty replies without duplicating the recovery prompt.
+    let recovering = ScriptedModel::from_json([
+        json!({"content": ""}),
+        json!({"content": "   "}),
+        json!({"content": "Recovered answer"}),
+    ]);
+    let mut begin = start();
+    begin.max_model_calls = 5;
+    let answer = execute_turn(begin, &recovering, &tools, &control, |_| Ok(())).unwrap();
+    assert_eq!(answer, "Recovered answer");
+    assert_eq!(recovering.requests().len(), 3);
+    let harness_prompts = recovering.requests()[2]
+        .messages
+        .iter()
+        .filter(|m| m["content"].as_str().is_some_and(|s| s.contains("previous reply was empty")))
+        .count();
+    assert_eq!(harness_prompts, 1);
+
+    // Exhausting empty retries returns an explicit error instead of fabricating "Done.".
+    let exhausted = ScriptedModel::from_json([
+        json!({"content": ""}),
+        json!({"content": null}),
+        json!({"content": "  "}),
+        json!({"content": ""}),
+    ]);
+    let mut begin2 = start();
+    begin2.max_model_calls = 6;
+    let err = execute_turn(begin2, &exhausted, &tools, &control, |_| Ok(())).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(exhausted.requests().len(), 4);
 }

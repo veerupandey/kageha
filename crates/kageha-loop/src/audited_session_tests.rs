@@ -116,6 +116,7 @@ impl Fixture {
             media_preferences: Value::Null,
             browser_constraints: Value::Null,
             scheduled: false,
+            goal_mode: false,
             headless_ui: false,
             unattended_email: false,
             scheduled_team_coordinator: false,
@@ -124,6 +125,7 @@ impl Fixture {
             spilled_outputs: Default::default(),
             attachments: Default::default(),
             catalog_cache: Default::default(),
+            connector_api: None,
         }
     }
 
@@ -241,7 +243,7 @@ macro_rules! delegate_tools {
     fn read_cache(&self, call: &kageha_runtime::execution::ToolCall) -> crate::ui_read_cache::Plan { self.tools.read_cache(call) }
     fn dispatch_access(&self, call: &kageha_runtime::execution::ToolCall) -> std::io::Result<kageha_runtime::execution::DispatchAccess> { self.tools.dispatch_access(call) }
     fn specs(&self) -> Vec<serde_json::Value> { self.tools.specs() }
-    fn steering(&self) -> std::io::Result<Vec<String>> { self.tools.steering() }
+    fn steering(&self) -> std::io::Result<Vec<serde_json::Value>> { self.tools.steering() }
     };
 }
 pub(crate) use delegate_tools;
@@ -298,4 +300,87 @@ fn identical_gmail_reads_are_served_from_the_read_cache() {
     let hit = tool_json(&frames, "gmail-37");
     assert_eq!((hit["cached"].clone(), hit["subject"].clone()), (json!(true), json!("Seequent interview: system design round")), "{hit}");
     assert_eq!(message, audited_answer());
+}
+
+/// Shared HTTP `/api/chat/send` + scripted OpenAI-compatible provider harness used by
+/// turn-failure and attachment-replay integration tests.
+pub(crate) struct HttpChatHarness {
+    pub session: Fixture,
+    pub requests: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    provider: std::sync::Arc<crate::http::Server>,
+    pub api: std::sync::Arc<crate::http::Server>,
+}
+impl std::ops::Deref for HttpChatHarness {
+    type Target = Fixture;
+    fn deref(&self) -> &Self::Target { &self.session }
+}
+impl HttpChatHarness {
+    pub(crate) fn new(chat: &str, models: &[(&str, bool)], responder: impl Fn(&str) -> &'static str + Send + Sync + 'static) -> Self {
+        use std::io::Read;
+        let session = Fixture::session(chat);
+        let provider = std::sync::Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
+        let url = format!("http://{}/v1/chat/completions", provider.server_addr());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (incoming, seen) = (provider.clone(), requests.clone());
+        std::thread::spawn(move || {
+            for mut request in incoming.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let answer = responder(&body);
+                seen.lock().unwrap().push(serde_json::from_str(&body).unwrap_or(Value::Null));
+                let reply = json!({"choices":[{"message":{"role":"assistant","content":answer}}]}).to_string();
+                let header = crate::http::Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = request.respond(crate::http::Response::from_string(reply).with_header(header));
+            }
+        });
+        let connection = session.db.lock().unwrap();
+        for (id, vision) in models {
+            crate::ui_store::put(&connection, "model", id, json!({"id":id,"provider":"environment",
+                "model":id,"base_url":url,"protocol":"openai_compat","vision":vision})).unwrap();
+        }
+        drop(connection);
+        let api = std::sync::Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
+        let (incoming, served, project) = (api.clone(), session.db.clone(), session.project.clone());
+        let controls: crate::webui::Controls = std::sync::Arc::new(std::sync::Mutex::new(Default::default()));
+        std::thread::spawn(move || {
+            for request in incoming.incoming_requests() {
+                let (db, controls, project) = (served.clone(), controls.clone(), project.clone());
+                std::thread::spawn(move || { let _ = crate::webui::handle(request, db, controls, &project); });
+            }
+        });
+        Self { session, requests, provider, api }
+    }
+    pub(crate) fn upload_jpeg(&self, id: usize, name: &str, bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let relative = format!("inputs/{id:032x}-{name}");
+        let root = crate::ui_uploads::root(&self.db, &self.chat).unwrap();
+        std::fs::create_dir_all(root.join("inputs")).unwrap();
+        std::fs::write(root.join(&relative), bytes).unwrap();
+        self.db.lock().unwrap().execute(
+            "INSERT INTO ui_uploads(chat_id,path,filename,mime,sha256,size) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![self.chat, relative, name, "image/jpeg", format!("{:x}", Sha256::digest(bytes)), bytes.len()],
+        ).unwrap();
+        relative
+    }
+    pub(crate) fn post_send(&self, body: &Value, timeout_secs: u64) -> (u16, Value) {
+        use std::io::{Read, Write};
+        let body = body.to_string();
+        let address = self.api.server_addr().to_ip().unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(timeout_secs))).unwrap();
+        write!(stream, "POST /api/chat/send HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        (head.split_whitespace().nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap_or(json!(body)))
+    }
+}
+impl Drop for HttpChatHarness {
+    fn drop(&mut self) {
+        self.api.unblock();
+        self.provider.unblock();
+        if let Ok(host) = crate::runtime_host::get(&self.db) {
+            let _ = host.supervisor.shutdown();
+        }
+    }
 }

@@ -50,11 +50,16 @@ fn host_context_and_boolean_arguments_cannot_be_relaxed_by_model_input() {
         submit_target: true,
         ..Default::default()
     };
-    for tool in ["browser_fill", "browser_click", "browser_upload"] {
-        assert_eq!(classify(tool, &json!({"application_submission":false}), &checkout).0, Payment);
+    for args in [
+        json!({"action":"run","application_submission":false}),
+        json!({"action":"tab","tab_op":"open","application_submission":false}),
+        json!({"action":"handoff","application_submission":false}),
+    ] {
+        assert_eq!(classify("browser", &args, &checkout).0, Payment);
     }
     let normal = ClassifyContext::default();
-    assert_eq!(classify("browser_click", &json!({"application_submission":true}), &normal).0, FormSubmit);
+    assert_eq!(classify("browser", &json!({"action":"run","application_submission":true}), &normal).0, FormSubmit);
+    assert_eq!(classify("browser", &json!({"action":"run","application_submission":"true"}), &normal).0, Workspace);
     assert_eq!(classify("browser_click", &json!({"application_submission":"true"}), &normal).0, ExternalWrite);
 }
 

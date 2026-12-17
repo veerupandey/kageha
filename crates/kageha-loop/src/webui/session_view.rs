@@ -63,25 +63,29 @@ pub(crate) fn session_for_transfer(db: &Connection, chat: &str) -> crate::ui_sto
 /// Show delivery receipts on the initial snapshot, including those emitted before
 /// the runtime has published its terminal steering history.
 pub(super) fn steering_messages(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<Vec<Value>> {
+    let push = |out: &mut Vec<Value>, id: Option<String>, text: String, raw_att: Option<String>, state: &str| {
+        let mut msg = json!({"role":"user","text":text,"turn_id":turn,"steering":state,"message_id":id});
+        let atts: Vec<String> = raw_att.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if !atts.is_empty() { msg["attachments"] = json!(atts); }
+        out.push(msg);
+    };
     let mut receipts = db.prepare(
-        "SELECT json_extract(payload,'$.payload.message_id'),json_extract(payload,'$.payload.message')
+        "SELECT json_extract(payload,'$.payload.message_id'),json_extract(payload,'$.payload.message'),json_extract(payload,'$.payload.attachments')
          FROM ui_events WHERE chat_id=? AND turn_id=? AND event='event'
          AND json_extract(payload,'$.kind')='user_inject' ORDER BY sequence")?;
     let mut messages = Vec::new();
     let mut applied = std::collections::HashSet::new();
-    for receipt in receipts.query_map(params![chat,turn], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))? {
-        let (id, text) = receipt?;
+    for receipt in receipts.query_map(params![chat,turn], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)))? {
+        let (id, text, atts) = receipt?;
         if let Some(text) = text {
             if id.as_ref().is_some_and(|id| !applied.insert(id.clone())) { continue; }
-            messages.push(json!({"role":"user","text":text,"turn_id":turn,"steering":"applied","message_id":id}));
+            push(&mut messages, id, text, atts, "applied");
         }
     }
-    let mut queued = db.prepare("SELECT id,body FROM ui_runtime_steering WHERE turn=? ORDER BY rowid")?;
-    for row in queued.query_map([turn], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (id, text) = row?;
-        if !applied.contains(&id) {
-            messages.push(json!({"role":"user","text":text,"turn_id":turn,"steering":"pending","message_id":id}));
-        }
+    let mut queued = db.prepare("SELECT id,body,attachments FROM ui_runtime_steering WHERE turn=? ORDER BY rowid")?;
+    for row in queued.query_map([turn], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
+        let (id, text, atts) = row?;
+        if !applied.contains(&id) { push(&mut messages, Some(id), text, atts, "pending"); }
     }
     Ok(messages)
 }
@@ -169,8 +173,7 @@ fn project_session_rows_with_legacy(db: &Connection, chat: &str, include_history
     };
     for (request, message, answer, native) in rows {
         let turn = turn_id(chat, &request);
-        let waiting = native == "unverified"
-            && input_wait(db, &turn)?.is_some_and(|wait| wait["state"] == "waiting");
+        let waiting = super::is_waiting_input(db, &turn, &native)?;
         let phase = if native == "running" {
             "executing"
         } else if waiting {
@@ -211,9 +214,11 @@ fn project_session_rows_with_legacy(db: &Connection, chat: &str, include_history
                 .optional()?
                 .and_then(|value| serde_json::from_str(&value).ok())
                 .unwrap_or(json!([]));
-            messages.push(
-                json!({"role":"user","text":message,"turn_id":turn,"attachments":attachments}),
-            );
+            if !request.starts_with("recover-")
+                && (!message.is_empty() || !request.starts_with("live-") || attachments.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                messages.push(json!({"role":"user","text":message,"turn_id":turn,"attachments":attachments}));
+            }
             messages.extend(steering_messages(db, chat, &turn)?);
             if native == "running" || native == crate::runtime_host::WAITING_FOR_UNLOCK {
                 continue;
@@ -230,7 +235,7 @@ fn project_session_rows_with_legacy(db: &Connection, chat: &str, include_history
                 let mut message = json!({"role":"assistant","text":answer,"turn_id":turn,
                     "result_status":if waiting {"waiting_input"} else {status(&native)},"resume":resume,
                     "speaker":{"id":persona["id"],"name":persona["name"],"avatar":persona["avatar"]},
-                    "attachments":crate::native_media::curated_chat_artifacts(db,chat,&turn)?});
+                    "attachments":crate::native_media::curated_chat_artifacts(db,chat,&turn,&answer,native == "completed")?});
                 let failure: Option<String> = db.query_row(
                     "SELECT payload FROM ui_events WHERE chat_id=? AND turn_id=? AND event IN ('done','error') ORDER BY sequence DESC LIMIT 1",
                     params![chat, turn], |row| row.get(0),
@@ -335,7 +340,6 @@ fn project_session_rows_with_legacy(db: &Connection, chat: &str, include_history
         "updated_at":updated,"pinned":pinned,"archived":archived,"messages":messages,"turns":turns,"active_turn":active,
         "status":last_status,"active":!active.is_null(),"pending_approval":pending,"lifecycle_status":lifecycle["status"],"lifecycle":lifecycle,
         "live_user_message":live_user,"live_message":live_message,"persona_id":crate::ui_store::get(db,"session-persona",chat)?.map(|v|v["id"].clone()).unwrap_or(json!("main")),
-        "todo_board":Value::Null,
         "task_plan":crate::ui_task_plan::current(db, chat, active["turn_id"].as_str().or_else(|| turns.last().and_then(|turn| turn["turn_id"].as_str())))?,
         "canvas_cards":if include_history { crate::ui_canvas::stored(db,chat)? } else { Value::Null },
         "inline_widgets":inline_widgets,
@@ -581,6 +585,7 @@ pub(super) fn safe_tool_args_preview(name: &str, args: &Value) -> Option<String>
         }
         "shell" | "remote_exec" | "remote_job" => {
             copy_str(&mut safe, "action", &["action"], 24);
+            copy_str(&mut safe, "summary", &["summary"], 80);
             if let Some(cmd) = obj.get("command").and_then(Value::as_str).and_then(safe_command_preview) {
                 safe.insert("command".into(), json!(cmd));
             }

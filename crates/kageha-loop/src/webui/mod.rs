@@ -58,7 +58,6 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::ui_channel_handoff::initialize(db)?;
     crate::ui_schedules::initialize(db)?;
     crate::ui_usage_allowance::initialize(db)?;
-    crate::ui_voice_calls::initialize(db)?;
     crate::ui_email::initialize(db)?;
     crate::ui_agents::initialize(db)?;
     crate::ui_team_log::initialize(db)?;
@@ -127,16 +126,18 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         if done.exists(params![chat, turn])? {
             continue;
         }
-        let answer: Option<String> = saved_answer.query_row([sequence], |row| row.get(0))?;
+        let answer = saved_answer.query_row([sequence], |row| row.get::<_, Option<String>>(0))?.unwrap_or_default();
         let failure_code = match native.as_str() {
             "interrupted" => Some("runtime_disconnected"),
             "cancelled" => Some("cancelled"),
             _ => None,
         };
-        let artifacts = crate::native_media::turn_artifacts(db, &chat, &turn)?;
+        let turn_paths = crate::native_media::turn_artifact_paths(db, &chat, &turn)?;
+        let waiting = is_waiting_input(db, &turn, &native)?;
+        let artifacts = crate::native_media::curate_chat_artifacts(&chat, &turn_paths, &answer, native == "completed");
         let payload = json!({"session_id":chat,"run_id":chat,"thread_id":format!("web-{chat}"),
-            "turn_id":turn,"status":status(&native),"message":answer.unwrap_or_default(),"failure_code":failure_code,
-            "artifacts":artifacts,"turn_artifacts":artifacts,
+            "turn_id":turn,"status":if waiting { "waiting_input" } else { status(&native) },"message":answer,"failure_code":failure_code,
+            "artifacts":artifacts,"turn_artifacts":turn_paths,
             "turn_artifact_hashes":crate::native_media::turn_artifact_hashes(db,&chat,&turn)?,"sources":[]});
         db.execute(
             "INSERT INTO ui_events(chat_id,turn_id,event,payload) VALUES (?,?,'done',?)",
@@ -146,8 +147,38 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub(crate) fn session_exists(db: &Connection, chat: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)", [chat], |row| row.get(0))
+}
+
 pub(crate) fn turn_id(chat: &str, request: &str) -> String {
     format!("{:x}", Sha256::digest(format!("{chat}:{request}")))[..32].to_owned()
+}
+
+#[cfg(all(feature = "computer", target_os = "macos"))]
+pub(crate) fn live_message(db: &Database, chat: &str, request: &str, persona: &Value, role: &str, text: &str) -> io::Result<()> {
+    let turn = turn_id(chat, request);
+    let user = role == "user";
+    let speaker = json!({"id":persona["id"],"name":persona["name"],"avatar":persona["avatar"]});
+    let mut conn = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+    (|| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        tx.execute("INSERT INTO native_chat_turns(chat_id,request_id,message,answer,status) VALUES (?,?,?,?,'completed')
+            ON CONFLICT(chat_id,request_id) DO UPDATE SET message=CASE WHEN excluded.message='' THEN message ELSE excluded.message END,
+            answer=COALESCE(excluded.answer,answer)", params![chat, request, if user { text } else { "" }, (!user).then_some(text)])?;
+        tx.execute("INSERT OR IGNORE INTO ui_run_specs VALUES (?,?,?)", params![chat, request, json!({"persona":speaker}).to_string()])?;
+        tx.execute("UPDATE ui_sessions SET title=COALESCE(title,?),updated_at=? WHERE id=?",
+            params![user.then(|| routes::derive_default_session_title(text, None)).flatten(), now(), chat])?;
+        if !user {
+            insert_event(&tx, chat, &turn, "message", json!({"text":text,"speaker":speaker}))?;
+            crate::runtime_host::publish_done(&tx, chat, &turn, "completed", &json!({"message":text,"speaker":speaker}))?;
+        }
+        tx.commit()
+    })().map_err(io::Error::other)?;
+    drop(conn);
+    crate::ui_session_events::notify();
+    publish_global_event(chat, &turn, "done");
+    Ok(())
 }
 
 fn status(native: &str) -> &str {
@@ -156,6 +187,10 @@ fn status(native: &str) -> &str {
         "failed" => "error",
         other => other,
     }
+}
+
+pub(crate) fn is_waiting_input(db: &Connection, turn: &str, native: &str) -> rusqlite::Result<bool> {
+    Ok(native == "unverified" && input_wait(db, turn)?.is_some_and(|wait| wait["state"] == "waiting"))
 }
 
 pub(crate) fn input_wait(db: &Connection, turn: &str) -> rusqlite::Result<Option<Value>> {
@@ -504,39 +539,24 @@ impl Read for Events {
             for row in rows {
                 let (sequence, event, payload) = row.map_err(io::Error::other)?;
                 self.cursor = sequence;
+                self.finished |= event == "done";
                 let mut payload: Value = serde_json::from_str(&payload)?;
                 if event == "tool_card" { payload = native_tool_card(sequence, &payload); }
                 payload["sequence"] = json!(sequence);
                 let frame = event_frame(sequence, &self.turn, &event, &payload);
-                if !self.reattach {
+                if self.reattach {
+                    frames.push(frame);
+                } else {
                     let wire = if event == "event" { &frame } else { &payload };
-                    bytes.extend_from_slice(
-                        format!("event: {event}\ndata: {wire}\n\n").as_bytes(),
-                    );
-                }
-                frames.push(frame);
-                if event == "done" {
-                    self.finished = true;
+                    bytes.extend_from_slice(format!("event: {event}\ndata: {wire}\n\n").as_bytes());
                 }
             }
             drop(statement);
-            self.finished |= db.query_row(
+            self.finished = self.finished || db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM ui_events WHERE chat_id=? AND turn_id=? AND event='done' AND sequence<=?)",
                 params![self.chat,self.turn,self.cursor],|row|row.get::<_,bool>(0)).map_err(io::Error::other)?;
-            if frames.is_empty() && !self.finished {
-                // Do not flood a reattached UI with the entire session while
-                // idle (especially during a long approval). Only events cause
-                // an update; heartbeats keep the connection alive at 5 Hz.
-                drop(db);
-                crate::ui_session_events::wait_for_change(observed, Duration::from_millis(1000));
-                if self.heartbeat.elapsed() < Duration::from_millis(1000) {
-                    continue;
-                }
-                self.heartbeat = std::time::Instant::now();
-                self.bytes = std::io::Cursor::new(b": heartbeat\n\n".to_vec());
-                continue;
-            }
-            if self.reattach {
+            // A reattached idle stream sends heartbeats, never the whole session.
+            if self.reattach && (self.finished || !frames.is_empty()) {
                 let needs_live = self.finished
                     || frames.iter().any(|frame| {
                         !matches!(
@@ -544,24 +564,19 @@ impl Read for Events {
                             Some("stream_item" | "status" | "request_budget")
                         )
                     });
-                if needs_live {
-                    if let Some(mut live) = session(&db, &self.chat).map_err(io::Error::other)? {
-                        let requested = live["turns"]
-                            .as_array()
+                let packet = if needs_live {
+                    session(&db, &self.chat).map_err(io::Error::other)?.map(|mut live| {
+                        let requested = live["turns"].as_array()
                             .and_then(|turns| turns.iter().find(|turn| turn["turn_id"] == self.turn))
-                            .cloned()
-                            .unwrap_or(Value::Null);
+                            .cloned().unwrap_or(Value::Null);
                         live["requested_turn"] = requested;
-                        let packet = json!({"events":frames,"live":live});
-                        bytes.extend_from_slice(
-                            format!("event: update\ndata: {packet}\n\n").as_bytes(),
-                        );
-                    }
+                        json!({"events":frames,"live":live})
+                    })
                 } else {
-                    let packet = json!({"events": frames});
-                    bytes.extend_from_slice(
-                        format!("event: update\ndata: {packet}\n\n").as_bytes(),
-                    );
+                    Some(json!({"events":frames}))
+                };
+                if let Some(packet) = packet {
+                    bytes.extend_from_slice(format!("event: update\ndata: {packet}\n\n").as_bytes());
                 }
                 if self.finished {
                     bytes.extend_from_slice(b"event: done\ndata: {}\n\n");
@@ -569,7 +584,7 @@ impl Read for Events {
             }
             drop(db);
             if bytes.is_empty() {
-                crate::ui_session_events::wait_for_change(observed, Duration::from_millis(1000));
+                crate::ui_session_events::wait_for_change(observed)?;
                 if self.heartbeat.elapsed() < Duration::from_millis(1000) {
                     continue;
                 }
@@ -593,15 +608,7 @@ fn stream(request: Request, db: Database, chat: String, turn: String, after: i64
         heartbeat: std::time::Instant::now(),
         reader: None,
     };
-    let mut writer = request.into_stream_writer(
-        200,
-        &[
-            ("Content-Type", "text/event-stream"),
-            ("Cache-Control", "no-cache, no-store"),
-            ("X-Accel-Buffering", "no"),
-        ],
-    );
-    let _ = crate::ui_session_events::write_sse_feed(&mut reader, &mut writer);
+    let _ = crate::ui_session_events::serve_sse(request, &mut reader);
 }
 
 
@@ -627,3 +634,16 @@ mod tests;
 pub(crate) use execute::execute;
 pub(crate) use routes::{form_decode, handle, public};
 pub(crate) use session_view::{session, session_for_transfer};
+
+#[cfg(test)]
+pub(crate) fn init_test_db(conn: &Connection) {
+    conn.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
+    initialize(conn).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_mem_db() -> Connection {
+    let conn = Connection::open_in_memory().unwrap();
+    init_test_db(&conn);
+    conn
+}

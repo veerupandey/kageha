@@ -9,10 +9,10 @@
     "screenshot_bytes": 5242880,
     "id_bytes": 128,
     "connections": 16,
-    "requests_per_connection": 64,
+    "requests_per_connection": 16384,
     "remembered_requests": 4096,
     "deadline_ms": 30000,
-    "idle_ms": 5000
+    "idle_ms": 60000
   },
   "$defs": {
     "ReadPageParams": {

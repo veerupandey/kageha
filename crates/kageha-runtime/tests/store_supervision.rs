@@ -294,18 +294,13 @@ fn steering_and_effect_receipts_survive_restart_without_replaying_unknown_input(
     let message = Steering {
         id: "one".into(),
         body: "revised criteria".into(),
+        attachments: vec!["inputs/a.png".into()],
     };
     store.steer("run", &message).unwrap();
     store.steer("run", &message).unwrap();
-    assert!(store
-        .steer(
-            "run",
-            &Steering {
-                id: "one".into(),
-                body: "changed".into()
-            }
-        )
-        .is_err());
+    assert!(store.steer("run", &Steering { id: "one".into(), body: "changed".into(), attachments: vec!["inputs/a.png".into()] }).is_err());
+    assert!(store.steer("run", &Steering { id: "one".into(), body: "revised criteria".into(), attachments: vec!["inputs/b.png".into()] }).is_err());
+    store.steer("run", &Steering { id: "img-only".into(), body: String::new(), attachments: vec!["inputs/b.png".into()] }).unwrap();
     assert!(store
         .effect_begin("turn-run", "unknown", "hash")
         .unwrap()
@@ -319,9 +314,16 @@ fn steering_and_effect_receipts_survive_restart_without_replaying_unknown_input(
         .unwrap();
     drop(store);
     let store = SqliteRunStore::open(&path).unwrap();
-    assert_eq!(store.steering("run").unwrap()[0].body, "revised criteria");
+    let pending = store.pending_steering("run").unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].body, "revised criteria");
+    assert_eq!(pending[0].attachments, ["inputs/a.png"]);
+    assert_eq!(pending[1].body, "");
+    assert_eq!(pending[1].attachments, ["inputs/b.png"]);
+    store.acknowledge_steering("run", &[pending[0].id.clone()]).unwrap();
+    assert_eq!(store.steering("run").unwrap().len(), 1);
     assert!(store.steering("run").unwrap().is_empty());
-    assert_eq!(store.steering_history("run").unwrap().len(), 1);
+    assert_eq!(store.steering_history("run").unwrap().len(), 2);
     assert!(matches!(
         store
             .effect_begin("turn-run", "unknown", "hash")

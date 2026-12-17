@@ -180,7 +180,7 @@ pub fn owner_profile_get(db: &Database) -> io::Result<Option<Value>> {
 enum ProfilePutError { Conflict { current_revision: i64, current_profile: Value }, Io(io::Error) }
 impl From<io::Error> for ProfilePutError { fn from(e: io::Error) -> Self { Self::Io(e) } }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn owner_profile_put(db: &Database, payload: &Value) -> io::Result<Value> {
     owner_profile_put_checked(db, payload, &crate::ui_secret_scan::VaultSecrets::new(db)).map_err(|e| match e {
         ProfilePutError::Conflict { current_revision, .. } => io::Error::new(io::ErrorKind::AlreadyExists, format!("Owner profile revision conflict (current revision {current_revision})")),

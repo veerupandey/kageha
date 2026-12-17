@@ -240,7 +240,6 @@ export interface TaskPlan {
   total: number;
   focus?: string | null;
   started_ms?: number;
-  focus_started_ms?: number;
   updated_ms?: number;
   finished_ms?: number | null;
 }
@@ -369,6 +368,7 @@ export interface ChatMessage {
   preview?: SessionPreview | null;
   attachments?: Array<Attachment | string>;
   result_status?: string;
+  resume?: { allowed?: boolean; reason?: string | null; requires_confirmation?: boolean } | null;
   failure_code?: string | null;
   failure_detail?: string | null;
   steering?: "pending" | "applied";
@@ -475,9 +475,88 @@ interface WorkInboxAttentionItem {
   detail: string;
 }
 
+export interface EvidenceRef {
+  kind: "source" | "artifact" | "screenshot" | "test" | "receipt" | string;
+  ref: string;
+  accountId?: string;
+  observedAt?: number;
+  digest?: string;
+}
+
+export interface SurfaceAction {
+  id: string;
+  blockId: string;
+  blockRevision: number;
+  label: string;
+  kind: "local" | "steer" | "operation" | string;
+  operationRef?: string;
+  review?: "none" | "required" | "standing_grant" | string;
+  expiresAt?: number;
+}
+
+export interface CanvasRevisionSummary {
+  revision: number;
+  parentRevision?: number | null;
+  branchId: string;
+  op: string;
+  changed?: string[];
+  blockCount: number;
+  title?: string | null;
+  producerRun?: string | null;
+  createdAt: number;
+}
+
+export interface CanvasBranchSummary {
+  id: string;
+  headRevision: number;
+  count: number;
+  blockCount: number;
+  updatedAt: number;
+  active: boolean;
+}
+
+export interface CanvasHistory {
+  activeBranch: string;
+  headVersion: number;
+  branches: CanvasBranchSummary[];
+  revisions: CanvasRevisionSummary[];
+}
+
+export interface WorkSurfaceSummary {
+  id: string;
+  originSession?: string;
+  originTurn?: string | null;
+  revision: number;
+  state: string;
+  title: string;
+  subtitle?: string | null;
+  actionCount?: number;
+  evidenceCount?: number;
+  evidence?: EvidenceRef[];
+  updatedAt?: number;
+}
+
+export interface WorkSurface {
+  id: string;
+  workspaceId: string;
+  origin: { sessionId: string; turnId?: string | null };
+  revision: number;
+  branchId: string;
+  state: string;
+  title: string;
+  subtitle?: string | null;
+  board: CanvasBoard;
+  actions: SurfaceAction[];
+  evidence: EvidenceRef[];
+  updatedAt: number;
+  expiresAt?: number | null;
+}
+
 export interface WorkInboxSnapshot {
   attention?: WorkInboxAttentionItem[];
   recent?: Array<Record<string, unknown>>;
+  results?: Array<Record<string, unknown>>;
+  surfaces?: WorkSurfaceSummary[];
 }
 
 export interface BootstrapResponse {
@@ -536,9 +615,12 @@ export interface TurnMeter {
   turnId?: string;
   modelCalls: number;
   maxModelCalls?: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedTokens?: number;
+  inputReports?: number;
+  outputReports?: number;
+  cacheReports?: number;
   costUsd?: number;
   /** Last model call's input tokens ≈ current context size. */
   contextTokens?: number;

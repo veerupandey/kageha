@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { Composer } from "./Composer";
+import { ThreadView } from "./ThreadView";
 import { useAppStore } from "../../store/appStore";
 import type { SessionRun } from "../../lib/types";
 
@@ -66,7 +67,7 @@ describe("Composer", () => {
     expect(screen.getAllByRole("button", { name: /Stop/ })).toHaveLength(1);
     fireEvent.change(input, { target: { value: "Focus on tests" } });
     fireEvent.click(screen.getByRole("button", { name: "Send steer" }));
-    expect(steerMessage).toHaveBeenCalledWith("Focus on tests");
+    expect(steerMessage).toHaveBeenCalledWith("Focus on tests", expect.objectContaining({ attachments: [], messageId: expect.any(String) }));
     expect((screen.getByRole("button", { name: "Send steer" }) as HTMLButtonElement).disabled).toBe(true);
     const stop = screen.getByRole("button", { name: "Stop generation" }) as HTMLButtonElement;
     expect(stop.disabled).toBe(false);
@@ -203,7 +204,7 @@ describe("Composer", () => {
             id: codexId,
             provider: "openai-codex-app",
             display_name: "GPT-6.1 Terra",
-            connection_label: "mapleveda.ca",
+            connection_label: "work.example",
             ready: true,
             request_capabilities: { reasoning_efforts: ["low", "medium", "high", "xhigh"] },
           },
@@ -221,7 +222,7 @@ describe("Composer", () => {
     // Non-reasoning model hides the effort pill.
     expect(screen.queryByRole("button", { name: /Reasoning effort/ })).toBeNull();
 
-    // Named Codex connection (mapleveda.ca) shows its advertised effort tiers.
+    // Named Codex connection (work.example) shows its advertised effort tiers.
     await act(async () => {
       useAppStore.setState({ selectedModel: codexId });
     });
@@ -246,4 +247,151 @@ describe("Composer", () => {
     expect(screen.getByRole("button", { name: /^Max/ })).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Extra high/ })).toBeNull();
   });
+});
+
+function stubLiveEnv(audioOpts?: { sampleRate?: number; state?: string; currentTime?: number }) {
+  localStorage.removeItem("kageha.livePrefs.v1");
+  const urls: string[] = [];
+  const port = { onmessage: (_event: { data: Float32Array }) => {} };
+  const send = vi.fn(), resume = vi.fn(), startSource = vi.fn(), stopSource = vi.fn();
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    send = send;
+    close = vi.fn();
+    onmessage!: (event: { data: string }) => void;
+    onclose!: (event: { code: number; reason: string }) => void;
+    static current: Socket;
+    constructor(url: string) { urls.push(url); Socket.current = this; }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => ({ active: true, getTracks: () => [] }) } });
+  vi.stubGlobal("AudioContext", class {
+    sampleRate = audioOpts?.sampleRate;
+    state = audioOpts?.state ?? "running";
+    currentTime = audioOpts?.currentTime ?? 0;
+    destination = {};
+    resume = resume; close = vi.fn();
+    audioWorklet = { addModule: vi.fn() };
+    createMediaStreamSource = () => ({ connect: vi.fn() });
+    createGain = () => ({ gain: { value: 1 }, connect: vi.fn() });
+    createBuffer = (_ch: number, len: number, sr: number) => ({ duration: len / sr, copyToChannel: vi.fn() });
+    createBufferSource = () => ({ buffer: null, connect: vi.fn(), start: startSource, stop: stopSource, onended: null });
+  });
+  vi.stubGlobal("AudioWorkletNode", class { port = port; connect = vi.fn(); });
+  useAppStore.setState({ activeSessionId: "s1", detailsById: {}, runsById: {}, meta: { brand: "Kageha", runtime: "rust", features: { live: true } } });
+  return {
+    urls, port, send, resume, startSource, stopSource, Socket,
+    emit: (event: object) => act(() => Socket.current.onmessage({ data: JSON.stringify(event) })),
+    cleanup: () => { localStorage.removeItem("kageha.livePrefs.v1"); vi.unstubAllGlobals(); },
+  };
+}
+
+it("keeps live chat through the first message, stays muted on resume and reports unexpected closes", async () => {
+  const { port, send, Socket, emit, cleanup } = stubLiveEnv();
+  try {
+    render(<ThreadView />);
+    expect(document.querySelectorAll("select")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Live settings" }));
+    fireEvent.click(screen.getByRole("button", { name: /Start muted \/ Mic mute/ }));
+    for (const buttonName of ["Start live session", "Resume live session"]) {
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: buttonName })); });
+      emit({ state: "working", role: "assistant", transcript: "Previous" });
+      expect(screen.getByText("Agent · Previous")).toBeTruthy();
+      send.mockClear();
+      for (let i = 0; i < 900; i++) port.onmessage({ data: new Float32Array(480).fill(1) });
+      expect(send).not.toHaveBeenCalled();
+      act(() => useAppStore.setState({ detailsById: { s1: { session_id: "s1", updated_at: 1, title: "Draw", messages: [{ role: "user", text: "Draw" }] } } }));
+      expect(Socket.current.close).not.toHaveBeenCalled();
+      const input = screen.getByPlaceholderText("Speak or type to steer live session…") as HTMLTextAreaElement;
+      fireEvent.change(input, { target: { value: "Next" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+      expect(send).toHaveBeenCalledWith(JSON.stringify({ text: "Next" }));
+      expect(input.value).toBe("");
+      emit({ role: "assistant", transcript: "Late" });
+      expect(screen.queryByText(/^Agent ·/)).toBeNull();
+      emit({ role: "user", typed: true, transcript: "Next" });
+      expect(screen.getByText("You · Next")).toBeTruthy();
+      if (buttonName === "Resume live session") {
+        fireEvent.click(screen.getByRole("button", { name: "Unmute microphone" }));
+        port.onmessage({ data: new Float32Array([1, -1]) });
+        expect(send).toHaveBeenCalledWith(JSON.stringify({ barge: true }));
+        expect(send).toHaveBeenLastCalledWith(new Int16Array([32767, -32767]));
+      } else emit({ state: "paused" });
+      act(() => Socket.current.onclose({ code: 1001, reason: "Going away" }));
+    }
+    expect(screen.getByText(/Live connection closed \(1001\) Going away/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss live error" }));
+    expect(screen.queryByText(/Live connection closed/)).toBeNull();
+  } finally { cleanup(); }
+});
+
+it("live settings popover persists provider/system audio flags, shows yielding/reconnecting states, and OpenAI WebRTC toggle", async () => {
+  const { urls, emit, cleanup } = stubLiveEnv();
+  try {
+    render(<ThreadView />);
+    fireEvent.click(screen.getByRole("button", { name: "Live settings" }));
+    fireEvent.click(screen.getByRole("button", { name: /System audio/ }));
+    expect(screen.getByRole("button", { name: /System audio/ }).getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "OpenAI Realtime" }));
+    expect(screen.getByRole("button", { name: /WebRTC direct audio/ })).toBeTruthy();
+    expect(JSON.parse(localStorage.getItem("kageha.livePrefs.v1") || "{}")).toMatchObject({ provider: "openai", systemAudio: true });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start live session" })); });
+    expect(urls[0]).toContain("system_audio=1");
+    expect(urls[0]).toContain("provider=openai");
+    emit({ state: "yielding", flush: true });
+    expect(screen.getByText("Yielding…")).toBeTruthy();
+    emit({ state: "reconnecting", flush: true });
+    expect(screen.getByText("Reconnecting…")).toBeTruthy();
+    emit({ state: "listening", flush: false });
+    expect(screen.getByText("Listening")).toBeTruthy();
+  } finally { cleanup(); }
+});
+
+it("does not locally barge-in on Gemini Live playback, resamples non-24kHz mic input, and resumes suspended audio", async () => {
+  const { port, send, resume, startSource, stopSource, emit, cleanup } = stubLiveEnv({ sampleRate: 48000, state: "suspended", currentTime: 1.0 });
+  try {
+    render(<ThreadView />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start live session" })); });
+    emit({ state: "listening", flush: false });
+    resume.mockClear();
+    emit({ audio: btoa("\x00\x10\x00\x20") });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(startSource).toHaveBeenCalledWith(1.025);
+    expect(screen.getByText("Speaking")).toBeTruthy();
+    send.mockClear();
+    port.onmessage({ data: new Float32Array([0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5]) });
+    expect(send).not.toHaveBeenCalledWith(JSON.stringify({ barge: true }));
+    expect(stopSource).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((send.mock.calls[0][0] as Int16Array).length).toBe(4);
+    emit({ flush: true });
+    expect(screen.getByText("Listening")).toBeTruthy();
+  } finally { cleanup(); }
+});
+
+it("syncs pointed canvas block to Live WS and reflects dual-brain visual updates", async () => {
+  const { send, emit, cleanup } = stubLiveEnv();
+  try {
+    useAppStore.setState({ selectedCanvasCardId: null, artifactVersion: 1, inspectorOpen: false, inspectorTab: "files" });
+    render(<ThreadView />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start live session" })); });
+    emit({ state: "listening", flush: false });
+    send.mockClear();
+
+    act(() => useAppStore.setState({ selectedCanvasCardId: "revenue_chart" }));
+    expect(send).toHaveBeenCalledWith(JSON.stringify({ select_block: { block_id: "revenue_chart" } }));
+    expect(screen.getByText("#revenue_chart")).toBeTruthy();
+
+    emit({ visual: "updating", generation: 1 });
+    expect(screen.getByText("Updating canvas")).toBeTruthy();
+
+    emit({ visual: "ready", generation: 1, version: 2, changed: ["revenue_chart"] });
+    expect(screen.queryByText("Updating canvas")).toBeNull();
+    expect(useAppStore.getState().artifactVersion).toBe(2);
+    expect(useAppStore.getState().inspectorOpen).toBe(true);
+    expect(useAppStore.getState().inspectorTab).toBe("canvas");
+    expect(useAppStore.getState().changedCanvasCardIds).toEqual(["revenue_chart"]);
+  } finally { cleanup(); }
 });

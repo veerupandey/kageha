@@ -119,6 +119,14 @@ fn document_worker_consumes_verified_bytes_and_has_its_own_cli() {
     let hash = snapshot.sha256;
     fs::write(&path, "changed").unwrap();
     assert!(parser.read(&path, Some(&hash), &control).is_err());
+    let large = dir.path().join("clip.mov");
+    let file = fs::File::create(&large).unwrap();
+    file.set_len(kageha_workspace::DOCUMENT_LIMIT as u64 + 1).unwrap();
+    assert!(kageha_workspace::file_snapshot(&large, None, &control).is_err());
+    assert!(kageha_workspace::attachment_snapshot(&large, None, &control).is_ok());
+    assert!(parser.read(&large, None, &control).is_err());
+    file.set_len(kageha_workspace::ATTACHMENT_LIMIT as u64 + 1).unwrap();
+    assert!(kageha_workspace::attachment_snapshot(&large, None, &control).is_err());
 }
 #[test]
 fn parser_limits_office_expansion_and_text_output() {

@@ -166,3 +166,30 @@ it("routes model progress notes, deduplicates status labels, and forwards comput
   expect(onComputerHandoff).toHaveBeenCalledWith({ state: "waiting", reason: "Desktop control is paused.", turn_id: "new" });
   expect(chunks).toEqual(["Trying direct extraction.", "Final answer."]);
 });
+
+it("ignores historical or cleared approvals during replay while preserving concurrent active-turn approvals", async () => {
+  const onApprovalsReplayed = vi.fn();
+  const [q1, q2, ap] = [
+    { approval_id: "q-old", action: "ask_human", detail: "Old?", nonblocking: true },
+    { approval_id: "q-cur", action: "ask_human", detail: "Cur?", nonblocking: true },
+    { approval_id: "ap-cur", action: "shell", detail: "Run" },
+  ];
+  const snap = (pending_approval: unknown) => frame("snapshot", { sequence: 5, live: { session_id: "s1", updated_at: 0, messages: [], active_turn: { turn_id: "t2" }, pending_approval } });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(makeSseResponse([snap(null), frame("update", { events: [event(1, "approval_required", q1, "t1"), event(2, "approval_required", q2, "t2"), event(6, "done", {}, "t2")] })])));
+  await untilDone({ onApprovalsReplayed });
+  expect(onApprovalsReplayed).not.toHaveBeenCalled();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(makeSseResponse([snap(ap), frame("update", { events: [event(1, "approval_required", q1, "t1"), event(2, "approval_required", q2, "t2"), event(3, "approval_required", ap, "t2"), event(6, "done", {}, "t2")] })])));
+  await untilDone({ onApprovalsReplayed });
+  const replayed = onApprovalsReplayed.mock.calls[0][0] as ReadonlyMap<string, unknown>;
+  expect(replayed.has("q-old")).toBe(false);
+  expect([replayed.get("q-cur"), replayed.get("ap-cur")]).toEqual([expect.objectContaining({ approval_id: "q-cur", turn_id: "t2" }), expect.objectContaining({ approval_id: "ap-cur", turn_id: "t2" })]);
+});
+
+it("forwards attachment-only user_inject events with attachment paths", async () => {
+  const onUserInject = vi.fn();
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(makeSseResponse([
+    frame("update", { events: [event(1, "user_inject", { message: "", message_id: "m1", attachments: ["inputs/a.png"] }, "t1"), event(2, "done", {}, "t1")] }),
+  ])));
+  await untilDone({ onUserInject });
+  expect(onUserInject).toHaveBeenCalledWith("", "m1", "t1", ["inputs/a.png"]);
+});

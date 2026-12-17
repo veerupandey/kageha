@@ -8,10 +8,12 @@ use std::{
 };
 pub(crate) struct DatabaseState {
     connection: Mutex<Connection>,
+    reader: Option<Mutex<Connection>>,
     /// The file path that keys batched stream chunks; `None` for in-memory databases.
     pub(crate) events_key: Option<String>,
     pub(crate) profiles: Arc<dyn Repository>,
     pub(crate) route_health: Arc<kageha_models::RouteHealth>,
+    pub(crate) vault_cache: Mutex<Option<crate::ui_secret_scan::CachedVault>>,
 }
 impl DatabaseState {
     pub(crate) fn open(connection: Connection) -> io::Result<Database> {
@@ -97,11 +99,14 @@ impl DatabaseState {
             )
             .map_err(io::Error::other)?;
         let events_key = crate::ui_event_buffer::key(&connection);
+        let reader = open_wal_reader(&connection).map(Mutex::new);
         Ok(Arc::new(Self {
             events_key,
             connection: Mutex::new(connection),
+            reader,
             profiles,
             route_health: Arc::new(kageha_models::RouteHealth::new()),
+            vault_cache: Mutex::new(None),
         }))
     }
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Connection>> {
@@ -110,6 +115,27 @@ impl DatabaseState {
         // using the recovered connection while the failed turn is reported.
         Ok(self.connection.lock().unwrap_or_else(|poison| poison.into_inner()))
     }
+    pub(crate) fn read_lock(&self) -> LockResult<MutexGuard<'_, Connection>> {
+        match &self.reader {
+            Some(reader) => Ok(reader.lock().unwrap_or_else(|poison| poison.into_inner())),
+            None => self.lock(),
+        }
+    }
+}
+
+fn open_wal_reader(connection: &Connection) -> Option<Connection> {
+    let path = connection.path().filter(|p| !p.is_empty() && *p != ":memory:")?;
+    let mode: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)).ok()?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return None;
+    }
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let reader = Connection::open_with_flags(path, flags).ok()?;
+    let _ = reader.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = reader.execute_batch(
+        "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=268435456;",
+    );
+    Some(reader)
 }
 
 #[cfg(test)]

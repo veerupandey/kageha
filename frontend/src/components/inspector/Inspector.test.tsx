@@ -67,6 +67,7 @@ beforeEach(() => {
   });
   vi.spyOn(api, "listSessionFiles").mockResolvedValue({ files: [{ path: "src/main.rs", name: "main.rs", mime: "text/plain" }] });
   vi.spyOn(api, "getSessionCanvas").mockResolvedValue({ canvas_cards: [] });
+  vi.spyOn(api, "getCanvasHistory").mockResolvedValue({ activeBranch: "main", headVersion: 0, branches: [], revisions: [] });
   vi.spyOn(api, "json").mockResolvedValue({ bindingId: "b1", url: "https://example.org", tabs: [] });
   vi.spyOn(api, "getComputerState").mockResolvedValue({ provider: "local_mac", available: true, connected: false, lockedBy: null });
   vi.spyOn(api, "getComputerPreview").mockResolvedValue({ status: "error", error: { message: "No selected window" } });
@@ -168,7 +169,8 @@ describe("unified inspector", () => {
     await waitFor(() => expect(fetchFile).toHaveBeenCalledWith("/api/project/file?path=README.md", expect.anything()));
     act(() => useAppStore.setState({ selectedFilePath: "src/main.rs" }));
     await waitFor(() => expect(fetchFile).toHaveBeenLastCalledWith("/api/sessions/s1/files/src/main.rs", expect.anything()));
-    expect(fetchFile).toHaveBeenCalledTimes(2);
+    expect(fetchFile).toHaveBeenCalledWith("/api/sessions/s1/workspace/lineage?path=src%2Fmain.rs", expect.anything());
+    expect(fetchFile).toHaveBeenCalledTimes(3);
   });
 
   it("uses the parent directory for nested HTML and hides app preview for root HTML", async () => {
@@ -206,6 +208,83 @@ describe("unified inspector", () => {
     expect(scroll).toHaveBeenCalledTimes(3);
     delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
     expect(screen.queryByRole("heading", { name: "Board" })).toBeNull();
+  });
+
+  it("toggles visual pointing selection when clicking a Canvas card", async () => {
+    vi.mocked(api.getSessionCanvas).mockResolvedValue({ canvas_cards: {
+      version: 2, layout: { mode: "bento" }, blocks: [
+        { id: "kpi_rev", type: "markdown", title: "Revenue", data: { text: "$120k" } },
+      ],
+    } });
+    useAppStore.setState({ selectedCanvasCardId: null });
+    render(<CanvasInspector />);
+    const card = (await screen.findByText("$120k")).closest("[data-block-id]") as HTMLElement;
+    fireEvent.click(card);
+    expect(useAppStore.getState().selectedCanvasCardId).toBe("kpi_rev");
+    expect(screen.getByText("Selected")).toBeTruthy();
+    fireEvent.click(card);
+    expect(useAppStore.getState().selectedCanvasCardId).toBeNull();
+  });
+
+  it("scrubs Canvas history, compares competing branches side-by-side, promotes a winner, and pins as Personal App", async () => {
+    vi.mocked(api.getSessionCanvas).mockResolvedValue({ canvas_cards: {
+      version: 3, title: "Q4 Plan", layout: { mode: "bento" }, blocks: [
+        { id: "main_b", type: "markdown", title: "Main Draft", data: { text: "Main v3 content" } },
+      ],
+    } });
+    vi.mocked(api.getCanvasHistory).mockResolvedValue({
+      activeBranch: "main",
+      headVersion: 3,
+      branches: [
+        { id: "main", headRevision: 3, count: 2, blockCount: 1, updatedAt: 300, active: true },
+        { id: "option-b", headRevision: 2, count: 1, blockCount: 1, updatedAt: 200, active: false },
+      ],
+      revisions: [
+        { revision: 1, branchId: "main", op: "set", blockCount: 1, createdAt: 100 },
+        { revision: 2, branchId: "option-b", op: "set", blockCount: 1, createdAt: 200 },
+        { revision: 3, branchId: "main", op: "upsert", blockCount: 1, createdAt: 300 },
+      ],
+    });
+    vi.spyOn(api, "getCanvasRevision").mockImplementation(async (_sid, rev) => ({
+      revision: rev,
+      branchId: rev === 2 ? "option-b" : "main",
+      createdAt: rev * 100,
+      board: {
+        version: rev,
+        blocks: [{ id: `b${rev}`, type: "markdown", data: { text: rev === 1 ? "Historical v1" : rev === 2 ? "Minimal Option B" : "Main v3 content" } }],
+      },
+    }));
+    const restoreSpy = vi.spyOn(api, "restoreCanvas").mockResolvedValue({ ok: true, version: 4, branch: "main", board: { version: 4, blocks: [] } });
+    const pinSpy = vi.spyOn(api, "pinCanvasAsApp").mockResolvedValue({
+      ok: true,
+      surface: { id: "app-1", workspaceId: "default", origin: { sessionId: "s1" }, revision: 1, branchId: "main", state: "pinned_app", title: "Q4 Plan", board: { version: 3, blocks: [] }, actions: [], evidence: [], updatedAt: 400 },
+    });
+    vi.spyOn(api, "getWorkInbox").mockResolvedValue({ attention: [], results: [], surfaces: [] });
+
+    render(<CanvasInspector />);
+    await screen.findByText("Main v3 content");
+
+    // Time-travel scrub to v1
+    fireEvent.click(screen.getByRole("button", { name: /History \(3\)/ }));
+    fireEvent.change(screen.getByRole("slider", { name: "Scrub canvas revisions" }), { target: { value: "0" } });
+    await screen.findByText("Historical v1");
+    fireEvent.click(screen.getByRole("button", { name: "Latest" }));
+    await screen.findByText("Main v3 content");
+
+    // Side-by-side Branch Compare auto-widens panel + Promote winner restores default mode
+    expect(useAppStore.getState().inspectorMode).toBe("default");
+    fireEvent.click(screen.getByRole("button", { name: /Compare \(2\)/ }));
+    expect(useAppStore.getState().inspectorMode).toBe("wide");
+    await screen.findByText("Minimal Option B");
+    const promoteButtons = screen.getAllByRole("button", { name: "Promote winner" });
+    fireEvent.click(promoteButtons[1]);
+    await waitFor(() => expect(restoreSpy).toHaveBeenCalledWith("s1", { branch: "option-b", promote: true }));
+    expect(useAppStore.getState().inspectorMode).toBe("default");
+
+    // Keep as Personal App
+    fireEvent.click(screen.getByRole("button", { name: "Keep as App" }));
+    await waitFor(() => expect(pinSpy).toHaveBeenCalledWith({ session_id: "s1", title: "Q4 Plan" }));
+    await screen.findByText("Saved to Desk");
   });
 
   it("keeps preview content and primary actions visible with secondary controls in overflow", async () => {
@@ -474,12 +553,15 @@ describe("browser protocol", () => {
     await screen.findByText("1 file");
   });
 
-  it("uses live-ws and input ws, preserves metadata, and sends fenced keyboard input including Tab and keyup", async () => {
+  it("uses live-ws and input ws, preserves metadata, and sends fenced keyboard/safe-cut clipboard input without duplicate keyup", async () => {
+    vi.mocked(api.json).mockResolvedValue({ bindingId: "b1", url: "https://example.org", lockedBy: "agent", tabs: [] });
     const command = vi.spyOn(api, "browserCommand").mockResolvedValue({
       bindingId: "b1",
       lockedBy: "user",
       controlGeneration: 19,
     });
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("denied")).mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     const { unmount } = render(<LiveInspector />);
     await waitFor(() => expect(api.json).toHaveBeenCalled());
     const liveWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/api/sessions/s1/browser/live-ws"));
@@ -499,6 +581,8 @@ describe("browser protocol", () => {
       "lease",
       expect.objectContaining({ action: "take", bindingId: "b1" }),
     );
+    // Generic ownership banner must NOT appear (zero vertical layout shift).
+    expect(screen.queryByText(/You are controlling this browser/)).toBeNull();
 
     act(() =>
       inputWs?.emit(
@@ -514,20 +598,58 @@ describe("browser protocol", () => {
     fireEvent.keyDown(canvas, { key: "a" });
     fireEvent.keyUp(canvas, { key: "a" });
     fireEvent.keyDown(canvas, { key: "Tab" });
+    fireEvent.keyDown(canvas, { key: "c", metaKey: true });
+    // Cmd+V must NOT call preventDefault so native paste event fires cleanly.
+    const pasteKeyEv = new KeyboardEvent("keydown", { key: "v", metaKey: true, cancelable: true });
+    act(() => { canvas.dispatchEvent(pasteKeyEv); });
+    expect(pasteKeyEv.defaultPrevented).toBe(false);
+    fireEvent.paste(canvas, { clipboardData: { getData: () => "pasted-value" } });
+
+    act(() => {
+      inputWs?.emit(JSON.stringify({ kind: "ack", ok: true, clipboard: "copied-value" }));
+    });
+    expect(writeText).toHaveBeenCalledWith("copied-value");
+
+    // Safe Cmd+X: copies first; if clipboard write fails, text is NOT deleted!
+    fireEvent.keyDown(canvas, { key: "x", metaKey: true });
+    const cutReq1 = inputWs!.send.mock.calls.map(([p]) => JSON.parse(String(p))).at(-1);
+    expect(cutReq1).toMatchObject({ action: "copy", bindingId: "b1", controlGeneration: 19 });
+    act(() => {
+      inputWs?.emit(JSON.stringify({ kind: "ack", id: cutReq1.id, ok: true, clipboard: "secret-cut" }));
+    });
+    await screen.findByText(/text was not deleted/i);
+    expect(inputWs!.send.mock.calls.map(([p]) => JSON.parse(String(p))).some((m) => m.action === "press" && m.key === "Backspace")).toBe(false);
+
+    // Safe Cmd+X: when clipboard write succeeds, Backspace deletes the selection.
+    fireEvent.keyDown(canvas, { key: "x", metaKey: true });
+    const cutReq2 = inputWs!.send.mock.calls.map(([p]) => JSON.parse(String(p))).at(-1);
+    act(() => {
+      inputWs?.emit(JSON.stringify({ kind: "ack", id: cutReq2.id, ok: true, clipboard: "ok-cut" }));
+    });
+    await waitFor(() => {
+      const sentNow = inputWs!.send.mock.calls.map(([p]) => JSON.parse(String(p)));
+      expect(sentNow).toContainEqual(expect.objectContaining({ action: "press", key: "Backspace", bindingId: "b1" }));
+    });
 
     const sent = inputWs!.send.mock.calls.map(([payload]) => JSON.parse(String(payload)));
     expect(sent).toContainEqual(
       expect.objectContaining({ action: "type", text: "a", bindingId: "b1", controlGeneration: 19 }),
     );
-    expect(sent).toContainEqual(
-      expect.objectContaining({ action: "keyup", key: "a", bindingId: "b1", controlGeneration: 19 }),
-    );
+    expect(sent.some((m) => m.action === "keyup")).toBe(false);
     expect(sent).toContainEqual(
       expect.objectContaining({ action: "press", key: "Tab", bindingId: "b1", controlGeneration: 19 }),
     );
+    expect(sent).toContainEqual(
+      expect.objectContaining({ action: "copy", bindingId: "b1", controlGeneration: 19 }),
+    );
+    expect(sent).toContainEqual(
+      expect.objectContaining({ action: "type", text: "pasted-value", bindingId: "b1", controlGeneration: 19 }),
+    );
 
+    // Disconnect surfaces Reconnecting overlay and stops sending input.
     const callsBeforeClose = inputWs!.send.mock.calls.length;
     act(() => inputWs?.onclose?.());
+    expect(await screen.findByText("Reconnecting…")).toBeTruthy();
     fireEvent.keyDown(canvas, { key: "b" });
     expect(inputWs!.send).toHaveBeenCalledTimes(callsBeforeClose);
 
@@ -764,8 +886,8 @@ describe("browser protocol", () => {
       ),
     );
 
-    // Profile switcher reads selectedProfile and sends promote target: profile:<id>
-    fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
+    // Toolbar browser switcher reads selectedProfile and sends promote target: profile:<id>
+    fireEvent.click(screen.getByRole("button", { name: "Switch browser" }));
     const chromeBtn = await screen.findByRole("button", { name: "Google Chrome" });
     expect(chromeBtn.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "Comet" }));
@@ -791,6 +913,9 @@ describe("browser protocol", () => {
       toJSON: () => ({}),
     });
     fireEvent.pointerDown(canvas, { clientX: 320, clientY: 200, button: 0, detail: 1 });
+    // Typing immediately after clicking before autoTake ack must queue and flush in order (zero lost chars).
+    fireEvent.keyDown(canvas, { key: "h" });
+    fireEvent.keyDown(canvas, { key: "i" });
     const sent = inputWs.send.mock.calls.map(([p]) => JSON.parse(String(p)));
     expect(sent).toContainEqual(
       expect.objectContaining({
@@ -817,9 +942,11 @@ describe("browser protocol", () => {
 
     await screen.findByRole("button", { name: "Hand Back" });
     expect(screen.getByRole("button", { name: "Choose file" })).toBeTruthy();
+    const typedAfterAck = inputWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).filter((m) => m.action === "type").map((m) => m.text);
+    expect(typedAfterAck).toEqual(["h", "i"]);
   });
 
-  it("supports wheel scrolling with autoTake, double-click count, drag-select during autoTake, and clears errors on ok ack", async () => {
+  it("supports passive inspection wheel scrolling, click autoTake, double-click count, drag-select, and clears errors on ok ack", async () => {
     vi.mocked(api.json).mockResolvedValue({
       bindingId: "b1",
       connected: true,
@@ -834,6 +961,14 @@ describe("browser protocol", () => {
     const inputWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/browser/ws"))!;
     act(() => inputWs.onopen?.());
 
+    // Idle state hides Take Over and permanent Reconnect, and hides unsupported viewport presets on external Chrome.
+    expect(screen.queryByRole("button", { name: "Take Over" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reconnect browser" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
+    expect(screen.queryByRole("button", { name: "Fit Panel" })).toBeNull();
+    expect(await screen.findByRole("button", { name: "Reconnect" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
+
     const canvas = screen.getByRole("img", { name: "Live browser viewport" });
     vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
       left: 0, top: 0, width: 640, height: 400, right: 640, bottom: 400, x: 0, y: 0, toJSON: () => ({}),
@@ -843,7 +978,7 @@ describe("browser protocol", () => {
     const sentBefore = inputWs.send.mock.calls.map(([p]) => JSON.parse(String(p)));
     expect(sentBefore.some((m) => m.action === "resize")).toBe(false);
 
-    // Native wheel auto-takes control and coalesces deltas per frame.
+    // Passive wheel inspects without acquiring persistent ownership (inspect: true, no autoTake).
     const wheelEv1 = new WheelEvent("wheel", { clientX: 320, clientY: 200, deltaY: 60, cancelable: true });
     const wheelEv2 = new WheelEvent("wheel", { clientX: 320, clientY: 200, deltaY: 40, cancelable: true });
     act(() => {
@@ -853,12 +988,12 @@ describe("browser protocol", () => {
     expect(wheelEv1.defaultPrevented).toBe(true);
     await waitFor(() => {
       const sent = inputWs.send.mock.calls.map(([p]) => JSON.parse(String(p)));
-      expect(sent).toContainEqual(
-        expect.objectContaining({ action: "wheel", x: 640, y: 400, deltaY: 100, autoTake: true }),
-      );
+      const wheelMsg = sent.find((m) => m.action === "wheel");
+      expect(wheelMsg).toMatchObject({ action: "wheel", x: 640, y: 400, deltaY: 100, inspect: true });
+      expect(wheelMsg.autoTake).toBeUndefined();
     });
 
-    // Drag-select pointermove works immediately while autoTake is pending, and rapid second click sends clickCount: 2.
+    // Clicking/dragging acquires persistent control via autoTake, and rapid second click sends clickCount: 2.
     fireEvent.pointerDown(canvas, { clientX: 100, clientY: 100, button: 0, detail: 0 });
     fireEvent.pointerMove(canvas, { clientX: 140, clientY: 100, buttons: 1 });
     fireEvent.pointerUp(canvas, { clientX: 140, clientY: 100, button: 0, detail: 0 });
@@ -880,6 +1015,32 @@ describe("browser protocol", () => {
       inputWs.emit(JSON.stringify({ kind: "ack", ok: true, leaseAcquired: true, controlGeneration: 3 }));
     });
     await waitFor(() => expect(screen.queryByText("Temporary hiccup")).toBeNull());
+  });
+
+  it("preserves aspect ratio in fit mode when agent switches private browser to a mobile viewport", async () => {
+    const origRo = globalThis.ResizeObserver;
+    vi.stubGlobal("ResizeObserver", class {
+      cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+      observe() { this.cb([{ contentRect: { width: 700, height: 700 } } as ResizeObserverEntry], this as unknown as ResizeObserver); }
+      disconnect() {}
+    });
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 780, height: 1688, close: vi.fn() }));
+    vi.mocked(api.json).mockResolvedValue({
+      bindingId: "b1", connected: true, owned: true, selectedProfile: "private",
+      url: "https://kageha.ca", viewport: { width: 390, height: 844 },
+      tabs: [{ tabHandle: "t1", title: "Kageha", url: "https://kageha.ca", active: true }],
+    });
+    render(<LiveInspector />);
+    const canvas = await screen.findByRole("img", { name: "Live browser viewport" });
+    const liveWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/browser/live-ws"))!;
+    act(() => liveWs.emit(new Uint8Array([0xff, 0xd8]).buffer));
+    await waitFor(() => {
+      const frame = canvas.parentElement as HTMLElement;
+      expect(frame.style.width).toBe("316px");
+      expect(frame.style.height).toBe("684px");
+    });
+    vi.stubGlobal("ResizeObserver", origRo);
   });
 
   it("coalesces hover moves to one in flight and lets clicks preempt queued hover", async () => {
@@ -1147,5 +1308,96 @@ describe("environment commands and recovery", () => {
     });
     rerender(<LiveInspector mode="computer" />);
     await screen.findByRole("button", { name: "Hand Back" });
+  });
+
+  it("supports unified 1-click native window switch, first-launch search, and Safari AppleScript browsers", async () => {
+    vi.mocked(api.json).mockResolvedValue({
+      bindingId: "b1",
+      connected: true,
+      url: "https://mail.example.com",
+      selectedProfile: "chrome",
+      canOpenWindow: true,
+      presentation: "panel",
+      discoveredBrowsers: [
+        { id: "chrome", name: "Google Chrome", transport: "cdp" },
+        { id: "safari", name: "Safari", transport: "applescript" },
+      ],
+      tabs: [{ tabHandle: "t1", title: "Inbox", url: "https://mail.example.com", active: true }],
+      viewport: { width: 1280, height: 800 },
+    });
+    const command = vi.spyOn(api, "browserCommand").mockResolvedValue({
+      bindingId: "b1",
+      connected: true,
+      selectedProfile: "chrome",
+      canOpenWindow: true,
+      presentation: "window",
+      lockedBy: "user",
+      controlGeneration: 4,
+      tabs: [{ tabHandle: "t1", title: "Inbox", url: "https://mail.example.com", active: true }],
+    });
+
+    render(<LiveInspector />);
+    const switchBtn = await screen.findByRole("button", { name: "Switch to Google Chrome" });
+    fireEvent.click(switchBtn);
+    await waitFor(() =>
+      expect(command).toHaveBeenCalledWith(
+        "s1",
+        "lease",
+        expect.objectContaining({ action: "take", presentation: "window", tabHandle: "t1" }),
+      ),
+    );
+    // Unified Window button transitions to "Show Google Chrome window" ("In Google Chrome") with zero generic banner.
+    expect(await screen.findByRole("button", { name: "Show Google Chrome window" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Focus" })).toBeNull();
+    expect(screen.queryByText(/You have control in Google Chrome/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Hand Back" })).toBeTruthy();
+
+    // First-launch empty browser enables the address bar and turns search queries into real search URLs.
+    cleanup();
+    vi.mocked(api.json).mockResolvedValue({
+      bindingId: "private:empty:0",
+      connected: true,
+      selectedProfile: "private",
+      tabs: [],
+    });
+    render(<LiveInspector />);
+    const addressInput = (await screen.findByRole("textbox", { name: "Browser address" })) as HTMLInputElement;
+    await waitFor(() => expect(addressInput.disabled).toBe(false));
+    fireEvent.change(addressInput, { target: { value: "tokyo flights" } });
+    fireEvent.submit(addressInput.closest("form")!);
+    await waitFor(() =>
+      expect(command).toHaveBeenCalledWith(
+        "s1",
+        "action",
+        expect.objectContaining({ action: "navigate", url: "https://www.google.com/search?q=tokyo%20flights" }),
+      ),
+    );
+
+    // Safari / AppleScript native-first stage renders snapshot + single Refresh snapshot (no duplicate Switch button).
+    cleanup();
+    vi.mocked(api.json).mockResolvedValue({
+      bindingId: "empty:0",
+      connected: true,
+      url: "https://apple.com",
+      selectedProfile: "safari",
+      externalTransport: "applescript",
+      externalPreviewUrl: "/api/sessions/s1/files/artifacts/browser/panel-1.jpg",
+      canOpenWindow: true,
+      presentation: "panel",
+      discoveredBrowsers: [{ id: "safari", name: "Safari", transport: "applescript" }],
+      tabs: [{ tabHandle: "1:1", title: "Apple", url: "https://apple.com", active: true }],
+    });
+    render(<LiveInspector />);
+    const img = await screen.findByRole("img", { name: "Safari window snapshot" });
+    expect(img.getAttribute("src")).toContain("panel-1.jpg");
+    expect(screen.getAllByRole("button", { name: "Switch to Safari" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh snapshot" }));
+    await waitFor(() =>
+      expect(command).toHaveBeenCalledWith(
+        "s1",
+        "action",
+        expect.objectContaining({ action: "reload" }),
+      ),
+    );
   });
 });

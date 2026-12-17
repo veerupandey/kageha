@@ -51,7 +51,7 @@ impl Fixture {
             .map(|text| serde_json::from_str(&text).unwrap())
     }
     fn shell(&self, backend: &ShellManager, command: &str) -> io::Result<Value> {
-        let escalation = Escalation { allowlist: Some(self.directory.path().join("allowlist.json")), granted_roots: vec![], hidden_roots: vec![] };
+        let escalation = Escalation { allowlist: Some(self.directory.path().join("allowlist.json")), granted_roots: vec![], hidden_roots: vec![], allow_unconfined: false };
         shell(backend, &escalation, &self.db, WORKER, TURN, "call_1", &json!({"command":command}), &AtomicBool::new(false))
             .map(|text| serde_json::from_str(&text).unwrap())
     }
@@ -195,7 +195,7 @@ fn a_workers_shell_runs_in_its_workspace_reads_the_parent_and_cannot_write_it() 
     assert!(fixture.artifact(WORKER, "workspace/outputs/shell.txt"));
     assert!(parent.scan_changes().unwrap().iter().all(|change| !change.path.starts_with("agents/")));
     // Background jobs belong to the worker, with their logs in its workspace.
-    let job = shell(&backend, &Escalation { allowlist: None, granted_roots: vec![], hidden_roots: vec![] }, &fixture.db, WORKER, TURN,
+    let job = shell(&backend, &Escalation { allowlist: None, granted_roots: vec![], hidden_roots: vec![], allow_unconfined: false }, &fixture.db, WORKER, TURN,
         "call_2", &json!({"command":"echo bg","background":true}), &AtomicBool::new(false)).unwrap();
     let job: Value = serde_json::from_str(&job).unwrap();
     let owner: String = fixture.db.lock().unwrap()

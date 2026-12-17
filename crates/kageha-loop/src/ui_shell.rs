@@ -106,34 +106,22 @@ pub(crate) struct Escalation {
     /// The user's granted scope: extra write roots of an approved escalated command.
     /// Roots that don't exist, and `/`, are left out.
     pub granted_roots: Vec<PathBuf>,
-    /// Host directories the session sandbox doesn't mount. "No such file or directory" on a
-    /// path under one of them is a sandbox denial.
     pub hidden_roots: Vec<PathBuf>,
+    pub allow_unconfined: bool,
 }
 
 impl Escalation {
-    /// This host's policy. No setting stores path grants yet (`ui_permissions` and the
-    /// chat permission profiles only choose who approves), so approving an escalated
-    /// command grants the user's home directory and the system temp directories for that
-    /// one command. The approval prompt lists them. On Linux `bwrap` doesn't mount the
-    /// home directory at all, so a missing path there is a denial.
     fn host() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute());
+        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute());
         let mut granted_roots: Vec<PathBuf> = home.iter().cloned().collect();
         granted_roots.extend([std::env::temp_dir(), PathBuf::from("/tmp")]);
-        let hidden_roots = if cfg!(target_os = "linux") { home.into_iter().collect() } else { Vec::new() };
-        Self { allowlist: None, granted_roots, hidden_roots }
+        Self { allowlist: None, granted_roots, hidden_roots: if cfg!(target_os = "linux") { home.into_iter().collect() } else { Vec::new() }, allow_unconfined: true }
     }
 
-    /// The granted roots that exist, canonical and without duplicates. Never `/`.
     fn roots(&self) -> Vec<PathBuf> {
         let mut roots = Vec::new();
-        for root in &self.granted_roots {
-            if let Ok(root) = root.canonicalize() {
-                if root.parent().is_some() && root.is_dir() && !roots.contains(&root) {
-                    roots.push(root);
-                }
-            }
+        for root in self.granted_roots.iter().filter_map(|r| r.canonicalize().ok()) {
+            if root.parent().is_some() && root.is_dir() && !roots.contains(&root) { roots.push(root); }
         }
         roots
     }
@@ -187,23 +175,13 @@ pub(crate) fn tool(db: &Database, chat: &str, turn: &str, call: &Value, cancel: 
     dispatch(backend(), &Escalation::host(), db, chat, turn, call, cancel)
 }
 
-fn dispatch(
-    backend: &ShellManager,
-    escalation: &Escalation,
-    db: &Database,
-    chat: &str,
-    turn: &str,
-    call: &Value,
-    cancel: &AtomicBool,
-) -> io::Result<String> {
+fn dispatch(backend: &ShellManager, escalation: &Escalation, db: &Database, chat: &str, turn: &str, call: &Value, cancel: &AtomicBool) -> io::Result<String> {
     kageha_core::contracts::request_budget::check()?;
     let args = &call["arguments"];
     let result = match call["name"].as_str().unwrap_or("") {
         "shell" => shell(backend, escalation, db, chat, turn, &file_call_id(call["id"].as_str().unwrap_or("")), args, cancel),
         "shell_job" if args["action"] == "wait" => wait_job(backend, db, chat, turn, call, cancel),
-        "shell_job" if matches!(args["action"].as_str(), Some("wait_for_port" | "wait_for_output")) => {
-            wait_for_readiness(backend, db, chat, turn, args, cancel)
-        }
+        "shell_job" if matches!(args["action"].as_str(), Some("wait_for_port" | "wait_for_output")) => wait_for_readiness(backend, db, chat, turn, args, cancel),
         "shell_job" => shell_job(backend, db, chat, turn, args),
         _ => Err(invalid("unknown shell tool")),
     };
@@ -211,45 +189,25 @@ fn dispatch(
     result
 }
 
-fn invalid(summary: &str) -> io::Error {
-    tool_error(io::ErrorKind::InvalidInput, "invalid_arguments", false, summary)
-}
+fn invalid(summary: &str) -> io::Error { tool_error(io::ErrorKind::InvalidInput, "invalid_arguments", false, summary) }
 
 fn parse_job_id(args: &Value) -> io::Result<&str> {
-    args["job_id"]
-        .as_str()
-        .filter(|id| !id.is_empty() && id.len() <= 64)
-        .ok_or_else(|| invalid("job_id must be a job id returned by shell"))
+    args["job_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64).ok_or_else(|| invalid("job_id must be a job id returned by shell"))
 }
 
 fn parse_timeout(args: &Value, default: u64, max: u64, err: &str) -> io::Result<u64> {
-    match &args["timeout_s"] {
-        Value::Null => Ok(default),
-        value => value.as_u64().filter(|s| (1..=max).contains(s)).ok_or_else(|| invalid(err)),
-    }
+    match &args["timeout_s"] { Value::Null => Ok(default), v => v.as_u64().filter(|s| (1..=max).contains(s)).ok_or_else(|| invalid(err)) }
 }
 
-/// A provider call id as a spill file name part (`[A-Za-z0-9_.-]`, at most 128 bytes, not
-/// starting with `.`).
 pub(crate) fn file_call_id(id: &str) -> String {
-    let mut name: String = id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
-        .take(kageha_workspace::shell::MAX_CALL_ID)
-        .collect();
-    if name.is_empty() || name.starts_with('.') {
-        name.insert(0, 'c');
-        name.truncate(kageha_workspace::shell::MAX_CALL_ID);
-    }
+    let mut name: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' })
+        .take(kageha_workspace::shell::MAX_CALL_ID).collect();
+    if name.is_empty() || name.starts_with('.') { name.insert(0, 'c'); name.truncate(kageha_workspace::shell::MAX_CALL_ID); }
     name
 }
 
 fn flag(args: &Value, name: &str) -> io::Result<bool> {
-    match &args[name] {
-        Value::Null => Ok(false),
-        Value::Bool(value) => Ok(*value),
-        _ => Err(invalid(&format!("{name} must be true or false"))),
-    }
+    match &args[name] { Value::Null => Ok(false), Value::Bool(v) => Ok(*v), _ => Err(invalid(&format!("{name} must be true or false"))) }
 }
 
 fn command_and_timeout(args: &Value) -> io::Result<(&str, u64)> {
@@ -614,11 +572,12 @@ pub(crate) fn shell(backend: &ShellManager, escalation: &Escalation, db: &Databa
     let workspace = ui_workspace::open_for_chat(db, chat)?;
     ensure_disk_space(db, chat, turn, "shell", free_bytes(&workspace)?)?;
     let scope = ShellScope::of(db, chat, &workspace)?;
+    let unconfined = escalation.allow_unconfined && scope.roots.hidden_roots.is_empty()
+        && lock_db(db).ok().and_then(|c| ui_approvals::allows_unconfined_shell(&c, chat).ok()).unwrap_or(false);
     if escalate {
-        let reason = reason.unwrap_or_default();
-        return escalated(backend, escalation, db, &scope, turn, call_id, args, command, reason, timeout_s, &workspace, cancel);
+        return escalated(backend, escalation, db, &scope, turn, call_id, args, command, reason.unwrap_or_default(), timeout_s, &workspace, cancel);
     }
-    backend.open_session_in(scope.chat, scope.workspace, &scope.roots).map_err(shell_failure)?;
+    backend.open_session_in(scope.chat, scope.workspace, &scope.roots, unconfined).map_err(shell_failure)?;
     if background {
         let suggested_port = crate::ui_preview::allocate_free_port();
         let launched = suggested_port
@@ -640,11 +599,9 @@ pub(crate) fn shell(backend: &ShellManager, escalation: &Escalation, db: &Databa
                 "files_changed":changes.paths}));
             let mut result = output_result(&output);
             changes.add_to(&mut result);
-            if output.exit_code != 0 {
+            if !unconfined && output.exit_code != 0 {
                 let denied = sandbox_denials(&output.stderr, &session_write_roots(&scope, backend.toolchain_cache()), &escalation.hidden_roots);
-                if !denied.is_empty() {
-                    return Err(sandbox_denied(result, &denied, escalation, false));
-                }
+                if !denied.is_empty() { return Err(sandbox_denied(result, &denied, escalation, false)); }
             }
             Ok(result.to_string())
         }
@@ -752,16 +709,13 @@ fn escalated(backend: &ShellManager, escalation: &Escalation, db: &Database, sco
     use kageha_core::policy::classes::{ClassifyContext, Decision, Scope};
     let chat = scope.chat;
     let context = ClassifyContext { outside_workspace: true, ..Default::default() };
-    let (class, command_scope, decision, explicit_ask) = {
+    let (class, command_scope, decision, needs_approval, run_unconfined) = {
         let connection = lock_db(db)?;
         let (class, command_scope, decision) =
             ui_approvals::action_class(&connection, chat, "shell", args, &context, escalation.allowlist.as_deref())?;
-        let explicit_ask = ui_approvals::owned(&connection)
-            .and_then(|j| j.profile(chat).map_err(io::Error::other))
-            .ok()
-            .flatten()
-            == Some(kageha_core::contracts::policy::PermissionProfile::Ask);
-        (class, command_scope, decision, explicit_ask)
+        let profile = ui_approvals::effective_profile(&connection, chat)?;
+        let unconfined = escalation.allow_unconfined && ui_approvals::policy_allows_unconfined(&connection)?;
+        (class, command_scope, decision, profile != kageha_core::contracts::policy::PermissionProfile::Full, unconfined)
     };
     let cwd = backend.session_dir(chat).unwrap_or_else(|| workspace.root().to_path_buf());
     let roots = escalation.roots();
@@ -770,56 +724,45 @@ fn escalated(backend: &ShellManager, escalation: &Escalation, db: &Database, sco
     // set of roots needs its own approval.
     let request = json!({"command":command,"cwd":cwd,"reason":reason,"write_roots":display(&roots),
         "class":class.as_str(),"resource":format!("{}{prefix}", ui_approvals::COMMAND_RESOURCE)});
-    let allowlisted = decision == Decision::Allow && !explicit_ask;
+    let allowlisted = decision == Decision::Allow && !needs_approval;
     let approval_id = if allowlisted { None } else {
-        let granted = if roots.is_empty() { "no directories outside the task workspace".to_owned() } else { display(&roots).join(", ") };
-        let detail = format!("Run this command once outside the sandbox, with write access to {granted}:\n\n{command}\n\nWorking directory: {}\nReason: {reason}", cwd.display());
+        let scope_desc = if run_unconfined { "full host access (unconfined, real HOME/GPU)".into() }
+            else if roots.is_empty() { "no directories outside the task workspace".into() }
+            else { format!("write access to {}", display(&roots).join(", ")) };
+        let detail = format!("Run this command once outside the sandbox, with {scope_desc}:\n\n{command}\n\nWorking directory: {}\nReason: {reason}", cwd.display());
         let approval = ui_approvals::require_recorded(db, chat, turn, "shell", &detail, &request, cancel)?;
         if !approval.allowed {
-            journal(db, chat, turn, json!({"call_id":call_id,"command":command,"reason":reason,"escalated":true,
-                "approval_id":approval.id,"approved":false}));
+            journal(db, chat, turn, json!({"call_id":call_id,"command":command,"reason":reason,"escalated":true,"approval_id":approval.id,"approved":false}));
             return Err(approval_denied(&approval, command));
         }
         approval.id
     };
     let call = json!({"id":call_id,"name":"shell","arguments":args});
-    // The effect record keeps one tool call from running the command twice, for example
-    // after a restart; a replay returns the recorded outcome.
     let outcome = crate::ui_effects::run(db, turn, &call, &request, || {
         let ran = (|| -> io::Result<String> {
-            let ran = backend.run_once_in(chat, scope.workspace, &scope.roots, &cwd, roots.clone(), command, call_id, Duration::from_secs(timeout_s), cancel)
+            let ran = backend.run_once_in(chat, scope.workspace, &scope.roots, &cwd, if run_unconfined { Vec::new() } else { roots.clone() }, command, call_id, Duration::from_secs(timeout_s), cancel, run_unconfined)
                 .map_err(shell_failure)?;
             let changes = register_changes(db, chat, turn, workspace)?;
-            let base = json!({"call_id":call_id,"command":command,"reason":reason,"background":false,"escalated":true,
-                "approval_id":approval_id,"allowlisted":allowlisted,"cwd":cwd,"write_roots":display(&roots),
-                "files_changed":changes.paths});
+            let mut event = json!({"call_id":call_id,"command":command,"reason":reason,"background":false,"escalated":true,
+                "unconfined":run_unconfined,"approval_id":approval_id,"allowlisted":allowlisted,"cwd":cwd,"write_roots":display(&roots),"files_changed":changes.paths});
             match ran {
                 Foreground::Finished(output) => {
-                    let mut event = base;
-                    event["exit_code"] = json!(output.exit_code);
-                    event["duration_ms"] = json!(output.duration_ms);
+                    event["exit_code"] = json!(output.exit_code); event["duration_ms"] = json!(output.duration_ms);
                     journal(db, chat, turn, event);
                     let mut result = output_result(&output);
                     changes.add_to(&mut result);
-                    result["escalated"] = json!(true);
-                    result["approval_id"] = json!(approval_id);
-                    result["allowlisted"] = json!(allowlisted);
-                    result["write_roots"] = json!(display(&roots));
-                    if output.exit_code != 0 {
+                    result["escalated"] = json!(true); result["unconfined"] = json!(run_unconfined);
+                    result["approval_id"] = json!(approval_id); result["allowlisted"] = json!(allowlisted); result["write_roots"] = json!(display(&roots));
+                    if !run_unconfined && output.exit_code != 0 {
                         let all_roots = [session_write_roots(scope, backend.toolchain_cache()), roots.clone()].concat();
                         let denied = sandbox_denials(&output.stderr, &all_roots, &[]);
-                        if !denied.is_empty() {
-                            return Err(sandbox_denied(result, &denied, escalation, true));
-                        }
+                        if !denied.is_empty() { return Err(sandbox_denied(result, &denied, escalation, true)); }
                     }
                     Ok(result.to_string())
                 }
                 Foreground::Detached { job, cancelled } => {
                     record_job(db, chat, &job)?;
-                    let mut event = base;
-                    event["timed_out"] = json!(!cancelled);
-                    event["cancelled"] = json!(cancelled);
-                    event["job_id"] = json!(job.record.job_id);
+                    event["timed_out"] = json!(!cancelled); event["cancelled"] = json!(cancelled); event["job_id"] = json!(job.record.job_id);
                     journal(db, chat, turn, event);
                     Err(detached(&job, cancelled, timeout_s, &changes, "The chat's shell session was not affected."))
                 }
@@ -926,6 +869,7 @@ mod tests {
             allowlist: Some(directory.path().join("approvals_allowlist.json")),
             granted_roots: vec![directory.path().join("granted"), PathBuf::from("/")],
             hidden_roots: Vec::new(),
+            allow_unconfined: false,
         };
         Fixture { db: crate::agent_host::DatabaseState::open(connection).unwrap(), backend, escalation, directory }
     }
@@ -1341,5 +1285,40 @@ mod tests {
         // report_blocker accepts a denied approval of this chat by id.
         let stored = fixture.journal().get(&record.id).unwrap().unwrap();
         assert_eq!((stored.state, stored.request.authority.session.as_str()), (ApprovalState::Denied, "chat"));
+    }
+
+    #[test]
+    fn full_permission_runs_unconfined_host_shell_while_ask_and_auto_prompt() {
+        if !available() { return; }
+        use kageha_core::contracts::policy::{PermissionMode, PermissionProfile};
+        let mut fixture = fixture();
+        fixture.escalation.allow_unconfined = true;
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (outside, approved, auto_ok) = (elsewhere.path().join("unconfined.txt"), elsewhere.path().join("approved.txt"), elsewhere.path().join("auto.txt"));
+        // Full permission runs persistent shell unconfined on the host with real HOME (GPU/Blender/CLIs work directly).
+        let ran = fixture.shell_as("c-full", json!({"command": format!("printf escaped > {} && printf '%s' \"$HOME\"", outside.display())})).unwrap();
+        assert_eq!((ran["exit_code"].clone(), std::fs::read_to_string(&outside).unwrap()), (json!(0), "escaped".into()));
+        if let Some(real_home) = std::env::var_os("HOME") { assert_eq!(ran["stdout"], real_home.to_string_lossy().as_ref()); }
+        // Global Ask mode (with no per-chat profile) re-confines shell AND prompts on escalate: true; approval runs unconfined.
+        fixture.journal().set_mode(PermissionMode::Ask).unwrap();
+        assert_eq!(error(fixture.shell_as("c-ask-deny", json!({"command": format!("touch {}", approved.display())})).unwrap_err())["error_code"], "policy_denied");
+        let (ask_res, record) = std::thread::scope(|s| {
+            let c = s.spawn(|| fixture.shell_as("c-ask-ok", json!({"command": format!("printf ok > {}", approved.display()), "escalate": true, "reason": "Host GPU"})));
+            let r = fixture.decide(true);
+            (c.join().unwrap(), r)
+        });
+        assert!(record.request.detail.contains("unconfined"), "{}", record.request.detail);
+        let ask_ok = ask_res.unwrap();
+        assert_eq!((ask_ok["exit_code"].clone(), ask_ok["unconfined"].clone(), std::fs::read_to_string(&approved).unwrap()), (json!(0), json!(true), "ok".into()));
+        // Per-chat AutoReview also stays sandboxed and prompts on escalate: true.
+        fixture.journal().set_mode(PermissionMode::Full).unwrap();
+        fixture.journal().set_profile("chat", PermissionProfile::AutoReview).unwrap();
+        let (auto_res, _) = std::thread::scope(|s| {
+            let c = s.spawn(|| fixture.shell_as("c-auto", json!({"command": format!("touch {}", auto_ok.display()), "escalate": true, "reason": "Host tool"})));
+            let r = fixture.decide(false);
+            (c.join().unwrap(), r)
+        });
+        assert_eq!(error(auto_res.unwrap_err())["error_code"], "approval_denied");
+        assert!(!auto_ok.exists());
     }
 }

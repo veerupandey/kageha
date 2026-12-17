@@ -5,7 +5,7 @@ use kageha_workspace::secrets::{SecretSource, REDACTED};
 use serde_json::Value;
 use std::{
     io,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -13,13 +13,13 @@ use zeroize::Zeroizing;
 /// Longest time a source reuses the values it read.
 pub(crate) const CACHE_FOR: Duration = Duration::from_secs(60);
 
-/// The Host's credential vault as a [`SecretSource`].
+/// The Host's credential vault as a [`SecretSource`]. Shares the per-database
+/// generation-keyed cache on [`DatabaseState`] and never holds the DB lock during vault IPC.
 pub(crate) struct VaultSecrets {
     db: Weak<DatabaseState>,
-    cache: Mutex<Option<Cached>>,
 }
 
-struct Cached {
+pub(crate) struct CachedVault {
     generation: u64,
     read: Instant,
     values: Vec<Zeroizing<String>>,
@@ -27,25 +27,36 @@ struct Cached {
 
 impl VaultSecrets {
     pub(crate) fn new(db: &Database) -> Self {
-        Self { db: Arc::downgrade(db), cache: Mutex::new(None) }
+        Self { db: Arc::downgrade(db) }
     }
 }
 
 impl SecretSource for VaultSecrets {
     fn values(&self) -> io::Result<Vec<Zeroizing<String>>> {
         let db = self.db.upgrade().ok_or_else(|| io::Error::other("The host database is closed"))?;
-        let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
         let unavailable =
             |(_, message): (u16, String)| io::Error::other(format!("The credential vault could not be read: {message}"));
-        let generation = crate::ui_credentials::vault_generation(&connection).map_err(unavailable)?;
-        let mut cache = self.cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(cached) = cache.as_ref().filter(|cached| cached.generation == generation && cached.read.elapsed() < CACHE_FOR) {
-            return Ok(cached.values.clone());
+        for _ in 0..3 {
+            let snapshot = {
+                let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+                let generation = crate::ui_credentials::vault_generation(&connection).map_err(unavailable)?;
+                let cache = db.vault_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                if let Some(cached) = cache.as_ref().filter(|c| c.generation == generation && c.read.elapsed() < CACHE_FOR) {
+                    return Ok(cached.values.clone());
+                }
+                drop(cache);
+                crate::ui_credentials::vault_snapshot(&connection).map_err(unavailable)?
+            };
+            let values = crate::ui_credentials::resolve_vault_values(&snapshot).map_err(unavailable)?;
+            let connection = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+            let current_gen = crate::ui_credentials::vault_generation(&connection).map_err(unavailable)?;
+            if current_gen == snapshot.generation {
+                let mut cache = db.vault_cache.lock().unwrap_or_else(|poison| poison.into_inner());
+                *cache = Some(CachedVault { generation: snapshot.generation, read: Instant::now(), values: values.clone() });
+                return Ok(values);
+            }
         }
-        *cache = None;
-        let values = crate::ui_credentials::vault_values(&connection).map_err(unavailable)?;
-        *cache = Some(Cached { generation, read: Instant::now(), values: values.clone() });
-        Ok(values)
+        Err(io::Error::other("The credential vault changed while scanning; retry"))
     }
 }
 
@@ -150,7 +161,7 @@ mod tests {
         let fixture = crate::audited_session_tests::Fixture::new();
         let source = VaultSecrets::new(&fixture.db);
         assert!(source.values().unwrap().is_empty());
-        let closed = VaultSecrets { db: Weak::new(), cache: Mutex::new(None) };
+        let closed = VaultSecrets { db: Weak::new() };
         assert!(closed.values().is_err());
     }
 }

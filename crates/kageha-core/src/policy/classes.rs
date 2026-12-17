@@ -241,8 +241,7 @@ pub struct ClassifyContext {
     pub remote_host: Option<String>,
 }
 
-/// Every `Read` tool of the Capability_Registry, plus `browser_validate`, which only
-/// checks page state.
+/// Every `Read` tool of the Capability_Registry.
 const READ_TOOLS: &[&str] = &[
     "read_file",
     "assess_video_motion",
@@ -273,15 +272,6 @@ const READ_TOOLS: &[&str] = &[
     "computer_inspect",
     "computer_receipt",
     "computer_observe",
-    "browser_open",
-    "browser_tabs",
-    "browser_snapshot",
-    "browser_validate",
-    "browser_inspect",
-    "browser_read_script",
-    "browser_receipts",
-    "browser_reconcile",
-    "browser_preview_status",
     "transcribe_audio",
     "agent_status",
     "agent_wait",
@@ -359,7 +349,7 @@ pub fn classify(tool: &str, args: &Value, context: &ClassifyContext) -> (ActionC
             (class, scope)
         }
         "write_file" | "edit_file" if context.outside_workspace => (ExternalWrite, Scope::Tool(tool.into())),
-        "web_fetch" | "browser_open" => (Read, page_scope(tool, args, context)),
+        "web_fetch" => (Read, page_scope(tool, args, context)),
         "integration_read" | "integration_check" => (
             Read,
             text(args, "connector")
@@ -389,32 +379,22 @@ pub fn classify(tool: &str, args: &Value, context: &ClassifyContext) -> (ActionC
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let read_only = matches!(action, "status" | "observe")
                 || (action == "tab" && args.get("tab_op").and_then(Value::as_str).unwrap_or("list") == "list");
-            let class = if read_only { Read } else { Workspace };
-            (class, scope)
-        }
-        "browser_secret" => (AccountChange, page_scope(tool, args, context)),
-        "browser_credential" => (AccountChange, page_scope(tool, args, context)),
-        "browser_click" | "browser_press" | "browser_reload" | "browser_navigate" | "browser_close" | "browser_fill" | "browser_fill_credential"
-        | "browser_select" | "browser_check" | "browser_upload" => {
-            let scope = page_scope(tool, args, context);
             let submits = args.get("application_submission").and_then(Value::as_bool) == Some(true)
                 || context.submit_target;
-            let class = if context.checkout_page {
+            let class = if read_only {
+                Read
+            } else if context.checkout_page {
                 Payment
             } else if context.settings_page {
                 AccountChange
             } else if submits {
                 FormSubmit
             } else {
-                match tool {
-                    // Draft input stays on the page until a submit, which asks on its own.
-                    "browser_fill" | "browser_fill_credential" | "browser_select" | "browser_check" => Workspace,
-                    // A click or key press can trigger effects the Host can't see.
-                    _ => ExternalWrite,
-                }
+                Workspace
             };
             (class, scope)
         }
+        "browser_secret" => (AccountChange, page_scope(tool, args, context)),
         "mcp_call" => {
             let scope = match (text(args, "server"), text(args, "tool")) {
                 (Some(server), Some(name)) => Scope::McpTool(format!("{server}/{name}")),
@@ -729,27 +709,23 @@ mod tests {
     fn browser_submissions_payments_and_settings() {
         let shop = page("https://shop.example.com/cart");
         assert_eq!(
-            classify("browser_click", &json!({"application_submission":true}), &shop),
+            classify("browser", &json!({"action":"run","application_submission":true}), &shop),
             (FormSubmit, Scope::Domain("shop.example.com".into()))
         );
         let submit = ClassifyContext { submit_target: true, ..shop.clone() };
-        assert_eq!(class("browser_click", json!({}), &submit), FormSubmit);
+        assert_eq!(class("browser", json!({"action":"run"}), &submit), FormSubmit);
         let checkout = ClassifyContext { checkout_page: true, ..submit.clone() };
-        assert_eq!(class("browser_click", json!({"application_submission":true}), &checkout), Payment);
-        assert_eq!(class("browser_fill", json!({}), &checkout), Payment);
+        assert_eq!(class("browser", json!({"action":"run","application_submission":true}), &checkout), Payment);
+        assert_eq!(class("browser", json!({"action":"run"}), &checkout), Payment);
         let settings = ClassifyContext { settings_page: true, ..shop.clone() };
-        assert_eq!(class("browser_click", json!({}), &settings), AccountChange);
-        assert_eq!(class("browser_fill_credential", json!({}), &settings), AccountChange);
-        assert_eq!(class("browser_credential", json!({}), &shop), AccountChange);
-        // Ordinary page: draft input is workspace-like, clicks and uploads ask.
-        assert_eq!(class("browser_fill", json!({}), &shop), Workspace);
-        assert_eq!(class("browser_click", json!({}), &shop), ExternalWrite);
-        assert_eq!(class("browser_upload", json!({}), &shop), ExternalWrite);
+        assert_eq!(class("browser", json!({"action":"run"}), &settings), AccountChange);
         assert_eq!(class("browser", json!({"action":"status"}), &shop), Read);
         assert_eq!(class("browser", json!({"action":"observe"}), &shop), Read);
         assert_eq!(class("browser", json!({"action":"tab","tab_op":"list"}), &shop), Read);
         assert_eq!(class("browser", json!({"action":"run","js":"1+1"}), &shop), Workspace);
         assert_eq!(class("browser_secret", json!({"operation":"credential_get"}), &shop), AccountChange);
+        // Retired legacy browser_* names default to the strictest ExternalWrite class.
+        assert_eq!(class("browser_click", json!({}), &shop), ExternalWrite);
         assert_eq!(class("mcp_call", json!({"server":"stripe","tool":"charge"}), &tagged_ctx("payment")), Payment);
     }
 

@@ -11,6 +11,7 @@ const allowedHosts = process.env.VITE_ALLOWED_HOSTS
 const proxyConfig: Record<string, ProxyOptions> = {
   "/login": { target: backendUrl, changeOrigin: true, xfwd: true },
   "/logout": { target: backendUrl, changeOrigin: true, xfwd: true },
+  "/api/live/ws": { target: backendUrl, ws: true, changeOrigin: false },
   "/api": {
     target: backendUrl,
     changeOrigin: true,

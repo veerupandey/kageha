@@ -69,7 +69,7 @@ fn command_model(model: &Value) -> bool {
     ) && model["oauth_id"].is_null()
 }
 
-fn api_key_model_for_provider(provider: &str, model: &Value) -> bool {
+pub(super) fn api_key_model_for_provider(provider: &str, model: &Value) -> bool {
     if provider == COMMAND_CODE {
         return command_model(model);
     }
@@ -86,7 +86,6 @@ fn provider_display_prefix(provider: &str) -> String {
         "anthropic" => "Anthropic".into(),
         "gemini" => "Gemini".into(),
         "zai" => "Z.ai".into(),
-        "antigravity" => "Antigravity".into(),
         other => other.to_owned(),
     }
 }
@@ -99,7 +98,7 @@ fn valid_provider_id(provider: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn variant(connection: &Value, base_id: &str, mut model: Value) -> Value {
+pub(super) fn variant(connection: &Value, base_id: &str, mut model: Value) -> Value {
     let id = connection["id"].as_str().unwrap_or_default();
     if let Some(fields) = model.as_object_mut() {
         fields.remove("connection_issue");

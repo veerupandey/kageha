@@ -133,7 +133,7 @@
   background: var(--text-muted);
 }
 
-/* Editorial prose typography (Antigravity-dense rhythm) */
+/* Editorial prose typography (compact dense rhythm) */
 .kageha-prose {
   font-size: 14px;
   line-height: 1.62;
@@ -317,12 +317,19 @@
   animation: kageha-fade-in 160ms ease-out both;
 }
 .kageha-shimmer-text {
-  background: linear-gradient(90deg, var(--text-muted) 25%, var(--text) 50%, var(--text-muted) 75%);
+  background: linear-gradient(90deg, var(--text-secondary) 32%, var(--text) 50%, var(--text-secondary) 68%);
   background-size: 200% 100%;
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
   animation: kageha-shimmer 2.4s linear infinite;
+}
+@media (prefers-reduced-motion: reduce), (forced-colors: active) {
+  .kageha-shimmer-text {
+    animation: none;
+    background: none;
+    color: inherit;
+  }
 }
 @keyframes kageha-loading-slide {
   0% {
@@ -334,4 +341,36 @@
 }
 .kageha-loading-bar {
   animation: kageha-loading-slide 1.2s ease-in-out infinite;
+}
+@keyframes kageha-eq {
+  0%, 100% { transform: scaleY(0.35); }
+  50% { transform: scaleY(1); }
+}
+.kageha-eq-bar {
+  transform-origin: center;
+  animation: kageha-eq 0.9s ease-in-out infinite;
+}
+@keyframes kageha-live-flow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+.kageha-live-ribbon {
+  background: linear-gradient(90deg, var(--accent), var(--chart-5), #38bdf8, var(--accent));
+  background-size: 200% 100%;
+  animation: kageha-live-flow 2.8s linear infinite;
+}
+.kageha-live-ribbon[data-mode="speaking"] { animation-duration: 1.4s; }
+.kageha-live-ribbon[data-mode="working"] { animation-duration: 1.8s; }
+@keyframes kageha-live-halo {
+  0% { transform: scale(1); opacity: 0.65; }
+  70%, 100% { transform: scale(2.6); opacity: 0; }
+}
+.kageha-live-halo { animation: kageha-live-halo 1.8s cubic-bezier(0.2, 0.7, 0.2, 1) infinite; }
+@keyframes kageha-live-glow {
+  0%, 100% { box-shadow: 0 0 0 1px var(--accent-ring), 0 0 16px -4px var(--accent-soft); }
+  50% { box-shadow: 0 0 0 1px var(--accent), 0 0 24px -2px var(--accent-ring); }
+}
+.kageha-live-frame { animation: kageha-live-glow 2.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .kageha-live-ribbon, .kageha-live-halo, .kageha-live-frame, .kageha-eq-bar { animation: none !important; }
 }

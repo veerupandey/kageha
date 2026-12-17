@@ -118,12 +118,8 @@ impl Turn {
         Ok(())
     }
 
-    pub fn append_steering(&mut self, steering: Vec<String>) {
-        self.messages.extend(
-            steering
-                .into_iter()
-                .map(|content| json!({"role":"user","content":content,"tool_calls":[]})),
-        );
+    pub fn append_steering(&mut self, steering: Vec<Value>) {
+        self.messages.extend(steering);
     }
 
     pub fn append_stop_feedback(
@@ -209,28 +205,39 @@ impl Turn {
             return Some(compaction_summary(&self.messages, "overflow", window, &compaction));
         }
         // Fallback: trim oldest non-system messages while preserving leading system
-        // instructions and the most recent tail.
+        // instructions, the original user objective, and the most recent tail.
         let sys_end = self
             .messages
             .iter()
             .take_while(|m| m["role"] == "system")
             .count();
-        let non_sys = self.messages.len().saturating_sub(sys_end);
+        let keep_head = if self.messages.get(sys_end).is_some_and(|m| m["role"] == "user") {
+            sys_end + 1
+        } else {
+            sys_end
+        };
+        let non_sys = self.messages.len().saturating_sub(keep_head);
         if non_sys <= 4 {
             return None;
         }
         let drop_count = (non_sys / 2).max(1);
-        let mut cut = sys_end + drop_count;
-        // Advance cut past any orphaned tool responses so we don't start on a `tool` role.
-        while cut < self.messages.len().saturating_sub(2) && self.messages[cut]["role"] == "tool" {
+        // Find the start of the final complete turn/batch so it is always preserved intact.
+        let mut tail_start = self.messages.len().saturating_sub(1);
+        while tail_start > keep_head && self.messages[tail_start]["role"] == "tool" {
+            tail_start -= 1;
+        }
+        let mut cut = (keep_head + drop_count).min(tail_start);
+        // Advance cut past any tool results belonging to a dropped assistant call so we
+        // never leave orphaned `role: "tool"` messages without their assistant call.
+        while cut < tail_start && self.messages[cut]["role"] == "tool" {
             cut += 1;
         }
-        if cut <= sys_end || cut >= self.messages.len() {
+        if cut <= keep_head || cut > tail_start || self.messages.get(cut).is_some_and(|m| m["role"] == "tool") {
             return None;
         }
-        self.messages.drain(sys_end..cut);
+        self.messages.drain(keep_head..cut);
         self.messages.insert(
-            sys_end,
+            keep_head,
             json!({"role":"user","content":"[harness] Earlier conversation turns were trimmed after a context-window overflow. Continue from the remaining context."}),
         );
         self.messages = repair_orphaned_tool_calls(std::mem::take(&mut self.messages));

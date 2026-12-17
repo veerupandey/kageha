@@ -551,7 +551,7 @@ pub(super) fn text_window(path: &str, text: &str, offset: u64) -> io::Result<Str
 /// directory (with external state: a top-level `.git`), write temp files and symbolic
 /// links. Nested worker workspaces under `agents/` are listed as directories without their
 /// files, which belong to the worker. A worker's listing names its read-only parent prefix.
-pub(super) fn workspace_listing(db: &Database, chat: &str, cancel: &AtomicBool) -> io::Result<Value> {
+pub(crate) fn workspace_listing(db: &Database, chat: &str, cancel: &AtomicBool) -> io::Result<Value> {
     let workspace = ui_workspace::open_for_chat(db, chat)?;
     let mut files = Vec::new();
     let mut directories = Vec::new();

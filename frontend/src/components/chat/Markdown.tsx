@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo, useRef } from "react";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { loadHighlighter } from "../../lib/highlight";
-import { safeRelativeSessionPath, sessionFileUrl } from "../../lib/sessionFiles";
+import { classifyMediaKind, safeRelativeSessionPath, sessionFileUrl } from "../../lib/sessionFiles";
 import { useAppStore } from "../../store/appStore";
 
 let katexStylesLoaded = false;
@@ -71,20 +71,8 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 function createFilePillIcon(): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("width", "11");
-  svg.setAttribute("height", "11");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("class", "shrink-0 text-[var(--accent)]/80");
-  for (const d of [
-    "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z",
-    "M14 2v4a2 2 0 0 0 2 2h4",
-  ]) {
+  for (const [k, v] of [["width", "11"], ["height", "11"], ["viewBox", "0 0 24 24"], ["fill", "none"], ["stroke", "currentColor"], ["stroke-width", "2"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"], ["aria-hidden", "true"], ["class", "shrink-0 text-[var(--accent)]/80"]]) svg.setAttribute(k, v);
+  for (const d of ["M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4"]) {
     const path = document.createElementNS(SVG_NS, "path");
     path.setAttribute("d", d);
     svg.append(path);
@@ -103,12 +91,27 @@ function resolveSessionRelative(raw: string, baseDir?: string | null): string | 
   return rel;
 }
 
-function renderHtml(markdown: string, sessionId?: string | null, baseDir?: string | null): string {
+export function resolveSessionFileHref(raw: string, sessionId?: string | null, baseDir?: string | null): { path: string; url: string } | undefined {
+  if (!sessionId) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("#") || /^(?:https?:\/\/|mailto:|data:|blob:)/i.test(trimmed)) return undefined;
+  const cut = trimmed.search(/[?#]/);
+  const rawPath = cut >= 0 ? trimmed.slice(0, cut) : trimmed;
+  const suffix = cut >= 0 ? trimmed.slice(cut) : "";
+  const apiMatch = rawPath.match(/^\/?api\/sessions\/([^/]+)\/files\/(.+)$/i);
+  if (apiMatch && apiMatch[1] !== sessionId) return undefined;
+  const path = resolveSessionRelative(apiMatch ? apiMatch[2] : rawPath, baseDir);
+  return path ? { path, url: `${sessionFileUrl(sessionId, path)}${suffix}` } : undefined;
+}
+
+export function parseMarkdown(markdown: string, sessionId?: string | null, baseDir?: string | null) {
+  const images = new Set<string>();
+  const refs = new Set<string>();
   const raw = marked.parse(markdown || "", { async: false });
   const fragment = DOMPurify.sanitize(typeof raw === "string" ? raw : "", {
-    USE_PROFILES: { html: true }, ADD_ATTR: ["target", "rel"], FORBID_ATTR: ["data-session-file"], RETURN_DOM_FRAGMENT: true,
+    USE_PROFILES: { html: true }, ADD_ATTR: ["target", "rel"], FORBID_ATTR: ["data-session-file", "data-session-image"], RETURN_DOM_FRAGMENT: true,
   });
-  if (!fragment) return "";
+  if (!fragment) return { html: "", images, refs };
   const template = document.createElement("template");
   template.content.append(fragment);
   template.content.querySelectorAll("table").forEach((table) => {
@@ -124,22 +127,40 @@ function renderHtml(markdown: string, sessionId?: string | null, baseDir?: strin
       a.setAttribute("rel", "noopener noreferrer");
       return;
     }
-    const path = sessionId ? resolveSessionRelative(href, baseDir) : undefined;
-    if (sessionId && path) {
-      a.setAttribute("href", sessionFileUrl(sessionId, path));
-      a.dataset.sessionFile = path;
-      a.prepend(createFilePillIcon());
+    const resolved = resolveSessionFileHref(href, sessionId, baseDir);
+    if (resolved) {
+      a.setAttribute("href", resolved.url);
+      a.dataset.sessionFile = resolved.path;
+      refs.add(resolved.path);
+      if (!a.querySelector("img")) a.prepend(createFilePillIcon());
     }
   });
+  template.content.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
+    const resolved = resolveSessionFileHref(img.getAttribute("src") ?? "", sessionId, baseDir);
+    if (resolved) {
+      img.setAttribute("src", resolved.url);
+      if (classifyMediaKind(resolved.path) === "image") {
+        img.dataset.sessionImage = resolved.path;
+        images.add(resolved.path);
+        refs.add(resolved.path);
+      }
+    }
+    if (!img.closest("a")) img.setAttribute("tabindex", "0");
+  });
   if (sessionId) {
-    template.content.querySelectorAll<HTMLImageElement>("img[src]").forEach((img) => {
-      const src = img.getAttribute("src")?.trim() ?? "";
-      if (/^(https?:\/\/|data:|blob:|\/api\/)/i.test(src)) return;
-      const path = resolveSessionRelative(src, baseDir);
-      if (path) img.setAttribute("src", sessionFileUrl(sessionId, path));
+    template.content.querySelectorAll("code").forEach((code) => {
+      if (code.closest("pre")) return;
+      const text = code.textContent?.trim() ?? "";
+      if (!text || text.includes("\n") || (!text.includes(".") && !text.includes("/"))) return;
+      const resolved = resolveSessionFileHref(text, sessionId, baseDir);
+      if (resolved) refs.add(resolved.path);
     });
   }
-  return template.innerHTML;
+  return { html: template.innerHTML, images, refs };
+}
+
+function renderHtml(markdown: string, sessionId?: string | null, baseDir?: string | null): string {
+  return parseMarkdown(markdown, sessionId, baseDir).html;
 }
 
 function wrapCodeBlock(pre: HTMLElement, code: Element) {
@@ -149,16 +170,12 @@ function wrapCodeBlock(pre: HTMLElement, code: Element) {
   head.className = "kageha-codeblock-head";
   const langSpan = document.createElement("span");
   langSpan.textContent = Array.from(code.classList).find((c) => c.startsWith("language-"))?.slice(9) ?? "code";
-  const btn = document.createElement("button");
-  btn.type = "button";
+  const btn = Object.assign(document.createElement("button"), {
+    type: "button", textContent: "Copy",
+    className: "rounded px-1.5 py-0.5 text-[11px] font-sans text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)]",
+    onclick: () => { void navigator.clipboard?.writeText(code.textContent || ""); btn.textContent = "Copied ✓"; window.setTimeout(() => { btn.textContent = "Copy"; }, 1400); },
+  });
   btn.setAttribute("data-copy-btn", "1");
-  btn.textContent = "Copy";
-  btn.className = "rounded px-1.5 py-0.5 text-[11px] font-sans text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)]";
-  btn.onclick = () => {
-    void navigator.clipboard?.writeText(code.textContent || "");
-    btn.textContent = "Copied ✓";
-    window.setTimeout(() => { btn.textContent = "Copy"; }, 1400);
-  };
   head.append(langSpan, btn);
   pre.parentNode?.insertBefore(wrapper, pre);
   wrapper.append(head, pre);
@@ -284,11 +301,20 @@ export const Markdown = memo(function Markdown({
     return () => { cancelled = true; };
   }, [html, streaming, text]);
 
+  const openImgLightbox = (img: HTMLImageElement) => {
+    if (!img.src) return;
+    useAppStore.getState().openLightbox({ src: img.src, alt: img.alt || "Image", downloadName: img.alt || undefined });
+  };
   const handleClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
+    const anchor = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[href]") : null;
+    if (anchor) {
+      if (onOpenFile && anchor.dataset.sessionFile) { event.preventDefault(); onOpenFile(anchor.dataset.sessionFile); }
+      return;
+    }
     if (event.target instanceof HTMLImageElement && event.target.src) {
       event.preventDefault();
-      useAppStore.getState().openLightbox({ src: event.target.src, alt: event.target.alt || "Image", downloadName: event.target.alt || undefined });
+      openImgLightbox(event.target);
       return;
     }
     const mermaidSvg = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-mermaid-source]")?.querySelector("svg") : null;
@@ -302,11 +328,29 @@ export const Markdown = memo(function Markdown({
         alt: "Mermaid diagram",
         downloadName: "diagram.svg",
       });
-      return;
     }
-    if (!onOpenFile) return;
-    const path = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>("a[data-session-file]")?.dataset.sessionFile : undefined;
-    if (path) { event.preventDefault(); onOpenFile(path); }
+  };
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((event.key === "Enter" || event.key === " ") && event.target instanceof HTMLImageElement && event.target.tabIndex >= 0) {
+      event.preventDefault();
+      openImgLightbox(event.target);
+    }
+  };
+  const handleErrorCapture = (event: React.SyntheticEvent<HTMLDivElement>) => {
+    const img = event.target instanceof HTMLImageElement ? event.target : null;
+    const path = img?.dataset.sessionImage;
+    if (!img || !path) return;
+    img.style.display = "none";
+    if (img.nextElementSibling?.hasAttribute("data-broken-fallback")) return;
+    const label = path.split("/").pop() || img.alt || path;
+    const link = Object.assign(document.createElement("a"), {
+      href: img.src, title: path, textContent: label,
+      className: "inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text)] no-underline hover:border-[var(--border-strong)]",
+    });
+    link.dataset.sessionFile = path;
+    link.setAttribute("data-broken-fallback", "1");
+    link.prepend(createFilePillIcon());
+    img.insertAdjacentElement("afterend", link);
   };
 
   const cls = `kageha-prose ${variant === "reasoning" ? "[&_strong]:text-inherit [&_h1]:text-inherit [&_h2]:text-inherit [&_h3]:text-inherit" : ""}`;
@@ -314,7 +358,7 @@ export const Markdown = memo(function Markdown({
 
   if (streaming && streamingBlocks) {
     return (
-      <div ref={containerRef} className={cls} style={style} onClick={handleClick}>
+      <div ref={containerRef} className={cls} style={style} onClick={handleClick} onKeyDown={handleKeyDown} onErrorCapture={handleErrorCapture}>
         {streamingBlocks.map((block, index) => (
           <StreamingMarkdownBlock key={index} text={block} sessionId={sessionId} baseDir={baseDir} />
         ))}
@@ -329,6 +373,8 @@ export const Markdown = memo(function Markdown({
       style={style}
       dangerouslySetInnerHTML={{ __html: html }}
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
+      onErrorCapture={handleErrorCapture}
     />
   );
 });

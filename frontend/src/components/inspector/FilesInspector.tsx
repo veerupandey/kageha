@@ -16,6 +16,7 @@ const MAX_PREVIEW_BYTES = 512 * 1024;
 const TEXT_EXT_RE =
   /^(?:[cm]?[jt]sx?|json|ya?ml|toml|rs|py|sh|bash|zsh|css|html?|xml|txt|log|csv|tsv|sql|ini|conf|cfg|lock|go|java|c|cpp|h|rb|swift|vue|svelte|env)$/;
 const errorText = (err: unknown) => (err instanceof Error ? err.message : "Could not load session artifacts.");
+const isSessionArtifactPath = (p: string) => /^(?:workspace\/|outputs\/|inputs\/|artifacts\/)/.test(p);
 
 async function readTruncatedText(response: Response): Promise<string> {
   const reader = response.body?.getReader();
@@ -117,6 +118,7 @@ export function FilesInspector() {
   const artifact = normalizedPath
     ? files.find((entry) => !entry.is_dir && (entry.path === normalizedPath || entry.path === `workspace/${normalizedPath}`))
     : undefined;
+  const isSessionArtifact = Boolean(artifact) || Boolean(normalizedPath && isSessionArtifactPath(normalizedPath));
   const file = normalizedPath ? artifact ?? { path: normalizedPath, name: normalizedPath.split("/").pop() || normalizedPath } : null;
 
   return (
@@ -133,7 +135,7 @@ export function FilesInspector() {
         </div>
       )}
       {file && loading && <p role="status" className="p-4 text-xs text-[var(--text-muted)]">Loading preview…</p>}
-      {file && !loading && !error && <FilePreview key={`${requestKey}:${file.path}`} sessionId={sessionId} file={file} artifact={Boolean(artifact)} highlightLine={selectedLine} />}
+      {file && !loading && !error && <FilePreview key={`${requestKey}:${file.path}`} sessionId={sessionId} file={file} artifact={isSessionArtifact} highlightLine={selectedLine} />}
     </section>
   );
 }
@@ -159,6 +161,17 @@ function FilePreview({ sessionId, file, artifact, highlightLine }: { sessionId: 
   const content = useRef<HTMLDivElement>(null);
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lineage, setLineage] = useState<{ freshness: "fresh" | "stale" | "unknown"; source_count: number; stale_count: number; sources: Array<{ receipt_id: number; kind: string; operation: string; source?: string | null; status: string; summary: string }> } | null>(null);
+
+  useEffect(() => {
+    if (!artifact) return;
+    const controller = new AbortController();
+    void fetch(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/lineage?path=${encodeURIComponent(file.path)}`, { credentials: "same-origin", signal: controller.signal })
+      .then((res) => (res.ok && res.headers.get("content-type")?.includes("application/json") ? res.json() : null))
+      .then((data) => { if (!controller.signal.aborted && data && typeof data.source_count === "number") setLineage(data); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [sessionId, file.path, artifact]);
 
   useEffect(() => {
     if (kind !== "text" && kind !== "markdown" && kind !== "html" && kind !== "mermaid") return;
@@ -191,6 +204,38 @@ function FilePreview({ sessionId, file, artifact, highlightLine }: { sessionId: 
         {["image", "video", "audio", "pdf", "html"].includes(kind) && <a href={url} target="_blank" rel="noopener noreferrer" aria-label="Open in new tab" className={CONTROL_CLS}><ExternalLink size={14} /></a>}
         <a href={url} download aria-label="Download file" className={CONTROL_CLS}><Download size={14} /></a>
       </header>
+      {lineage && lineage.source_count > 0 && (
+        <details className="shrink-0 border-b border-[var(--border)] bg-[var(--surface-soft)] px-4 py-1.5 text-xs">
+          <summary className="flex cursor-pointer list-none items-center gap-2 text-[var(--text-secondary)]">
+            <span>{lineage.source_count} {lineage.source_count === 1 ? "source" : "sources"}</span>
+            <span className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${lineage.freshness === "stale" ? "bg-[var(--danger-soft)] text-[var(--danger)]" : lineage.freshness === "fresh" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "bg-[var(--surface-hover)] text-[var(--text-muted)]"}`}>
+              {lineage.freshness === "stale" ? `Stale (${lineage.stale_count})` : lineage.freshness === "fresh" ? "Fresh" : "Unknown"}
+            </span>
+            {lineage.freshness === "stale" && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const staleList = lineage.sources.filter((s) => s.status === "stale" || s.status === "missing").map((s) => s.source ?? s.operation).join(", ");
+                  void useAppStore.getState().sendMessage(`Refresh \`${file.path}\` from its updated sources${staleList ? ` (${staleList})` : ""}.`, { sessionId });
+                }}
+                className="ml-auto rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)] hover:text-[var(--bg)]"
+              >
+                Refresh
+              </button>
+            )}
+          </summary>
+          <ul className="mt-1.5 space-y-1 text-[11px] text-[var(--text-muted)]">
+            {lineage.sources.map((src) => (
+              <li key={`${src.receipt_id}:${src.kind}`} className="flex items-center justify-between gap-2">
+                <span className="truncate font-mono">{src.source ?? src.operation}</span>
+                <span className="shrink-0">{src.kind} · {src.status}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       <div ref={content} className={fullHeightFrame ? "flex min-h-0 flex-1 flex-col overflow-hidden p-2 pt-0" : "min-h-0 flex-1 space-y-3 overflow-auto p-4 pt-1"}>
         {error ? <p role="alert" className="text-xs text-[var(--danger)]">{error}</p> : <>
           {kind === "image" && (

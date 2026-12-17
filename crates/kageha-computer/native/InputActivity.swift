@@ -1,10 +1,58 @@
-// Listen-only intervention metadata. Never retain key codes, text or positions.
+// Listen-only intervention metadata. No typed content or positions leave the tap.
 import AppKit
 import Carbon
 import ApplicationServices
 import Foundation
 
+let syntheticNonce = Int64.random(in: 1...Int64.max)
+// Stable storage for Darwin atomics on macOS 14 (Synchronization.Atomic requires 15).
+private let generationStorage: UnsafeMutablePointer<Int64> = {
+  let storage = UnsafeMutablePointer<Int64>.allocate(capacity: 1)
+  storage.initialize(to: 0)
+  return storage
+}()
+private let dispatchActiveStorage: UnsafeMutablePointer<Int32> = {
+  let storage = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+  storage.initialize(to: 0)
+  return storage
+}()
+func setDispatchActive(_ active: Bool) {
+  let target: Int32 = active ? 1 : 0
+  while true {
+    let cur = OSAtomicAdd32Barrier(0, dispatchActiveStorage)
+    if cur == target || OSAtomicCompareAndSwap32Barrier(cur, target, dispatchActiveStorage) { break }
+  }
+}
+var isDispatchActive: Bool { OSAtomicAdd32Barrier(0, dispatchActiveStorage) != 0 }
+var cancelGeneration: UInt64 { UInt64(bitPattern: OSAtomicAdd64Barrier(0, generationStorage)) }
+
+@_cdecl("kageha_input_generation")
+public func inputGeneration(_ interrupt: Bool) -> UInt64 {
+  if interrupt {
+    OSAtomicIncrement64Barrier(generationStorage)
+    HeldInputTracker.shared.releaseAll()
+  }
+  return cancelGeneration
+}
+
+// Main-thread dispatch scope. Only the generation counter is shared with the tap.
+var dispatchGeneration: UInt64?
+func checkGeneration() throws {
+  if let expected = dispatchGeneration, expected != cancelGeneration {
+    try fail("Input cancelled by operator")
+  }
+}
+
 final class HumanInputMonitor {
+  private var motionAnchor: CGPoint?
+  private var typing = false
+  func setLiveTyping(_ value: Bool) {
+    lock.lock()
+    typing = value
+    lock.unlock()
+  }
+  private var lastEscape: CGEventTimestamp?
+  private var escapeGeneration: UInt64 = 0
   static let shared = HumanInputMonitor()
   private let lock = NSLock()
   private let ready = DispatchSemaphore(value: 0)
@@ -37,7 +85,7 @@ final class HumanInputMonitor {
         let types: [CGEventType] = [.keyDown,.keyUp,.flagsChanged,
           .leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,
           .otherMouseUp,.leftMouseDragged,.rightMouseDragged,.otherMouseDragged,
-          .scrollWheel,.tabletPointer]
+          .scrollWheel,.tabletPointer,.mouseMoved]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let created = CGEvent.tapCreate(tap:.cgSessionEventTap,place:.headInsertEventTap,
           options:.listenOnly,eventsOfInterest:mask,callback:{ _,type,event,context in
@@ -55,6 +103,7 @@ final class HumanInputMonitor {
         CGEvent.tapEnable(tap:created,enable:true)
         ready.signal()
         CFRunLoopRun()
+        _ = HUDSignal.pause()
         lock.lock();available=false;sequence &+= 1;coverageSequence &+= 1;lock.unlock()
       }
       _ = ready.wait(timeout:.now()+2)
@@ -62,15 +111,54 @@ final class HumanInputMonitor {
   }
   private func receive(_ type:CGEventType,_ event:CGEvent) {
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+      _ = HUDSignal.pause()
       lock.lock();sequence &+= 1;coverageSequence &+= 1;let current=tap;lock.unlock()
       // A coverage gap changes the revision even if re-enabling succeeds.
       if let current=current {CGEvent.tapEnable(tap:current,enable:true)}
       return
     }
-    if event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) {return}
+    if event.getIntegerValueField(.eventSourceUserData) == syntheticNonce
+      || event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()) {
+      if type == .mouseMoved { motionAnchor = event.location }
+      return
+    }
+    let point = event.location
+    if type == .mouseMoved {
+      let origin = motionAnchor ?? CGPoint(x: point.x - Double(event.getIntegerValueField(.mouseEventDeltaX)),
+                                           y: point.y - Double(event.getIntegerValueField(.mouseEventDeltaY)))
+      motionAnchor = origin
+      guard hypot(point.x-origin.x, point.y-origin.y) >= 8 else { return }
+      motionAnchor = point
+    }
+    var doubleEscape = false
+    if type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+      let escape = event.getIntegerValueField(.keyboardEventKeycode) == 53
+      doubleEscape = escape && lastEscape.map { event.timestamp &- $0 < 400_000_000 } == true
+      lastEscape = escape && !doubleEscape ? event.timestamp : nil
+    }
+    if !doubleEscape && (type == .keyDown || type == .keyUp || type == .flagsChanged) {
+      lock.lock()
+      let composing = typing
+      lock.unlock()
+      if composing { return }
+    }
+    let inputKind: HUDSignal.InputKind =
+      (type == .mouseMoved) ? .pointer
+      : (type == .keyDown || type == .keyUp || type == .flagsChanged) ? .keyboard : .click
+    let activeDispatch = HUDSignal.isWorking || isDispatchActive
+    let generation: UInt64
+    if doubleEscape {
+      generation = HUDSignal.pause()
+    } else if activeDispatch {
+      generation = HUDSignal.yield(kind: inputKind)
+    } else {
+      if HUDSignal.isYielding { HUDSignal.touchHumanInput(kind: inputKind) }
+      generation = cancelGeneration
+    }
     lock.lock()
     defer { lock.unlock() }
     sequence &+= 1
+    if doubleEscape { escapeGeneration = generation; coverageSequence &+= 1 }
     guard let target = backgroundTarget else { return }
     switch type {
     case .leftMouseDown, .rightMouseDown, .otherMouseDown,
@@ -152,7 +240,7 @@ final class HumanInputMonitor {
     } else {
       "\(nonce):\(sequence)"
     }
-    let coverage = coverageSequence
+    let coverage = coverageSequence, escape = escapeGeneration, generation = cancelGeneration, composing = typing
     let recentTargetActivity = lastTargetActivity.map { ProcessInfo.processInfo.systemUptime - $0 < 0.35 } ?? false
     lock.unlock()
     let active: Bool
@@ -160,11 +248,11 @@ final class HumanInputMonitor {
       active = !backgroundBound || recentTargetActivity || focusedTarget
     } else {
       // Only a boolean is retained; no key identity is exposed or stored.
-      let heldKey = (0..<128).contains { code in code != 57 && code != 71 && CGEventSource.keyState(.hidSystemState,key:CGKeyCode(code)) }
+      let heldKey = !composing && (0..<128).contains { code in code != 57 && code != 71 && CGEventSource.keyState(.hidSystemState,key:CGKeyCode(code)) }
       let heldMouse = [CGMouseButton.left,.right,.center].contains{CGEventSource.buttonState(.hidSystemState,button:$0)}
       active = heldKey || heldMouse
     }
-    return ["available":healthy,"revision":revision,"active":active,"coverage_revision":coverage,
+    return ["cancel_generation":generation,"double_escape_generation":escape,"available":healthy,"revision":revision,"active":active,"coverage_revision":coverage,
       "screen_locked":screenLocked,
       "method":"listen_only_metadata","captures_key_content":false,
       "unavailable_reason":!permitted ? "permission_denied" : (screenLocked ? "screen_locked" : (secureInput ? "secure_input" : (healthy ? "" : "tap_unavailable")))]
@@ -182,8 +270,14 @@ final class HumanInputMonitor {
   }
 }
 var activeIntervention: (revision: String, target: (pid: Int, window: Int)?)?
+var mutationDispatched = false
 func checkIntervention() throws {
-  if let guardState = activeIntervention {
-    try HumanInputMonitor.shared.require(guardState.revision, target: guardState.target)
+  do {
+    try checkGeneration()
+    if let guardState = activeIntervention {
+      try HumanInputMonitor.shared.require(guardState.revision, target: guardState.target)
+    }
+  } catch let failure as NativeFailure where mutationDispatched {
+    throw NativeFailure(message: failure.message, executionPhase: "unknown")
   }
 }

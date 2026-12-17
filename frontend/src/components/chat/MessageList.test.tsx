@@ -66,7 +66,7 @@ it("keeps the exact same article and markdown DOM nodes when streaming transitio
     status: "streaming",
     turnId: "turn-smooth",
     startedAt: Date.now() - 2000,
-    liveText: "Hello **Antigravity** smooth stream.",
+    liveText: "Hello **Kageha** smooth stream.",
     activityLabel: "Responding",
   };
   const userMessage = { role: "user" as const, text: "Hi", turn_id: "turn-smooth" };
@@ -78,7 +78,7 @@ it("keeps the exact same article and markdown DOM nodes when streaming transitio
   const streamingArticle = container.querySelector("article");
   const streamingProse = container.querySelector(".kageha-prose");
   expect(streamingArticle).toBeTruthy();
-  expect(streamingProse?.textContent).toContain("Hello Antigravity smooth stream.");
+  expect(streamingProse?.textContent).toContain("Hello Kageha smooth stream.");
 
   // Simulate atomic onDone commit: liveText moves into messages with same turn_id
   rerender(
@@ -89,7 +89,7 @@ it("keeps the exact same article and markdown DOM nodes when streaming transitio
         {
           role: "assistant",
           turn_id: "turn-smooth",
-          text: "Hello **Antigravity** smooth stream.",
+          text: "Hello **Kageha** smooth stream.",
           result_status: "completed",
         },
       ]}
@@ -290,6 +290,60 @@ it("collapses browser screenshots by default while keeping regular image attachm
   expect(screen.getByAltText("shot-1796827530970.png")).toBeTruthy();
 });
 
+it("bounds huge image/player sets, dedups attachments & markdown images, promotes captures, and falls back on broken embedded images", () => {
+  const many = ["", "../secret", "/api/sessions/other/files/x.png", "api/sessions/other/files/y.png", { path: "", url: "javascript:alert(1)" }, "workspace/frame-0.jpg", { path: "workspace/frame-0.jpg", filename: "frame-0.jpg" }, ...Array.from({ length: 29 }, (_, i) => `workspace/frame-${i + 1}.jpg`)];
+  const { unmount } = render(
+    <MessageList
+      sessionId="s1"
+      messages={[{ role: "assistant", text: "Done.", attachments: [...many, "a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"], result_status: "completed" }]}
+    />,
+  );
+  expect(screen.getAllByRole("img")).toHaveLength(4);
+  fireEvent.click(screen.getByRole("button", { name: "+26 more images" }));
+  expect(screen.getAllByRole("img")).toHaveLength(16);
+  fireEvent.click(screen.getByRole("button", { name: "Show fewer images" }));
+  expect(screen.getAllByRole("img")).toHaveLength(4);
+  fireEvent.click(screen.getByRole("button", { name: "+4 more recordings" }));
+  expect(document.querySelectorAll("video")).toHaveLength(4);
+  expect(document.querySelectorAll("video")[1]?.getAttribute("preload")).toBe("none");
+  unmount();
+
+  const openFile = vi.fn();
+  useAppStore.setState({ openFileInInspector: openFile });
+  const { container } = render(
+    <MessageList
+      sessionId="s1"
+      messages={[{
+        role: "assistant",
+        text: "![Cover](outputs/cover.jpg?v=1#top)\n[![Thumb](outputs/thumb.png)](outputs/spec.pdf#page=2)\nSee `workspace/artifacts/browser/panel-1.png`.\n![Other](/api/sessions/other/files/outputs/local.png)\n![BadPdf](outputs/spec.pdf)",
+        attachments: [
+          "workspace/outputs/cover.jpg",
+          "workspace/outputs/thumb.png",
+          "workspace/outputs/local.png",
+          "workspace/outputs/film.mp4",
+          "workspace/artifacts/browser/panel-1.png",
+          "workspace/outputs/spec.pdf",
+          "workspace/outputs/01.pdf", "workspace/outputs/02.pdf", "workspace/outputs/03.pdf", "workspace/outputs/04.pdf",
+        ],
+        result_status: "completed",
+      }]}
+    />,
+  );
+  expect(container.querySelectorAll("video")).toHaveLength(1);
+  // Promoted browser capture + local.png (not suppressed by foreign session link) are ImageCards; cover & thumb are embedded.
+  expect(screen.queryByRole("button", { name: /Browser capture/ })).toBeNull();
+  expect(screen.getByAltText("panel-1.png")).toBeTruthy();
+  expect(screen.getByAltText("local.png")).toBeTruthy();
+  expect(screen.getAllByAltText("Cover")).toHaveLength(1);
+  // All 5 PDFs (spec + 01..04) keep 1-click download chips; clicking linked thumbnail opens spec.pdf (not lightbox).
+  expect(screen.getByTitle("workspace/outputs/spec.pdf")).toBeTruthy();
+  fireEvent.click(screen.getByAltText("Thumb"));
+  expect(openFile).toHaveBeenCalledWith("outputs/spec.pdf");
+  // Broken embedded Markdown image swaps in-place to a clickable fallback link (even without attachments).
+  fireEvent.error(screen.getByAltText("Cover"));
+  expect(screen.getByTitle("outputs/cover.jpg")).toBeTruthy();
+});
+
 it("renders an interactive browser handoff card in chat so the user can hand control back directly", async () => {
   const { api } = await import("../../lib/api");
   const browserCommand = vi.spyOn(api, "browserCommand").mockResolvedValue({ ok: true });
@@ -426,4 +480,60 @@ it("renders AnsweredQuestionsCard inline above TaskPlanCard and persists without
   expect(screen.getAllByTestId("answered-questions-card")).toHaveLength(1);
   expect(container.querySelectorAll("article")).toHaveLength(1);
   expect(screen.getByRole("button", { name: "Ran command" })).toBeTruthy();
+});
+
+it("shows incomplete task plan inline and a 1-click Continue from step 6 button on interrupted turns", () => {
+  const resumeTurn = vi.fn().mockResolvedValue(true);
+  const plan = {
+    turn_id: "t-int",
+    revision: 5,
+    done: 5,
+    total: 7,
+    steps: [1, 2, 3, 4, 5, 6, 7].map((n) => ({
+      id: `s${n}`,
+      label: `Task ${n}`,
+      status: n <= 5 ? "done" as const : "pending" as const,
+    })),
+  };
+  useAppStore.setState({
+    activeSessionId: "s1",
+    resumeTurn,
+    detailsById: { s1: { session_id: "s1", updated_at: 1, messages: [], task_plan: plan } },
+    runsById: { s1: { ...idleRun, turnId: "t-int", taskPlan: plan } },
+  });
+
+  render(
+    <MessageList
+      sessionId="s1"
+      messages={[
+        { role: "user", turn_id: "t-int", text: "Draw architecture diagram" },
+        {
+          role: "assistant",
+          turn_id: "t-int",
+          text: "Kageha restarted while working on this request, so it stopped before finishing. Reply again to retry.",
+          result_status: "interrupted",
+          failure_code: "runtime_disconnected",
+          resume: { allowed: true, reason: null },
+        },
+      ]}
+      run={{ ...idleRun, turnId: "t-int", taskPlan: plan }}
+    />,
+  );
+
+  expect(screen.getByTestId("task-plan-card")).toBeTruthy();
+  expect(screen.getByText("Task 5")).toBeTruthy();
+  expect(screen.getByText("Task 6")).toBeTruthy();
+  const btn = screen.getByRole("button", { name: "Continue from step 6" });
+  fireEvent.click(btn);
+  expect(resumeTurn).toHaveBeenCalledWith("s1", "t-int", { label: "Continue from step 6", taskPlan: plan });
+});
+
+it("shows a past runtime interruption without a network alarm or empty work disclosure", () => {
+  render(<MessageList sessionId="s1" messages={[
+    { role: "assistant", turn_id: "old", text: "Kageha restarted while working.", result_status: "interrupted", failure_code: "runtime_disconnected" },
+    { role: "user", turn_id: "next", text: "What happened?" },
+  ]} />);
+  expect(screen.getByText("Interrupted before finishing.")).toBeTruthy();
+  expect(screen.queryByText(/Connection lost/)).toBeNull();
+  expect(screen.queryByText("Worked")).toBeNull();
 });

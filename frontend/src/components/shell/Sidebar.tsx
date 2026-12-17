@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
-  Archive, ArchiveRestore, BookOpen, CalendarClock, Download, GitFork, Loader2, Moon,
+  Archive, ArchiveRestore, BookOpen, CalendarClock, ChevronRight, Download, GitFork, Loader2, Moon,
   MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Pin, Plus, Search, Settings,
   Sparkles, Sun, Trash2, Upload, X,
 } from "lucide-react";
@@ -17,6 +17,14 @@ interface RunHint { status: string; blocking: boolean; handoff: boolean }
 interface CalBounds { today: number; yesterday: number; week: number }
 
 const GROUP_ORDER = ["Needs attention", "Running", "Pinned", "Today", "Yesterday", "Past 7 days", "Earlier"] as const;
+const COLLAPSED_GROUPS_KEY = "kageha.sidebarCollapsedGroups.v1";
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || "null") as unknown;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, boolean>) : {};
+  } catch { return {}; }
+}
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 const RING = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]";
@@ -282,8 +290,17 @@ export function Sidebar({ collapsed = false }: { collapsed?: boolean } = {}) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<{ id: string; scope: string } | null>(null);
   const [highlight, setHighlight] = useState<{ index: number; scope: string }>({ index: -1, scope: "" });
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const importInputRef = useRef<HTMLInputElement>(null);
+
+  const toggleGroup = useCallback((name: string) => {
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [name]: !prev[name] };
+      try { localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
 
   const runHintMap = useMemo(() => {
     const map = new Map<string, RunHint>();
@@ -340,11 +357,11 @@ export function Sidebar({ collapsed = false }: { collapsed?: boolean } = {}) {
       map.set(g, list);
     }
     const ordered = GROUP_ORDER.filter((g) => map.has(g)).map((name) => ({ name, items: map.get(name)! }));
-    const visible = ordered.flatMap((g) => g.items);
+    const visible = ordered.flatMap((g) => (!q && collapsedGroups[g.name] ? [] : g.items));
     return {
       groups: ordered, flatVisible: visible, archivedMatches: archivedHits, activeMatches: activeHits, runningCount: running,
     };
-  }, [sessionOrder, sessionsById, workInboxIds, runHintMap, personaNameById, q, tab, bounds]);
+  }, [sessionOrder, sessionsById, workInboxIds, runHintMap, personaNameById, q, tab, bounds, collapsedGroups]);
 
   const workAttentionCount = workInboxAttention?.length ?? 0;
   const inboxBadgeCount = notificationsCount + workAttentionCount;
@@ -471,10 +488,23 @@ export function Sidebar({ collapsed = false }: { collapsed?: boolean } = {}) {
           </div>
         ) : (
           groups.map((group) => {
+            const isCollapsed = !q && Boolean(collapsedGroups[group.name]);
             return (
               <div key={group.name} className={group.name === "Pinned" ? "mb-2.5 border-b border-[var(--border)] pb-2.5" : "mb-2.5"}>
-                <div className="sticky top-0 z-10 bg-[var(--bg-subtle)] px-2 py-2 text-meta text-[var(--text-muted)]"><span>{group.name}</span></div>
-                <div className="space-y-0.5">
+                <button
+                  type="button"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleGroup(group.name)}
+                  className={`sticky top-0 z-10 flex w-full items-center justify-between gap-1.5 rounded-md bg-[var(--bg-subtle)] px-2 py-1.5 text-meta font-medium text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)]/70 hover:text-[var(--text-secondary)] ${RING}`}
+                >
+                  <span className="truncate">{group.name}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] tabular-nums opacity-75">
+                    {isCollapsed && <span>{group.items.length}</span>}
+                    <ChevronRight className={`h-3 w-3 transition-transform duration-150 ${isCollapsed ? "" : "rotate-90"}`} />
+                  </span>
+                </button>
+                {!isCollapsed && (
+                  <div className="mt-0.5 space-y-0.5">
                     {group.items.map((item) => (
                       <ThreadRow
                         key={item.session_id}
@@ -493,7 +523,8 @@ export function Sidebar({ collapsed = false }: { collapsed?: boolean } = {}) {
                         onClearDelete={handleClearDelete}
                       />
                     ))}
-                </div>
+                  </div>
+                )}
               </div>
             );
           })

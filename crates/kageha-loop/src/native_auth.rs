@@ -1354,25 +1354,109 @@ pub(crate) fn model_inventory() -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn readable(db: &Database, agent: &str) -> Vec<String> {
-    let c = match db.lock() {
-        Ok(c) => c,
-        Err(_) => return vec![],
+static CATALOG_INTEGRATIONS_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (String, String, u64, u64),
+            (std::time::Instant, Vec<String>, Vec<String>, bool),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+const CATALOG_INTEGRATIONS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Single-pass integration readiness + Gmail label/send snapshot for tool catalog construction.
+/// Keyed by `(db_key, agent, vault_generation, integration_docs_hash)` so credential or
+/// integration changes invalidate immediately while warm turns avoid repeated vault IPC
+/// and never hold the SQLite writer mutex during vault socket calls.
+pub(crate) fn catalog_integrations(db: &Database, agent: &str) -> (Vec<String>, Vec<String>, bool) {
+    use std::hash::{Hash, Hasher};
+    let read_state = |conn: &rusqlite::Connection| -> (Option<u64>, Vec<Value>, u64) {
+        let vgen = crate::ui_credentials::vault_generation_readonly(conn).ok().flatten();
+        let docs = store::list(conn, "integration").unwrap_or_default();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for d in &docs {
+            d.to_string().hash(&mut h);
+        }
+        (vgen, docs, h.finish())
     };
-    store::list(&c, "integration")
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| {
-            let id = v["id"].as_str()?;
-            if !matches!(service(id), "gmail" | "github" | "google-calendar" | "google-drive")
-                || !read_grant(&c, agent, id, &v).unwrap_or(false)
-            {
-                return None;
+    let (vgen, docs, docs_hash, engine) = {
+        let Ok(c) = db.read_lock() else { return (vec![], vec![], false) };
+        let (vgen, docs, docs_hash) = read_state(&c);
+        let eng = crate::ui_credentials::cached_engine(&c);
+        (vgen, docs, docs_hash, eng)
+    };
+    let cache_key = vgen.and_then(|g| db.events_key.as_ref().map(|k| (k.clone(), agent.to_owned(), g, docs_hash)));
+    if let Some(ref key) = cache_key {
+        if let Ok(guard) = CATALOG_INTEGRATIONS_CACHE.get_or_init(Default::default).lock() {
+            if let Some((at, services, labels, send_enabled)) = guard.get(key) {
+                if at.elapsed() < CATALOG_INTEGRATIONS_TTL {
+                    return (services.clone(), labels.clone(), *send_enabled);
+                }
             }
-            Some(service(id).to_owned())
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter().collect()
+        }
+    }
+    let engine = engine.or_else(|| db.lock().ok().and_then(|c| crate::ui_credentials::probe_engine(&c)));
+    let mut services = std::collections::BTreeSet::new();
+    let mut gmail_labels = Vec::new();
+    let mut gmail_send_enabled = false;
+    if let Some(eng) = engine {
+        // Unlocked vault probe path: never holds db.lock() across vault socket IPC.
+        for v in &docs {
+            let Some(id) = v["id"].as_str() else { continue };
+            let svc = service(id);
+            if !matches!(svc, "gmail" | "github" | "google-calendar" | "google-drive")
+                || !assigned_to(agent, v)
+                || (svc == "github" && v["repositories"].as_array().is_none_or(Vec::is_empty))
+            {
+                continue;
+            }
+            let explicit_label = v["label"].as_str().filter(|s| !s.is_empty());
+            let acct_ref = (svc == "gmail" && explicit_label.is_none())
+                .then(|| v["account_ref"].as_str())
+                .flatten();
+            let Ok((Some(authority), true, email)) =
+                crate::ui_credentials::oauth_catalog_probe_unlocked(&eng, id, acct_ref)
+            else {
+                continue;
+            };
+            if v["authorization_id"] != authority {
+                continue;
+            }
+            services.insert(svc.to_owned());
+            if svc == "gmail" {
+                gmail_send_enabled |= crate::gmail_send::permitted_with_authority(v, &authority, Some(agent));
+                if let Some(label) = explicit_label {
+                    gmail_labels.push(label.to_owned());
+                } else if let Some(email) = email {
+                    gmail_labels.push(email);
+                }
+            }
+        }
+    }
+    let services: Vec<String> = services.into_iter().collect();
+    if let Some(key) = cache_key {
+        let unchanged = db
+            .read_lock()
+            .ok()
+            .map(|c| {
+                let (cur_vgen, _, cur_hash) = read_state(&c);
+                cur_vgen == vgen && cur_hash == docs_hash
+            })
+            .unwrap_or(false);
+        if unchanged {
+            if let Ok(mut guard) = CATALOG_INTEGRATIONS_CACHE.get_or_init(Default::default).lock() {
+                if guard.len() > 64 {
+                    guard.retain(|_, (at, _, _, _)| at.elapsed() < CATALOG_INTEGRATIONS_TTL);
+                }
+                guard.insert(key, (std::time::Instant::now(), services.clone(), gmail_labels.clone(), gmail_send_enabled));
+            }
+        }
+    }
+    (services, gmail_labels, gmail_send_enabled)
+}
+
+pub(crate) fn readable(db: &Database, agent: &str) -> Vec<String> {
+    catalog_integrations(db, agent).0
 }
 
 fn assigned_to(agent: &str, info: &Value) -> bool {
@@ -1570,7 +1654,7 @@ fn gmail_attachment_with(
     let body = &part["body"];
     let size = body["size"].as_u64().ok_or((502, "Gmail did not report the attachment size.".into()))?;
     if size > GMAIL_ATTACHMENT_LIMIT as u64 {
-        return Err((413, "The attachment exceeds the 16 MiB workspace download limit.".into()));
+        return Err((413, "The attachment exceeds the 64 MiB workspace download limit.".into()));
     }
     let external;
     let source = if let Some(id) = body["attachmentId"].as_str().filter(|id| !id.is_empty()) {
@@ -2129,11 +2213,23 @@ pub(crate) fn calendar_resource(resource: &str) -> bool {
 mod token_tests {
     use super::*;
 
+    fn auth_conn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        store::initialize(&c).unwrap();
+        crate::ui_credentials::initialize(&c).unwrap();
+        crate::ui_approvals::initialize(&c).unwrap();
+        c
+    }
+    fn disposable_conn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        store::initialize(&c).unwrap();
+        crate::ui_credentials::use_disposable_key(&c).unwrap();
+        c
+    }
+
     #[test]
     fn status_hides_the_error_from_an_expired_sign_in() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::use_disposable_key(&connection).unwrap();
+        let connection = disposable_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let id = "google-calendar";
         let mut pending = json!({"authorization_error":"Authorization was cancelled", "expires":store::now()+600.0});
@@ -2197,10 +2293,7 @@ mod token_tests {
 
     #[test]
     fn connector_recovery_authorization_binds_exact_filename_before_provider_access() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let name = "Invoice.pdf";
         let authority = "verified-but-replaced";
@@ -2264,9 +2357,7 @@ mod token_tests {
 
     #[test]
     fn calendar_read_surfaces_recovery_for_primary_and_exact_known_secondary_accounts() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::use_disposable_key(&connection).unwrap();
+        let connection = disposable_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let account = "google-calendar";
         let secondary = format!("{account}-{}", "a".repeat(32));
@@ -2319,10 +2410,7 @@ mod token_tests {
 
     #[test]
     fn calendar_sign_in_uses_and_validates_the_registered_callback_path() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let shared = "/api/integrations/gmail/callback";
         let dedicated = "/api/integrations/google-calendar/callback";
         store::put(&connection,"oauth-config","gmail",json!({"client_id":"shared-fixture",
@@ -2425,10 +2513,7 @@ mod token_tests {
 
     #[test]
     fn disconnect_rejects_a_replaced_credential_and_requires_a_saved_revision() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let accounts = ["github", "gmail-2890bb71bfe646708c11ead26bc8288d"];
         for account in accounts {
@@ -2454,10 +2539,7 @@ mod token_tests {
 
     #[test]
     fn account_discovery_enforces_agent_and_repository_grants() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let work = "github-d149b16f91684462ab7bbbf0fefff707";
         for (id, login, agent) in [("github", "personal", "private-agent"), (work, "work", "researcher")] {
@@ -2483,10 +2565,7 @@ mod token_tests {
 
     #[test]
     fn google_reconnect_requests_offline_consent() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         for id in ["gmail", "google-calendar", "google-drive", "github"] {
             store::put(&connection, "oauth-config", id, json!({
                 "client_id":"pilot", "redirect_uri":"https://example.com/callback"
@@ -2506,9 +2585,7 @@ mod token_tests {
 
     #[test]
     fn google_reconnect_requests_the_selected_accounts_previous_scopes_after_an_uncertain_refresh() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::use_disposable_key(&connection).unwrap();
+        let connection = disposable_conn();
         store::put(&connection, "oauth-config", "gmail", json!({
             "client_id":"fixture", "redirect_uri":"https://fixture.example.test/api/integrations/gmail/callback"
         })).unwrap();
@@ -2557,10 +2634,7 @@ mod token_tests {
 
     #[test]
     fn google_setup_reuses_registration_with_separate_scopes_and_state() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let redirect = "http://localhost:5173/api/integrations/gmail/callback";
         store::put(&connection, "oauth-config", "gmail", json!({
             "client_id":"pilot","redirect_uri":redirect
@@ -2594,9 +2668,7 @@ mod token_tests {
 
     #[test]
     fn gmail_historical_subject_requires_explicit_identity_on_the_exact_grant() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&db).unwrap();
-        crate::ui_credentials::initialize(&db).unwrap();
+        let db = auth_conn();
         let historical_gmail_subject = |authority: &str| -> Option<String> {
             historical_google_profile(&db, "gmail", authority)
                 .unwrap()
@@ -2647,9 +2719,7 @@ mod token_tests {
     }
     #[test]
     fn drive_reads_require_agent_grant() {
-        let conn=rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&conn).unwrap();
-        crate::ui_credentials::initialize(&conn).unwrap();
+        let conn = auth_conn();
         store::put(&conn,"integration","google-drive",json!({"id":"google-drive","agents":["other"]})).unwrap();
         let db=crate::agent_host::DatabaseState::open(conn).unwrap();
         assert_eq!(read(&db,"research","google-drive","files",&AtomicBool::new(false)).unwrap_err().0,403);
@@ -2673,9 +2743,7 @@ mod token_tests {
     }
     #[test]
     fn calendar_reads_still_require_the_agent_grant() {
-        let conn=rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&conn).unwrap();
-        crate::ui_credentials::initialize(&conn).unwrap();
+        let conn = auth_conn();
         store::put(&conn,"integration","google-calendar",json!({"id":"google-calendar","agents":["other"]})).unwrap();
         let db=crate::agent_host::DatabaseState::open(conn).unwrap();
         let error=read(&db,"research","google-calendar","calendars/primary/events",&AtomicBool::new(false)).unwrap_err();
@@ -2684,10 +2752,7 @@ mod token_tests {
     }
     #[test]
     fn gmail_status_distinguishes_connection_from_agent_access() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         crate::ui_credentials::oauth_store(
             &connection, "gmail", &json!({"access_token":"fixture-token"}), true, 0,
         ).unwrap();
@@ -2780,10 +2845,7 @@ mod token_tests {
 
     #[test]
     fn gmail_outbox_requires_the_account_that_prepared_each_message() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::initialize(&connection).unwrap();
-        crate::ui_credentials::initialize(&connection).unwrap();
-        crate::ui_approvals::initialize(&connection).unwrap();
+        let connection = auth_conn();
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
         let other = "gmail-d149b16f91684462ab7bbbf0fefff707";
         for (id, email) in [("gmail", "primary@example.test"), (other, "work@example.test")] {

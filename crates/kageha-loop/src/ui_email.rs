@@ -103,6 +103,13 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             notice TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'notifying',
             thread TEXT, parent TEXT, expires REAL
          );
+         CREATE TABLE IF NOT EXISTS ui_email_workspace_approvals (
+            approval_id TEXT PRIMARY KEY, pair TEXT NOT NULL, chat TEXT NOT NULL,
+            thread TEXT NOT NULL, code TEXT NOT NULL, notice TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'waiting', expires REAL NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS ui_email_ws_approvals_thread
+             ON ui_email_workspace_approvals(pair,thread,state);
          CREATE INDEX IF NOT EXISTS ui_email_output_thread ON ui_email_output(pair,provider_thread,state);
          CREATE INDEX IF NOT EXISTS ui_email_output_subject
              ON ui_email_output(pair,lower(json_extract(message,'$.subject')),state)
@@ -145,6 +152,10 @@ fn configured(db: &Connection) -> ApiResult<Option<Pair>> {
         .map_err(db_error)?
         .map(|value| serde_json::from_value(value).map_err(db_error))
         .transpose()
+}
+
+pub(crate) fn paired_gmail_accounts(db: &Connection) -> Option<(String, String, String)> {
+    configured(db).ok().flatten().map(|p| (p.owner.account, p.owner.address, p.mailbox.account))
 }
 
 pub(crate) fn paired_sender(db: &Connection, account: &str) -> ApiResult<bool> {

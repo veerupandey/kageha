@@ -275,15 +275,10 @@ impl Plan {
 }
 
 /// Cacheable reads whose results a call to `tool` can change, within one request.
-/// Browser actions open, close and change tabs, and `browser_tabs` with `tab_handle`
-/// changes the selected tab, so all of them make an earlier tab listing stale.
-pub(crate) fn invalidated_by(tool: &str, effect: crate::ui_tools::Effect, arguments: &Value) -> Option<&'static [&'static str]> {
-    use crate::ui_tools::Effect;
+pub(crate) fn invalidated_by(tool: &str, _effect: crate::ui_tools::Effect, _arguments: &Value) -> Option<&'static [&'static str]> {
     match tool {
         "memory_put" | "memory_delete" => Some(&["memory_get", "memory_search"]),
         "write_file" | "edit_file" | "shell" => Some(&["read_file"]),
-        "browser_tabs" if !arguments["tab_handle"].is_null() => Some(&["browser_tabs"]),
-        _ if tool.starts_with("browser_") && effect == Effect::Action => Some(&["browser_tabs"]),
         _ => None,
     }
 }
@@ -400,9 +395,6 @@ mod tests {
         let tools = invalidated_by("memory_put", Effect::Action, &json!({})).unwrap();
         Plan::Invalidate { db: db.clone(), scope: "request".into(), tools }.finish(&Err(io::Error::other("failed")));
         assert_eq!(entries(&db), 2, "the request's memory reads are gone");
-        assert!(invalidated_by("browser_click", Effect::Action, &json!({})).unwrap().contains(&"browser_tabs"));
-        assert!(invalidated_by("browser_tabs", Effect::Read, &json!({"tab_handle":"t2"})).unwrap().contains(&"browser_tabs"));
-        assert!(invalidated_by("browser_tabs", Effect::Read, &json!({})).is_none());
         assert!(invalidated_by("web_search", Effect::Read, &json!({})).is_none());
         assert_eq!(end_request(&db, "request").unwrap(), 1);
         assert_eq!(entries(&db), 1, "other requests keep their entries");

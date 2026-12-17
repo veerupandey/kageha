@@ -1,19 +1,19 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  AppWindow, ArrowDown, Check, ChevronRight, Copy, Download, ExternalLink,
+  AlertTriangle, AppWindow, ArrowDown, Check, ChevronRight, Copy, Download, ExternalLink,
   FileArchive, FileAudio, FileCode2, FileImage, FileText, FileVideo,
-  Globe, Maximize2, Pencil, RotateCw,
+  Globe, Pencil, Play, RotateCw, Slash,
 } from "lucide-react";
 import type { AnsweredQuestionGroup, ApprovalRequest, Attachment, ChatMessage, SessionRun, TaskPlan, ToolCall, TurnTrace } from "../../lib/types";
-import { classifyMediaKind, sessionFileUrl, type MediaKind } from "../../lib/sessionFiles";
+import { classifyMediaKind, safeRelativeSessionPath, sessionFileUrl, type MediaKind } from "../../lib/sessionFiles";
 import { useAppStore } from "../../store/appStore";
 import { useCopyState } from "../inspector/canvasShared";
-import { Markdown } from "./Markdown";
+import { Markdown, parseMarkdown, resolveSessionFileHref } from "./Markdown";
 import { ApprovalCard, BrowserHandoffCard, ComputerHandoffCard } from "./ApprovalCard";
 import { isActiveBrowserHandoff } from "./toolFormat";
 import {
-  classifySystemNotice, formatTurnError, parseCanvasActionMessage, stripSyntheticAttachmentsBlock,
+  classifySystemNotice, formatTurnError, INTERRUPTED_TURN, parseCanvasActionMessage, stripSyntheticAttachmentsBlock,
 } from "./messageFormat";
 import { QuestionCard, type QuestionDraft } from "./QuestionCard";
 import { WorkProgressBlock } from "./WorkProgressBlock";
@@ -35,8 +35,6 @@ function mergeAnsweredQuestions(...sources: Array<AnsweredQuestionGroup[] | unde
   return merged.length > 0 ? merged : undefined;
 }
 
-const ACTION_CHIP_CLS =
-  "inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[13px] text-[var(--text-secondary)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]";
 const ICON_ACTION_CLS =
   "inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition hover:bg-[var(--surface)] hover:text-[var(--text)]";
 const MEDIA_ICON_BTN_CLS =
@@ -68,17 +66,46 @@ function IconCopyButton({ text, className = ICON_ACTION_CLS }: { text: string; c
   );
 }
 
-function normalizeAttachment(item: Attachment | string, sessionId: string | null) {
-  const path = typeof item === "string" ? item : item.path || "";
-  const cleanPath = path.replace(/^\/+/, "");
-  const fallbackName = cleanPath.split("/").pop() || cleanPath || "File";
-  const label = typeof item === "string" ? fallbackName : item.filename || item.name || fallbackName;
-  const rawUrl = typeof item === "string" ? undefined : item.url;
-  const directUrl = /^(?:https:\/\/|data:(?:image|video|audio)\/|blob:|\/?api\/(?:sessions\/|project\/file\?))/i.test(path)
-    ? path.startsWith("api/") ? `/${path}` : path
-    : undefined;
-  return { path: directUrl ? "" : cleanPath, label, url: rawUrl || directUrl || (cleanPath && sessionId ? sessionFileUrl(sessionId, cleanPath) : "#") };
+type NormAtt = { key: string; path: string; label: string; url: string; kind: MediaKind };
+
+function safeDirectUrl(raw: string, sessionId: string | null): string | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  const api = s.match(/^\/?api\/sessions\/([^/]+)\/files\/(.+)$/i);
+  if (api) return sessionId && api[1] === sessionId ? resolveSessionFileHref(s, sessionId)?.url : undefined;
+  if (/^(?:https:\/\/|data:(?:image|video|audio)\/|blob:|\/?api\/project\/file\?)/i.test(s)) return s.startsWith("api/") ? `/${s}` : s;
+  return undefined;
 }
+
+function normalizeAttachment(item: Attachment | string, sessionId: string | null): NormAtt | null {
+  const rawPath = (typeof item === "string" ? item : item.path || "").trim();
+  const rawUrl = typeof item === "string" ? "" : (item.url || "").trim();
+  const resolved = resolveSessionFileHref(rawPath || rawUrl, sessionId);
+  const direct = safeDirectUrl(rawUrl, sessionId) ?? safeDirectUrl(rawPath, sessionId);
+  const isSessionApi = /^\/?api\/sessions\//i.test(rawPath);
+  const path = resolved ? resolved.path : !direct && !isSessionApi && rawPath && !/^[a-z]+:/i.test(rawPath) ? (safeRelativeSessionPath(rawPath) ?? "") : "";
+  const url = direct || resolved?.url || (path && sessionId ? sessionFileUrl(sessionId, path) : "");
+  if (!path && !url) return null;
+  const fallbackName = path.split("/").pop() || path || url.split(/[?#]/, 1)[0].split("/").pop() || "File";
+  const label = (typeof item === "string" ? fallbackName : item.filename || item.name || fallbackName) || "File";
+  const mime = typeof item === "string" ? "" : item.mime || item.content_type || "";
+  const dataMime = url.match(/^data:([^;,]+)/i)?.[1] ?? "";
+  const kind = url ? classifyMediaKind(label, mime || dataMime) || classifyMediaKind(url.split(/[?#]/, 1)[0]) : null;
+  return { key: path || url, path, label, url: url || "#", kind };
+}
+
+function uniqueAttachments(list: (Attachment | string)[] | undefined, sessionId: string | null): NormAtt[] {
+  const seen = new Set<string>();
+  const out: NormAtt[] = [];
+  for (const raw of list ?? []) {
+    const att = normalizeAttachment(raw, sessionId);
+    if (att && !seen.has(att.key)) { seen.add(att.key); out.push(att); }
+  }
+  return out;
+}
+
+const openLightboxAtt = (att: NormAtt) =>
+  useAppStore.getState().openLightbox({ src: att.url, alt: att.label, downloadName: att.label });
 
 function AttachmentIcon({ label }: { label: string }) {
   const kind = classifyMediaKind(label);
@@ -92,7 +119,7 @@ function WorkEvent({ message, sessionId }: { message: ChatMessage; sessionId: st
     <div className="space-y-1 text-[13px] text-[var(--text-secondary)]">
       <p>{message.speaker?.name || "Worker report"}</p>
       <Markdown text={message.text} variant="reasoning" sessionId={sessionId} onOpenFile={openFile} />
-      {message.attachments?.length ? <AttachmentCards attachments={message.attachments} sessionId={sessionId} /> : null}
+      {message.attachments?.length ? <AttachmentCards attachments={message.attachments} sessionId={sessionId} messageText={message.text} /> : null}
     </div>
   );
   const action = parseCanvasActionMessage(message.text);
@@ -101,55 +128,128 @@ function WorkEvent({ message, sessionId }: { message: ChatMessage; sessionId: st
     : classifySystemNotice(message)?.summary}</p>;
 }
 
-function ImageCard({ att, onOpenFile, onOpenFull }: {
-  att: { path: string; label: string; url: string };
-  onOpenFile: (path: string) => void;
-  onOpenFull: (att: { url: string; label: string }) => void;
-}) {
-  const [broken, setBroken] = useState(false);
-  if (broken) return null;
+const IMAGE_PREVIEWS = 4;
+const PLAYER_PREVIEWS = 1;
+const PLAYER_STEP = 3;
+const FILE_PREVIEWS = 5;
+const PAGE_SIZE = 12;
+
+function hasRefMatch(set: Set<string> | undefined, path: string, allPaths: Set<string>): boolean {
+  if (!set || !path) return false;
+  if (set.has(path)) return true;
+  const rel = path.replace(/^workspace\//, "");
+  return rel !== path && !allPaths.has(rel) && set.has(rel);
+}
+
+function MediaFooter({ att, onOpenFile, onOpenFull }: { att: NormAtt; onOpenFile: (p: string) => void; onOpenFull?: (a: NormAtt) => void }) {
+  const onLabel = () => {
+    if (att.path) onOpenFile(att.path);
+    else if (onOpenFull) onOpenFull(att);
+    else if (att.url !== "#") window.open(att.url, "_blank", "noopener,noreferrer");
+  };
   return (
-    <div className="group/img w-fit max-w-[min(100%,320px)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]">
-      <button type="button" onClick={() => onOpenFull(att)} className="relative block max-w-full cursor-zoom-in" title={`View ${att.label} full screen`}>
-        <img src={att.url} alt={att.label} loading="lazy" decoding="async" onError={() => setBroken(true)} className="h-auto max-h-56 w-auto max-w-full object-contain" />
-        <span aria-hidden="true" className="pointer-events-none absolute right-2 top-2 flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--surface-elevated)] text-[var(--text)] opacity-0 transition group-hover/img:opacity-100">
-          <Maximize2 className="h-3.5 w-3.5" />
-        </span>
-      </button>
-      <div className="flex w-0 min-w-full items-center justify-between gap-1.5 border-t border-[var(--border)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-        <button type="button" onClick={() => (att.path ? onOpenFile(att.path) : onOpenFull(att))} className="min-w-0 flex-1 truncate text-left font-medium hover:text-[var(--text)]" title={att.path ? `Preview ${att.path} in Files` : att.label}>{att.label}</button>
+    <div className="flex w-0 min-w-full items-center justify-between gap-1.5 border-t border-[var(--border)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
+      <button type="button" onClick={onLabel} className="min-w-0 flex-1 truncate text-left font-medium hover:text-[var(--text)]" title={att.path ? `Preview ${att.path} in Files` : att.label}>{att.label}</button>
+      {att.url !== "#" && (
         <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" onClick={() => onOpenFull(att)} className={MEDIA_ICON_BTN_CLS} title="Full screen" aria-label={`Full screen ${att.label}`}><Maximize2 className="h-3 w-3" /></button>
           <a href={att.url} target="_blank" rel="noopener noreferrer" className={MEDIA_ICON_BTN_CLS} title={`Open ${att.label} in new tab`} aria-label={`Open ${att.label} in new tab`}><ExternalLink className="h-3 w-3" /></a>
           <a href={att.url} download={att.label} className="inline-flex items-center rounded p-1 text-[var(--accent)] hover:bg-[var(--surface-hover)]" title={`Download ${att.label}`} aria-label={`Download ${att.label}`}><Download className="h-3 w-3" /></a>
         </div>
-      </div>
+      )}
     </div>
   );
 }
 
-function AttachmentCards({ attachments, sessionId }: { attachments: (Attachment | string)[]; sessionId: string | null }) {
-  const [showAllFiles, setShowAllFiles] = useState(false);
+function FileChip({ att, onOpenFile }: { att: NormAtt; onOpenFile: (p: string) => void }) {
+  return (
+    <div className="inline-flex items-center overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] text-xs text-[var(--text)] transition hover:border-[var(--border-strong)] hover:bg-[var(--surface)]">
+      <button type="button" onClick={() => (att.path ? onOpenFile(att.path) : att.url !== "#" ? window.open(att.url, "_blank", "noopener,noreferrer") : undefined)} title={att.path || att.label} className="inline-flex items-center gap-2 px-3 py-1.5">
+        <AttachmentIcon label={att.label} />
+        <span className="max-w-[220px] truncate font-medium">{att.label}</span>
+      </button>
+      {att.url !== "#" && (
+        <a href={att.url} download={att.label} title={`Download ${att.label}`} className="border-l border-[var(--border)] px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]">
+          <Download className="h-3.5 w-3.5" />
+        </a>
+      )}
+    </div>
+  );
+}
+
+function ImageCard({ att, onOpenFile, onOpenFull }: { att: NormAtt; onOpenFile: (p: string) => void; onOpenFull: (a: NormAtt) => void }) {
+  const [broken, setBroken] = useState(false);
+  if (broken) return <FileChip att={att} onOpenFile={onOpenFile} />;
+  return (
+    <div className="w-fit max-w-[min(100%,320px)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]">
+      <button type="button" onClick={() => onOpenFull(att)} className="block max-w-full cursor-zoom-in" title={`View ${att.label} full screen`}>
+        <img src={att.url} alt={att.label} loading="lazy" decoding="async" onError={() => setBroken(true)} className="h-auto max-h-56 w-auto max-w-full object-contain" />
+      </button>
+      <MediaFooter att={att} onOpenFile={onOpenFile} onOpenFull={onOpenFull} />
+    </div>
+  );
+}
+
+function AttachmentGroup({ items, initial, step = PAGE_SIZE, noun, renderItem }: {
+  items: NormAtt[]; initial: number; step?: number; noun: [string, string]; renderItem: (att: NormAtt, index: number) => React.ReactNode;
+}) {
+  const [limit, setLimit] = useState(initial);
+  if (!items.length) return null;
+  const shown = Math.min(limit, items.length);
+  const left = items.length - shown;
+  return (
+    <div className="flex flex-wrap items-start gap-2">
+      {items.slice(0, shown).map(renderItem)}
+      {left > 0 && (
+        <button type="button" onClick={() => setLimit((n) => n + step)} className="inline-flex items-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text)]">
+          +{left} more {left === 1 ? noun[0] : noun[1]}
+        </button>
+      )}
+      {shown > initial && (
+        <button type="button" aria-label={`Show fewer ${noun[1]}`} onClick={() => setLimit(initial)} className="inline-flex items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] transition hover:text-[var(--text)]">
+          Show less
+        </button>
+      )}
+    </div>
+  );
+}
+
+function AttachmentCards({ attachments, sessionId, messageText, streaming }: {
+  attachments: (Attachment | string)[]; sessionId: string | null; messageText?: string; streaming?: boolean;
+}) {
   const [capturesOpen, setCapturesOpen] = useState(false);
-  const normalized = attachments.map((raw, idx) => {
-    const att = normalizeAttachment(raw, sessionId);
-    const mime = typeof raw === "string" ? "" : raw.mime || raw.content_type || "";
-    const dataMime = att.url.match(/^data:([^;,]+)/i)?.[1] ?? "";
-    const kind = att.url !== "#" ? classifyMediaKind(att.label, mime || dataMime) || classifyMediaKind(att.url.split(/[?#]/, 1)[0]) : null;
-    const isBrowserCapture = kind === "image" && (att.path.startsWith("artifacts/browser/") || /^shot-\d+\.(?:png|jpe?g|webp|gif)$/i.test(att.label));
-    return { att, idx, kind, isMedia: kind === "image" || kind === "video" || kind === "audio", isBrowserCapture };
-  });
-  const browserCaptures = normalized.filter((x) => x.isBrowserCapture);
-  const mediaItems = normalized.filter((x) => x.isMedia && !x.isBrowserCapture);
-  const fileItems = normalized.filter((x) => !x.isMedia);
-  const visibleFiles = showAllFiles ? fileItems : fileItems.slice(0, 3);
-  const hiddenCount = fileItems.length - visibleFiles.length;
+  const parsed = useMemo(() => (!streaming && messageText ? parseMarkdown(messageText, sessionId) : null), [streaming, messageText, sessionId]);
+  const deduped = useMemo(() => uniqueAttachments(attachments, sessionId), [attachments, sessionId]);
+  const allPaths = useMemo(() => new Set(deduped.map((a) => a.path).filter(Boolean)), [deduped]);
+
+  const players: NormAtt[] = [];
+  const images: NormAtt[] = [];
+  const files: NormAtt[] = [];
+  const browserCaptures: NormAtt[] = [];
+  for (const att of deduped) {
+    if (att.kind === "image" && hasRefMatch(parsed?.images, att.path, allPaths)) continue;
+    const isRef = hasRefMatch(parsed?.refs, att.path, allPaths);
+    if (att.kind === "video" || att.kind === "audio") players.push(att);
+    else if (att.kind === "image") {
+      const rel = att.path.replace(/^workspace\//, "");
+      const isCapture = !isRef && (rel.startsWith("artifacts/browser/") || /^shot-\d+\.(?:png|jpe?g|webp|gif)$/i.test(att.label));
+      (isCapture ? browserCaptures : images).push(att);
+    } else files.push(att);
+  }
+  if (!players.length && !images.length && !files.length && !browserCaptures.length) return null;
   const openFile = (path: string) => useAppStore.getState().openFileInInspector(path);
-  const openFull = (att: { url: string; label: string }) =>
-    useAppStore.getState().openLightbox({ src: att.url, alt: att.label, downloadName: att.label });
 
   return (
     <div className="mt-3 space-y-2">
+      <AttachmentGroup items={players} initial={PLAYER_PREVIEWS} step={PLAYER_STEP} noun={["recording", "recordings"]} renderItem={(att, i) => (
+        <div key={att.key} className={`w-full ${att.kind === "video" ? "max-w-[420px]" : "max-w-[380px]"} overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]`}>
+          {att.kind === "video"
+            ? <video src={att.url} controls preload={i === 0 ? "metadata" : "none"} className="max-h-64 w-full bg-[var(--code-bg)]" />
+            : <div className="p-2.5"><audio src={att.url} controls preload={i === 0 ? "metadata" : "none"} className="w-full" /></div>}
+          <MediaFooter att={att} onOpenFile={openFile} />
+        </div>
+      )} />
+      <AttachmentGroup items={images} initial={IMAGE_PREVIEWS} noun={["image", "images"]} renderItem={(att) => <ImageCard key={att.key} att={att} onOpenFile={openFile} onOpenFull={openLightboxAtt} />} />
+      <AttachmentGroup items={files} initial={FILE_PREVIEWS} noun={["file", "files"]} renderItem={(att) => <FileChip key={att.key} att={att} onOpenFile={openFile} />} />
       {browserCaptures.length > 0 && (
         <div className="space-y-2">
           <button type="button" aria-expanded={capturesOpen} onClick={() => setCapturesOpen((v) => !v)} className="inline-flex items-center gap-1.5 rounded-md py-1 text-left text-[13px] text-[var(--text-muted)] transition hover:text-[var(--text-secondary)]">
@@ -157,59 +257,9 @@ function AttachmentCards({ attachments, sessionId }: { attachments: (Attachment 
             <span>{browserCaptures.length === 1 ? "Browser capture · 1 screenshot" : `Browser captures · ${browserCaptures.length} screenshots`}</span>
             <ChevronRight className={`h-3 w-3 shrink-0 transition-transform ${capturesOpen ? "rotate-90" : ""}`} />
           </button>
-          {capturesOpen && <div className="flex flex-wrap items-start gap-2">{browserCaptures.map(({ att, idx }) => <ImageCard key={att.path || idx} att={att} onOpenFile={openFile} onOpenFull={openFull} />)}</div>}
+          {capturesOpen && <AttachmentGroup items={browserCaptures} initial={PAGE_SIZE} noun={["screenshot", "screenshots"]} renderItem={(att) => <ImageCard key={att.key} att={att} onOpenFile={openFile} onOpenFull={openLightboxAtt} />} />}
         </div>
       )}
-      <div className="flex flex-wrap items-start gap-2">
-        {[...mediaItems, ...visibleFiles].map(({ att, idx, kind }) => {
-          if (kind === "image") return <ImageCard key={att.path || idx} att={att} onOpenFile={openFile} onOpenFull={openFull} />;
-          if (kind === "video") {
-            return (
-              <div key={att.path || idx} className="w-full max-w-[420px] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]">
-                <video src={att.url} controls preload="metadata" className="max-h-64 w-full bg-[var(--code-bg)]" />
-                <div className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-2.5 py-1.5 text-[11px] text-[var(--text-secondary)]">
-                  <button type="button" onClick={() => att.path && openFile(att.path)} className="truncate font-medium hover:text-[var(--text)]">{att.label}</button>
-                  <a href={att.url} download={att.label} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--accent)] hover:bg-[var(--surface-hover)]"><Download className="h-3 w-3" /> Download</a>
-                </div>
-              </div>
-            );
-          }
-          if (kind === "audio") {
-            return (
-              <div key={att.path || idx} className="w-full max-w-[380px] rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-2.5">
-                <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1.5 truncate font-medium text-[var(--text)]"><AttachmentIcon label={att.label} /><span className="truncate">{att.label}</span></span>
-                  <a href={att.url} download={att.label} className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"><Download className="h-3 w-3" /></a>
-                </div>
-                <audio src={att.url} controls preload="metadata" className="w-full" />
-              </div>
-            );
-          }
-          return (
-            <div key={att.path || idx} className="inline-flex items-center overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] text-xs text-[var(--text)] transition hover:border-[var(--border-strong)] hover:bg-[var(--surface)]">
-              <button type="button" onClick={() => (att.path ? openFile(att.path) : att.url !== "#" ? window.open(att.url, "_blank", "noopener,noreferrer") : undefined)} title={att.path || att.label} className="inline-flex items-center gap-2 px-3 py-1.5">
-                <AttachmentIcon label={att.label} />
-                <span className="max-w-[220px] truncate font-medium">{att.label}</span>
-              </button>
-              {att.url !== "#" && (
-                <a href={att.url} download={att.label} title={`Download ${att.label}`} className="border-l border-[var(--border)] px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]">
-                  <Download className="h-3.5 w-3.5" />
-                </a>
-              )}
-            </div>
-          );
-        })}
-        {hiddenCount > 0 && (
-          <button type="button" onClick={() => setShowAllFiles(true)} className="inline-flex items-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--text)]">
-            +{hiddenCount} more {hiddenCount === 1 ? "file" : "files"}
-          </button>
-        )}
-        {showAllFiles && fileItems.length > 3 && (
-          <button type="button" onClick={() => setShowAllFiles(false)} className="inline-flex items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-muted)] transition hover:text-[var(--text)]">
-            Show less
-          </button>
-        )}
-      </div>
     </div>
   );
 }
@@ -230,42 +280,27 @@ const UserMessageRow = memo(function UserMessageRow({
   const isLongPrompt = Boolean(displayText && (displayText.length > 380 || displayText.split("\n").length > 6));
   const clamped = isLongPrompt && !expanded;
 
-  const normalizedAttachments = useMemo(
-    () =>
-      (message.attachments ?? []).map((raw, idx) => {
-        const att = normalizeAttachment(raw, sessionId);
-        const mime = typeof raw === "string" ? "" : raw.mime || raw.content_type || "";
-        const kind = att.url !== "#" ? classifyMediaKind(att.label, mime) : null;
-        return { att, idx, isImage: kind === "image" };
-      }),
-    [message.attachments, sessionId],
-  );
-  const imageAttachments = normalizedAttachments.filter((a) => a.isImage);
-  const fileAttachments = normalizedAttachments.filter((a) => !a.isImage);
+  const normalizedAttachments = useMemo(() => uniqueAttachments(message.attachments, sessionId), [message.attachments, sessionId]);
+  const imageAttachments = normalizedAttachments.filter((a) => a.kind === "image");
+  const fileAttachments = normalizedAttachments.filter((a) => a.kind !== "image");
 
   return (
     <div className="group flex flex-col items-end py-2.5">
       {imageAttachments.length > 0 && (
         <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
-          {imageAttachments.map(({ att, idx }) => (
-            <button
-              key={att.path || idx}
-              type="button"
-              onClick={() => useAppStore.getState().openLightbox({ src: att.url, alt: att.label, downloadName: att.label })}
-              title={att.label}
-              className="group/thumb relative h-16 w-16 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] transition hover:border-[var(--border-strong)]"
-            >
+          {imageAttachments.map((att) => (
+            <button key={att.key} type="button" onClick={() => openLightboxAtt(att)} title={att.label} className="group/thumb relative h-16 w-16 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] transition hover:border-[var(--border-strong)]">
               <img src={att.url} alt={att.label} loading="lazy" decoding="async" className="h-full w-full object-cover" />
             </button>
           ))}
         </div>
       )}
       {(displayText || fileAttachments.length > 0 || message.steering) && (
-      <div className="max-w-[85%] rounded-2xl bg-[var(--user-bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text)]">
+      <div className="max-w-[88%] rounded-[18px] rounded-br-md border border-[var(--border)] bg-[var(--user-bubble)] [overflow-wrap:anywhere] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text)]">
         {fileAttachments.length > 0 && (
           <div className={`${displayText ? "mb-2" : ""} flex flex-wrap gap-1.5`}>
-            {fileAttachments.map(({ att, idx }) => (
-              <button key={att.path || idx} type="button" onClick={() => att.path && openFile(att.path)} className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text)]">
+            {fileAttachments.map((att) => (
+              <button key={att.key} type="button" onClick={() => att.path && openFile(att.path)} className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text)]">
                 <AttachmentIcon label={att.label} />
                 <span className="max-w-[200px] truncate">{att.label}</span>
               </button>
@@ -275,49 +310,25 @@ const UserMessageRow = memo(function UserMessageRow({
         {displayText && (
           <div
             data-clamped={clamped ? "true" : undefined}
-            onClick={() => {
-              if (clamped && !window.getSelection()?.toString()) setExpanded(true);
-            }}
-            style={
-              clamped
-                ? {
-                    maskImage: "linear-gradient(to bottom, black 78%, transparent 100%)",
-                    WebkitMaskImage: "linear-gradient(to bottom, black 78%, transparent 100%)",
-                  }
-                : undefined
-            }
+            onClick={() => { if (clamped && !window.getSelection()?.toString()) setExpanded(true); }}
+            style={clamped ? { maskImage: "linear-gradient(to bottom, black 78%, transparent 100%)", WebkitMaskImage: "linear-gradient(to bottom, black 78%, transparent 100%)" } : undefined}
             className={`whitespace-pre-wrap break-words ${clamped ? "max-h-[140px] cursor-pointer overflow-hidden" : ""}`}
           >
             {displayText}
           </div>
         )}
         {isLongPrompt && (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() => setExpanded((v) => !v)}
-            className="mt-1 inline-flex items-center text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text)]"
-          >
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)} className="mt-1 inline-flex items-center text-[11px] font-medium text-[var(--text-muted)] transition hover:text-[var(--text)]">
             {expanded ? "Show less" : "Show more"}
           </button>
         )}
-        {message.steering && (
-          <div className="mt-1 text-[12px] text-[var(--text-muted)]">
-            {message.steering === "pending" ? "Queued to steer active turn" : "Steered mid-turn"}
-          </div>
-        )}
+        {message.steering && <div className="mt-1 text-[12px] text-[var(--text-muted)]">{message.steering === "pending" ? "Sending at next step" : "Steered mid-turn"}</div>}
       </div>
       )}
       {displayText && (
         <div className="mt-1 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
           <IconCopyButton text={displayText} />
-          <button
-            type="button"
-            title="Edit"
-            aria-label="Edit"
-            onClick={() => { useAppStore.getState().setComposerDraft(displayText); document.getElementById("composer-prompt")?.focus(); }}
-            className={ICON_ACTION_CLS}
-          >
+          <button type="button" title="Edit" aria-label="Edit" onClick={() => { useAppStore.getState().setComposerDraft(displayText); document.getElementById("composer-prompt")?.focus(); }} className={ICON_ACTION_CLS}>
             <Pencil className="h-3 w-3" />
           </button>
         </div>
@@ -339,21 +350,23 @@ const MessageRow = memo(function MessageRow({
 
   const isStreaming = live?.run.status === "streaming";
   const isLiveWork = isStreaming || live?.run.status === "waiting_approval";
+  const inlineWidgets = live?.run.inlineWidgets ?? message.widgets;
   const failed = !isLiveWork && Boolean(live?.run.error || live?.run.failure_code || message.failure_code || ["error", "failed", "cancelled", "interrupted"].includes(message.result_status ?? "") || (message.result_status === "waiting_input" && !hasPendingQuestion));
   const rawBody = live?.run.liveText || message.text;
-  const bodyText = failed ? rawBody.split(/\n\s*\n/).filter((part) => !/^(something went wrong|an? (?:unexpected )?error occurred|Kageha (?:stopped|reached|lost)|This took longer|I reached this request|The (?:AI provider|tools did not)|An earlier step|(?:please\s+)?(?:say|send|type)\s+["'“‘]?continue)/i.test(part.trim())).join("\n\n") : rawBody;
+  const bodyText = failed ? rawBody.split(/\n\s*\n/).filter((part) => !/^(something went wrong|an? (?:unexpected )?error occurred|Kageha (?:stopped|reached|lost|restarted)|This took longer|I reached this request|The (?:AI provider|tools did not)|An earlier step|(?:please\s+)?(?:say|send|type)\s+["'“‘]?continue)/i.test(part.trim())).join("\n\n") : rawBody;
   const combinedTrace: TurnTrace | undefined =
     trace || (message.tools?.length || message.thinking ? { tools: message.tools ?? EMPTY_TOOLS, reasoning: message.thinking ?? "" } : undefined);
   const tools = live?.tools.length ? live.tools : combinedTrace?.tools ?? EMPTY_TOOLS;
   const plan = live?.activePlan ?? taskPlan;
   const errorLine = failed ? formatTurnError(live?.run.error || (bodyText !== rawBody ? rawBody : ""), { ...message, failure_code: live?.run.failure_code ?? message.failure_code, failure_detail: live?.run.failure_detail ?? message.failure_detail, tools, plan }) : "";
+  const interrupted = errorLine.startsWith(INTERRUPTED_TURN);
   const rawSpeaker = message.speaker?.name?.trim() || "";
   const customSpeakerName = rawSpeaker && !DEFAULT_SPEAKER_RE.test(rawSpeaker) ? rawSpeaker : null;
   const relativeTime = formatRelativeTimestamp(message.created_at);
   const showFooter = !isLiveWork && Boolean(bodyText || relativeTime);
 
   return (
-    <article className="group space-y-3 py-6">
+    <article className={interrupted && !bodyText.trim() ? "group space-y-2 py-2" : "group space-y-3 py-4"}>
       {customSpeakerName && (
         <div className="text-[11px] font-medium text-[var(--text-muted)]">
           {customSpeakerName}
@@ -379,40 +392,79 @@ const MessageRow = memo(function MessageRow({
       </WorkProgressBlock>
 
       {bodyText.trim() && <Markdown text={bodyText} streaming={Boolean(isStreaming)} sessionId={sessionId} onOpenFile={openFile} />}
-      {failed && (
-        <div className="flex items-center gap-2 text-[13px] text-[var(--text-secondary)]">
-          <span className="min-w-0 truncate" title={errorLine}>{errorLine}</span>
-          {isLastMessage && retryMessage && (!message.turn_id || !retryMessage.turn_id || message.turn_id === retryMessage.turn_id) && (
-            <button
-              type="button"
-              title="Load this prompt into the composer for review"
-              onClick={() => {
-                const store = useAppStore.getState();
-                const sid = sessionId ?? null;
-                const draft = store.composerDrafts[sid ?? ""];
-                if (store.activeSessionId !== sid || draft?.text || draft?.attachments.length || draft?.uploads || draft?.submitting || draft?.attempt || draft?.attachmentsOmitted) {
-                  store.pushToast({ title: "Review or clear the current composer draft before loading this prompt", tone: "info" });
-                  return;
-                }
-                store.updateComposerDraft(sid, (d) => ({
-                  ...d,
-                  text: retryMessage.text,
-                  sendError: "",
-                  attachments: retryMessage.attachments?.map((a) => (typeof a === "string" ? { path: a, filename: a.split("/").pop() || a } : a)) ?? [],
-                }));
-                store.pushToast({ title: "Prompt loaded into composer for review.", tone: "info" });
-              }}
-              className={`${ACTION_CHIP_CLS} shrink-0`}
-            >
-              <RotateCw className="h-3 w-3" />Review prompt
-            </button>
-          )}
-        </div>
-      )}
+      {failed && (() => {
+        const isCancelled = message.result_status === "cancelled" || /^cancelled$/i.test(errorLine.trim());
+        const canContinue = Boolean(isLastMessage && sessionId && message.turn_id && message.resume?.allowed);
+        const canReview = Boolean(isLastMessage && retryMessage && (!message.turn_id || !retryMessage.turn_id || message.turn_id === retryMessage.turn_id));
+        const nextIdx = canContinue && plan?.steps?.length
+          ? plan.steps.findIndex((s) => s.status === "in_progress" || s.status === "failed" || s.status === "pending")
+          : -1;
+        const continueLabel = nextIdx >= 0 ? `Continue from step ${nextIdx + 1}` : "Continue";
+        const Icon = isCancelled ? Slash : AlertTriangle;
+        if (interrupted && !canContinue && !canReview) {
+          return <p className="text-[13px] text-[var(--text-muted)]">{errorLine}</p>;
+        }
+        const subdued = isCancelled || interrupted;
+        return (
+          <div className={`kageha-fade-in flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-[13px] ${
+            subdued
+              ? "border-[var(--border-strong)] bg-[var(--surface)]/70 text-[var(--text-secondary)]"
+              : "border-[var(--danger)]/25 bg-[var(--danger-soft)]/55 text-[var(--text)]"
+          }`}>
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <span aria-hidden="true" className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg ${
+                subdued ? "bg-[var(--surface-hover)] text-[var(--text-muted)]" : "bg-[var(--danger)]/15 text-[var(--danger)]"
+              }`}>
+                <Icon className="h-3.5 w-3.5" />
+              </span>
+              <span className="min-w-0 break-words leading-snug" title={errorLine}>{errorLine}</span>
+            </div>
+            {(canContinue || canReview) && (
+              <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                {canContinue && (
+                  <button
+                    type="button"
+                    title="Resume from the last saved checkpoint without repeating completed steps"
+                    onClick={() => void useAppStore.getState().resumeTurn(sessionId!, message.turn_id!, { label: continueLabel, taskPlan: plan ?? null })}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--bg)] shadow-xs transition hover:bg-[var(--accent-strong)]"
+                  >
+                    <Play className="h-3 w-3 fill-current" />{continueLabel}
+                  </button>
+                )}
+                {canReview && (
+                  <button
+                    type="button"
+                    title="Load this prompt into the composer for review"
+                    onClick={() => {
+                      const store = useAppStore.getState();
+                      const sid = sessionId ?? null;
+                      const draft = store.composerDrafts[sid ?? ""];
+                      if (store.activeSessionId !== sid || draft?.text || draft?.attachments.length || draft?.uploads || draft?.submitting) {
+                        store.pushToast({ title: "Review or clear the current composer draft before loading this prompt", tone: "info" });
+                        return;
+                      }
+                      store.updateComposerDraft(sid, (d) => ({
+                        ...d,
+                        text: retryMessage!.text,
+                        sendError: "",
+                        attachments: retryMessage!.attachments?.map((a) => (typeof a === "string" ? { path: a, filename: a.split("/").pop() || a } : a)) ?? [],
+                      }));
+                      store.pushToast({ title: "Prompt loaded into composer for review.", tone: "info" });
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                  >
+                    <RotateCw className="h-3 w-3" />Review prompt
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
-      {sessionId && (live?.run.inlineWidgets ?? message.widgets) && (
+      {sessionId && inlineWidgets && (
         <Suspense fallback={null}>
-          <InlineWidgetStrip board={(live?.run.inlineWidgets ?? message.widgets)!} sessionId={sessionId} turnId={live?.run.turnId ?? message.turn_id} />
+          <InlineWidgetStrip board={inlineWidgets} sessionId={sessionId} turnId={live?.run.turnId ?? message.turn_id} />
         </Suspense>
       )}
 
@@ -454,7 +506,7 @@ const MessageRow = memo(function MessageRow({
       )}
 
       {message.attachments && message.attachments.length > 0 && (
-        <AttachmentCards attachments={message.attachments} sessionId={sessionId} />
+        <AttachmentCards attachments={message.attachments} sessionId={sessionId} messageText={bodyText} streaming={Boolean(isStreaming)} />
       )}
 
       {showFooter && (
@@ -472,6 +524,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
   const run = runProp ?? storeRun;
   const tracesBySession = useAppStore((s) => (sessionId ? s.tracesBySession[sessionId] : undefined));
   const detailAnsweredByTurn = useAppStore((s) => (sessionId ? s.detailsById[sessionId]?.answered_questions : undefined));
+  const detailTaskPlan = useAppStore((s) => (sessionId ? s.detailsById[sessionId]?.task_plan : undefined));
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
   const userScrolledUpRef = useRef(false);
@@ -484,7 +537,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
   );
   const activeHandoff = isActiveBrowserHandoff(run?.browserHandoff) ? run?.browserHandoff ?? null : null;
   const activeComputerHandoff = isActiveBrowserHandoff(run?.computerHandoff) ? run?.computerHandoff ?? null : null;
-  const activePlan = run?.turnId && run.taskPlan?.turn_id === run.turnId && run.status !== "idle" ? run.taskPlan : null;
+  const activePlan = run?.taskPlan && run.status !== "idle" && (!run.turnId || run.taskPlan.turn_id === run.turnId) ? run.taskPlan : null;
   const hasLiveTail = Boolean(run && (run.status !== "idle" || run.liveText || run.liveThinking || approvals.length || activeHandoff || (run.answeredQuestions?.length ?? 0) > 0));
   const liveTurnId = run?.turnId ?? approvals[0]?.turn_id;
 
@@ -548,10 +601,21 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
     overscan: 8,
   });
 
+  const lastScrollTopRef = useRef(0);
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight < 90) {
+    const prevTop = lastScrollTopRef.current;
+    const nextTop = el.scrollTop;
+    lastScrollTopRef.current = nextTop;
+    const delta = nextTop - prevTop;
+    const distFromBottom = el.scrollHeight - nextTop - el.clientHeight;
+    if (delta < -2) {
+      userScrolledUpRef.current = true;
+      setStickToBottom(false);
+      return;
+    }
+    if (distFromBottom <= 16 || (delta > 0 && distFromBottom < 72)) {
       userScrolledUpRef.current = false;
       setStickToBottom(true);
     } else if (userScrolledUpRef.current) {
@@ -561,7 +625,7 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
 
   useEffect(() => {
     userScrolledUpRef.current = false;
-    // eslint-disable-next-line react/set-state-in-effect
+    lastScrollTopRef.current = 0;
     setStickToBottom(true);
   }, [sessionId]);
 
@@ -606,7 +670,13 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
                   message={row.message}
                   sessionId={sessionId}
                   trace={msgTrace}
-                  taskPlan={row.message.turn_id === run?.taskPlan?.turn_id ? run?.taskPlan ?? undefined : msgTrace?.taskPlan}
+                  taskPlan={
+                    row.message.turn_id && row.message.turn_id === run?.taskPlan?.turn_id
+                      ? run?.taskPlan ?? undefined
+                      : row.message.turn_id && row.message.turn_id === detailTaskPlan?.turn_id
+                        ? detailTaskPlan ?? undefined
+                        : msgTrace?.taskPlan
+                  }
                   answeredQuestions={rowAnsweredQuestions}
                   isLastMessage={isLastRow && !["streaming", "waiting_approval"].includes(run?.status ?? "")}
                   hasPendingQuestion={isLastRow && approvals.some((a) => a.action === "ask_human" && (!a.turn_id || a.turn_id === row.message.turn_id))}
@@ -623,14 +693,8 @@ export function MessageList({ sessionId, messages, run: runProp }: { sessionId: 
 
       {!stickToBottom && (
         <button
-          type="button"
-          aria-label="Jump to latest"
-          title="Jump to latest"
-          onClick={() => {
-            userScrolledUpRef.current = false;
-            setStickToBottom(true);
-            scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-          }}
+          type="button" aria-label="Jump to latest" title="Jump to latest"
+          onClick={() => { userScrolledUpRef.current = false; setStickToBottom(true); scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" }); }}
           className="absolute bottom-3 left-1/2 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)]/95 text-[var(--text-secondary)] shadow-lg backdrop-blur-md transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
         >
           <ArrowDown className="h-4 w-4" />

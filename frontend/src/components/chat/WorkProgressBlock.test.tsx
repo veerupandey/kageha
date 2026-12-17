@@ -19,7 +19,7 @@ describe("WorkProgressBlock", () => {
     render(<WorkProgressBlock mode="live" plan={plan} tools={[tool]} reasoning="**Checking** the source" workers={[{ id: "w1", title: "Code audit", status: "running" }]} startedAt={Date.now() - 4000}>
       <p>Browser updated</p>
     </WorkProgressBlock>);
-    // Antigravity style: inline checklist card is visible while live, focus + timer is the expandable row below it.
+    // Inline checklist card is visible while live, focus + timer is the expandable row below it.
     expect(screen.getByTestId("task-plan-card")).toBeTruthy();
     expect(screen.getByText("Run checks")).toBeTruthy();
     const toggle = screen.getByRole("button", { name: "Checking changes 4s" });
@@ -35,8 +35,34 @@ describe("WorkProgressBlock", () => {
 
   it.each(["Thinking… — Thinking…", "Thinking… · Thinking…"])("deduplicates %s in the live row", (activityLabel) => {
     const { container } = render(<WorkProgressBlock mode="live" tools={[]} activityLabel={activityLabel} />);
-    expect(screen.getByRole("button", { name: "Thinking… 0s" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reviewing your request" })).toBeTruthy();
     expect(container.querySelector("p")).toBeNull();
+  });
+
+  it("shows the latest live reasoning heading instead of generic Thinking… when no plan focus is active", () => {
+    render(
+      <WorkProgressBlock
+        mode="live"
+        tools={[]}
+        activityLabel="Thinking…"
+        reasoning={"**Setting up workspace**\n\nPreparing files.\n\n**Designing expressive audio engine**\n\nStructuring oscillators."}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Designing expressive audio engine" })).toBeTruthy();
+  });
+
+  it("renders focus-only task plans without an empty card and formats live shell commands in present tense", () => {
+    const { rerender } = render(
+      <WorkProgressBlock mode="live" plan={{ revision: 1, done: 0, total: 0, steps: [], focus: "Checking calendar availability" }} tools={[]} />,
+    );
+    expect(screen.queryByTestId("task-plan-card")).toBeNull();
+    expect(screen.getByRole("button", { name: "Checking calendar availability" })).toBeTruthy();
+
+    rerender(<WorkProgressBlock mode="live" tools={[{ id: "s1", name: "shell", status: "running", args_preview: '{"command":"mkdir -p audio","summary":"Synthesizing audio track"}' }]} />);
+    expect(screen.getByRole("button", { name: "Synthesizing audio track" })).toBeTruthy();
+
+    rerender(<WorkProgressBlock mode="live" tools={[{ id: "s2", name: "shell", status: "running", args_preview: '{"command":"mkdir -p piano-app/audio"}' }]} />);
+    expect(screen.getByRole("button", { name: "Running command" })).toBeTruthy();
   });
 
   it("shows only a completed summary until expanded, including plan-only turns", () => {
@@ -73,7 +99,7 @@ describe("WorkProgressBlock", () => {
 
   it("clamps long markdown reasoning and lets the user expand it", () => {
     render(<WorkProgressBlock mode="completed" tools={[]} reasoning={"**Evidence** and a detailed explanation. ".repeat(30)} />);
-    fireEvent.click(screen.getByRole("button", { name: "Worked" }));
+    fireEvent.click(screen.getByRole("button", { name: "Thinking summary" }));
     expect(screen.getAllByText("Evidence")[0].tagName).toBe("STRONG");
     const more = screen.getByRole("button", { name: "Show more" });
     expect(more.getAttribute("aria-expanded")).toBe("false");
@@ -81,7 +107,7 @@ describe("WorkProgressBlock", () => {
     expect(screen.getByRole("button", { name: "Show less" }).getAttribute("aria-expanded")).toBe("true");
   });
 
-  it("uses Antigravity-style natural activity summaries for browser and multi-tool turns", () => {
+  it("uses natural activity summaries for browser and multi-tool turns", () => {
     const tools: ToolCall[] = [
       { id: "b1", name: "browser", status: "done", args_preview: '{"action":"navigate","url":"https://www.bareandfair.com"}' },
       { id: "b2", name: "browser", status: "done", args_preview: '{"action":"screenshot"}' },
@@ -152,4 +178,77 @@ describe("WorkProgressBlock", () => {
     expect(screen.queryByTestId("live-intent-caption")).toBeNull();
     expect(screen.getByRole("button", { name: "Used computer" })).toBeTruthy();
   });
+});
+
+it("keeps a collapsed checklist current and stops animating interrupted steps", () => {
+  const { rerender } = render(<WorkProgressBlock mode="live" plan={plan} tools={[]} />);
+  const header = screen.getByRole("button", { name: "Tasks 1 of 2 done" });
+  fireEvent.click(header);
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("list")).toBeNull();
+  const revised = { ...plan, revision: 2, total: 3, steps: [...plan.steps, { id: "3", label: "Report findings", status: "pending" as const }] };
+  rerender(<WorkProgressBlock mode="live" plan={revised} tools={[]} />);
+  expect(screen.getByRole("button", { name: "Tasks Run checks 1 of 3 done" })).toBe(header);
+  fireEvent.click(header);
+  expect(screen.getAllByRole("listitem")).toHaveLength(3);
+  rerender(<WorkProgressBlock mode="completed" failed plan={revised} tools={[]} />);
+  expect(screen.getByLabelText("Unfinished")).toBeTruthy();
+  expect(screen.queryByLabelText("In progress")).toBeNull();
+});
+
+it("summarizes a finished checklist and allows inspecting the steps", () => {
+  const finished = { ...plan, done: 2, steps: plan.steps.map(step => ({ ...step, status: "done" as const })) };
+  render(<WorkProgressBlock mode="completed" plan={finished} tools={[]} durationSec={18} />);
+  fireEvent.click(screen.getByRole("button", { name: "2 tasks completed in 18s" }));
+  expect(screen.getByText("2 of 2 done")).toBeTruthy();
+});
+
+it("updates generic thinking with the latest summary heading and keeps the elapsed time", () => {
+  const { rerender } = render(<WorkProgressBlock mode="live" tools={[]} durationSec={57} activityLabel="Thinking…" />);
+  expect(screen.getByRole("button", { name: "Reviewing your request 57s" })).toBeTruthy();
+  const reasoning = "### Checking the attachments\n\nReading the file list.";
+  rerender(<WorkProgressBlock mode="live" tools={[]} durationSec={58} activityLabel="Thinking…" reasoning={reasoning} />);
+  expect(screen.getByRole("button", { name: "Checking the attachments 58s" })).toBeTruthy();
+  expect(screen.queryByText("Reading the file list.")).toBeNull();
+  rerender(<WorkProgressBlock mode="completed" tools={[]} durationSec={59} reasoning={reasoning} />);
+  fireEvent.click(screen.getByRole("button", { name: "Thought for 59s" }));
+  expect(screen.getByText("Reading the file list.")).toBeTruthy();
+});
+
+it("omits empty work rows during an answer and after completion", () => {
+  const { rerender, container } = render(<WorkProgressBlock mode="live" tools={[]} hasLiveAnswer />);
+  expect(container.childElementCount).toBe(0);
+  rerender(<WorkProgressBlock mode="completed" tools={[]} />);
+  expect(container.childElementCount).toBe(0);
+});
+
+it("does not repeat a checklist label and clears stale focus after the last step", () => {
+  const current = { ...plan, focus: "Run checks" };
+  const { rerender } = render(<WorkProgressBlock mode="live" plan={current} tools={[]} />);
+  expect(screen.getAllByText("Run checks")).toHaveLength(1);
+  expect(screen.getByText("Working on step 2 of 2")).toBeTruthy();
+  rerender(<WorkProgressBlock mode="live" tools={[]} plan={{ ...current, done: 2, steps: current.steps.map(step => ({ ...step, status: "done" })) }} />);
+  expect(screen.getByText("Preparing response")).toBeTruthy();
+  rerender(<WorkProgressBlock mode="completed" tools={[]} durationSec={21.693} />);
+  expect(screen.queryByTestId("work-progress-block")).toBeNull();
+});
+
+it("shows only distinct recorded actions until a real plan arrives", () => {
+  const tools = [{ id: "a", name: "read_file", status: "done" }, { id: "b", name: "write_file", status: "done" }, tool, tool];
+  const { rerender } = render(<WorkProgressBlock mode="live" tools={tools} />);
+  expect(screen.getByText("Recent actions")).toBeTruthy();
+  expect(screen.getByText("2 of 3 done")).toBeTruthy();
+  rerender(<WorkProgressBlock mode="live" tools={tools} plan={plan} />);
+  expect(screen.queryByText("Recent actions")).toBeNull();
+  expect(screen.getByText("Tasks")).toBeTruthy();
+  rerender(<WorkProgressBlock mode="completed" tools={tools} />);
+  expect(screen.queryByTestId("task-plan-card")).toBeNull();
+});
+
+it("folds the last saved checkpoint when the answer starts without inventing completion", () => {
+  render(<WorkProgressBlock mode="live" tools={[{ ...tool, status: "done" }]} plan={plan} hasLiveAnswer />);
+  expect(screen.queryByTestId("task-plan-card")).toBeNull();
+  fireEvent.click(screen.getByText("Writing response"));
+  expect(screen.getByText("1 of 2 done")).toBeTruthy();
+  expect(screen.getByText("Unfinished")).toBeTruthy();
 });

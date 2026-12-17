@@ -4,6 +4,18 @@ Get to a first reply with one chat provider. You can add images, browsing, and c
 
 ## 1. Download and start Kageha
 
+### Automatic install script (macOS & Linux)
+
+Run the installer to detect your OS and architecture, verify the download's SHA-256 checksum, install the `kageha` launcher (and `Kageha.app` on macOS when a `.dmg` is available), and check optional system prerequisites:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/veerupandey/kageha/main/install.sh | sh
+```
+
+Start Kageha with `kageha open` (or `kageha start` on headless Linux, then `kageha token` in a second terminal). Pass `--configure-llm` for an optional interactive LLM setup wizard during install, `--llm-provider` / `--llm-base-url` / `--llm-model` (with `KAGEHA_LLM_API_KEY`) to configure an OpenAI- or Anthropic-compatible endpoint headlessly (or `--llm-only` on an existing install), `--from-source` to build locally on Intel Macs, Linux ARM64, or older glibc distributions, `--version TAG` to pin a release, or `--uninstall` to remove the binaries while preserving `~/.kageha-local`.
+
+### Manual download
+
 Pick the download for your computer. The release notes describe the signing status and verification for that version. [Kageha releases](https://github.com/veerupandey/kageha/releases)
 
 | Computer | Download |
@@ -44,7 +56,8 @@ Select **Connect a provider** in a new chat or open **Settings → Models**. Pic
 | **ChatGPT with Codex access** | Install the official Codex CLI on the computer running Kageha. In **ChatGPT / Codex**, select **Sign in with ChatGPT**, then **Continue in browser**. If the CLI is already signed in, Kageha can use that session. [Install Codex](https://learn.chatgpt.com/docs/codex/cli) |
 | **OpenAI API key** | In **OpenAI API**, paste your project key and select **Save**. API usage follows your OpenAI project’s billing and limits. [OpenAI API keys](https://platform.openai.com/api-keys) |
 | **Anthropic API key** | In **Anthropic API**, paste your Claude Platform key and select **Save**. [Claude API setup](https://platform.claude.com/docs/en/api/overview) |
-| **Another hosted provider or a local model** | Expand **Add a compatible API endpoint**. Enter a provider name, choose the API format, and fill in the base URL and API key if required. Use **Find models** or **Enter a model ID manually**, then select **Connect**. |
+| **Gemini API key** | In **Gemini**, paste your Google AI Studio key and select **Save** (supports Gemini chat models as well as image generation). [Get a Gemini API key](https://aistudio.google.com/apikey) |
+| **Another hosted provider or a local model (LM Studio, Ollama, Z.ai, etc.)** | Expand **Add a compatible API endpoint**. Enter a provider name, choose the API format, and fill in the base URL and API key if required. Use **Find models** or **Enter a model ID manually**, then select **Connect**. |
 
 For **OpenAI-compatible** providers, use the base URL from the provider’s docs, commonly ending in `/v1`. For **Anthropic-compatible** providers, use their Messages API base URL. The chat model should support tool calls if you want Kageha to work with files and other tools.
 
@@ -62,7 +75,7 @@ For a remote host or to finish Codex sign-in in Terminal, run `codex login` and 
 
 In **Settings → Models → Provider connections**, select **Add connection** and choose Command Code or ChatGPT / Codex. Add an optional label such as **Work** or **Personal**. Paste the Command Code API key, or save the Codex connection and sign in from its card.
 
-In the composer, choose the model listed with the connection label. To use that connection for a scheduled job, tell Kageha which model and connection to use when you create or update the schedule. Kageha saves the selection with the chat or schedule so it can use the same connection after a restart.
+In the composer, choose the model listed with the connection label. To verify all configured providers and connections at once, use **Test providers** in **Settings → Models**. Automatic fallback diversifies across distinct providers and named accounts rather than retrying only the same exhausted key. To use a specific connection for a scheduled job, tell Kageha which model and connection to use when you create or update the schedule. Kageha saves the selection with the chat or schedule so it can use the same connection after a restart.
 
 ## 3. Send your first message
 
@@ -117,7 +130,7 @@ For a public disk image, check out the release tag on the signing Mac. Put the A
 scripts/package_macos_app.sh \
   --archive dist/kageha-macos-arm64.tar.gz \
   --output dist/macos-distribution \
-  --version 0.2.0 \
+  --version 0.2.1 \
   --notarize \
   --qualified-sha256 "$(node -p 'require("./dist/browser-qualification.json").archiveSha256')"
 ```

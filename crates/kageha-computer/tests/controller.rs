@@ -79,6 +79,10 @@ impl DesktopBackend for Fake {
                     .collect();
                 Ok(json!({"ok":true,"steps":steps}))
             }
+            "display" => Ok(json!({"screenshot_file_path":args["screenshot_out_file"],"cursor":{"x":5,"y":6}})),
+            "overlay_draw" => Ok(json!({"ok":true,"drawn":1})),
+            "live_start" => Ok(json!({"ok":true,"layout":[{"id":1}]})),
+            "live_steer" => Ok(json!({"ok":true})),
             "check_permissions" => Ok(json!({"accessibility":false,"screen_recording":false})),
             _ => Err(format!("unexpected fake call {method}")),
         }
@@ -1312,10 +1316,10 @@ fn preview_requests_keep_the_granted_capture_policy_and_window() {
     let calls = backend.calls.clone();
     let mut ctrl = Controller::open(backend, &dir.journal()).unwrap();
     let acq = call(&mut ctrl, "acquire", json!({"ttl_ms": 10000,
-        "allowed_bundle_ids": ["com.fixture.Codex"], "blocked_urls": ["lease.test"]}), "acq");
+        "allowed_bundle_ids": ["com.fixture.App"], "blocked_urls": ["lease.test"]}), "acq");
     let lease = &acq["lease_id"];
     let inspected = call(&mut ctrl, "inspect", json!({"pid":3,"window_id":4,
-        "expected_bundle_id":"com.fixture.Codex","blocked_urls":["inspection.test"]}), "inspect");
+        "expected_bundle_id":"com.fixture.App","blocked_urls":["inspection.test"]}), "inspect");
     assert_eq!(inspected["status"], "ok", "{inspected}");
     call(&mut ctrl, "release", json!({"lease_id":lease}), "release");
     let args = json!({"preview_id":inspected["preview_id"]});
@@ -1330,7 +1334,7 @@ fn preview_requests_keep_the_granted_capture_policy_and_window() {
         let (_, args) = calls.iter().find(|(called, _)| called == method).unwrap();
         assert_eq!(args["pid"], 3);
         assert_eq!(args["window_id"], 4);
-        assert_eq!(args["allowed_bundle_ids"], json!(["com.fixture.Codex"]));
+        assert_eq!(args["allowed_bundle_ids"], json!(["com.fixture.App"]));
         assert_eq!(args["blocked_urls"], json!(["lease.test", "inspection.test"]));
     }
 }
@@ -1347,9 +1351,9 @@ fn protocol2_condense_flag_resolve_text_range_and_cleanup() {
     let acq = call(&mut ctrl, "acquire", json!({"ttl_ms": 10000}), "acq-1");
     let lease = acq["lease_id"].as_str().unwrap();
 
-    let insp = call(&mut ctrl, "inspect", json!({"pid": 3, "window_id": 4, "expected_bundle_id":"com.fixture.Codex", "condense": false, "blocked_urls": ["secret.local"]}), "insp-1");
+    let insp = call(&mut ctrl, "inspect", json!({"pid": 3, "window_id": 4, "expected_bundle_id":"com.fixture.App", "condense": false, "blocked_urls": ["secret.local"]}), "insp-1");
     assert!(calls.lock().unwrap().iter().any(|(method,args)|
-        method=="get_window_state" && args["allowed_bundle_ids"]==json!(["com.fixture.Codex"])));
+        method=="get_window_state" && args["allowed_bundle_ids"]==json!(["com.fixture.App"])));
     assert_eq!(insp["status"], "ok");
     let empty = call(&mut ctrl, "inspect",
         json!({"pid":3,"window_id":4,"include_accessibility_tree":false}), "insp-empty");
@@ -1409,4 +1413,155 @@ fn protocol2_phase4_som_region_virtual_script_and_cache() {
     assert!(recorded.iter().any(|(m, _)| m == "acquire_virtual_display"));
     assert!(recorded.iter().any(|(m, _)| m == "release_virtual_display"));
     assert!(recorded.iter().any(|(m, a)| m == "get_window_state" && a["include_marks"] == true));
+}
+
+#[test]
+fn live_screen_batch_needs_no_observation_and_stale_input_never_dispatches() {
+    let dir = Directory::new();
+    let activity = Arc::new(Mutex::new(json!({"active":false,"available":true,"revision":"one","cancel_generation":7})));
+    let fake = Fake { activity: Some(activity.clone()), ..Fake::default() };
+    let mut service = Controller::open(fake.clone(), &dir.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    assert_eq!(call(&mut service, "live_start", json!({"all":true}), "start")["cancel_generation"], 7);
+    let lease = call(&mut service, "acquire", json!({"ttl_ms":60000}), "lease");
+    let batch = json!({"lease_id":lease["lease_id"],"cancel_generation":7,"steps":[
+        {"method":"double_click","args":{"x":-120,"y":20}},
+        {"method":"hotkey","args":{"keys":["cmd","a"]}}]});
+    assert_eq!(call(&mut service, "execute_batch", batch.clone(), "act")["status"], "ok");
+    let (_, native) = fake.last_call.lock().unwrap().clone().unwrap();
+    assert_eq!(native["steps"][0]["args"]["count"], 2);
+    assert_eq!(native["steps"][1]["args"]["key"], "cmd+a");
+    assert_eq!(native["cancel_generation"], 7);
+    activity.lock().unwrap()["cancel_generation"] = json!(8);
+    assert_eq!(call(&mut service, "execute_batch", batch.clone(), "late")["error"]["code"], "human_intervention");
+    assert_eq!(*fake.mutations.lock().unwrap(), 2);
+    assert_eq!(call(&mut service, "live_steer", json!({"cancel_generation":8}), "steer")["status"], "ok");
+    assert_eq!(call(&mut service, "execute_batch", batch.clone(), "old")["error"]["code"], "human_intervention");
+    let mut next = batch;
+    next["cancel_generation"] = json!(8);
+    assert_eq!(call(&mut service, "execute_batch", next, "new")["status"], "ok");
+    assert_eq!(*fake.mutations.lock().unwrap(), 4);
+}
+
+#[test]
+fn ordinary_screen_input_is_bound_to_the_observed_activity_generation() {
+    let dir = Directory::new();
+    let activity = Arc::new(Mutex::new(json!({"active":false,"available":true,"revision":"one","cancel_generation":0})));
+    let fake = Fake { activity: Some(activity.clone()), ..Fake::default() };
+    let mut service = Controller::open(fake.clone(), &dir.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    assert_eq!(call(&mut service, "display", json!({}), "screen")["result"]["cursor"]["x"], 5);
+    let lease = call(&mut service, "acquire", json!({"ttl_ms":60000}), "lease");
+    let action = json!({"lease_id":lease["lease_id"],"cancel_generation":0,"action":{"method":"right_click","args":{"x":10,"y":20}}});
+    assert_eq!(call(&mut service, "execute", action.clone(), "first")["status"], "ok");
+    activity.lock().unwrap()["cancel_generation"] = json!(1);
+    assert_eq!(call(&mut service, "execute", action, "late")["error"]["code"], "human_intervention");
+    assert_eq!(*fake.mutations.lock().unwrap(), 1);
+}
+
+#[test]
+fn screen_batch_supports_pixel_scroll_paste_sleep_and_blocks_local_auth() {
+    let dir = Directory::new();
+    let activity = Arc::new(Mutex::new(json!({"active":false,"available":true,"revision":"r1","cancel_generation":3})));
+    let fake = Fake { activity: Some(activity), ..Fake::default() };
+    let mut service = Controller::open(fake.clone(), &dir.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    let auth_blocked = call(&mut service, "launch_app", json!({
+        "bundle_id": "com.apple.LocalAuthenticationRemoteService",
+        "allowed_bundle_ids": ["com.apple.LocalAuthenticationRemoteService"]
+    }), "deny-local-auth");
+    assert_eq!(auth_blocked["status"], "error");
+    assert!(auth_blocked.to_string().contains("app_denied"));
+    let lease = call(&mut service, "acquire", json!({"ttl_ms":60000}), "lease");
+    let batch = json!({"lease_id":lease["lease_id"],"cancel_generation":3,"steps":[
+        {"method":"scroll","args":{"direction":"down","amount":420,"by":"pixel"}},
+        {"method":"scroll","args":{"dx":-60,"dy":180,"by":"pixel"}},
+        {"method":"sleep","args":{"ms":150}},
+        {"method":"paste","args":{"text":"instant-live-paste"}}
+    ]});
+    assert_eq!(call(&mut service, "execute_batch", batch, "native-batch")["status"], "ok");
+    assert_eq!(*fake.mutations.lock().unwrap(), 4);
+}
+
+#[test]
+fn private_motion_fields_are_rejected_and_overlay_draw_forwards_lease_policy() {
+    let dir = Directory::new();
+    let fake = Fake::default();
+    let mut service = Controller::open(fake.clone(), &dir.journal()).unwrap();
+    let (lease, obs) = setup(&mut service);
+    let single = call(&mut service, "execute", json!({
+        "lease_id": lease, "observation_id": obs,
+        "action": {"method": "click", "args": {"x": 10, "y": 10, "_cursor_speed": "deliberate"}}
+    }), "bad-single-motion");
+    assert_eq!(single["status"], "error");
+    let batch = call(&mut service, "execute_batch", json!({
+        "lease_id": lease, "observation_id": obs,
+        "steps": [{"method": "click", "args": {"x": 10, "y": 10, "_click_pause_ms": 500}}]
+    }), "bad-batch-motion");
+    assert_eq!(batch["status"], "error");
+    assert_eq!(*fake.mutations.lock().unwrap(), 0);
+
+    assert_eq!(call(&mut service, "release", json!({"lease_id": lease}), "release-first")["status"], "ok");
+    let scoped = call(&mut service, "acquire", json!({
+        "ttl_ms": 60000, "allowed_bundle_ids": ["com.apple.TextEdit"], "blocked_urls": ["bank.example"]
+    }), "scoped-lease");
+    assert_eq!(scoped["status"], "ok");
+    let drawn = call(&mut service, "overlay_draw", json!({
+        "shape": "rect", "x": 10, "y": 10, "width": 80, "height": 40, "window_id": 42,
+        "allowed_bundle_ids": ["com.apple.Terminal"], "blocked_urls": [], "allow_terminals": true
+    }), "scoped-overlay");
+    assert_eq!(drawn["status"], "ok");
+    let (method, native) = fake.last_call.lock().unwrap().clone().unwrap();
+    assert_eq!(method, "overlay_draw");
+    assert_eq!(native["allowed_bundle_ids"], json!(["com.apple.TextEdit"]));
+    assert_eq!(native["blocked_urls"], json!(["bank.example"]));
+    assert_eq!(native["allow_terminals"], json!(false));
+}
+
+#[test]
+fn observe_defaults_to_1568_and_double_escape_is_not_classified_as_human_input() {
+    let dir = Directory::new();
+    let activity = Arc::new(Mutex::new(json!({
+        "active": false, "available": true, "revision": "r1",
+        "cancel_generation": 0, "double_escape_generation": 0, "coverage_revision": 0
+    })));
+    let fake = Fake { activity: Some(activity.clone()), ..Fake::default() };
+    let mut service = Controller::open(fake.clone(), &dir.journal()).unwrap();
+    service.set_authorizer(|_, _, _| Ok(()));
+    let lease = call(&mut service, "acquire", json!({"ttl_ms": 60000}), "lease")["lease_id"].as_str().unwrap().to_owned();
+    let obs = call(&mut service, "observe", json!({"lease_id": lease, "pid": 3, "window_id": 4, "include_screenshot": false}), "obs");
+    assert_eq!(obs["status"], "ok");
+    let (method, native) = fake.last_call.lock().unwrap().clone().unwrap();
+    assert_eq!(method, "get_window_state");
+    assert_eq!(native["max_image_dimension"], 1568);
+    let insp = call(&mut service, "inspect", json!({"pid": 3, "window_id": 4, "include_screenshot": false, "image_format": "png"}), "insp");
+    assert_eq!(insp["status"], "ok");
+
+    // Double Escape must persist as "double_escape", never auto-resumable "human_input".
+    activity.lock().unwrap()["revision"] = json!("r2");
+    activity.lock().unwrap()["double_escape_generation"] = json!(1);
+    let blocked = call(&mut service, "execute", json!({
+        "lease_id": lease, "observation_id": obs["observation_id"],
+        "action": {"method": "click", "args": {"element_token": "native-element:1"}}
+    }), "after-esc");
+    assert_eq!(blocked["status"], "error");
+    assert_eq!(blocked["control"]["reason"], "double_escape");
+
+    // Explicit operator resume clears double_escape; now test double Escape arriving AFTER a human_input hold.
+    service.resume_control().unwrap();
+    let lease2 = call(&mut service, "acquire", json!({"ttl_ms": 60000}), "lease2")["lease_id"].as_str().unwrap().to_owned();
+    let obs2 = call(&mut service, "observe", json!({"lease_id": lease2, "pid": 3, "window_id": 4, "include_screenshot": false}), "obs2");
+    // First Escape triggers human_input hold.
+    activity.lock().unwrap()["revision"] = json!("r3");
+    let first_hold = call(&mut service, "execute", json!({
+        "lease_id": lease2, "observation_id": obs2["observation_id"],
+        "action": {"method": "click", "args": {"element_token": "native-element:1"}}
+    }), "after-first-esc");
+    assert_eq!(first_hold["control"]["reason"], "human_input");
+    // Second Escape advances double_escape_generation while human_input hold is already active.
+    activity.lock().unwrap()["double_escape_generation"] = json!(2);
+    // An incidental resume attempt must NOT silently swallow the double Escape: it upgrades the hold and fails.
+    assert!(service.resume_control().is_err());
+    // Explicit second operator resume now succeeds cleanly.
+    service.resume_control().unwrap();
 }

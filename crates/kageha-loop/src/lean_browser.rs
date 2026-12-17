@@ -379,34 +379,17 @@ fn check_active_user_takeover(
             return Ok(());
         }
     }
-    let interactive_main = ctx.interactive && (ctx.depth == 0 || shared_parent_worker);
-    if web_browser::control(ctx.db, browser_chat, epoch)?.is_some_and(|(owner, _)| owner == "user") {
-        let guidance = if interactive_main {
-            "The user currently holds browser control on this tab in the Browser panel. Call `browser(action=\"handoff\", wait=true, reason=\"...\")` to pause in-turn until they hand control back, or `ask_human` with clickable options. Read-only `status`/`observe`, other background tabs, and `mode=\"headless\"` still work."
-        } else {
-            "The user currently holds browser control in the Browser panel. Reading (`status`, `observe`) and `mode=\"headless\"` still work; resume visual mutations once they return control."
-        };
+    let blocked = web_browser::control(ctx.db, browser_chat, epoch)?
+        .is_some_and(|(owner, _)| owner == "user")
+        || web_browser::pending_handoff_for_tab(ctx.db, browser_chat, target_tab.or(selected_tab))?
+            .is_some_and(|h| h["state"] == "taken");
+    if blocked {
         return Err(crate::ui_tools::tool_error(
             io::ErrorKind::WouldBlock,
             "browser_user_control",
             false,
-            guidance,
+            "User holds browser control on this tab; read-only status/observe, other tabs, and headless mode remain available.",
         ));
-    }
-    if let Some(handoff) = web_browser::pending_handoff_for_tab(ctx.db, browser_chat, target_tab.or(selected_tab))? {
-        if handoff["state"] == "taken" {
-            let guidance = if interactive_main {
-                "The user is currently completing a handoff on this tab in the Browser panel. Call `browser(action=\"handoff\", wait=true, reason=\"...\")` to wait in-turn until they return control, or `ask_human` with options if you need a decision; `mode=\"headless\"` and read-only `observe` still work."
-            } else {
-                "The user is currently completing a handoff in the Browser panel. Wait for them to return control or use `mode=\"headless\"` for background work."
-            };
-            return Err(crate::ui_tools::tool_error(
-                io::ErrorKind::WouldBlock,
-                "browser_user_control",
-                false,
-                guidance,
-            ));
-        }
     }
     Ok(())
 }
@@ -545,6 +528,22 @@ fn build_status(ctx: &Context<'_>, requested_mode: Option<&str>) -> io::Result<V
     Ok(result)
 }
 
+fn is_checkout_url(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) else {
+        return false;
+    };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.split(':').next().unwrap_or(host);
+    matches!(host, "checkout.stripe.com" | "pay.shopify.com")
+        || host.ends_with(".checkout.stripe.com")
+        || path.contains("checkout")
+        || path.contains("/pay/")
+        || path.ends_with("/pay")
+        || path.contains("/payment")
+        || path.contains("/billing/pay")
+}
+
 /// Single entry point for both the `browser` LLM tool and `kageha browser` shell CLI.
 pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
     let action = args["action"]
@@ -558,10 +557,28 @@ pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
         return build_status(ctx, raw_mode);
     }
 
-    if !is_read_only(args) && !crate::ui_approvals::require(
-        ctx.db, ctx.chat, ctx.turn, "browser", "Run browser action", args, ctx.cancel,
-    )? {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Browser action declined"));
+    if !is_read_only(args) {
+        let mut approval_ctx = args.clone();
+        let active_url = args["url"].as_str().map(str::to_owned).or_else(|| {
+            if !browser_client::configured() { return None; }
+            let (owner, _, _) = resolve_browser_owner(ctx);
+            let mut client = web_browser::connect(ctx.db, &owner, "agent").ok()?;
+            let sel = client.selection().ok()?;
+            let target = sel["target_id"].as_str()?;
+            sel["tabs"].as_array()?.iter()
+                .find(|t| t["target_id"].as_str() == Some(target))
+                .and_then(|t| t["url"].as_str())
+                .map(str::to_owned)
+        });
+        let has_input = args.get("input").is_some_and(Value::is_object);
+        if has_input && active_url.as_deref().is_some_and(is_checkout_url) {
+            approval_ctx["checkout_page"] = json!(true);
+        }
+        if !crate::ui_approvals::require(
+            ctx.db, ctx.chat, ctx.turn, "browser", "Run browser action", &approval_ctx, ctx.cancel,
+        )? {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Browser action declined"));
+        }
     }
 
     let (browser_chat, shared_parent_worker, worker_label) = resolve_browser_owner(ctx);
@@ -663,6 +680,16 @@ pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
                         "handoff": "manual",
                         "message": format!("Please complete this in {app_name}: {reason}"),
                     }));
+                }
+                let read_only = matches!(action, "status" | "observe")
+                    || (action == "tabs" && args["tab_op"].as_str().unwrap_or("list") == "list");
+                if !read_only && web_browser::applescript_user_control(ctx.db, ctx.chat) {
+                    return Err(crate::ui_tools::tool_error(
+                        io::ErrorKind::WouldBlock,
+                        "browser_user_control",
+                        false,
+                        &format!("The user took control of {app_name}. Wait until they click Hand Back before mutating the browser."),
+                    ));
                 }
                 let mut reply =
                     macos_browser::execute(&browser.id, app_name, *dialect, args, ctx.cancel)?;
@@ -951,6 +978,55 @@ pub(crate) fn normalize_run_args(args: &Value) -> io::Result<Value> {
         }
     }
     if let Some(input) = map.get_mut("input").and_then(Value::as_object_mut) {
+        // Canonicalize single-key `{"type":"hello"}` shorthand into `{"type":{"text":"hello"}}`
+        // because the browser executor expects `type` to be an object.
+        if input.len() == 1 {
+            if let Some(text) = input.get("type").and_then(Value::as_str).map(str::to_owned) {
+                input.insert("type".into(), json!({ "text": text }));
+            }
+        }
+        // Normalize flat tagged input objects such as
+        // `{"type":"fill","target":"#first_name","text":"Ada"}` or
+        // `{"action":"click","target":"#submit"}` into verb-keyed `{"fill":{...}}`.
+        const STRING_VERBS: &[&str] = &["click", "double_click", "right_click", "hover", "press"];
+        let has_verb_key = INPUT_VERBS.iter().any(|v| match input.get(*v) {
+            Some(Value::Object(_)) => true,
+            Some(Value::String(_)) => STRING_VERBS.contains(v),
+            _ => false,
+        });
+        if !has_verb_key {
+            let mut matched: Option<(&str, &str)> = None;
+            for tag in ["type", "action", "op", "kind"] {
+                if let Some(raw) = input.get(tag).and_then(Value::as_str) {
+                    let norm = match raw.trim().to_ascii_lowercase().as_str() {
+                        "select" => Some("select_option"),
+                        s => INPUT_VERBS.iter().copied().find(|v| *v == s),
+                    };
+                    if let Some(verb) = norm {
+                        matched = Some((tag, verb));
+                        break;
+                    }
+                }
+            }
+            if let Some((tag, verb)) = matched {
+                let mut inner = std::mem::take(input);
+                inner.remove(tag);
+                input.insert(verb.into(), Value::Object(inner));
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "browser action='run' input must contain a verb key: click, double_click, right_click, hover, drag, fill, type, select_option, press, scroll, or upload (e.g. {\"input\":{\"fill\":{\"target\":\"#email\",\"text\":\"...\"}}}).",
+                ));
+            }
+        }
+        if let Some(key) = input
+            .get("press")
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("key").or_else(|| o.get("text")).and_then(Value::as_str))
+            .map(str::to_owned)
+        {
+            input.insert("press".into(), Value::String(key));
+        }
         for key in ["fill", "type"] {
             if let Some(obj) = input.get_mut(key).and_then(Value::as_object_mut) {
                 normalize_target_alias(obj);
@@ -1345,6 +1421,51 @@ mod tests {
         })).unwrap();
         assert_eq!(selected["input"]["select_option"], json!({"target": "#country", "label": "Canada"}));
 
+        let tagged_type = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"type": "fill", "target": "#first_name", "text": "Rakesh"}
+        })).unwrap();
+        assert_eq!(tagged_type["input"]["fill"], json!({"target": "#first_name", "text": "Rakesh"}));
+
+        let tagged_action = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"action": "select", "selector": "#country", "option": "Canada"}
+        })).unwrap();
+        assert_eq!(tagged_action["input"]["select_option"], json!({"target": "#country", "label": "Canada"}));
+
+        let shorthand_click = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"click": "#submit-btn"}
+        })).unwrap();
+        assert_eq!(shorthand_click["input"]["click"], json!("#submit-btn"));
+
+        let shorthand_press = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"press": "Enter"}
+        })).unwrap();
+        assert_eq!(shorthand_press["input"]["press"], json!("Enter"));
+
+        let tagged_press = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"action": "press", "key": "Escape"}
+        })).unwrap();
+        assert_eq!(tagged_press["input"]["press"], json!("Escape"));
+
+        let shorthand_type = normalize_run_args(&json!({
+            "action": "run",
+            "input": {"type": "hello"}
+        })).unwrap();
+        assert_eq!(shorthand_type["input"]["type"], json!({"text": "hello"}));
+
+        for invalid in [
+            json!({"fill": "hello"}),
+            json!({"scroll": "down"}),
+            json!({"foo": "bar"}),
+        ] {
+            let err = normalize_run_args(&json!({"action": "run", "input": invalid})).unwrap_err();
+            assert!(err.to_string().contains("must contain a verb key"));
+        }
+
         let err = normalize_run_args(&json!({"action": "run"})).unwrap_err();
         assert!(err.to_string().contains("requires at least one of"));
     }
@@ -1369,6 +1490,10 @@ mod tests {
         assert_eq!(resolve_browser_owner(&Context { interactive: false, ..ctx }).1, false);
         pin_worker_tab("job-j1", "parent-1", "tab-aws", "Apply AWS Activate");
         assert_eq!(pinned_worker_tab("job-j1", "parent-1").as_deref(), Some("tab-aws"));
+        assert!(is_checkout_url("https://checkout.stripe.com/c/pay/cs_test"));
+        assert!(is_checkout_url("https://shop.example.com/checkout"));
+        assert!(is_checkout_url("https://pay.shopify.com/123"));
+        assert!(!is_checkout_url("https://shop.example.com/products/serum"));
         assert_eq!(tab_worker_info("parent-1", "tab-aws").unwrap()["label"], "Apply AWS Activate");
         assert!(check_active_user_takeover(&ctx, "parent-1", "ep1", Some("tab-user"), Some("tab-aws"), true).is_ok());
         assert!(check_active_user_takeover(&ctx, "parent-1", "ep1", Some("tab-user"), Some("tab-user"), true).is_err());

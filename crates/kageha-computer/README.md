@@ -22,9 +22,9 @@ never launches a child process for an individual desktop operation.
 
 Rust is the default and only native executor. The previous socket/CLI and Python
 input fallbacks have been removed. This backend has verified AX observation and
-field-value batches on a disposable AppKit test window. Screenshot performance
-parity with Codex has not been established: the new helper needs its own Screen
-Recording authorization. No private SkyLight API or copied vendor source is used.
+field-value batches on a disposable AppKit test window. The helper uses only
+public macOS frameworks and requires its own Screen Recording and Accessibility
+authorizations.
 
 ## Build and install
 
@@ -155,16 +155,10 @@ subprocess); no mutation is replayed. A launched app finishes a bounded in-fligh
 native operation before exiting on EOF. A queued call's timeout cannot close
 another in-flight request.
 
-## Investigation evidence
+## Platform references
 
-The repository's `reports/codex-computer-control-2026-11-02/native-re` directory
-contains artifact hashes, selected symbols, bounded disassembly, and findings.
-Static symbols show separate AX/screenshot operations and both public SCK and
-private SkyLight-related code in Codex. They do not establish its live Finder
-capture path or timing constants. Kageha's public-API implementation is an original
-design informed by that boundary, not a recovered copy of Codex's native code.
-
-Apple references: [SCScreenshotManager](https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager)
+Kageha's native backend is built directly on public Apple frameworks:
+[SCScreenshotManager](https://developer.apple.com/documentation/screencapturekit/scscreenshotmanager)
 and [Accessibility APIs](https://developer.apple.com/documentation/applicationservices).
 
 ## Native benchmark loop

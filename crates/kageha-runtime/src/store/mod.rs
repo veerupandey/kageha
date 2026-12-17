@@ -67,6 +67,18 @@ fn import_effect(db: &Connection, effect: &Effect) -> Result<()> {
     Ok(())
 }
 
+fn read_steering(db: &Connection, sql: &str, id: &str) -> Result<Vec<Steering>> {
+    let mut q = db.prepare(sql).map_err(error)?;
+    let rows = q
+        .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .map_err(error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(error)?;
+    rows.into_iter()
+        .map(|(id, body, raw)| Ok(Steering { id, body, attachments: serde_json::from_str(&raw).map_err(error)? }))
+        .collect()
+}
+
 impl SqliteRunStore {
     /// Reopen publication when the application has lost this run's projection.
     pub fn request_publication(&self, id: &str, revision: u64) -> Result<()> {
@@ -150,19 +162,19 @@ impl SqliteRunStore {
                 ));
             }
         }
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; CREATE TABLE IF NOT EXISTS runs(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,session TEXT,depth INTEGER,state TEXT,body TEXT,published INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS steering(run TEXT,id TEXT,body TEXT,delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(run,id)); CREATE TABLE IF NOT EXISTS effects(scope TEXT,id TEXT,digest TEXT,state TEXT,result TEXT,PRIMARY KEY(scope,id)); CREATE TABLE IF NOT EXISTS run_tombstones(id TEXT PRIMARY KEY,session TEXT); CREATE TABLE IF NOT EXISTS scope_tombstones(scope TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS runtime_late_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,run TEXT,lease TEXT,completion TEXT); CREATE TABLE IF NOT EXISTS runtime_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,run TEXT,body TEXT); CREATE TABLE IF NOT EXISTS runtime_request_recovery(scope TEXT PRIMARY KEY,state TEXT NOT NULL);").map_err(error)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; CREATE TABLE IF NOT EXISTS runs(sequence INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,session TEXT,depth INTEGER,state TEXT,body TEXT,published INTEGER NOT NULL DEFAULT 0,revision INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS steering(run TEXT,id TEXT,body TEXT,attachments TEXT NOT NULL DEFAULT '[]',delivered INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(run,id)); CREATE TABLE IF NOT EXISTS effects(scope TEXT,id TEXT,digest TEXT,state TEXT,result TEXT,PRIMARY KEY(scope,id)); CREATE TABLE IF NOT EXISTS run_tombstones(id TEXT PRIMARY KEY,session TEXT); CREATE TABLE IF NOT EXISTS scope_tombstones(scope TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS runtime_late_receipts(sequence INTEGER PRIMARY KEY AUTOINCREMENT,run TEXT,lease TEXT,completion TEXT); CREATE TABLE IF NOT EXISTS runtime_events(sequence INTEGER PRIMARY KEY AUTOINCREMENT,run TEXT,body TEXT); CREATE TABLE IF NOT EXISTS runtime_request_recovery(scope TEXT PRIMARY KEY,state TEXT NOT NULL);").map_err(error)?;
 
-        let has_revision: bool = db
-            .prepare("PRAGMA table_info(runs)")
-            .map_err(error)?
-            .query_map([], |r| r.get::<_, String>(1))
-            .map_err(error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(error)?
-            .iter()
-            .any(|v| v == "revision");
-        if !has_revision {
+        let has_col = |table: &str, col: &str| -> Result<bool> {
+            db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"),
+                [col], |r| r.get(0),
+            ).map_err(error)
+        };
+        if !has_col("runs", "revision")? {
             db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE runs ADD COLUMN revision INTEGER NOT NULL DEFAULT 1; UPDATE runs SET revision=json_extract(body,'$.revision'); COMMIT;").map_err(error)?;
+        }
+        if !has_col("steering", "attachments")? {
+            db.execute("ALTER TABLE steering ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'", []).map_err(error)?;
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS runs_admission ON runs(depth,state,sequence); CREATE INDEX IF NOT EXISTS runs_session_state ON runs(session,state); CREATE INDEX IF NOT EXISTS runs_turn ON runs(json_extract(body,'$.spec.turn')); CREATE UNIQUE INDEX IF NOT EXISTS runs_unique_turn ON runs(json_extract(body,'$.spec.turn')); CREATE INDEX IF NOT EXISTS runs_publication ON runs(sequence) WHERE published<revision; CREATE INDEX IF NOT EXISTS runtime_events_run_seq ON runtime_events(run,sequence); CREATE INDEX IF NOT EXISTS runtime_late_receipts_run ON runtime_late_receipts(run);").map_err(error)?;
         db.pragma_update(None, "user_version", 1).map_err(error)?;
@@ -554,81 +566,65 @@ impl RunStore for SqliteRunStore {
     fn steer(&self, id: &str, message: &Steering) -> Result<()> {
         if message.id.is_empty()
             || message.id.len() > 128
-            || message.body.trim().is_empty()
+            || (message.body.trim().is_empty() && message.attachments.is_empty())
             || message.body.len() > 16384
+            || message.attachments.len() > 8
+            || message.attachments.iter().any(|p| p.is_empty() || p.len() > 512)
         {
             return Err(conflict("Invalid steering message"));
         }
+        let attachments = serde_json::to_string(&message.attachments).map_err(error)?;
         let mut db = self.db.lock().map_err(error)?;
         let tx = db.transaction().map_err(error)?;
         let run = Self::row(&tx, id)?.ok_or_else(|| conflict("Unknown run"))?;
         if run.state.terminal() || run.cancel_requested {
             return Err(conflict("Run no longer accepts steering"));
         }
-        let prior: Option<String> = tx
+        let prior: Option<(String, String)> = tx
             .query_row(
-                "SELECT body FROM steering WHERE run=? AND id=?",
+                "SELECT body,attachments FROM steering WHERE run=? AND id=?",
                 params![id, message.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(error)?;
-        if prior.is_some_and(|v| v != message.body) {
+        if prior.is_some_and(|(b, a)| b != message.body || a != attachments) {
             return Err(conflict("Steering message ID reused"));
         }
         tx.execute(
-            "INSERT OR IGNORE INTO steering(run,id,body) VALUES (?,?,?)",
-            params![id, message.id, message.body],
+            "INSERT OR IGNORE INTO steering(run,id,body,attachments) VALUES (?,?,?,?)",
+            params![id, message.id, message.body, attachments],
         )
         .map_err(error)?;
         tx.commit().map_err(error)?;
         Ok(())
     }
+    fn pending_steering(&self, id: &str) -> Result<Vec<Steering>> {
+        let db = self.db.lock().map_err(error)?;
+        read_steering(&db, "SELECT id,body,attachments FROM steering WHERE run=? AND delivered=0 ORDER BY rowid", id)
+    }
+    fn acknowledge_steering(&self, id: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        let mut db = self.db.lock().map_err(error)?;
+        let tx = db.transaction().map_err(error)?;
+        for mid in ids {
+            tx.execute("UPDATE steering SET delivered=1 WHERE run=? AND id=?", params![id, mid]).map_err(error)?;
+        }
+        tx.commit().map_err(error)
+    }
     fn steering(&self, id: &str) -> Result<Vec<Steering>> {
         let mut db = self.db.lock().map_err(error)?;
         let tx = db.transaction().map_err(error)?;
-        let mut q = tx
-            .prepare("SELECT id,body FROM steering WHERE run=? AND delivered=0 ORDER BY rowid")
-            .map_err(error)?;
-        let rows = q
-            .query_map([id], |r| {
-                Ok(Steering {
-                    id: r.get(0)?,
-                    body: r.get(1)?,
-                })
-            })
-            .map_err(error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(error)?;
-        drop(q);
-        if rows.is_empty() {
-            return Ok(rows);
+        let rows = read_steering(&tx, "SELECT id,body,attachments FROM steering WHERE run=? AND delivered=0 ORDER BY rowid", id)?;
+        if !rows.is_empty() {
+            tx.execute("UPDATE steering SET delivered=1 WHERE run=? AND delivered=0", [id]).map_err(error)?;
+            tx.commit().map_err(error)?;
         }
-        tx.execute(
-            "UPDATE steering SET delivered=1 WHERE run=? AND delivered=0",
-            [id],
-        )
-        .map_err(error)?;
-        tx.commit().map_err(error)?;
         Ok(rows)
     }
-
     fn steering_history(&self, id: &str) -> Result<Vec<Steering>> {
         let db = self.db.lock().map_err(error)?;
-        let mut q = db
-            .prepare("SELECT id,body FROM steering WHERE run=? ORDER BY rowid")
-            .map_err(error)?;
-        let rows = q
-            .query_map([id], |r| {
-                Ok(Steering {
-                    id: r.get(0)?,
-                    body: r.get(1)?,
-                })
-            })
-            .map_err(error)?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(error)?;
-        Ok(rows)
+        read_steering(&db, "SELECT id,body,attachments FROM steering WHERE run=? ORDER BY rowid", id)
     }
     fn erase_session(&self, session: &str, scopes: &[String]) -> Result<()> {
         let mut db = self.db.lock().map_err(error)?;

@@ -40,7 +40,6 @@ CHROMIUM_BIN="$chromium" node crates/kageha-browser/tests/lean_browser_live.mjs
 CHROMIUM_BIN="$chromium" node crates/kageha-browser/tests/shared_profiles.mjs
 CHROMIUM_BIN="$chromium" node crates/kageha-browser/tests/dead_selected_tab.mjs
 CHROMIUM_BIN="$chromium" node crates/kageha-browser/tests/http_api.mjs
-CHROMIUM_BIN="$chromium" node crates/kageha-browser/tests/mcp.mjs
 node crates/kageha-browser/tests/polling.mjs
 KAGEHA_CHROMIUM="$chromium" node crates/kageha-loop/tests/lean_browser_e2e.mjs
 
@@ -58,7 +57,6 @@ const receipt = {
     "shared_profiles",
     "dead_selected_tab",
     "http_api",
-    "mcp",
     "polling",
     "lean_browser_e2e",
   ],

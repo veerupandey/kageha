@@ -1,16 +1,6 @@
 import type { ToolCall } from "../../lib/types";
 import { formatActivityLabel } from "../../lib/sessionStream";
 
-export const QUIET_READ_TOOLS = new Set([
-  "read_file",
-  "list_workspace_files",
-  "find_past_files",
-  "web_search",
-  "web_fetch",
-  "discover_capabilities",
-  "skill_read",
-]);
-
 const INTERNAL_HIDDEN_TOOLS = new Set([
   "task_plan",
   "ui",
@@ -205,46 +195,62 @@ export function formatWorkedDuration(totalSec: number): string {
   return `${mins}m ${rem}s`;
 }
 
-export function friendlyToolName(name: string): string {
-  const map: Record<string, string> = {
-    read_file: "Read file",
-    edit_file: "Edited file",
-    write_file: "Wrote file",
-    list_workspace_files: "Listed files",
-    find_past_files: "Found files",
-    shell: "Ran command",
-    shell_job: "Background job",
-    remote_exec: "Ran remote command",
-    remote_job: "Remote job",
-    remote_file: "Remote file",
-    browser: "Used browser",
-    browser_secret: "Browser auth",
-    web_search: "Searched web",
-    web_fetch: "Fetched page",
-    knowledge_search: "Knowledge search",
-    agent_spawn: "Delegated task",
-    agent_wait: "Wait worker",
-    agent_wait_any: "Wait worker",
-    agent_wait_all: "Wait workers",
-    agent_status: "Worker status",
-    skill_read: "Read skill",
-    load_skill: "Read skill",
-    discover_capabilities: "Inspected tools",
-    ask_human: "Asked you",
-    mcp_call: "MCP tool",
-    attach_past_files: "Attach files",
-    integration_read: "Read integration",
-    integration_write: "Updated integration",
-    view_image: "Viewed image",
-    view_video: "Viewed video",
-    canvas: "Canvas",
-    ui: "Workspace UI",
-  };
-  if (map[name]) return map[name];
+const TOOL_LABELS: Record<string, string | readonly [string, string]> = {
+  read_file: ["Read file", "Reading file"],
+  edit_file: ["Edited file", "Editing file"],
+  write_file: ["Wrote file", "Writing file"],
+  list_workspace_files: ["Listed files", "Listing files"],
+  find_past_files: ["Found files", "Finding files"],
+  shell: ["Ran command", "Running command"],
+  shell_job: ["Background job", "Checking background job"],
+  remote_exec: ["Ran remote command", "Running remote command"],
+  remote_job: ["Remote job", "Checking remote job"],
+  remote_file: "Remote file",
+  browser: ["Used browser", "Using browser"],
+  browser_secret: "Browser auth",
+  web_search: ["Searched web", "Searching web"],
+  web_fetch: ["Fetched page", "Fetching page"],
+  knowledge_search: ["Knowledge search", "Searching knowledge"],
+  agent_spawn: ["Delegated task", "Delegating task"],
+  agent_wait: "Wait worker",
+  agent_wait_any: "Wait worker",
+  agent_wait_all: "Wait workers",
+  agent_status: "Worker status",
+  skill_read: ["Read skill", "Reading skill"],
+  load_skill: ["Read skill", "Reading skill"],
+  discover_capabilities: ["Inspected tools", "Inspecting tools"],
+  ask_human: "Asked you",
+  mcp_call: "MCP tool",
+  attach_past_files: "Attach files",
+  integration_read: ["Read integration", "Checking integration"],
+  integration_write: ["Updated integration", "Updating integration"],
+  view_image: ["Viewed image", "Viewing image"],
+  view_video: ["Viewed video", "Viewing video"],
+  computer: ["Used computer", "Using computer"],
+  canvas: "Canvas",
+  ui: "Workspace UI",
+};
+
+export function friendlyToolName(name: string, live = false): string {
+  const entry = TOOL_LABELS[name];
+  if (entry) return typeof entry === "string" ? entry : entry[live ? 1 : 0];
   if (name.startsWith("browser_")) return `Browser · ${name.slice(8).replace(/_/g, " ")}`;
   if (name.startsWith("computer_")) return `Computer · ${name.slice(9).replace(/_/g, " ")}`;
   const spaced = name.replace(/_/g, " ");
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : name;
+}
+
+const SHELL_BOILERPLATE_RE = /^(?:mkdir\b|cd\b|set\s+-[a-z]|cat\s+<<|python3?\s+-\s*<<|export\s+)/i;
+
+export function formatLiveToolActivity(tool: ToolCall): string {
+  try {
+    const summary = tool.args_preview ? (JSON.parse(tool.args_preview) as { summary?: unknown }).summary : undefined;
+    if (typeof summary === "string" && summary.trim()) return summary.trim().slice(0, 80);
+  } catch { /* ignore */ }
+  const label = friendlyToolName(tool.name, true);
+  const args = summarizeToolArgs(tool);
+  if ((tool.name === "shell" || tool.name === "remote_exec") && (!args || SHELL_BOILERPLATE_RE.test(args))) return label;
+  return [label, args].filter(Boolean).join(" · ");
 }
 
 function shortHost(rawUrl: string): string {
@@ -277,6 +283,9 @@ export function summarizeToolArgs(tool: ToolCall): string {
   if (!raw) return "";
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+      return parsed.summary.trim().slice(0, 80);
+    }
     if (tool.name === "shell_job") {
       const action = typeof parsed.action === "string" ? parsed.action : "";
       const port = typeof parsed.port === "number" ? parsed.port : null;

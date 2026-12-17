@@ -14,6 +14,8 @@ use tokio::process::Command;
 const PROFILES: &str = "private-profiles";
 const ACTIVITY: &str = "activity.json";
 const RESTORE: &str = "resume.json";
+const HEADED_MARKER: &str = "headed";
+const CHROME_PID: &str = "chrome.pid";
 pub(crate) const IDLE_MS: u64 = 15 * 60 * 1_000;
 pub(crate) const CAPACITY_EVICT_IDLE_MS: u64 = 60 * 1_000;
 const ACTIVITY_WINDOW_MS: u64 = 30_000;
@@ -235,6 +237,19 @@ impl PrivateProfile {
         Ok(data)
     }
 
+    pub(crate) fn headed_pid(&self) -> Option<u32> {
+        if !self.path.join(HEADED_MARKER).exists() {
+            return None;
+        }
+        let pid = singleton_lock_pid(&self.chrome()).or_else(|| {
+            read_private(&self.path.join(CHROME_PID), 32)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        })?;
+        (pid > 1 && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0).then_some(pid)
+    }
+
     pub(crate) fn launch_keeper(&self, chromium: &Path) -> io::Result<tokio::process::Child> {
         let mut worker = Command::new(std::env::current_exe()?);
         worker
@@ -278,18 +293,68 @@ pub(crate) async fn keep(chromium: &Path, path: &Path) -> io::Result<()> {
     }
     let restore = profile.restore()?.is_some() || profile.load()?
         .is_some_and(|session| session.active && !session.targets.is_empty());
-    let mut command = crate::watchdog::chrome_command(chromium, &chrome);
-    command.arg(if restore {
+    let headed = crate::watchdog::should_use_headed_private();
+    if headed {
+        let _ = replace_private(&profile.path, HEADED_MARKER, b"1");
+    } else {
+        let _ = fs::remove_file(profile.path.join(HEADED_MARKER));
+    }
+    let _ = fs::remove_file(profile.path.join(CHROME_PID));
+    let launch_arg = if restore {
         "--restore-last-session"
     } else {
         "about:blank"
-    });
+    };
+    let mut command = crate::watchdog::chrome_command_private(chromium, &chrome, headed, launch_arg);
     let mut child = command.spawn()?;
+    if headed {
+        if let Some(pid) = child.id() {
+            let _ = replace_private(&profile.path, CHROME_PID, pid.to_string().as_bytes());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let chrome_dir = chrome.clone();
+            let profile_dir = profile.path.clone();
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    if let Some(pid) = singleton_lock_pid(&chrome_dir) {
+                        let _ = replace_private(&profile_dir, CHROME_PID, pid.to_string().as_bytes());
+                        let script = format!(
+                            "ObjC.import('AppKit'); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); if (!a.isNil()) {{ a.hide; }}"
+                        );
+                        let _ = Command::new("/usr/bin/osascript")
+                            .args(["-l", "JavaScript", "-e", &script])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            });
+        }
+    }
     let status = child.wait().await?;
+    let _ = fs::remove_file(profile.path.join(CHROME_PID));
+    let _ = fs::remove_file(profile.path.join(HEADED_MARKER));
     if !status.success() {
         return Err(io::Error::other("private Chromium exited unsuccessfully"));
     }
     Ok(())
+}
+
+fn singleton_lock_pid(chrome_dir: &Path) -> Option<u32> {
+    let target = fs::read_link(chrome_dir.join("SingletonLock")).ok()?;
+    target
+        .to_str()?
+        .rsplit_once('-')?
+        .1
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 1)
 }
 
 #[cfg(test)]

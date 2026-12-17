@@ -24,11 +24,14 @@ fn wake() -> &'static (Mutex<u64>, Condvar) {
 pub(crate) fn version() -> u64 {
     wake().0.lock().map(|v| *v).unwrap_or(0)
 }
-/// Waits until something is stored after `observed`, or `timeout` passes.
-pub(crate) fn wait_for_change(observed: u64, timeout: Duration) {
-    if let Ok(version) = wake().0.lock() {
-        let _ = wake().1.wait_timeout_while(version, timeout, |v| *v == observed);
-    }
+/// True when an event arrived before the next heartbeat.
+pub(crate) fn wait_for_change(observed: u64) -> io::Result<bool> {
+    let (lock, ready) = wake();
+    let unavailable = || io::Error::other("Session event notifier unavailable");
+    let version = lock.lock().map_err(|_| unavailable())?;
+    let (current, _) = ready.wait_timeout_while(version, Duration::from_secs(1), |v| *v == observed)
+        .map_err(|_| unavailable())?;
+    Ok(*current != observed)
 }
 pub(crate) fn notify() {
     if let Ok(mut version) = wake().0.lock() {
@@ -229,20 +232,10 @@ impl Read for SessionEvents {
             if count != 0 {
                 return Ok(count);
             }
-            let observed = *wake()
-                .0
-                .lock()
-                .map_err(|_| io::Error::other("Session event notifier unavailable"))?;
+            let observed = version();
             let frames = {
                 let db = crate::ui_event_buffer::reading_chat(&self.db, &self.chat, &mut self.reader)?;
-                let exists: bool = db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
-                        [&self.chat],
-                        |r| r.get(0),
-                    )
-                    .map_err(io::Error::other)?;
-                if !exists {
+                if !webui::session_exists(&db, &self.chat).map_err(io::Error::other)? {
                     return Ok(0);
                 }
                 replay_page(&db, &self.chat, self.cursor).map_err(io::Error::other)?
@@ -263,20 +256,7 @@ impl Read for SessionEvents {
                 continue;
             }
             // No database guard is held during either sleep or socket writes.
-            let version = wake()
-                .0
-                .lock()
-                .map_err(|_| io::Error::other("Session event notifier unavailable"))?;
-            let (guard, result) = wake()
-                .1
-                .wait_timeout_while(version, Duration::from_secs(1), |v| *v == observed)
-                .map_err(|_| io::Error::other("Session event notifier unavailable"))?;
-            let changed = *guard != observed;
-            drop(guard);
-            if changed {
-                continue;
-            }
-            if result.timed_out() {
+            if !wait_for_change(observed)? {
                 self.bytes = io::Cursor::new(b": heartbeat\n\n".to_vec());
             }
         }
@@ -309,23 +289,17 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
     // replay keep their supplied cursor, including on an admission handshake.
     let snapshot = (|| -> io::Result<(i64, Value)> {
         let connection = db
-            .lock()
+            .read_lock()
             .map_err(|_| io::Error::other("Database unavailable"))?;
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
-                [&chat],
-                |r| r.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if !exists {
+        let tx = connection.unchecked_transaction().map_err(io::Error::other)?;
+        if !webui::session_exists(&tx, &chat).map_err(io::Error::other)? {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Session not found"));
         }
-        let sequence = watermark(&connection, &chat).map_err(io::Error::other)?;
+        let sequence = watermark(&tx, &chat).map_err(io::Error::other)?;
         let mut snapshot = json!({"sequence":sequence,"session_id":chat,
-            "workers":workers(&connection,&chat).map_err(io::Error::other)?});
+            "workers":workers(&tx,&chat).map_err(io::Error::other)?});
         if include_live {
-            snapshot["live"] = json!(webui::session(&connection, &chat).map_err(io::Error::other)?);
+            snapshot["live"] = json!(webui::session(&tx, &chat).map_err(io::Error::other)?);
         }
         Ok((sequence, snapshot))
     })();
@@ -352,6 +326,10 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
         bytes: io::Cursor::new(format!("event: snapshot\ndata: {snapshot}\n\n").into_bytes()),
         reader: None,
     };
+    serve_sse(request, &mut reader)
+}
+
+pub(crate) fn serve_sse(request: Request, reader: &mut impl Read) -> io::Result<()> {
     let mut writer = request.into_stream_writer(
         200,
         &[
@@ -362,12 +340,12 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
     );
     // The feed only reads `ui_events`; turns run on their own workers. A client that
     // goes away (a closed tab, a dropped network) ends this response and nothing else.
-    match write_sse_feed(&mut reader, &mut writer) {
+    match write_sse_feed(reader, &mut writer) {
         Err(error) if server::client_disconnected(&error) => Ok(()),
         result => result,
     }
 }
-pub(crate) fn write_sse_feed(reader: &mut impl Read, writer: &mut dyn Write) -> io::Result<()> {
+fn write_sse_feed(reader: &mut impl Read, writer: &mut dyn Write) -> io::Result<()> {
     writer.flush()?;
     let mut buffer = [0u8; 8192];
     loop {

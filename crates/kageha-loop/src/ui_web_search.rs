@@ -78,7 +78,7 @@ impl Config {
                 if !order.is_empty() { config.order = order; }
             }
         }
-        // Model-native pickers (codex, antigravity, native) do not choose this tool's engine.
+        // Model-native pickers (codex, native) do not choose this tool's engine.
         if let Some(preference) = preference.map(str::trim).filter(|v| v == &"auto" || DEFAULT_ORDER.contains(v)) {
             config.backend = preference.into();
         }

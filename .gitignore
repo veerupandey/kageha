@@ -115,6 +115,7 @@ src/kageha/webui/frontend/dist/
 /tmp/
 /tmp_showcase_test/
 /work/
+/workspace/
 /.chrome_tmp*/
 /.kageha_pkgs*/
 /.moltbot_run/
@@ -129,7 +130,6 @@ src/kageha/webui/frontend/dist/
 
 # Cargo workspace build artifacts
 /target/
-/target_antigravity/
 **/node_modules/
 /components/runtime.lock
 /components/runtime.sqlite*

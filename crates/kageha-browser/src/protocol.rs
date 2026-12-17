@@ -93,7 +93,7 @@ impl Request {
         if (self.authority.is_some()
             && !matches!(
                 self.method.as_str(),
-                "panel_action" | "release_control" | "close_tab" | "direct_exec"
+                "panel_action" | "claim_control" | "release_control" | "open_tab" | "close_tab" | "direct_exec"
             ))
             || self.expected_binding.is_some()
         {
@@ -168,43 +168,10 @@ pub fn hint(code: &str) -> Option<&'static str> {
         "target_not_owned" => "The target is not managed by this chat or no longer exists. List this chat's managed tabs and use an exact returned target ID.",
         "cdp_unavailable" | "browser_not_launched" | "browser_exited" => "Read the current browser selection and connection state. Reconnect the requested profile if needed; do not substitute another profile or open duplicate tabs to recover an existing session.",
         "browser_binding_changed" => "The browser, tab or document changed. Read current selection before continuing and obtain fresh approval for a changed target. Do not replay uncertain input.",
-        "observation_stale" | "observation_expired" => "Take a fresh observation of the original managed tab before further input; old references cannot authorize an action.",
         "invalid_key" => "Send one key or a chord joined by +. Keys: Enter (or Return), Tab, Escape, Space, Backspace, Delete, Insert, Home, End, PageUp, PageDown, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, F1-F12, or a single letter, digit or punctuation character. Modifiers: Alt (opt/option), Control (ctrl), Meta (cmd/command), Shift, each at most once and case-insensitive, for example Control+A or cmd+r.",
-        "invalid_locator" => "The target is empty, longer than 512 characters, or neither an observed ref such as e12 nor a CSS selector that parses. Use a ref or selector from the latest observation or inspection.",
         "invalid_params" => "A parameter is missing, unknown, empty or the wrong type. Check the method schema and correct the arguments; the same arguments will fail again.",
-        "select_option_unavailable" => "No enabled option matches the requested value or visible label, or the control is not a supported select. Observe the native select or the input of a combobox.",
-        "combobox_requires_one_option" => "Choose one exact option label per combobox call.",
-        "combobox_requires_direct_selection" => "Observe the combobox, then use browser run with JavaScript or CDP to select the intended option.",
-        "combobox_not_searchable" => "The observed combobox cannot accept this search. If it exposes an exact list, omit search and supply the full visible option label.",
-        "combobox_commit_evidence_required" => "The combobox does not expose a single associated committed-value display. No selection was sent.",
-        "combobox_commit_evidence_unassociated" => "The combobox's associated committed-value display could not be verified. No selection was sent. If an optional selector was rejected before dispatch, use a fresh observation and omit the selector on the next selection attempt.",
-        "combobox_selection_unconfirmed" => "Selection may have been sent. Inspect and reconcile the original receipt before sending more input to this tab.",
-        "combobox_focus_changed" => "The combobox could not receive focus. Observe the actual editable input or request browser handoff.",
-        "element_obscured" => "Another page element receives input over the target. No click was sent. Inspect the foreground panel and use its normal close control when appropriate.",
-        "element_not_actionable" => "The element exists but cannot receive input now: it may be disabled, hidden, covered by an overlay, or have no clickable position. Observe the actual obstruction. If it is an interactive verification challenge, hand the current page to the user. Retrying from another tab or profile cannot clear it.",
-        "submission_review_failed" => "An associated form control failed native validation before submission. Inspect this exact review tab, correct the required fields using verified values, and validate again. No input was sent.",
-        "confirmation_source_missing" => "The original submission has no matching saved pre-submission identity in this document. Keep the original receipt; do not submit again. Use independent work or report the missing source evidence.",
-        "confirmation_document_changed" => "The original Workday submission document was replaced. This completion URL cannot identify the submitted job independently. Preserve the site result and original receipt, report the formal proof limitation once, and stop this confirmation route. Do not retry confirmation or submit again.",
-        "confirmation_identity_missing" | "submission_identity_changed" => "The job, employer, account, profile or source document does not match the original submission. Read the exact original application; never substitute a resume link or resubmit.",
-        "postcondition_unobserved" => "The recorded or supported affirmative site confirmation is absent. A pending receipt is preserved. Do not repeat submission; a changed reference or diagnostic report is not new proof.",
-        "personal_checkout_receipt_missing" | "personal_checkout_receipt_mismatch" => "Use the original Personal checkout request and exact browser tab to check the vendor confirmation. The attempt remains on record. Do not click submit again.",
-        "personal_checkout_confirmation_already_visible" => "The page showed a reservation confirmation before input. No click was sent. Review the existing vendor receipt before taking further action.",
-        "confirmation_disabled" | "confirmation_provider_unsupported" => "Independent confirmation is unavailable for this provider or conservative runtime. Keep the original receipt and report the unresolved evidence.",
-        "numeric_input_invalid" => "Use a finite HTML number, such as 3.00 or 1e2, or an empty string to clear the field. This action was not dispatched. Do not round or clamp a requested value.",
-        "input_readonly" => "The actual input is read-only. Continue independent work or wait for a real field-state change; refreshing its reference does not make it editable.",
-        "input_disabled" => "The actual input is disabled or inert. Resolve the prerequisite before filling it.",
-        "unsupported_input_type" => "This field needs a supported action for its native input type. Repeating a text fill cannot resolve this.",
-        "journal_storage_full" | "journal_storage_unavailable" | "journal_corrupt" | "journal_migration_failed" => "Action history storage is unavailable. Recorded input is paused globally; page reads and receipt lookup remain available. Do not retry with another input method or tab. Wait for healthy input_status before continuing.",
-        "element_not_editable" => "This target cannot accept text in its current state. Choose a different observed input, textarea, or contenteditable editor, or wait for the target to become editable. A refreshed reference alone will not help.",
-        "element_identity_changed" => "The element behind that ref no longer has the role or name that was observed. Observe again and use the new ref.",
-        "element_not_observed_in_main_frame" => "That element was not in the observed page content. It may be in a frame or a closed shadow root. Observe again, and pass the frame field with the ID of the frame that contains the control.",
-        "frame_scope_unavailable" => "The requested frame is gone or not reachable. Observe again and use a current frame ID in the frame field.",
-        "observation_too_large" => "The result exceeded the size limit. Narrow it with a specific selector and a small limit instead of reading the whole page.",
-        "input_postcondition_changed" => "The page changed between observing the control and sending input. Observe again before trying again.",
-        "document_changed" => "The page navigated or reloaded after the last observation. Observe again before acting.",
-        "action_control_busy" => "Another action or a person has control of this browser. Wait briefly and try again; if it persists, look for a pending action or a user takeover.",
-        "action_receipt_pending" => "An earlier input on this tab has no confirmed outcome. Do not repeat it. Look up its receipt and reconcile it before sending new input.",
-        "action_outcome_uncertain" => "The input may have been delivered but could not be verified. Do not repeat it. Observe the page and reconcile the receipt to learn the real state.",
+        "select_option_unavailable" => "No enabled option matches the requested value or visible label, or the control is not a supported select.",
+        "action_outcome_uncertain" => "The input may have been delivered but could not be verified. Do not repeat it. Observe the page to learn the real state.",
         _ => return None,
     })
 }
@@ -243,6 +210,10 @@ mod tests {
             grant_id: "untrusted".into(),
         });
         assert_eq!(request.validate(), Err("browser_execution_unavailable"));
+        for allowed in ["open_tab", "close_tab", "claim_control", "release_control", "panel_action", "direct_exec"] {
+            request.method = allowed.into();
+            assert_eq!(request.validate(), Ok(()), "{allowed}");
+        }
     }
 
     #[test]
@@ -280,7 +251,7 @@ mod tests {
             assert!(message.len() <= 1024, "{code}: {}", message.len());
             assert!(!message.to_lowercase().contains("retry the same"), "{code}");
         }
-        for code in ["action_receipt_pending", "action_outcome_uncertain"] {
+        for code in ["tab_capacity_exceeded", "action_outcome_uncertain"] {
             assert!(describe(code).contains("Do not repeat"), "{code}");
         }
         // Codes without a hint keep their plain message.

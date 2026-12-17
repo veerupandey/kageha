@@ -92,7 +92,7 @@ Rules:
 - Unclear roles with 3+ files → one short ask ("which is the ad, which are
   product photos?") unless the filenames already split (e.g. `06_cta_*.jpg` vs
   `editorial-*.jpg` / `packshot-*.jpg`).
-- Never use `kageha_agent/artifacts/…` or Downloads unless the user pasted
+- Never use external repository folders or Downloads unless the user pasted
   that exact path.
 
 ## 2. Seeing images (multimodal — default)

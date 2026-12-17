@@ -20,7 +20,7 @@ description: Control headless, private, or signed-in browsers (Chrome, Comet, Sa
 2. `tab` (`open` | `navigate` | `select` | `close` | `list`) — manage tabs.
 3. `observe` (`url?`, `screenshot?`) — compact DOM snapshot tagging interactive controls with `e1`, `e2`, ...; pass `screenshot: true` to save an artifact for `view_image`.
 4. `run` (`url?`, `js` | `cdp` | `input`) — run standard in-page JavaScript (`document`, `fetch`, `async/await`), page-scoped CDP (`cdp: {method, params}` on Chromium), or direct input (`click`, `fill`, `press`, `scroll`, `upload`) without `observation_id` ceremony. Use `js` or `cdp` for select, check, hover, and drag.
-5. `handoff` (`reason`) — pause cleanly when a human must solve a CAPTCHA, 2FA, or manual sign-in in the Browser panel.
+5. `handoff` (`reason`) — pause cleanly when a human must solve a CAPTCHA, 2FA, or manual sign-in; always call this for remote browser control instead of telling the user to use a local Chrome window or localhost CDP port.
 
 For multi-page loops, scraping, or workspace file I/O, call `kageha browser ...` from `shell` (bash, Python, or Node) — it routes through `.kageha/api.sock` to the exact same handler and respects active user takeover.
 

@@ -59,7 +59,9 @@ prerequisite, an uncertain action receipt, or an exhausted budget.
 - Composer + **Enter** to send (Shift+Enter = newline)
 - `/` slash commands, `@` project files / artifacts
 - **Cmd/Ctrl+K** command palette
-- Use the mode and access selectors to control how the agent proceeds.
+- Harness selector (**Freehand**, **Guided**, **Lean**), model & reasoning effort picker, and access selectors in the composer
+- Thread header meter chip showing model call count and provider prompt-cache/token coverage
+- Split-pane inspector: **Files** (images, GIFs, MP4/WebM videos, audio, PDFs, HTML, and source files), **Preview** (live static/dev web apps), **Canvas** (interactive widgets/charts), **Browser**, and **Computer**
 - Approval banner: Approve / Deny / Suggest
 
 The packaged launcher stores chats and settings under `~/.kageha-local` by default. Use the same `KAGEHA_DATA_DIR` when starting an alternate instance or retrieving its sign-in token.
@@ -305,7 +307,11 @@ appears, and the turn waits for you. Free some space, then continue the task.
 `write_file` and `edit_file` accept `outputs/a.md` or `workspace/outputs/a.md`
 for the same workspace file. `read_file` reads the workspace for
 `workspace/<path>`; a plain relative path is read from the project directory
-first and from the workspace only if the project has no such file.
+first and from the workspace only if the project has no such file. From `shell`,
+always write deliverables under `"$KAGEHA_WORKSPACE/outputs/"` (even after `cd`
+moves outside the workspace) so they are registered as chat artifacts and can be
+opened in **Files** (`ui` `path`) or embedded in **Canvas**. Use `preview_dir`
+or `preview_port` only for live web apps in the **Preview** tab.
 
 ### Shell
 
@@ -433,7 +439,7 @@ write and handoff permissions to integrate the result. A caller can explicitly
 request `review_patch: true` to keep a worker's changes in a local Git worktree
 for human review. Descendants inherit that review requirement.
 
-### Restarts and "Resume task"
+### Restarts and "Continue"
 
 Turns save a checkpoint before each model call, around each tool batch and
 after each completion check. When the server restarts, running turns continue
@@ -448,11 +454,12 @@ on their own:
 - If the credential vault is locked, the turn shows **Waiting for unlock** and
   continues after you unlock it.
 
-If a turn stopped (for example, it was interrupted or cancelled), the **Resume
-task** button continues the same request from its checkpoint, with the same
-budget, outcomes and configuration. Typing "resume" starts a new message instead. The button is
-replaced by the reason when there is nothing to resume, such as no checkpoint,
-an uncertain action, or no budget left.
+If a turn stopped (for example, it hit a provider quota limit, was interrupted,
+or was cancelled), switch models, reasoning effort, or harness mode in the
+composer if needed and click **Continue** (or **Continue from step N**). Kageha
+resumes from the saved checkpoint and budget using your newly selected model and
+settings. The button is hidden or replaced by the reason when there is nothing
+to resume, such as no checkpoint, an uncertain action, or no budget left.
 
 Helper processes (browser, computer control, runtime service, shell service)
 are health-checked every 10 seconds and restarted. A running turn is told when
@@ -465,15 +472,17 @@ Set role chains per agent in `~/.kageha/agents/<id>.yaml`:
 
 ```yaml
 model_preferences:
-  executor: [cf-deepseek-v4.1-flash, cmd-deepseek-v4-flash]   # routine steps
-  planner:  [cf-glm-5.3, codex-gpt]   # background reflection
+  executor: [gpt-codex-6.1-terra, zai-glm-5.3-flash]   # routine steps
+  planner:  [gpt-codex-6.2-astra, cql/digby-dart-1]    # background reflection
 ```
 
 Each role takes one model or a list (up to 8) tried in order. A chat's
 `model_roles` overrides the agent per role. Completion uses local evidence without a reviewer call. On
 rate limits, 5xx errors, timeouts and connection errors each model is retried
 3 times (after 1, 4 and 16 seconds, or the provider's `Retry-After`), then the
-next model in the chain is tried and a "Switched model" event appears. See
+next model in the chain is tried and a "Switched model" event appears. Automatic
+fallback diversifies across distinct providers and named connections (preferring
+known-healthy accounts over repeating the same failing key). See
 [AGENTS.md](AGENTS.md).
 
 The WebUI shows execution progress as the turn runs. Upgrading removes the

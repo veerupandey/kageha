@@ -49,7 +49,7 @@ A durable pending `ask_human` means waiting for the user, not a browser failure.
 
 ## 4. Complete each form step
 
-On a managed or signed-in tab, use the unified `browser` tool (`status`, `tab`, `observe`, `run` with `input`/`js`/`cdp`, `handoff`) — or `kageha browser` from `shell` for multi-page loops — and `browser_secret` for vault passwords and mailbox OTPs. On a non-CDP Mac browser window when Apple Events JS is unavailable, use `computer_*` tools via `discover_capabilities`. Keep a handoff or takeover on its original target and recover through the supported flow.
+On a managed or signed-in tab, use the unified `browser` tool (`status`, `tab`, `observe`, `run` with `input`/`js`/`cdp`, `handoff`) — or `kageha browser` from `shell` for multi-page loops — and `browser_secret` for vault passwords and mailbox OTPs. On a non-CDP Mac browser window when Apple Events JS is unavailable, use `computer_*` tools via `discover_capabilities`. For CAPTCHA, 2FA, or manual sign-in, invoke `browser(action="handoff", reason=...)` on the target tab so the owner receives a remote browser link rather than citing a local Chrome window or localhost CDP port.
 
 Make one compact field map per observed step: question/label, exact ID or reference, control type, required state, intended sourced answer. Use it to fill the step. After navigation, menu changes, React remounts, or a stale reference, inspect the affected region and refresh references. Batch only independent controls whose references remain valid; do not force an entire reactive form into one stale batch.
 

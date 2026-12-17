@@ -1,21 +1,8 @@
-/**
- * AudioWorkletProcessor for Gemini Live mic capture.
- *
- * Runs on the dedicated audio rendering thread (unlike the deprecated
- * ScriptProcessorNode, which ran on the main thread and could glitch under
- * UI load). Just accumulates raw Float32 samples into fixed-size chunks and
- * posts them to the main thread — no downsampling or WebSocket I/O here;
- * AudioWorkletGlobalScope has no fetch/WebSocket access, so that stays in
- * geminiLiveClient.ts on the main thread.
- *
- * Loaded via `audioContext.audioWorklet.addModule("/gemini-live-worklet.js")`.
- * Must be a plain script (no ES module import/export) — Chrome/Firefox load
- * worklet modules in a restricted global scope.
- */
+// Capture 20 ms PCM blocks on the audio thread. LiveBar handles playback and transport.
 class GeminiLiveCaptureProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._chunkSize = 4096;
+    this._chunkSize = Math.round(sampleRate * 0.02);
     this._buffer = new Float32Array(this._chunkSize);
     this._writeIndex = 0;
   }

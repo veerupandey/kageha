@@ -417,4 +417,28 @@ describe("Sidebar", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(setSessionModel).toHaveBeenCalledWith("fixture/29");
   });
+
+  it("collapses and expands date groups, persists state, and auto-expands during search", () => {
+    localStorage.removeItem("kageha.sidebarCollapsedGroups.v1");
+    const nowSec = Math.floor(Date.now() / 1000);
+    seedStore({
+      sessionOrder: ["s-today", "s-old"],
+      sessionsById: {
+        "s-today": makeSession({ session_id: "s-today", title: "Today work", updated_at: nowSec }),
+        "s-old": makeSession({ session_id: "s-old", title: "Old archive", updated_at: nowSec - 86400 * 30 }),
+      },
+    });
+    render(<Sidebar />);
+    const todayToggle = screen.getByRole("button", { name: /^Today$/ });
+    expect(todayToggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(todayToggle);
+    expect(todayToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: /Today work/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /Old archive/ })).toBeTruthy();
+
+    // Filtering expands collapsed groups so matches stay visible
+    fireEvent.change(screen.getByRole("textbox", { name: "Filter threads" }), { target: { value: "Today work" } });
+    expect(screen.getByRole("button", { name: /Today work/ })).toBeTruthy();
+    localStorage.removeItem("kageha.sidebarCollapsedGroups.v1");
+  });
 });

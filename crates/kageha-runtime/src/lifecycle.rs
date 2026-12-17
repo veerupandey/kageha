@@ -87,10 +87,12 @@ pub struct RunRecord {
     pub completion: Option<Completion>,
     pub cancel_requested: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Steering {
     pub id: String,
     pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Effect {
@@ -129,6 +131,8 @@ pub trait RunStore: Send + Sync {
     fn late_receipts(&self, id: &str) -> Result<Vec<Value>>;
     fn cancel(&self, id: &str) -> Result<RunRecord>;
     fn steer(&self, id: &str, message: &Steering) -> Result<()>;
+    fn pending_steering(&self, id: &str) -> Result<Vec<Steering>>;
+    fn acknowledge_steering(&self, id: &str, ids: &[String]) -> Result<()>;
     fn steering(&self, id: &str) -> Result<Vec<Steering>>;
     fn steering_history(&self, id: &str) -> Result<Vec<Steering>>;
     fn erase_session(&self, session: &str, scopes: &[String]) -> Result<()>;

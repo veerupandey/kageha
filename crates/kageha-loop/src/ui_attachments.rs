@@ -5,14 +5,7 @@ use serde_json::{json, Value};
 use std::io;
 pub(crate) type PinnedImage = (String, String, Vec<u8>, Option<String>);
 
-pub(crate) fn decorate(
-    db: &Database,
-    chat: &str,
-    request: &str,
-    cancel: &std::sync::atomic::AtomicBool,
-    messages: &mut [Value],
-    vision: &Vision<'_>,
-) -> io::Result<()> {
+pub(crate) fn turn_upload_paths(db: &Database, chat: &str, request: &str) -> io::Result<Vec<String>> {
     let paths: Option<String> = db
         .lock()
         .map_err(|_| io::Error::other("Database unavailable"))?
@@ -23,41 +16,38 @@ pub(crate) fn decorate(
         )
         .optional()
         .map_err(io::Error::other)?;
-    let paths: Vec<String> = serde_json::from_str(&paths.unwrap_or_else(|| "[]".into()))?;
+    Ok(serde_json::from_str(&paths.unwrap_or_else(|| "[]".into()))?)
+}
+
+pub(crate) fn decorate_paths(
+    db: &Database,
+    chat: &str,
+    paths: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+    messages: &mut [Value],
+    vision: &Vision<'_>,
+) -> io::Result<()> {
     let mut images = Vec::new();
     let mut media_notes = Vec::new();
     let mut inspected = 0;
+    let mut raw_image_bytes = 0u64;
+    let control = kageha_core::contracts::execution::Control { cancelled: cancel, deadline: None };
     for path in paths {
-        let (file, metadata) = ui_uploads::pinned(db, chat, &path)?;
+        let (file, metadata) = ui_uploads::pinned(db, chat, path)?;
         let mime = metadata["content_type"].as_str().unwrap_or("");
-        let detected = ui_uploads::mime(metadata["filename"].as_str().unwrap_or(&path));
         let mime = if mime == "application/octet-stream" {
-            detected
+            ui_uploads::mime(metadata["filename"].as_str().unwrap_or(path))
         } else {
             mime
         };
-        if mime.starts_with("video/")
-            || mime.starts_with("audio/")
-            || matches!(mime, "image/heic" | "image/heif")
-        {
-            if inspected >= 3
-                || metadata["bytes"].as_u64().unwrap_or(u64::MAX) > ui_uploads::MAX_BYTES as u64
-            {
-                media_notes.push(format!(
-                    "{path}: attached but outside the inline media analysis limit."
-                ));
+        if mime.starts_with("video/") || mime.starts_with("audio/") || matches!(mime, "image/heic" | "image/heif") {
+            if inspected >= 3 || metadata["bytes"].as_u64().unwrap_or(u64::MAX) > ui_uploads::MAX_BYTES as u64 {
+                media_notes.push(format!("{path}: attached but outside the inline media analysis limit."));
                 continue;
             }
             inspected += 1;
-            let snapshot = kageha_workspace::file_snapshot(
-                &file,
-                metadata["sha256"].as_str(),
-                &kageha_core::contracts::execution::Control {
-                    cancelled: cancel,
-                    deadline: None,
-                },
-            )
-            .map_err(io::Error::other)?;
+            let snapshot = kageha_workspace::attachment_snapshot(&file, metadata["sha256"].as_str(), &control)
+                .map_err(io::Error::other)?;
             match crate::ui_media_input::preview(&snapshot.bytes, mime, cancel) {
                 Ok(preview) => {
                     media_notes.push(format!("{path}: {}", preview.note));
@@ -66,19 +56,24 @@ pub(crate) fn decorate(
                         images.push((path.clone(), "image/jpeg".to_owned(), bytes, caption));
                     }
                 }
+                Err(error) if cancel.load(std::sync::atomic::Ordering::Relaxed) => return Err(error),
                 Err(_) => media_notes.push(format!(
                     "{path}: attachment received, but its media content could not be decoded."
                 )),
             }
             continue;
         }
-        if !matches!(
-            mime,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
+        if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
             continue;
         }
-        images.push((path, mime.to_owned(), std::fs::read(file)?, None));
+        let len = metadata["bytes"].as_u64().unwrap_or(u64::MAX);
+        if raw_image_bytes.saturating_add(len) > ui_uploads::MAX_BYTES as u64 {
+            media_notes.push(format!("{path}: attached in inputs/; outside the inline image budget."));
+            continue;
+        }
+        let snapshot = kageha_workspace::attachment_snapshot(&file, metadata["sha256"].as_str(), &control)?;
+        raw_image_bytes += snapshot.bytes.len() as u64;
+        images.push((path.clone(), mime.to_owned(), snapshot.bytes, None));
     }
     if !media_notes.is_empty() {
         if let Some(user) = messages.iter_mut().rev().find(|m| m["role"] == "user") {

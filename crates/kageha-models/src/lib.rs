@@ -1,6 +1,7 @@
 //! Independent provider adapters implementing the runtime's model port.
 //! Call synchronous ports from blocking execution threads, not an async reactor.
 pub mod catalog;
+pub mod live;
 pub mod codex;
 pub mod native_search;
 pub mod protocol;
@@ -272,6 +273,7 @@ fn transport(direct_loopback: bool) -> io::Result<Arc<Transport>> {
         .map_err(|e| io::Error::other(e.clone()))
 }
 pub struct HttpModel {
+    codex_session: codex::Session,
     providers: Vec<Provider>,
     transport: Arc<Transport>,
     /// Maximum period without response activity for one attempt.
@@ -474,6 +476,7 @@ impl HttpModel {
         }
         Ok(Self {
             providers,
+            codex_session: codex::Session::default(),
             transport: transport(false)?,
             timeout: Duration::from_secs(120),
             budget: None,
@@ -597,7 +600,11 @@ impl HttpModel {
         if provider.protocol == "codex_app_server" {
             let home = codex::profile_home(&provider.url)?;
             kageha_core::contracts::request_budget::charge()?;
+            if let Some(budget) = kageha_core::contracts::request_budget::current() {
+                budget.observe_provider("codex_app_server", None, None);
+            }
             return codex::complete(
+                &self.codex_session,
                 home.as_deref(),
                 &provider.model,
                 provider.reasoning_effort.as_deref(),
@@ -619,7 +626,7 @@ impl HttpModel {
         } else {
             protocol::model_usage(&value)
         };
-        let _ = kageha_core::contracts::request_budget::record_usage(&usage.unwrap_or_default());
+        record_http_usage(provider, binding, usage.unwrap_or_default());
         let gemini = provider.protocol == "openai_compat" && native_search::gemini_chat_url(&provider.url);
         let gemini_thought = if gemini {
             value.pointer_mut("/choices/0/message").map(chat_stream::normalize_gemini_message).unwrap_or_default()
@@ -712,7 +719,10 @@ impl HttpModel {
                 if let(Some(resolver),Some(binding),Some(lease))=(&self.resolver,binding,&lease){resolver.validate_lease(&binding.access,lease,control).await.map_err(|_|io::Error::new(io::ErrorKind::PermissionDenied,"Model credential changed before dispatch"))?;}
                 control.check()?;
                 // Error text never includes endpoint URLs, credentials or remote response bodies.
-                if let Some(budget) = &budget { budget.before_model_invocation()?; }
+                if let Some(budget) = &budget {
+                    budget.before_model_invocation()?;
+                    budget.observe_provider(&provider.protocol, binding.map(|b| b.reference.id.as_str()), None);
+                }
                 if let Some(visible) = visible { visible.start(); }
                 let mut response=builder.send().await.map_err(|_|failure(ModelFailureKind::Transport,"Model transport failed"))?;
                 last_activity.set(Instant::now());
@@ -1069,20 +1079,40 @@ fn build_http_body(
         && matches!(provider.protocol.as_str(), "openai_responses" | "openai_compat")
         && reqwest::Url::parse(&provider.url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.openai.com"))).unwrap_or(false)
     {
-        if let Some(key) = openai_prompt_cache_key(&provider.model, &request.messages) {
+        if let Some(key) = openai_prompt_cache_key(route, &provider.model, request) {
             body["prompt_cache_key"] = json!(key);
         }
     }
     Ok(body)
 }
 
-fn openai_prompt_cache_key(model: &str, messages: &[Value]) -> Option<String> {
+fn record_http_usage(provider: &Provider, binding: Option<&CredentialBinding>, usage: kageha_core::contracts::execution::ModelUsage) {
+    if let Some(budget) = kageha_core::contracts::request_budget::current() {
+        let _ = budget.record_usage(&usage);
+        budget.observe_provider(&provider.protocol, binding.map(|b| b.reference.id.as_str()), Some(&usage));
+    }
+}
+
+fn openai_prompt_cache_key(route: &str, model: &str, request: &ModelRequest) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let sys = messages.iter().find(|m| m["role"] == "system" && !m["content"].as_str().is_some_and(|s| s.starts_with("[meter] ") || s.starts_with("Working context error:"))).and_then(|m| m["content"].as_str()).unwrap_or("");
-    let usr = messages.iter().find(|m| m["role"] == "user").map(|m| m["content"].to_string()).unwrap_or_default();
-    if sys.is_empty() && usr.is_empty() { return None; }
+    // Route identical stable prefixes together across fresh chats. Keep model,
+    // credential route and the advertised catalog isolated. No raw keys or text.
+    let system = request.messages.iter()
+        .filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| !s.starts_with("[meter] ") && !s.starts_with("Working context error:"));
     let mut h = Sha256::new();
-    h.update(format!("{model}\0{sys}\0{usr}").as_bytes());
+    h.update(format!("{route}\0{model}\0").as_bytes());
+    if let Some(prefix) = system {
+        h.update(prefix.as_bytes());
+    } else if request.tools.is_empty() {
+        h.update(request.messages.iter().find(|m| m["role"] == "user")?["content"].to_string());
+    }
+    h.update([0]);
+    // The optional tail can grow after discovery. Route by the common
+    // schema prefix. The complete authorized catalog still goes on the wire.
+    let schemas = serde_json::to_vec(&request.tools).ok()?;
+    h.update(&schemas[..schemas.len().min(2048)]);
     Some(format!("kageha:{}", &format!("{:x}", h.finalize())[..32]))
 }
 
@@ -1751,6 +1781,17 @@ mod tests {
         let b1 = build_http_body(&mk("https://api.openai.com/v1/responses", "openai_responses"), "", &t1, Brief::Full, true).unwrap();
         let b2 = build_http_body(&mk("https://api.openai.com/v1/responses", "openai_responses"), "", &t2, Brief::Full, true).unwrap();
         assert_eq!(b1["prompt_cache_key"], b2["prompt_cache_key"]);
+        let mut other = t1.clone();
+        other.messages[1]["content"] = json!("Different request");
+        let key = |route, req: &ModelRequest| openai_prompt_cache_key(route, "test", req);
+        assert_eq!(key("a", &t1), key("a", &other));
+        assert_ne!(key("a", &t1), key("b", &other));
+        other.tools.push(json!({"function":{"name":"read_file"}}));
+        assert_ne!(key("a", &t1), key("a", &other));
+        other.tools[0]["function"]["description"] = json!("x".repeat(2200));
+        let original_key = key("a", &other);
+        other.tools.push(json!({"function":{"name":"optional"}}));
+        assert_eq!(original_key, key("a", &other));
         assert!(b1["prompt_cache_key"].as_str().is_some_and(|k| k.starts_with("kageha:")));
         assert!(build_http_body(&mk("http://127.0.0.1:11434/v1/chat/completions", "openai_compat"), "", &t1, Brief::Full, true).unwrap().get("prompt_cache_key").is_none());
     }

@@ -238,9 +238,11 @@ pub(crate) fn snapshot(db: &Database) -> ApiResult<Value> {
         serde_json::to_string(&erased).map_err(db_error)?
     };
     let attention = attention(db, &erased)?;
-    let (mut results, phone) = {
+    let (mut results, phone, surfaces) = {
         let c = db.lock().map_err(db_error)?;
-        results(&c, &erased)?
+        let (results, phone) = results(&c, &erased)?;
+        let surfaces = crate::ui_surfaces::desk_summaries(&c, 6).unwrap_or_default();
+        (results, phone, surfaces)
     };
     let mut phone_available = true;
     if !phone.is_empty() {
@@ -275,7 +277,7 @@ pub(crate) fn snapshot(db: &Database) -> ApiResult<Value> {
             _ => phone_available = false,
         }
     }
-    Ok(json!({"attention":attention,"results":results,"phone_available":phone_available}))
+    Ok(json!({"attention":attention,"results":results,"surfaces":surfaces,"phone_available":phone_available}))
 }
 
 #[cfg(test)]

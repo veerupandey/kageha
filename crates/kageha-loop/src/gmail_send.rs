@@ -159,157 +159,163 @@ pub(crate) fn prepare(db: &Database, agent: &str, args: &Value) -> store::ApiRes
     prepare_for_chat(db, agent, args, None)
 }
 
+fn resolve_send_account(db: &Connection, requested: Option<&str>, agent: &str) -> store::ApiResult<(String, String)> {
+    if let Some(id) = requested {
+        let authority = permitted(db, id, Some(agent))?.ok_or((
+            403, "Connect Gmail with send permission and grant this agent send preparation in Settings".into(),
+        ))?;
+        return Ok((id.to_owned(), authority));
+    }
+    if let Some(authority) = permitted(db, "gmail", Some(agent))? {
+        return Ok(("gmail".into(), authority));
+    }
+    for row in store::list(db, "integration").map_err(store::db_error)? {
+        let Some(id) = row["id"].as_str().filter(|id| *id == "gmail" || id.starts_with("gmail-")) else { continue };
+        if let Some(authority) = permitted(db, id, Some(agent))? {
+            return Ok((id.to_owned(), authority));
+        }
+    }
+    Err((403, "Connect Gmail with send permission and grant this agent send preparation in Settings".into()))
+}
+
+fn resolve_chat_attachments(db: &Database, origin: Option<(&str, &str)>, args: &Value) -> store::ApiResult<Vec<Value>> {
+    let Some(items) = args.get("attachments").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let paths = items.as_array().ok_or((400, "attachments must be an array of file paths".into()))?;
+    if paths.is_empty() { return Ok(Vec::new()); }
+    let Some((chat, _)) = origin else { return Err((400, "Attachments require an active chat session".into())); };
+    if paths.len() > MAX_ATTACHMENTS {
+        return Err((413, "Email supports up to 8 attachments totaling 8 MiB.".into()));
+    }
+    let (mut resolved, mut total) = (Vec::with_capacity(paths.len()), 0u64);
+    for item in paths {
+        let raw = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+            .ok_or((400, "Each attachment must be a workspace or chat file path".into()))?;
+        let (_, meta) = ui_uploads::pinned(db, chat, raw)
+            .map_err(|_| (404, format!("Attachment not found in this chat workspace: {raw}")))?;
+        let size = meta["bytes"].as_u64().unwrap_or(0);
+        total = total.saturating_add(size);
+        if total > MAX_ATTACHMENT_BYTES {
+            return Err((413, "Email supports up to 8 attachments totaling 8 MiB.".into()));
+        }
+        resolved.push(json!({"path": meta["path"], "filename": ui_uploads::safe_filename(meta["filename"].as_str().unwrap_or(raw)), "sha256": meta["sha256"], "bytes": size}));
+    }
+    Ok(resolved)
+}
+
+fn draft_row(
+    id: &str, account: &str, agent: &str, authority: &str,
+    email_binding: Value, origin: Option<(&str, &str)>,
+) -> Value {
+    json!({"id": id, "account": account, "agent": agent, "authority": authority, "status": "pending_review",
+        "created": store::now(), "email_binding": email_binding,
+        "origin_chat": origin.map(|(c, _)| c), "origin_turn": origin.map(|(_, t)| t)})
+}
+
 pub(crate) fn prepare_for_chat(
-    db: &Database,
-    agent: &str,
-    args: &Value,
-    origin: Option<(&str, &str)>,
+    db: &Database, agent: &str, args: &Value, origin: Option<(&str, &str)>,
 ) -> store::ApiResult<Value> {
     let to = store::text(args, "to", 254)?;
     let subject = store::text(args, "subject", 180)?;
     let body = store::text(args, "body", 12000)?;
     let key = store::text(args, "request_key", 120)?;
     if !address(to) || subject.chars().any(char::is_control) || body.contains('\0') {
-        return Err((
-            400,
-            "Enter one recipient email address, a single-line subject and a plain-text body".into(),
-        ));
+        return Err((400, "Enter one recipient email address, a single-line subject and a plain-text body".into()));
     }
+    let attachments = resolve_chat_attachments(db, origin, args)?;
     let mut connection = db.lock().map_err(store::db_error)?;
     let tx = connection.transaction().map_err(store::db_error)?;
-    let origin_account = origin
-        .map(|(chat, turn)| crate::ui_email::origin_account(&tx, chat, turn))
-        .transpose()?
-        .flatten();
+    let origin_account = origin.map(|(c, t)| crate::ui_email::origin_account(&tx, c, t)).transpose()?.flatten();
     if let Some((chat, turn)) = origin {
-        if crate::ui_email::automatic_recipient_matches(
-            &tx, chat, turn, to, args["account"].as_str(), origin_account.as_deref(),
-        )? {
-            return Ok(json!({
-                "status":"handled_by_backend",
-                "instruction":"Finish the result and save requested attachments in outputs/. The backend handles this recipient's delivery and any required approval when the run finishes."
-            }));
+        if crate::ui_email::automatic_recipient_matches(&tx, chat, turn, to, args["account"].as_str(), origin_account.as_deref())? {
+            return Ok(json!({"status":"handled_by_backend","instruction":"Finish the result and save requested attachments in outputs/. The backend handles this recipient's delivery and any required approval when the run finishes."}));
         }
     }
-    let account_id = origin_account
-        .as_deref()
-        .filter(|_| args.get("account").is_none())
-        .map_or_else(|| native_auth::gmail_account(args), Ok)?;
-    let request_key = origin
-        .filter(|_| origin_account.is_some())
-        .map(|(_, turn)| format!("email:{}", crate::webui::turn_id(turn, key)));
-    let id = format!(
-        "mail-{:x}",
-        Sha256::digest(format!("{agent}\0{}", request_key.as_deref().unwrap_or(key)).as_bytes())
-    );
-    let authority = permitted(&tx, account_id, Some(agent))?.ok_or((
-        403,
-        "Connect Gmail with send permission and grant this agent send preparation in Settings"
-            .into(),
-    ))?;
+    let requested_account = match args.get("account").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(_) => Some(native_auth::gmail_account(args)?),
+        None => origin_account.as_deref(),
+    };
+    let (account_id, authority) = resolve_send_account(&tx, requested_account, agent)?;
+    let account_id = account_id.as_str();
+    let request_key = origin.filter(|_| origin_account.is_some()).map(|(_, t)| format!("email:{}", crate::webui::turn_id(t, key)));
+    let id = format!("mail-{:x}", Sha256::digest(format!("{agent}\0{}", request_key.as_deref().unwrap_or(key)).as_bytes()));
     let from = sender_address(&tx, account_id)?;
-    let message = json!({"to":to,"subject":subject,"body":body,"from":from});
+    let mut message = json!({"to": to, "subject": subject, "body": body, "from": from});
+    if !attachments.is_empty() {
+        message["session_id"] = json!(origin.map(|(c, _)| c));
+        message["attachments"] = json!(attachments);
+    }
     if let Some(previous) = store::get(&tx, KIND, &id).map_err(store::db_error)? {
         let saved = ui_settings::secret(&tx, &id)?;
-        if serde_json::from_str::<Value>(&saved).ok().as_ref() != Some(&message)
-            || previous["authority"] != authority
-            || review_account(&previous) != account_id
-        {
-            return Err((
-                409,
-                "This request key belongs to a different email or Gmail authorization".into(),
-            ));
+        if serde_json::from_str::<Value>(&saved).ok().as_ref() != Some(&message) || previous["authority"] != authority || review_account(&previous) != account_id {
+            return Err((409, "This request key belongs to a different email or Gmail authorization".into()));
         }
-        return Ok(json!({"id":id,"status":previous["status"]}));
+        return Ok(json!({"id": id, "status": previous["status"]}));
     }
-    let grant_match = crate::ui_approvals::authorize_gmail_standing_grant(
-        &tx, account_id, &from, to, subject, body, &id,
-    )
-    .map_err(|reason| (403, reason))?;
-
-    ui_settings::save_secret(&tx, &id, &message.to_string())?;
-    if let Some(matched) = grant_match {
-        // Real effect-boundary execution: active standing grant + disclosure scoping passed.
-        // Persist draft bound to grant & reservation, commit, then dispatch directly without
-        // requiring another manual owner prompt, settling the reservation on carrier receipt.
-        store::put(
-            &tx,
-            KIND,
-            &id,
-            json!({
-                "id": id,
-                "account": account_id,
-                "agent": agent,
-                "authority": authority,
-                "status": "pending_review",
-                "created": store::now(),
-                "email_binding": Value::Null,
-                "grant_id": matched.grant_id,
-                "reservation_id": matched.reservation_id,
-                "origin_chat": origin.map(|(chat, _)| chat),
-                "origin_turn": origin.map(|(_, turn)| turn),
-            }),
-        )
-        .map_err(store::db_error)?;
+    let stage_only = args["stage_only"] == true;
+    let send_now = !stage_only && args["send_now"] == true;
+    let full_autonomy_send = send_now && origin.is_some_and(|(chat, _)| {
+        crate::ui_approvals::effective_profile(&tx, chat)
+            .is_ok_and(|p| p == kageha_core::contracts::policy::PermissionProfile::Full)
+    });
+    if full_autonomy_send {
+        let private_facts = crate::ui_approvals::owner_profile_private_facts(&tx);
+        if !private_facts.is_empty() {
+            let draft = format!("Subject: {subject}\n\n{body}");
+            crate::ui_approvals::compose_scoped_disclosure(&[], &[], &private_facts, &draft, &[]).map_err(|r| (403, r))?;
+        }
+        ui_settings::save_secret(&tx, &id, &message.to_string())?;
+        store::put(&tx, KIND, &id, draft_row(&id, account_id, agent, &authority, Value::Null, origin)).map_err(store::db_error)?;
         tx.commit().map_err(store::db_error)?;
         drop(connection);
+        let sent = dispatch(db, account_id, &id, false)?;
+        return Ok(json!({"id": id, "status": sent["status"], "message_id": sent["message_id"], "full_autonomy_sent": true, "attachments": attachments.len()}));
+    }
 
+    let grant_match = if stage_only {
+        None
+    } else {
+        crate::ui_approvals::authorize_gmail_standing_grant(&tx, account_id, &from, to, subject, body, &id).map_err(|r| (403, r))?
+    };
+    ui_settings::save_secret(&tx, &id, &message.to_string())?;
+    if let Some(matched) = grant_match {
+        let mut row = draft_row(&id, account_id, agent, &authority, Value::Null, origin);
+        row["grant_id"] = json!(matched.grant_id);
+        row["reservation_id"] = json!(matched.reservation_id);
+        store::put(&tx, KIND, &id, row).map_err(store::db_error)?;
+        tx.commit().map_err(store::db_error)?;
+        drop(connection);
         let now = crate::ui_schedules::timestamp();
         let dispatch_res = dispatch(db, account_id, &id, false);
         if let Some(res_id) = matched.reservation_id.as_deref() {
             if let Ok(conn) = db.lock() {
                 if let Ok(journal) = crate::ui_approvals::owned(&conn) {
-                    match &dispatch_res {
-                        Ok(view) if view["status"] == "sent" => {
-                            let _ = journal.settle_spending_reservation(
-                                res_id,
-                                "settled",
-                                view["message_id"].as_str(),
-                                now,
-                            );
-                        }
-                        Ok(_) => {
-                            let _ = journal.settle_spending_reservation(res_id, "uncertain", None, now);
-                        }
+                    let (state, msg_id) = match &dispatch_res {
+                        Ok(v) if v["status"] == "sent" => ("settled", v["message_id"].as_str()),
+                        Ok(_) => ("uncertain", None),
                         Err(_) => {
-                            let cur_status = store::get(&conn, KIND, &id)
-                                .ok()
-                                .flatten()
-                                .and_then(|v| v["status"].as_str().map(str::to_owned))
-                                .unwrap_or_default();
-                            // Release reservation ONLY on proven pre-dispatch failure; preserve if dispatching/unverified!
-                            let settle_state = if cur_status == "pending_review" {
-                                "released"
-                            } else {
-                                "uncertain"
-                            };
-                            let _ = journal.settle_spending_reservation(res_id, settle_state, None, now);
+                            let cur = store::get(&conn, KIND, &id).ok().flatten();
+                            let pre = cur.as_ref().and_then(|v| v["status"].as_str()) == Some("pending_review");
+                            (if pre { "released" } else { "uncertain" }, None)
                         }
-                    }
+                    };
+                    let _ = journal.settle_spending_reservation(res_id, state, msg_id, now);
                 }
             }
         }
         let sent = dispatch_res?;
-        return Ok(json!({
-            "id": id,
-            "status": sent["status"],
-            "message_id": sent["message_id"],
-            "standing_grant_applied": true,
-            "grant_id": matched.grant_id,
-            "reservation_id": matched.reservation_id,
-        }));
+        return Ok(json!({"id": id, "status": sent["status"], "message_id": sent["message_id"],
+            "standing_grant_applied": true, "grant_id": matched.grant_id, "reservation_id": matched.reservation_id, "attachments": attachments.len()}));
     }
 
     let binding = crate::ui_email::outside_review_binding(&tx, to)?;
-    store::put(&tx, KIND, &id, json!({"id":id,"account":account_id,"agent":agent,"authority":authority,"status":"pending_review","created":store::now(),
-        "email_binding":binding,"origin_chat":origin.map(|(chat,_)|chat),"origin_turn":origin.map(|(_,turn)|turn)}))
-        .map_err(store::db_error)?;
+    store::put(&tx, KIND, &id, draft_row(&id, account_id, agent, &authority, json!(binding), origin)).map_err(store::db_error)?;
+    let _ = crate::ui_surfaces::sync_gmail_review(&tx, account_id, &id, "pending_review", &message, None, origin.map_or("", |(c, _)| c), origin.map(|(_, t)| t));
     tx.commit().map_err(store::db_error)?;
-    Ok(
-        json!({"id":id,"status":"pending_review","instruction":if binding.is_some() {
-            "Review the exact draft and reply with the approval code in Gmail."
-        } else {"Review and send the exact email in Settings → Integrations → Gmail."}}),
-    )
+    crate::ui_session_events::notify();
+    Ok(json!({"id": id, "status": "pending_review", "stage_only": stage_only, "attachments": attachments.len(),
+        "surface_id": crate::ui_surfaces::gmail_surface_id(&id),
+        "instruction": if binding.is_some() { "Review the exact draft and reply with the approval code in Gmail." }
+            else { "Review and send the exact email from the Living Desk or Settings → Integrations → Gmail." }}))
 }
 
 fn encoded_lines(encoded: &str) -> String {
@@ -837,6 +843,84 @@ pub(crate) fn verified_attachment_bytes(
     Ok((ui_uploads::safe_filename(name), bytes))
 }
 
+pub(crate) fn pending_review_entries(db: &Connection) -> store::ApiResult<Vec<Value>> {
+    let mut rows = store::list(db, KIND).map_err(store::db_error)?;
+    rows.sort_by(|a, b| b["created"].as_f64().unwrap_or(0.0).total_cmp(&a["created"].as_f64().unwrap_or(0.0)));
+    let mut out = Vec::new();
+    for row in rows.into_iter().filter(|r| matches!(r["status"].as_str(), Some("pending_review" | "unverified" | "dispatching"))).take(12) {
+        let Some(id) = row["id"].as_str() else { continue };
+        let message: Value = serde_json::from_str(&ui_settings::secret(db, id)?).unwrap_or_default();
+        out.push(json!({
+            "id": id, "account": review_account(&row), "status": row["status"],
+            "message": message, "message_id": row["message_id"],
+            "origin_chat": row["origin_chat"], "origin_turn": row["origin_turn"],
+        }));
+    }
+    Ok(out)
+}
+
+pub(crate) fn review_snapshot(db: &Connection, id: &str) -> store::ApiResult<Option<Value>> {
+    let Some(row) = store::get(db, KIND, id).map_err(store::db_error)? else { return Ok(None) };
+    let message: Value = serde_json::from_str(&ui_settings::secret(db, id)?).unwrap_or_default();
+    Ok(Some(json!({
+        "id": id, "account": review_account(&row), "status": row["status"],
+        "message": message, "message_id": row["message_id"],
+        "origin_chat": row["origin_chat"], "origin_turn": row["origin_turn"],
+    })))
+}
+
+pub(crate) fn update_pending_draft(
+    db: &Database, account: &str, id: &str, subject: Option<&str>, body: Option<&str>,
+) -> store::ApiResult<Value> {
+    let mut conn = db.lock().map_err(store::db_error)?;
+    let tx = conn.transaction().map_err(store::db_error)?;
+    let row = review_for_account(&tx, account, id)?;
+    if row["status"] != "pending_review" {
+        return Err((409, "Only drafts awaiting review can be edited.".into()));
+    }
+    let mut message: Value = serde_json::from_str(&ui_settings::secret(&tx, id)?).map_err(store::db_error)?;
+    if let Some(s) = subject {
+        let s = s.trim();
+        if s.is_empty() || s.chars().count() > 180 || s.chars().any(char::is_control) {
+            return Err((400, "Enter a single-line subject up to 180 characters.".into()));
+        }
+        message["subject"] = json!(s);
+    }
+    if let Some(b) = body {
+        if b.trim().is_empty() || b.chars().count() > 12000 || b.contains('\0') {
+            return Err((400, "Enter a plain-text message body up to 12,000 characters.".into()));
+        }
+        message["body"] = json!(b);
+    }
+    ui_settings::save_secret(&tx, id, &message.to_string())?;
+    store::put(&tx, KIND, id, row).map_err(store::db_error)?;
+    tx.commit().map_err(store::db_error)?;
+    Ok(json!({"id": id, "status": "pending_review", "message": message}))
+}
+
+pub(crate) fn cancel_pending(db: &Database, account: &str, id: &str) -> store::ApiResult<Value> {
+    let mut conn = db.lock().map_err(store::db_error)?;
+    let tx = conn.transaction().map_err(store::db_error)?;
+    let mut row = review_for_account(&tx, account, id)?;
+    if row["status"] != "pending_review" {
+        return Err((409, "Only drafts awaiting review can be discarded.".into()));
+    }
+    let message: Value = serde_json::from_str(&ui_settings::secret(&tx, id)?).unwrap_or_default();
+    row["status"] = json!("cancelled");
+    store::put(&tx, KIND, id, row).map_err(store::db_error)?;
+    tx.commit().map_err(store::db_error)?;
+    Ok(json!({"id": id, "status": "cancelled", "message": message}))
+}
+
+pub(crate) fn dispatch_reviewed(db: &Database, account: &str, id: &str) -> store::ApiResult<Value> {
+    dispatch(db, account, id, false)
+}
+
+pub(crate) fn check_reviewed_delivery(db: &Database, account: &str, id: &str) -> store::ApiResult<Value> {
+    let row = check_delivery(db, account, id)?;
+    Ok(review_delivery_view(&row))
+}
+
 pub(crate) fn route(
     db: &Database,
     account: &str,
@@ -1242,6 +1326,15 @@ mod tests {
             body.as_bytes()
         );
         assert!(headers.contains("Message-ID: <example@kageha.local>"));
+    }
+
+    #[test]
+    fn chat_attachments_reject_non_array_and_missing_session() {
+        let fixture = crate::audited_session_tests::Fixture::new();
+        assert_eq!(resolve_chat_attachments(&fixture.db, Some(("chat", "turn")), &json!({})).unwrap().len(), 0);
+        assert_eq!(resolve_chat_attachments(&fixture.db, Some(("chat", "turn")), &json!({"attachments":"a.pdf"})).unwrap_err().0, 400);
+        assert_eq!(resolve_chat_attachments(&fixture.db, None, &json!({"attachments":["outputs/a.pdf"]})).unwrap_err().0, 400);
+        assert_eq!(resolve_chat_attachments(&fixture.db, Some(("chat", "turn")), &json!({"attachments":["outputs/missing.pdf"]})).unwrap_err().0, 404);
     }
 
     #[test]

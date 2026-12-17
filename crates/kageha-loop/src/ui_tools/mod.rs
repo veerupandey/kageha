@@ -31,6 +31,7 @@ pub(crate) struct Tools<'a> {
     pub media_preferences: Value,
     pub browser_constraints: Value,
     pub scheduled: bool,
+    pub goal_mode: bool,
     pub unattended_email: bool,
     pub scheduled_team_coordinator: bool,
     pub headless_ui: bool,
@@ -42,6 +43,8 @@ pub(crate) struct Tools<'a> {
     pub attachments: Mutex<Vec<Value>>,
     /// Memoized per-turn tool catalog (stable for the whole turn).
     pub catalog_cache: std::sync::OnceLock<Vec<Value>>,
+    /// Lazy per-turn local connector API, started only on first local shell execution.
+    pub connector_api: Option<&'a crate::ui_connector_api::LazyConnectorApi>,
 }
 
 pub(crate) fn model_status_detail(fallback: bool, backoff_seconds: Option<u64>) -> String {
@@ -197,6 +200,8 @@ pub(crate) const CAPABILITIES: &[CapabilitySpec] = &[
     effect("remote_job", Effect::Validation),
     // Native computer control (unified `computer` tool).
     effect("computer", Effect::Action),
+    effect("overlay_draw", Effect::Action),
+    effect("overlay_clear", Effect::Action),
     effect("host_import_files", Effect::Action),
     // Browser (lean `browser` + conditional `browser_secret`).
     effect("browser", Effect::Action),
@@ -236,10 +241,69 @@ impl native_chat::ToolHost for Tools<'_> {
             .ok()
             .map(|ws| ws.root().to_path_buf())
     }
+    fn select_context(&self, prompt: Vec<Value>, control: &kageha_core::contracts::execution::Control<'_>) -> Option<usize> {
+        // Do not guess an active provider on mixed or delegated routes.
+        let [provider] = self.providers.as_slice() else { return None };
+        if self.role_providers.images_to_planner || kageha_core::contracts::request_budget::current().is_none() {
+            return None;
+        }
+        control.check().ok()?;
+        let adapter = crate::ui_credentials::model(vec![provider.clone()]).ok()?;
+        {
+            let db = self.db.lock().ok()?;
+            let scope = crate::ui_persistence::task_scope(&db, self.turn).ok()?;
+            if !crate::ui_persistence::claim_selection(&db, &scope).ok()? { return None; }
+        }
+        let reserved = self.reserve_model_attempt(&provider.model, kageha_runtime::turn::estimate_tokens(&prompt)).ok()?;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let bounded = kageha_core::contracts::execution::Control {
+            cancelled: control.cancelled, deadline: Some(control.deadline.map_or(until, |d| d.min(until))),
+        };
+        let result = adapter.decide(prompt, None, 64, &bounded);
+        if let Some((key, cost)) = reserved {
+            self.settle_model_attempt(&key, cost, &result.as_ref().map(|_| ()).map_err(|e| io::Error::from(e.kind())));
+        }
+        result.ok()?.content.as_str()?.trim().parse().ok()
+    }
     fn request_budget(&self) -> Option<Value> {
         let db = self.db.lock().ok()?;
         let scope = crate::ui_persistence::task_scope(&db, self.turn).ok()?;
         crate::ui_persistence::snapshot(&db, &scope).ok()
+    }
+    fn reserve_model_attempt(&self, model_hint: &str, est_tokens: u64) -> io::Result<Option<(String, Option<(f64, u32)>)>> {
+        let kind = if self.scheduled { "scheduled" } else if self.depth > 0 { "worker" } else { "direct" };
+        let model = if model_hint.is_empty() { self.providers.first().map(|p| p.model.as_str()).unwrap_or("") } else { model_hint };
+        let key = crate::ui_usage_allowance::next_attempt_key(self.turn);
+        let est = crate::ui_usage_allowance::estimate_attempt_cents(model, est_tokens);
+        let cost_before = crate::ui_usage_allowance::observed_budget_cost(self.db, self.turn);
+        let has_personal = self.providers.iter().any(|p| p.source.as_ref().is_some_and(|s| s.is_personal_vault_backed().unwrap_or(false)));
+        match crate::ui_usage_allowance::reserve_if_configured(self.db, "owner", &key, kind, model, est, crate::ui_schedules::timestamp()) {
+            Ok(Some(res)) => {
+                if res["route_payer"].as_str() == Some("owner_paid") && crate::ui_usage_allowance::is_managed_mode() && !has_personal {
+                    let _ = crate::ui_usage_allowance::settle(self.db, &key, Some(0), "released", crate::ui_schedules::timestamp());
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "allowance_depleted: Personal-provider fallback requires a personal provider credential in your vault"));
+                }
+                Ok(Some((key, cost_before)))
+            }
+            Ok(None) => Ok(None),
+            Err((402, msg)) => Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("allowance_depleted: {msg}"))),
+            Err((_, msg)) => Err(io::Error::other(msg)),
+        }
+    }
+    fn settle_model_attempt(&self, key: &str, cost_before: Option<(f64, u32)>, outcome: &io::Result<()>) {
+        let (actual, status) = match outcome {
+            Ok(()) => {
+                let actual = match (cost_before, crate::ui_usage_allowance::observed_budget_cost(self.db, self.turn)) {
+                    (Some((c0, n0)), Some((c1, n1))) if n1 > n0 && (c1 - c0).is_finite() && c1 >= c0 => Some(if c1 == c0 { 0 } else { ((c1 - c0) * 100.0).ceil() as i64 }),
+                    (None, Some((c1, n1))) if n1 > 0 && c1.is_finite() && c1 >= 0.0 => Some(if c1 == 0.0 { 0 } else { (c1 * 100.0).ceil() as i64 }),
+                    _ => None,
+                };
+                (actual, "settled")
+            }
+            Err(err) if kageha_core::contracts::execution::is_uncertain(err) => (None, "uncertain"),
+            Err(_) => (Some(0), "released"),
+        };
+        let _ = crate::ui_usage_allowance::settle(self.db, key, actual, status, crate::ui_schedules::timestamp());
     }
     fn meter_context(&self) -> Option<String> {
         let mut parts = Vec::new();
@@ -371,7 +435,7 @@ impl native_chat::ToolHost for Tools<'_> {
         }))
     }
     fn chain_patience(&self) -> Option<std::time::Duration> {
-        (!self.scheduled && !self.unattended_email && self.depth == 0)
+        (!self.scheduled && !self.unattended_email && !self.goal_mode && self.depth == 0)
             .then_some(kageha_models::retry::INTERACTIVE_CHAIN_PATIENCE)
     }
     fn route_health(&self) -> Option<std::sync::Arc<kageha_models::RouteHealth>> {
@@ -445,7 +509,16 @@ impl native_chat::ToolHost for Tools<'_> {
     ) -> io::Result<kageha_runtime::execution::DispatchAccess> {
         use kageha_runtime::execution::DispatchAccess;
         Ok(match call.name.as_str() {
-            "browser" if call.arguments["mode"].as_str() == Some("headless") || crate::lean_browser::is_read_only(&call.arguments) => {
+            "browser" if call.arguments["mode"].as_str() == Some("headless") => {
+                // Headless calls run in isolated ephemeral contexts; partition by tab so up to 4
+                // independent web reads run in parallel while same-tab steps stay ordered.
+                let key = call.arguments["tab"].as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| format!("browser-headless:{t}"))
+                    .unwrap_or_default();
+                DispatchAccess::Resource(key)
+            }
+            "browser" if crate::lean_browser::is_read_only(&call.arguments) => {
                 DispatchAccess::Resource("browser-read".into())
             }
             "ui" => DispatchAccess::Resource("ui".into()),
@@ -476,11 +549,28 @@ impl native_chat::ToolHost for Tools<'_> {
     fn role_providers(&self) -> crate::model_router::RoleProviders {
         self.role_providers.clone()
     }
-    fn steering(&self) -> io::Result<Vec<String>> {
-        let mut messages = crate::runtime_host::steering(self.db, self.chat, self.turn)
-            .map_err(api_failure)?;
+    fn steering(&self) -> io::Result<Vec<Value>> {
+        let mut messages = crate::runtime_host::steering(self.db, self.chat, self.turn, |items| {
+            let mut batch = Vec::new();
+            for m in items {
+                let content = crate::runtime_host::format_attachments(&m.body, &m.attachments);
+                let mut msgs = vec![json!({"role":"user","content":content,"tool_calls":[]})];
+                if !m.attachments.is_empty() {
+                    msgs.extend(crate::ui_prompt::attachment_note(&msgs));
+                    let route = crate::ui_vision::route(self.db, self.providers.first(), self.role_providers.planner.first(), self.media_preferences["vision"].as_str());
+                    crate::ui_vision::with_vision(route, self.cancel, |vision| {
+                        crate::ui_attachments::decorate_paths(self.db, self.chat, &m.attachments, self.cancel, &mut msgs, vision)
+                    })?;
+                    msgs.extend(self.remote.is_null().then(|| crate::ui_workspace::inputs_note_for_paths(self.db, self.chat, &m.attachments)).flatten());
+                }
+                batch.extend(msgs);
+            }
+            Ok(batch)
+        })?;
         // "Component restarted" notes, appended once before the turn's next model step.
-        messages.extend(crate::component_restarts::take_notes(self.db, self.turn)?);
+        for note in crate::component_restarts::take_notes(self.db, self.turn)? {
+            messages.push(json!({"role":"user","content":note,"tool_calls":[]}));
+        }
         Ok(messages)
     }
     fn input_resolutions(&self, keys: &[String]) -> io::Result<Vec<(String, String)>> {
@@ -627,9 +717,11 @@ mod integrations;
 mod tests;
 
 use integrations::*;
+pub(crate) use catalog::computer_route_target;
 pub(crate) use integrations::{
     complete_plugin_activation, ensure_disk_space, gmail_preparation_document, integration_read,
-    read_parent, reserve_plugin_activation, tool_error, workspace_failure, workspace_relative,
+    read_parent, reserve_plugin_activation, tool_error, workspace_failure, workspace_listing,
+    workspace_relative,
 };
 #[cfg(test)]
 pub(crate) use integrations::{test_free_disk, with_page_token, workspace_change};

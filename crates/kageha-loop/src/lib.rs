@@ -37,13 +37,13 @@ pub(crate) mod ui_jobs;
 pub(crate) use kageha_channels::schedule_timing;
 pub(crate) mod ui_schedules;
 pub(crate) mod ui_usage_allowance;
-pub(crate) mod ui_voice_calls;
 mod ui_channel_handoff;
 mod ui_task_review;
 mod ui_work_inbox;
 pub(crate) mod ui_team_dispatch;
 pub(crate) mod ui_team_log;
 mod ui_canvas;
+mod ui_surfaces;
 pub(crate) mod ui_control;
 pub(crate) mod ui_preview;
 pub(crate) mod ui_persistence;
@@ -90,6 +90,10 @@ pub(crate) mod ui_vision;
 
 #[cfg(feature="computer")]
 pub(crate) mod computer_host;
+#[cfg(all(feature="computer", target_os="macos"))]
+mod live_session;
+#[cfg(any(test, all(feature="computer", target_os="macos")))]
+mod live_visual;
 #[cfg(not(feature="computer"))]
 #[path="computer_disabled.rs"]
 pub(crate) mod computer_host;
@@ -102,6 +106,7 @@ pub(crate) mod ui_session_events;
 pub(crate) mod ui_global_events;
 
 pub(crate) mod ui_workspace;
+pub(crate) mod ui_eval;
 pub(crate) mod ui_handoff;
 pub(crate) mod ui_workspace_api;
 pub(crate) mod ui_host_files;

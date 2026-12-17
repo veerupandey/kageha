@@ -8,7 +8,7 @@ use kageha_runtime::lifecycle::RunStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -187,19 +187,9 @@ pub(crate) fn wait_for_handoff(
                         let gen_val = generation.and_then(|g| serde_json::from_str::<Value>(&g).ok());
                         return Ok(Some((state, gen_val)));
                     }
-                    if state == "taken" {
-                        let user_still_holds = control_record(&connection, chat)?.is_some_and(
-                            |(_, owner, _, expires)| owner == "user" && expires > browser_client::milliseconds(),
-                        );
-                        if !user_still_holds {
-                            let _ = connection.execute(
-                                "UPDATE ui_browser_handoffs SET state='returned' WHERE chat=? AND id=? AND state='taken'",
-                                params![chat, id],
-                            );
-                            let gen_val = generation.and_then(|g| serde_json::from_str::<Value>(&g).ok());
-                            return Ok(Some(("returned".to_owned(), gen_val)));
-                        }
-                    }
+                    // Never auto-return a `taken` handoff on lease expiry: when the user
+                    // works in a native browser window and the backgrounded Kageha tab
+                    // throttles renewal, control must remain with the user until Hand Back.
                     Ok(None)
                 })()?;
                 if let Some(outcome) = polled {
@@ -215,8 +205,6 @@ pub(crate) fn wait_for_handoff(
 pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS ui_browser_control(chat_id TEXT PRIMARY KEY,
         epoch TEXT NOT NULL,owner TEXT NOT NULL,authority TEXT NOT NULL,expires_ms INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS ui_browser_preview(chat_id TEXT PRIMARY KEY,
-        binding_id TEXT NOT NULL,painted_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ui_browser_handoffs(
             chat TEXT NOT NULL, turn TEXT NOT NULL, call_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
             target TEXT NOT NULL, state TEXT NOT NULL, generation TEXT,
@@ -385,7 +373,7 @@ pub(crate) fn enter_reply_code(db: &Database, chat: &str, code: &str) -> io::Res
         .chain(code.chars().map(|c| json!({"action":"type","text":c.to_string()})))
         .chain(std::iter::once(json!({"action":"press","key":"Enter"})));
     for command in commands {
-        let params = panel_input_params(db, chat, &selected, &authority, command)?;
+        let params = panel_input_params(&selected, command);
         if client.call("panel_action", params, Some(&authority)).is_err() {
             return finish(false, &mut client);
         }
@@ -563,36 +551,6 @@ pub(crate) fn reopen_profile(client: &mut Client, selection: &Value) -> io::Resu
     client.selection().map(Some)
 }
 
-/// `open_tab` needs a connected browser. Without one the daemon can only answer
-/// `invalid_params`, which gives the agent nothing to act on and invites retries.
-pub(crate) fn require_connected(selection: &Value) -> io::Result<()> {
-    if selection["browser_id"].as_str().is_some_and(|id| !id.is_empty()) {
-        return Ok(());
-    }
-    let profile = selection["profile"].as_str().unwrap_or("private");
-    // A signed-in profile can only be reconnected by the user in the Browser panel.
-    let (code, summary) = if matches!(profile, "chrome" | "comet") {
-        ("browser_profile_disconnected", format!("The {profile} browser is not connected, so no page was opened and nothing was sent. Ask the user to reconnect {profile} in the Browser panel, or switch to mode='private' if signing in is not needed."))
-    } else {
-        ("browser_not_connected", format!("The {profile} browser is not connected, so no page was opened and nothing was sent. Check browser(action='status') and retry once; if it fails again, tell the user the browser is unavailable."))
-    };
-    Err(crate::ui_tools::tool_error(io::ErrorKind::Other, code, false, &summary))
-}
-
-pub(crate) fn preview_status(db: &Database, chat: &str, selection: &Value) -> io::Result<Value> {
-    let painted = database(db)?
-        .query_row(
-            "SELECT painted_ms FROM ui_browser_preview WHERE chat_id=? AND binding_id=?",
-            params![chat, selection["binding_id"].as_str().unwrap_or("")],
-            |row| row.get::<_, u64>(0),
-        ).optional().map_err(io::Error::other)?;
-    Ok(json!({
-        "tab_handle": selection["target_id"],
-        "binding_id": selection["binding_id"],
-        "displayed": painted.is_some_and(|at| browser_client::milliseconds().checked_sub(at).is_some_and(|age| age < 15000)),
-    }))
-}
-
 pub(crate) fn control(
     db: &Database,
     chat: &str,
@@ -611,17 +569,6 @@ pub(crate) fn connect(db: &Database, chat: &str, actor: &str) -> io::Result<Clie
 }
 
 fn connect_with_start(db: &Database, chat: &str, actor: &str, start: bool) -> io::Result<Client> {
-    connect_routed(db, chat, actor, start, None).map(|(client, _)| client)
-}
-
-
-fn connect_routed(
-    db: &Database,
-    chat: &str,
-    actor: &str,
-    start: bool,
-    prepared: Option<Client>,
-) -> io::Result<(Client, bool)> {
     let _guard = crate::docker_desktop::lock(chat);
     let remote = crate::ui_remote::selection(db, chat).map_err(|(_, error)| io::Error::other(error))?;
     let hosted = if let Some(session) = crate::linux_session::for_chat(db, chat, &remote, start)? {
@@ -629,21 +576,15 @@ fn connect_routed(
             .map_err(|_| io::Error::other("Linux Chromium is unavailable. Check the Linux session helper and reconnect."))?;
         crate::machine_io::register_linux(db, chat, &session, &running)?;
         if session.mode == "desktop" {
-            let connection = db.lock().map_err(|_|io::Error::other("Database unavailable"))?;
-            crate::docker_desktop::remember_display(&connection,chat,&session.key)?;
+            let connection = db.lock().map_err(|_| io::Error::other("Database unavailable"))?;
+            crate::docker_desktop::remember_display(&connection, chat, &session.key)?;
         }
         true
     } else if !remote.is_null() {
         return Err(io::Error::other("Browser control is unavailable on the selected SSH destination"));
-    } else { false };
-    if let Some(client) = prepared.filter(|client| {
-        !hosted && client.workspace_id() == chat
-            && std::env::var_os("KAGEHA_BROWSER_STATE_DIR").is_some_and(|root| {
-                std::fs::canonicalize(root).is_ok_and(|root| root == client.root)
-            })
-    }) {
-        return Ok((client, true));
-    }
+    } else {
+        false
+    };
     let mut client = Client::connect(chat, actor)?;
     if hosted {
         let selection = client.selection()?;
@@ -653,7 +594,45 @@ fn connect_routed(
             invalidate_selection_cache(chat);
         }
     }
-    Ok((client, false))
+    Ok(client)
+}
+
+const PANEL_LEASE_TTL_MS: u64 = 60_000;
+const WINDOW_LEASE_TTL_MS: u64 = 3_600_000;
+const PRESENTATION_KEY: &str = "browser-presentation";
+
+fn presentation_state(db: &Database, chat: &str) -> Value {
+    db.lock()
+        .ok()
+        .and_then(|conn| crate::ui_store::get(&conn, PRESENTATION_KEY, chat).ok().flatten())
+        .unwrap_or(Value::Null)
+}
+
+fn set_presentation_state(db: &Database, chat: &str, value: Value) {
+    if let Ok(conn) = db.lock() {
+        let _ = crate::ui_store::put(&conn, PRESENTATION_KEY, chat, value);
+    }
+}
+
+fn clear_presentation_in(connection: &Connection, chat: &str) {
+    let _ = connection.execute(
+        "DELETE FROM ui_documents WHERE kind=? AND id=?",
+        params![PRESENTATION_KEY, chat],
+    );
+}
+
+fn clear_presentation_state(db: &Database, chat: &str) {
+    if let Ok(conn) = db.lock() { clear_presentation_in(&conn, chat); }
+}
+
+fn hide_and_clear_presentation(db: &Database, chat: &str, pid: Option<u64>) {
+    if let Some(pid) = pid { let _ = crate::macos_browser::set_pid_visible(pid as u32, false); }
+    clear_presentation_state(db, chat);
+}
+
+/// True when the user currently holds control of an AppleScript/Safari browser window.
+pub(crate) fn applescript_user_control(db: &Database, chat: &str) -> bool {
+    presentation_state(db, chat)["applescript_user"] == true
 }
 
 pub(crate) fn claim(
@@ -662,13 +641,22 @@ pub(crate) fn claim(
     actor: &str,
     force: bool,
 ) -> io::Result<(Client, Value)> {
+    claim_with_ttl(db, chat, actor, force, PANEL_LEASE_TTL_MS)
+}
+
+fn claim_with_ttl(
+    db: &Database,
+    chat: &str,
+    actor: &str,
+    force: bool,
+    ttl_ms: u64,
+) -> io::Result<(Client, Value)> {
     if actor == "agent"
         && crate::ui_remote::selection(db, chat).map_err(|(_, error)| io::Error::other(error))?.is_null()
     {
         require_managed_target(db, chat)?;
     }
-    let client = connect(db, chat, actor)?;
-    claim_client(db, chat, actor, force, client)
+    claim_client_with_ttl(db, chat, actor, force, ttl_ms, connect(db, chat, actor)?)
 }
 
 fn control_record(connection: &Connection, chat: &str) -> io::Result<Option<(String, String, String, u64)>> {
@@ -678,11 +666,12 @@ fn control_record(connection: &Connection, chat: &str) -> io::Result<Option<(Str
     ).optional().map_err(io::Error::other)
 }
 
-fn claim_client(
+fn claim_client_with_ttl(
     db: &Database,
     chat: &str,
     actor: &str,
     force: bool,
+    ttl_ms: u64,
     mut client: Client,
 ) -> io::Result<(Client, Value)> {
     let connection = database(db)?;
@@ -710,7 +699,7 @@ fn claim_client(
             )?;
         }
     }
-    let result = client.call("claim_control", json!({"ttl_ms":60000}), None)?;
+    let result = client.call("claim_control", json!({"ttl_ms": ttl_ms}), None)?;
     connection.execute("INSERT INTO ui_browser_control(chat_id,epoch,owner,authority,expires_ms) VALUES (?,?,?,?,?)
         ON CONFLICT(chat_id) DO UPDATE SET epoch=excluded.epoch,owner=excluded.owner,authority=excluded.authority,expires_ms=excluded.expires_ms",
         params![chat,client.epoch,actor,result["authority"].to_string(),result["expires_ms"].as_u64()])
@@ -724,10 +713,15 @@ fn renew_user_lease(
     client: &mut Client,
     prior_authority: &Value,
 ) -> io::Result<Value> {
+    let ttl_ms = if presentation_state(db, chat)["presentation"] == "window" {
+        WINDOW_LEASE_TTL_MS
+    } else {
+        PANEL_LEASE_TTL_MS
+    };
     let result = client
         .call(
             "claim_control",
-            json!({"ttl_ms": 60000, "renew": true}),
+            json!({"ttl_ms": ttl_ms, "renew": true}),
             Some(prior_authority),
         )
         .map_err(|_| io::Error::other("Browser control expired"))?;
@@ -770,7 +764,7 @@ pub(crate) fn clear_control(connection: &Connection, chat: &str) -> io::Result<(
         }
         connection.execute("DELETE FROM ui_browser_control WHERE chat_id=?", [chat]).map_err(io::Error::other)?;
     }
-    connection.execute("DELETE FROM ui_browser_preview WHERE chat_id=?", [chat]).map_err(io::Error::other)?;
+    clear_presentation_in(connection, chat);
     Ok(())
 }
 
@@ -796,6 +790,7 @@ pub(crate) fn release_user_control(connection: &Connection, chat: &str) -> io::R
                 .map_err(io::Error::other)?;
         }
     }
+    clear_presentation_in(connection, chat);
     if let Ok(mut stmt) = connection.prepare(
         "SELECT id FROM ui_browser_handoffs WHERE chat=? AND state IN ('waiting','taken')",
     ) {
@@ -869,7 +864,8 @@ pub(crate) fn view(
         .unwrap_or(json!({}));
     let binding = selection["binding_id"].as_str().unwrap_or("");
     let profile = selection["profile"].as_str().unwrap_or("private");
-    let profiles = available_profiles(&selection);
+    let discovered = browser_client::profiles::discover_all();
+    let profiles = available_profiles(&selection, &discovered);
     let frame = if active["url"]
         .as_str()
         .is_some_and(|url| !url.is_empty() && url != "about:blank")
@@ -879,16 +875,11 @@ pub(crate) fn view(
     } else {
         Value::Null
     };
-    let browser_sessions:Vec<Value>=selection["profiles"].as_array().unwrap_or(&Vec::new()).iter().map(|item|json!({
-        "id":item["name"],"backend":"rust","mode":if item["name"].as_str().is_some_and(is_owned_profile) {"private"}else{"personal"},
-        "connected":item["connected"],"selected":item["selected"],"title":item["name"]
-    })).collect();
     let layout = if selection["layout"].is_object() {
         json!({"mode":"panel","width":selection["layout"]["width"],"height":selection["layout"]["height"]})
     } else {
         json!({"mode":"native"})
     };
-    let decision_route = Value::Null;
     let connected = selection["browser_id"].as_str().is_some_and(|id| !id.is_empty());
     let taken_handoff = match generation.as_ref() {
         Some(generation) => pending_handoff_for(db, chat, HandoffLookup::Taken(generation))?,
@@ -900,14 +891,11 @@ pub(crate) fn view(
         None => pending_handoff(db, chat)?,
     }.map(|handoff| {
         let matches = handoff["target"] == handoff_target(&selection);
-        let ready = matches && preview_status(db, chat, &selection)
-            .is_ok_and(|status| status["displayed"] == true);
-        json!({"id":handoff["id"],"tabHandle":handoff["target"]["tab"],"ready":ready,
+        json!({"id":handoff["id"],"tabHandle":handoff["target"]["tab"],"ready":matches && connected,
             "kind":handoff["kind"],"field":handoff["field"],"reason":handoff["reason"],
             "applicationLabel":handoff["application_label"],
             "state":if matches {handoff["state"].as_str().unwrap_or("waiting")} else {"reconnect"}})
     });
-    let discovered = browser_client::profiles::discover_all();
     let discovered_json: Vec<Value> = discovered.iter().map(|b| b.to_json()).collect();
     let is_owned = is_owned_profile(profile);
     let is_external_cdp = is_external_profile(profile);
@@ -953,25 +941,40 @@ pub(crate) fn view(
                 None,
             )
         };
+    let pres = presentation_state(db, chat);
+    let applescript_user = is_external_jxa && pres["applescript_user"] == true;
+    let effective_owner = if applescript_user { Some("user") } else { owner };
+    let presentation_out = if effective_owner == Some("user") && pres["presentation"] == "window" {
+        "window"
+    } else {
+        "panel"
+    };
+    let can_open_window = if is_external_jxa {
+        true
+    } else if is_external_cdp {
+        connected_out
+    } else if selected_profile_out == "private" {
+        connected_out && selection["window_capable"] == true
+    } else {
+        false
+    };
     Ok(
         json!({"sessionId":chat,"bindingId":binding,"revision":selection["revision"],
-        "decisionRoute":decision_route,"backend":"rust","selectedBackend":"rust","selectedProfile":selected_profile_out,"availableProfiles":profiles,
+        "backend":"rust","selectedProfile":selected_profile_out,"availableProfiles":profiles,
         "discoveredBrowsers":discovered_json,"externalPreviewUrl":external_preview_url,
         "externalTransport":if is_external_jxa { json!("applescript") } else { Value::Null },
-        "canClaimUserTabs":is_external_cdp,"previewOnly":false,
-        "inputStatus":selection["input_status"],"connectionStatus":if connected_out {"connected"}else{"disconnected"},"connected":connected_out,
+        "presentation":presentation_out,"canOpenWindow":can_open_window,
+        "connectionStatus":if connected_out {"connected"}else{"disconnected"},"connected":connected_out,
         "owned":is_owned && !is_external_jxa,"url":url_out,
         "title":title_out,"tabs":tabs_out,
-        "loginAccess":if connected_out && (is_external_cdp || is_external_jxa){json!({"status":"active"})}else{Value::Null},
-        "lockedBy":if owner==Some("user"){Some("user")}else{owner.map(|_|"agent")},
-        "agentLocked":owner.is_some_and(|owner|owner!="user"),"canControl":owner.is_none() || owner==Some("user"),
+        "lockedBy":if effective_owner==Some("user"){Some("user")}else{effective_owner.map(|_|"agent")},
+        "agentLocked":effective_owner.is_some_and(|owner|owner!="user"),"canControl":effective_owner.is_none() || effective_owner==Some("user"),
         "controlGeneration":generation,"viewport":selection["viewport"],"layout":layout,
         "screencast":{"available":!is_external_jxa && !frame.is_null() && !selection["viewport"].is_null()},
-        "previewAcknowledgment":true,"manualHandoff":handoff,
+        "manualHandoff":handoff,
         "runtimeRecovery":(selection["private_restore_pending"]==true)
             .then_some("Some tabs from the previous browser session have yet to be verified."),
-        "targetIdentity":format!("rust:{}:{}",selection["browser_id"].as_str().unwrap_or(""),selection["target_id"].as_str().unwrap_or("")),
-        "frameVersion":browser_client::milliseconds(),"frame":frame,"browserSessions":browser_sessions}),
+        "frameVersion":browser_client::milliseconds(),"frame":frame}),
     )
 }
 
@@ -983,16 +986,17 @@ fn is_external_profile(profile: &str) -> bool {
     !is_owned_profile(profile) && profile != "headless"
 }
 
-fn available_profiles(selection: &Value) -> Vec<String> {
-    // Personal profiles are supported choices even when not yet connected.
-    // A missing endpoint is explained during attachment rather than hidden.
+fn available_profiles(
+    selection: &Value,
+    discovered: &[browser_client::profiles::DiscoveredBrowser],
+) -> Vec<String> {
     if selection["profile"] == "machine" {
         return vec!["machine".to_owned()];
     }
     let mut profiles = vec!["private".to_owned(), "chrome".to_owned(), "comet".to_owned()];
-    for browser in browser_client::profiles::discover_all() {
+    for browser in discovered {
         if !profiles.contains(&browser.id) {
-            profiles.push(browser.id);
+            profiles.push(browser.id.clone());
         }
     }
     profiles
@@ -1025,23 +1029,9 @@ fn personal_profile_blocked(summary: &str) -> io::Error {
     crate::ui_tools::tool_error(io::ErrorKind::NotConnected, "browser_profile_disconnected", false, summary)
 }
 
-// Check whether the explicitly configured loopback port can accept connections
-// before offering it. The daemon still validates CDP after profile-sharing consent.
 fn personal_port_listening(endpoint: &str) -> bool {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-    let Ok(url) = url::Url::parse(endpoint) else { return false; };
-    if !matches!(url.scheme(), "http" | "ws") || !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(port) = url.port_or_known_default() else { return false; };
-    let hosts: &[IpAddr] = match url.host_str() {
-        Some("localhost") => &[IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)],
-        Some("127.0.0.1") => &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-        Some("[::1]") => &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
-        _ => return false,
-    };
-    hosts.iter().any(|host| TcpStream::connect_timeout(&SocketAddr::new(*host, port),
-        std::time::Duration::from_millis(100)).is_ok())
+    browser_client::profiles::loopback_endpoint_port(endpoint)
+        .is_some_and(browser_client::profiles::loopback_port_listening)
 }
 
 fn personal_connection_lost(error: &io::Error) -> bool {
@@ -1183,13 +1173,8 @@ fn cleanup_unconfirmed() -> io::Error {
 
 
 fn notify_panel_choice(db: &Database, chat: &str, profile: &Value, action: &str) -> io::Result<()> {
-    let profile = match profile.as_str() {
-        Some(p @ ("chrome" | "comet" | "private" | "machine")) => p,
-        _ => "selected",
-    };
-    notify_browser_target(db, chat, &format!(
-        "Browser panel update: {action}. The selected managed profile is {profile}. Check browser status or observe the selected tab before continuing. Respect user control."
-    ))
+    let profile = profile.as_str().filter(|p| matches!(*p, "chrome" | "comet" | "private" | "machine")).unwrap_or("selected");
+    notify_browser_target(db, chat, &format!("Browser panel: {action}; selected managed profile is {profile}."))
 }
 
 pub(crate) fn panel_target(db: &rusqlite::Connection, chat: &str) -> rusqlite::Result<Value> {
@@ -1202,16 +1187,12 @@ pub(crate) fn selected_panel_target(db: &Database, chat: &str) -> io::Result<Val
 }
 
 pub(crate) fn require_managed_target(db: &Database, chat: &str) -> io::Result<()> {
-    managed_panel_target(db, chat).map(drop)
-}
-
-fn managed_panel_target(db: &Database, chat: &str) -> io::Result<Value> {
     let target = selected_panel_target(db, chat)?;
     if target["mode"] == "native" {
         return Err(crate::ui_tools::tool_error(io::ErrorKind::WouldBlock, "browser_target_changed", false,
-            &format!("The user selected an open Mac browser in the right panel (pid {}, window_id {}). Inspect that exact window with `computer` (`action='observe'`, `op='inspect'`) before continuing.", target["pid"], target["window_id"])));
+            &format!("User selected a native Mac window (pid {}, window_id {}); inspect it via computer.", target["pid"], target["window_id"])));
     }
-    Ok(target)
+    Ok(())
 }
 
 fn active_browser_turn(db: &Connection, chat: &str) -> rusqlite::Result<Option<String>> {
@@ -1274,7 +1255,7 @@ pub(crate) fn notify_browser_target(db: &Database, chat: &str, note: &str) -> io
     let store = crate::runtime_host::store(db).map_err(|(_, e)| io::Error::other(e))?;
     if let Some(run) = store.find_turn(&turn).map_err(io::Error::other)?.filter(|r| r.spec.session == chat && !r.state.terminal() && !r.cancel_requested) {
         // No tab title or URL enters the trusted steering channel.
-        if let Err(error) = store.steer(&run.spec.id, &Steering { id: uuid::Uuid::new_v4().to_string(), body: note.into() }) {
+        if let Err(error) = store.steer(&run.spec.id, &Steering { id: uuid::Uuid::new_v4().to_string(), body: note.into(), attachments: Vec::new() }) {
             if store.get(&run.spec.id).map_err(io::Error::other)?.is_some_and(|r| !r.state.terminal() && !r.cancel_requested) {
                 return Err(io::Error::other(error));
             }
@@ -1319,7 +1300,7 @@ pub(crate) fn state(db: &Database, chat: &str) -> io::Result<Value> {
     if selection["profile"] == "machine" && machine_user(db, chat)? == Some(true)
         && control(db, chat, &client.epoch)?.is_none() {
         let _guard = crate::docker_desktop::lock(chat);
-        (client, _) = claim_client(db, chat, "user", true, client)?;
+        (client, _) = claim_client_with_ttl(db, chat, "user", true, PANEL_LEASE_TTL_MS, client)?;
     }
     cache_selection(chat, &selection);
     view(db, chat, &mut client, selection)
@@ -1332,9 +1313,9 @@ fn build_panel_command(action: &str, payload: &Value, _selected: &Value) -> io::
         "move" => &["x", "y", "buttons", "modifiers"],
         "wheel" => &["x", "y", "deltaX", "deltaY", "modifiers"],
         "type" => &["text"],
-        "press" | "keyup" => &["key"],
+        "press" => &["key"],
         "navigate" => &["url"],
-        "back" | "forward" | "reload" | "focus" | "focus_code" | "tab_new" | "tab_close" => &[],
+        "copy" | "back" | "forward" | "reload" | "focus_code" => &[],
         _ => return Err(io::Error::other("Unsupported browser action")),
     };
     for key in keys {
@@ -1347,29 +1328,6 @@ fn build_panel_command(action: &str, payload: &Value, _selected: &Value) -> io::
             "clickCount" => "click_count",
             key => key,
         }] = payload[*key].clone();
-    }
-    if action == "navigate" {
-        if let Some(raw_url) = payload["url"].as_str() {
-            let trimmed = raw_url.trim();
-            let normalized = if !trimmed.is_empty()
-                && !trimmed.contains("://")
-                && !trimmed.starts_with("about:")
-                && !trimmed.starts_with("data:")
-                && !trimmed.starts_with("javascript:")
-            {
-                if trimmed.starts_with("localhost")
-                    || trimmed.starts_with("127.0.0.1")
-                    || trimmed.starts_with("[::1]")
-                {
-                    format!("http://{trimmed}")
-                } else {
-                    format!("https://{trimmed}")
-                }
-            } else {
-                trimmed.to_string()
-            };
-            command["url"] = Value::String(normalized);
-        }
     }
     Ok(command)
 }
@@ -1441,32 +1399,15 @@ fn apply_panel_layout(
         // claimed in between.
         _ => None,
     };
-    let params = panel_input_params(
-        db,
-        chat,
-        selected,
-        authority.as_ref().unwrap_or(&Value::Null),
-        command,
-    )?;
+    let params = panel_input_params(selected, command);
     match owner_client.as_mut() {
         Some(owner_client) => owner_client.call("panel_action", params, authority.as_ref()),
         None => client.call("panel_action", params, authority.as_ref()),
     }
 }
 
-fn panel_input_params(db: &Database, chat: &str, selected: &Value, authority: &Value, command: Value) -> io::Result<Value> {
-    let verification_input = matches!(command["action"].as_str(), Some("click" | "mousedown" | "mouseup" | "type" | "press" | "focus_code" | "attach_files"));
-    let mut params = json!({"selection":browser_client::target(selected),"viewport":selected["viewport"],"input":command});
-    if verification_input {
-        // Both panel transports have already checked the authenticated user's
-        // active lease. Derive the exception from that lease and durable handoff.
-        let handoff = pending_handoff_for(db, chat, HandoffLookup::Taken(&authority["generation"]))?;
-        if let Some(handoff) = handoff.filter(|handoff| handoff["kind"] == "verification"
-            && handoff["target"] == handoff_target(selected) && handoff["request_id"].is_string()) {
-            params["verification_request_id"] = handoff["request_id"].clone();
-        }
-    }
-    Ok(params)
+fn panel_input_params(selected: &Value, command: Value) -> Value {
+    json!({"selection": browser_client::target(selected), "input": command})
 }
 
 fn lease_handoff(db: &Database, chat: &str, action: &str, payload: &Value, selected: &Value, epoch: &str) -> io::Result<Option<Value>> {
@@ -1567,15 +1508,6 @@ fn sync_applescript_browser(
 }
 
 fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Result<Value> {
-    if name == "use" {
-        let mut client = connect(db, chat, "user")?;
-        let selection = client.selection()?;
-        matches(&selection, &payload["bindingId"])?;
-        require_connected(&selection)?;
-        set_panel_target(db, chat, &json!({"mode":"managed","profile":selection["profile"]}))?;
-        notify_panel_choice(db, chat, &selection["profile"], "the user chose this managed browser")?;
-        return view(db, chat, &mut client, selection);
-    }
     if name == "lease" && payload["action"] == "defer-handoff" {
         let id = payload["handoffId"].as_str().unwrap_or_default();
         let pending = pending_handoff_for(db, chat, HandoffLookup::Id(id))?
@@ -1596,69 +1528,20 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
         return Ok(json!({"deferred":true,"handoff":Value::Null,"lockedBy":Value::Null,"controlGeneration":Value::Null}));
     }
     let action = payload["action"].as_str().unwrap_or("");
-    let routed_name = if name == "command" {
-        match action {
-            "promote" => "promote",
-            "layout" | "resize" => "layout",
-            _ => "action",
-        }
-    } else {
-        name
-    };
-    let name = routed_name;
-    let fast_input = name == "action"
-        && matches!(
-            action,
-            "click" | "mousedown" | "mouseup" | "wheel" | "type" | "press" | "keyup" | "move"
-        );
-    let pooled = if fast_input {
-        take_pooled_client(chat, "user")
-    } else {
-        None
-    };
-    let (mut client, can_pool) = match pooled {
-        Some(client) => (client, true),
-        None => (connect_with_start(db, chat, "user", name == "connect")?, fast_input),
-    };
-    let cached = if fast_input {
-        cached_selection(chat, payload["bindingId"].as_str())
-    } else {
-        None
-    };
-    let mut selected = match cached {
-        Some(selection) => selection,
-        None => match client.selection() {
-            Ok(selection) => {
-                cache_selection(chat, &selection);
-                selection
-            }
-            Err(_) if fast_input && can_pool => {
-                client = connect_with_start(db, chat, "user", false)?;
-                let selection = client.selection()?;
-                cache_selection(chat, &selection);
-                selection
-            }
-            Err(error) => return Err(error),
-        },
-    };
-    // Preview input must reach the exact document and viewport the user saw.
-    // A newer revision may represent a different tab in the same browser.
-    if fast_input && selected["binding_id"] != payload["bindingId"] {
-        invalidate_selection_cache(chat);
-        return Err(io::Error::other("The browser view changed. Wait for the live preview and try again."));
-    }
-    if !fast_input {
-        invalidate_selection_cache(chat);
-    }
+    let mut client = connect_with_start(db, chat, "user", name == "connect")?;
+    let mut selected = client.selection()?;
+    invalidate_selection_cache(chat);
     // Returning/renewing an existing lease is fenced by owner, epoch and
     // generation below. A navigation may change the page binding meanwhile;
     // it must not prevent its owner from relinquishing control.
+    let no_active_tab = selected["target_id"].as_str().is_none_or(str::is_empty);
     let relaxed_binding = (name == "lease" && matches!(payload["action"].as_str(), Some("take" | "return" | "renew")))
         || (name == "connect" && selected["profile"] == "machine")
+        || (name == "action" && action == "navigate" && no_active_tab)
         || (payload["bindingId"].is_null()
             && (name == "promote"
                 || name == "layout"
-                || (name == "action" && matches!(action, "tab_new" | "tab_close" | "tab_select" | "open_in_tab"))));
+                || (name == "action" && matches!(action, "tab_new" | "tab_close" | "tab_select" | "reload"))));
     if !relaxed_binding {
         matches(&selected, &payload["bindingId"])?;
     }
@@ -1690,53 +1573,107 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     .or_else(|| payload["profile"].as_str().filter(|value| !value.is_empty()))
                     .ok_or_else(|| io::Error::other("Choose a browser profile"))?
             };
-            if !available_profiles(&selected)
-                .iter()
-                .any(|item| item == profile)
-            {
+            let discovered = browser_client::profiles::discover_all();
+            if !available_profiles(&selected, &discovered).iter().any(|item| item == profile) {
                 return Err(io::Error::other("browser_adapter_unavailable"));
             }
+            let prev_window_pid = presentation_state(db, chat)["window_pid"].as_u64();
             let is_external = is_external_profile(profile);
-            if is_external {
-                if let Some(browser) = browser_client::profiles::find(profile) {
-                    if matches!(browser.transport, browser_client::profiles::Transport::AppleScript { .. }) {
-                        sync_applescript_browser(db, chat, &browser, false, None)?;
-                        crate::ui_session_events::notify();
-                        return view(db, chat, &mut client, selected);
-                    }
-                }
+            if let Some(browser) = is_external.then(|| discovered.iter().find(|b| b.id == profile)).flatten()
+                .filter(|b| matches!(b.transport, browser_client::profiles::Transport::AppleScript { .. }))
+            {
+                sync_applescript_browser(db, chat, browser, true, None)?;
+                hide_and_clear_presentation(db, chat, prev_window_pid);
+                crate::ui_session_events::notify();
+                return view(db, chat, &mut client, selected);
             }
-            // Clear any saved AppleScript/JXA state when switching back to a daemon CDP profile.
-            crate::lean_browser::store_mode(db, chat,
-                json!({"mode": profile, "transport": "cdp", "updated_ms": browser_client::milliseconds()}),
-            );
             let mut params = json!({"profile":profile,"binding_id":selected["binding_id"]});
             if is_external {
-                // Explicit UI profile promotion or connect authorizes attaching to the local browser.
                 if payload.get("consent") == Some(&json!(false)) {
                     return Err(io::Error::other("browser_profile_consent_required"));
                 }
-                let endpoint = personal_endpoint(profile).filter(|endpoint| personal_port_listening(endpoint))
+                let endpoint = personal_endpoint(profile).filter(|ep| personal_port_listening(ep))
                     .ok_or_else(|| personal_profile_blocked(&personal_profile_unavailable(profile)))?;
                 params["consent"] = json!(true);
                 params["endpoint"] = json!(endpoint);
             }
             if let Err(error) = client.call("switch_profile", params, None) {
-                if is_external && personal_connection_lost(&error) {
-                    return Err(personal_profile_blocked(&personal_profile_unavailable(profile)));
-                }
-                return Err(error);
+                return Err(if is_external && personal_connection_lost(&error) {
+                    personal_profile_blocked(&personal_profile_unavailable(profile))
+                } else { error });
             }
-        }
-        "revoke-login" => {
-            client.call(
-                "detach_profile",
-                json!({"binding_id":selected["binding_id"]}),
-                None,
-            )?;
+            hide_and_clear_presentation(db, chat, prev_window_pid);
+            crate::lean_browser::store_mode(db, chat,
+                json!({"mode": profile, "transport": "cdp", "updated_ms": browser_client::milliseconds()}),
+            );
         }
         "lease" => {
             let action = payload["action"].as_str().unwrap_or("take");
+            if let Some(jxa) = crate::lean_browser::saved_mode(db, chat)
+                .filter(|v| v["transport"] == "applescript")
+            {
+                let mode = jxa["mode"].as_str().unwrap_or("safari");
+                let browser = browser_client::profiles::find(mode)
+                    .ok_or_else(|| io::Error::other("Browser is no longer available"))?;
+                let browser_client::profiles::Transport::AppleScript { app_name, dialect } = &browser.transport else {
+                    return Err(io::Error::other("Browser is not using AppleScript transport"));
+                };
+                match action {
+                    "take" => {
+                        let tab_handle = payload["tabHandle"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| jxa["tab"].as_str().filter(|s| !s.is_empty()));
+                        let expected_url = tab_handle.and_then(|th| {
+                            jxa["tabs"].as_array().and_then(|tabs| {
+                                tabs.iter()
+                                    .find(|t| t["tab_handle"].as_str() == Some(th))
+                                    .and_then(|t| t["url"].as_str())
+                                    .filter(|u| !u.is_empty())
+                            })
+                        });
+                        let cancel = std::sync::atomic::AtomicBool::new(false);
+                        let activated = if let Some(th) = tab_handle {
+                            let mut cmd = json!({
+                                "action": "tab",
+                                "tab_op": "select",
+                                "tab": th,
+                                "activate": true,
+                            });
+                            if let Some(url) = expected_url {
+                                cmd["expected_url"] = json!(url);
+                            }
+                            crate::macos_browser::execute(&browser.id, app_name, *dialect, &cmd, &cancel).is_ok()
+                                || crate::macos_browser::activate_app(app_name)
+                        } else {
+                            crate::macos_browser::activate_app(app_name)
+                        };
+                        if !activated {
+                            return Err(io::Error::other(format!("Could not bring {app_name} to front")));
+                        }
+                        set_presentation_state(
+                            db,
+                            chat,
+                            json!({"presentation": "window", "applescript_user": true, "mode": mode}),
+                        );
+                        notify_browser_target(db, chat, "User took control in the native browser window.")?;
+                        crate::ui_session_events::notify();
+                        return view(db, chat, &mut client, selected);
+                    }
+                    "return" => {
+                        clear_presentation_state(db, chat);
+                        let prior = jxa["screenshot_path"].as_str().map(str::to_owned);
+                        let _ = sync_applescript_browser(db, chat, &browser, true, prior);
+                        notify_browser_target(db, chat, "User returned browser control from the native window.")?;
+                        crate::ui_session_events::notify();
+                        return view(db, chat, &mut client, selected);
+                    }
+                    "renew" => {
+                        return view(db, chat, &mut client, selected);
+                    }
+                    _ => return Err(io::Error::other("Unsupported browser lease operation")),
+                }
+            }
             let handoff = lease_handoff(db, chat, action, payload, &selected, &client.epoch)?;
             if let Some(handoff) = &handoff {
                 if payload["handoffId"].is_string() && handoff["id"] != payload["handoffId"] {
@@ -1780,7 +1717,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     crate::docker_desktop::change_driver(&connection, chat, action == "take")?;
                 }
                 if action == "take" {
-                    let (claimed, authority) = claim_client(db, chat, "user", true, client)?;
+                    let (claimed, authority) = claim_client_with_ttl(db, chat, "user", true, PANEL_LEASE_TTL_MS, client)?;
                     client = claimed;
                     if let Some(handoff) = &handoff {
                         mark_handoff_taken(db, chat, handoff, &authority)?;
@@ -1791,7 +1728,10 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 return view(db, chat, &mut client, selected);
             }
             if action == "take" {
-                let (mut claimed, authority) = claim(db, chat, "user", true)?;
+                let want_window = payload["presentation"].as_str() == Some("window");
+                let already_user = control(db, chat, &client.epoch)?.is_some_and(|(o, _)| o == "user");
+                let ttl_ms = if want_window { WINDOW_LEASE_TTL_MS } else { PANEL_LEASE_TTL_MS };
+                let (mut claimed, authority) = claim_with_ttl(db, chat, "user", true, ttl_ms)?;
                 if let Some(handoff) = &handoff {
                     let latest = claimed.selection()?;
                     if handoff["target"] != handoff_target(&latest) {
@@ -1799,6 +1739,40 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         return Err(io::Error::other("The browser tab changed during takeover"));
                     }
                     mark_handoff_taken(db, chat, handoff, &authority)?;
+                }
+                if want_window {
+                    let latest = claimed.selection().unwrap_or_else(|_| selected.clone());
+                    let profile = latest["profile"].as_str().unwrap_or("private");
+                    let target_id = handoff.as_ref()
+                        .and_then(|h| h["tab_handle"].as_str().filter(|s| !s.is_empty()))
+                        .or_else(|| payload["tabHandle"].as_str().filter(|s| !s.is_empty()))
+                        .or_else(|| latest["target_id"].as_str().filter(|s| !s.is_empty()));
+                    let mut window_pid: Option<u32> = None;
+                    let tab_activated = match target_id {
+                        None => true,
+                        Some(tid) => claimed.call("select_tab", json!({
+                            "binding_id": latest["binding_id"], "browser_id": latest["browser_id"],
+                            "target_id": tid, "activate": true,
+                        }), None).ok().is_some_and(|reply| {
+                            window_pid = reply["window_pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                            reply["activated"] == true
+                        }),
+                    };
+                    let os_activated = if is_external_profile(profile) {
+                        browser_client::profiles::macos_app_name(profile).is_some_and(|app| crate::macos_browser::activate_app(&app))
+                    } else {
+                        window_pid.is_some_and(|pid| crate::macos_browser::set_pid_visible(pid, true))
+                    };
+                    if !tab_activated || !os_activated {
+                        if !already_user { let _ = release(db, chat, "user", &authority); }
+                        return Err(io::Error::other("Could not bring browser window to front"));
+                    }
+                    set_presentation_state(db, chat, json!({
+                        "presentation": "window", "applescript_user": false,
+                        "profile": profile, "window_pid": window_pid,
+                    }));
+                } else {
+                    set_presentation_state(db, chat, json!({"presentation": "panel", "applescript_user": false}));
                 }
             } else if action == "renew" {
                 let authority = require_user_control(
@@ -1828,11 +1802,39 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 } else {
                     return Err(io::Error::other("Browser control expired"));
                 }
+                hide_and_clear_presentation(db, chat, presentation_state(db, chat)["window_pid"].as_u64());
             } else {
                 return Err(io::Error::other("Unsupported browser lease operation"));
             }
         }
         "action" | "layout" => {
+            if name == "action" && matches!(action, "reload" | "tab_select") {
+                if let Some(jxa) = crate::lean_browser::saved_mode(db, chat)
+                    .filter(|v| v["transport"] == "applescript")
+                {
+                    let mode = jxa["mode"].as_str().unwrap_or("safari");
+                    if let Some(browser) = browser_client::profiles::find(mode) {
+                        if let browser_client::profiles::Transport::AppleScript { app_name, dialect } = &browser.transport {
+                            if action == "tab_select" {
+                                if let Some(th) = payload["tabHandle"].as_str().filter(|s| !s.is_empty()) {
+                                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                                    crate::macos_browser::execute(
+                                        &browser.id,
+                                        app_name,
+                                        *dialect,
+                                        &json!({"action": "tab", "tab_op": "select", "tab": th, "activate": false}),
+                                        &cancel,
+                                    )?;
+                                }
+                            }
+                            let prior = jxa["screenshot_path"].as_str().map(str::to_owned);
+                            let _ = sync_applescript_browser(db, chat, &browser, true, prior);
+                            crate::ui_session_events::notify();
+                            return view(db, chat, &mut client, selected);
+                        }
+                    }
+                }
+            }
             if name == "action" && action == "tab_select" {
                 let _verification_guard = if let Some(id) = payload["handoffId"].as_str() {
                     // Serialize with claim_client so a delayed panel focus cannot interrupt a takeover.
@@ -1860,7 +1862,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     "target_id":payload["tabHandle"]}),
                     None,
                 )?;
-            } else if name == "action" && matches!(action, "tab_new" | "tab_close") {
+            } else if name == "action" && (matches!(action, "tab_new" | "tab_close") || (action == "navigate" && no_active_tab)) {
                 let (authority, transient) = match control(db, chat, &client.epoch)? {
                     Some((owner, authority)) if owner == "user" => {
                         if !payload["controlGeneration"].is_null()
@@ -1876,7 +1878,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         (authority, true)
                     }
                 };
-                let call_result = if action == "tab_new" {
+                let call_result = if action == "tab_new" || action == "navigate" {
                     let raw_url = payload["url"]
                         .as_str()
                         .map(str::trim)
@@ -1907,68 +1909,6 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                     let _ = release(db, chat, "user", &authority);
                 }
                 call_result.inspect_err(|_| invalidate_selection_cache(chat))?;
-            } else if name == "action" && action == "open_in_tab" {
-                let profile = selected["profile"].as_str().unwrap_or("private");
-                let target_id = payload["tabHandle"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| selected["target_id"].as_str().filter(|s| !s.is_empty()));
-                let is_external = is_external_profile(profile);
-                let mut focused_external = false;
-                if is_external {
-                    if let Some(tid) = target_id {
-                        let _ = client.call(
-                            "select_tab",
-                            json!({"binding_id": selected["binding_id"], "browser_id": selected["browser_id"], "target_id": tid}),
-                            None,
-                        );
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        let app_name = match profile {
-                            "comet" => Some("Comet"),
-                            "chrome" => Some("Google Chrome"),
-                            "chrome-canary" => Some("Google Chrome Canary"),
-                            "chrome-beta" => Some("Google Chrome Beta"),
-                            "brave" => Some("Brave Browser"),
-                            "arc" => Some("Arc"),
-                            "edge" => Some("Microsoft Edge"),
-                            "safari" => Some("Safari"),
-                            _ => None,
-                        };
-                        if let Some(app) = app_name {
-                            let _ = std::process::Command::new("/usr/bin/open")
-                                .args(["-a", app])
-                                .status();
-                            focused_external = true;
-                        }
-                    }
-                }
-                let mut result = view(db, chat, &mut client, selected)?;
-                result["focusedExternal"] = json!(focused_external);
-                return Ok(result);
-            } else if name == "action" && matches!(action, "list_user_tabs" | "claim_user_tab") {
-                let candidates = if action == "list_user_tabs" {
-                    Some(client.call("list_user_tabs", json!({}), None)?)
-                } else {
-                    if payload["candidateBindingId"] != selected["binding_id"] {
-                        return Err(io::Error::other("browser_binding_changed"));
-                    }
-                    client.call("claim_user_tab",json!({"binding_id":selected["binding_id"],"browser_id":selected["browser_id"],
-                        "target_id":payload["tabHandle"],"url":payload["url"],"title":payload["title"]}),None)?;
-                    None
-                };
-                let current = client.selection()?;
-                cache_selection(chat, &current);
-                if action == "claim_user_tab" {
-                    set_panel_target(db, chat, &json!({"mode":"managed","profile":current["profile"]}))?;
-                    notify_panel_choice(db, chat, &current["profile"], "the user shared an open tab")?;
-                }
-                let mut result = view(db, chat, &mut client, current)?;
-                if let Some(candidates) = candidates {
-                    result["userTabCandidates"] = candidates["tabs"].clone()
-                }
-                return Ok(result);
             } else {
                 let result = if name == "layout" {
                     let command = ws_layout_command(action, payload)?;
@@ -1979,31 +1919,10 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         "Take control before sending input", "Browser control changed",
                     )?;
                     let command = build_panel_command(action, payload, &selected)?;
-                    let params = panel_input_params(db, chat, &selected, &authority, command)?;
+                    let params = panel_input_params(&selected, command);
                     client.call("panel_action", params, Some(&authority))
                 };
-                let result = result.inspect_err(|_| invalidate_selection_cache(chat))?;
-                if fast_input && payload["fast"] == true {
-                    let current_ctrl = control(db, chat, &client.epoch)?;
-                    let owner = current_ctrl.as_ref().map(|(owner, _)| owner.clone());
-                    let agent_locked = owner.as_deref().is_some_and(|o| o != "user");
-                    let locked_by = owner;
-                    let control_generation = current_ctrl
-                        .as_ref()
-                        .and_then(|(_, authority)| authority.get("generation").cloned());
-                    return_pooled_client(chat, "user", client);
-                    return Ok(json!({
-                        "sessionId": chat,
-                        "backend": "rust",
-                        "bindingId": selected["binding_id"],
-                        "lockedBy": locked_by,
-                        "canControl": !agent_locked,
-                        "agentLocked": agent_locked,
-                        "controlGeneration": control_generation,
-                        "fileChooser": result["file_chooser"],
-                        "cssCursor": result["css_cursor"],
-                    }));
-                }
+                result.inspect_err(|_| invalidate_selection_cache(chat))?;
             }
         }
         _ => return Err(io::Error::other("Unsupported browser operation")),
@@ -2021,97 +1940,21 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
     }
     let change = match (name, payload["action"].as_str()) {
         ("promote", _) => Some("the user chose a browser profile"),
-        ("revoke-login", _) => Some("the user detached the personal browser"),
         ("action", Some("tab_select")) => Some("the user selected a managed tab"),
         ("lease", Some("return")) => Some("the user returned browser control; the next browser tool result includes user_session with what they did"),
         _ => None,
     };
     if let Some(change) = change { notify_panel_choice(db, chat, &selected["profile"], change)?; }
     if name == "lease" && payload["action"] == "take" {
-        notify_browser_target(db, chat, "Browser panel update: the user took control of the browser. Visual browser mutations are paused until they return control; read-only status/observe and headless mode still work. When you need browser control back to continue, call browser(action=\"handoff\", wait=true, reason=\"...\") to wait for them to hand back control, or call ask_human with clear clickable options instead of ending the turn in plain text.")?;
+        notify_browser_target(db, chat, "User took browser control; visual mutations paused until hand-back.")?;
     }
-    let view = view(db, chat, &mut client, selected);
-    if fast_input {
-        return_pooled_client(chat, "user", client);
-    }
-    view
-}
-
-struct Frames {
-    client: Client,
-    selected: Value,
-    viewport: String,
-    first: bool,
-    sequence: u64,
-}
-
-type PreviewFrame = (Option<Vec<u8>>, u64, u64, u64);
-
-fn read_preview_frame(
-    sequence: u64,
-    wait_ms: u64,
-    mut read: impl FnMut(u64, u64) -> io::Result<PreviewFrame>,
-) -> io::Result<PreviewFrame> {
-    match read(sequence, wait_ms) {
-        Err(error) if browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
-            // The browser service checks the same tab and binding on every
-            // request. A recreated screencast starts numbering frames at one.
-            read(0, 4000)
-        }
-        result => result,
-    }
-}
-
-impl Frames {
-    fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
-        loop {
-            let wait_ms = if self.first { 4000 } else { 1500 };
-            let frame = read_preview_frame(self.sequence, wait_ms, |sequence, wait| {
-                self.client.stream_frame(&self.selected, sequence, wait)
-            });
-            match frame {
-                Ok((Some(bytes), seq, width, height)) => {
-                    self.first = false;
-                    self.sequence = seq;
-                    if width > 0 && height > 0 {
-                        self.viewport = format!("{width}x{height}");
-                    }
-                    let mut frame = format!(
-                        "--kageha-frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                        bytes.len()
-                    )
-                    .into_bytes();
-                    frame.extend_from_slice(&bytes);
-                    frame.extend_from_slice(b"\r\n");
-                    return Ok(Some(frame));
-                }
-                Ok((None, seq, _, _)) => {
-                    self.first = false;
-                    self.sequence = seq;
-                    continue;
-                }
-                Err(error) if is_binding_changed(&error)
-                    || browser_error_code(&error).as_deref() == Some("cdp_disconnected") => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn write_stream(&mut self, writer: &mut dyn Write) -> io::Result<()> {
-        writer.flush()?;
-        while let Some(frame) = self.next_frame()? {
-            writer.write_all(&frame)?;
-            writer.flush()?;
-        }
-        writer.flush()
-    }
+    view(db, chat, &mut client, selected)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct LiveMeta {
     binding_id: String,
+    target_id: String,
     url: String,
     title: String,
     loading: bool,
@@ -2122,90 +1965,29 @@ struct LiveMeta {
 }
 
 fn extract_live_meta(meta: &Value, selected: &Value, prev: Option<&LiveMeta>) -> LiveMeta {
-    let active_tab = selected["tabs"]
-        .as_array()
-        .and_then(|tabs| tabs.iter().find(|tab| tab["target_id"] == selected["target_id"]));
-    let binding_id = meta["binding_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| selected["binding_id"].as_str())
-        .unwrap_or("")
-        .to_owned();
-    let url = meta["url"]
-        .as_str()
-        .or_else(|| prev.map(|p| p.url.as_str()))
-        .or_else(|| active_tab.and_then(|t| t["url"].as_str()))
-        .unwrap_or("")
-        .to_owned();
-    let title = meta["title"]
-        .as_str()
-        .or_else(|| prev.map(|p| p.title.as_str()))
-        .or_else(|| active_tab.and_then(|t| t["title"].as_str()))
-        .unwrap_or("")
-        .to_owned();
-    let loading = meta["loading"]
-        .as_bool()
-        .unwrap_or_else(|| prev.is_some_and(|p| p.loading));
-    let width = meta["width"]
-        .as_u64()
-        .filter(|w| *w > 0)
-        .or_else(|| prev.map(|p| p.width).filter(|w| *w > 0))
-        .or_else(|| selected["viewport"]["width"].as_u64())
-        .unwrap_or(0);
-    let height = meta["height"]
-        .as_u64()
-        .filter(|h| *h > 0)
-        .or_else(|| prev.map(|p| p.height).filter(|h| *h > 0))
-        .or_else(|| selected["viewport"]["height"].as_u64())
-        .unwrap_or(0);
-    let css_cursor = meta["css_cursor"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| prev.map(|p| p.css_cursor.as_str()).filter(|s| !s.is_empty()))
-        .unwrap_or("default")
-        .to_owned();
-    let is_browser_step_active = meta["is_browser_step_active"].as_bool().unwrap_or(false);
+    fn non_empty(v: &Value) -> Option<&str> { v.as_str().filter(|s| !s.is_empty()) }
+    let active_tab = selected["tabs"].as_array().and_then(|t| t.iter().find(|t| t["target_id"] == selected["target_id"]));
+    let dim = |k: &str, p: Option<u64>| meta[k].as_u64().filter(|&n| n > 0).or(p.filter(|&n| n > 0)).or_else(|| selected["viewport"][k].as_u64()).unwrap_or(0);
     LiveMeta {
-        binding_id,
-        url,
-        title,
-        loading,
-        width,
-        height,
-        css_cursor,
-        is_browser_step_active,
+        binding_id: non_empty(&meta["binding_id"]).or_else(|| selected["binding_id"].as_str()).unwrap_or("").to_owned(),
+        target_id: non_empty(&meta["target_id"]).or_else(|| selected["target_id"].as_str()).unwrap_or("").to_owned(),
+        url: meta["url"].as_str().or_else(|| prev.map(|p| p.url.as_str())).or_else(|| active_tab.and_then(|t| t["url"].as_str())).unwrap_or("").to_owned(),
+        title: meta["title"].as_str().or_else(|| prev.map(|p| p.title.as_str())).or_else(|| active_tab.and_then(|t| t["title"].as_str())).unwrap_or("").to_owned(),
+        loading: meta["loading"].as_bool().unwrap_or_else(|| prev.is_some_and(|p| p.loading)),
+        width: dim("width", prev.map(|p| p.width)),
+        height: dim("height", prev.map(|p| p.height)),
+        css_cursor: non_empty(&meta["css_cursor"]).or_else(|| prev.map(|p| p.css_cursor.as_str()).filter(|s| !s.is_empty())).unwrap_or("default").to_owned(),
+        is_browser_step_active: meta["is_browser_step_active"].as_bool().unwrap_or(false),
     }
 }
 
-fn live_envelope(kind: &str, mut fields: Value) -> Value {
-    fields["kind"] = json!(kind);
-    fields
-}
-
 fn live_meta_envelope(meta: &LiveMeta) -> Value {
-    live_envelope("meta", json!({
-        "bindingId": meta.binding_id,
-        "url": meta.url,
-        "title": meta.title,
-        "loading": meta.loading,
-        "width": meta.width,
-        "height": meta.height,
-        "cssCursor": meta.css_cursor,
-        "isBrowserStepActive": meta.is_browser_step_active,
-    }))
+    json!({"kind":"meta","bindingId":meta.binding_id,"targetId":meta.target_id,"url":meta.url,"title":meta.title,
+        "loading":meta.loading,"width":meta.width,"height":meta.height,"cssCursor":meta.css_cursor,"isBrowserStepActive":meta.is_browser_step_active})
 }
 
 fn live_pointer_envelope(meta: &Value) -> Value {
-    live_envelope("pointer", json!({
-        "cursor": meta["agent_cursor"],
-        "isBrowserStepActive": meta["is_browser_step_active"].as_bool().unwrap_or(false),
-    }))
-}
-
-fn live_state_envelope(state: Value) -> Value {
-    live_envelope("state", json!({
-        "state": state,
-    }))
+    json!({"kind":"pointer","cursor":meta["agent_cursor"],"isBrowserStepActive":meta["is_browser_step_active"].as_bool().unwrap_or(false)})
 }
 
 fn has_connected_tab(selection: &Value) -> bool {
@@ -2235,11 +2017,18 @@ fn same_tab_after_navigation(
     previous: &Value,
     fresh: &Value,
     payload_binding: Option<&str>,
+    payload_target: Option<&str>,
 ) -> bool {
+    let fresh_target = fresh["target_id"].as_str().unwrap_or("");
+    if let Some(expected_target) = payload_target.filter(|s| !s.is_empty()) {
+        if fresh_target != expected_target {
+            return false;
+        }
+    }
     let Some(binding) = payload_binding.filter(|s| !s.is_empty()) else {
         return false;
     };
-    if fresh["binding_id"].as_str() == Some(binding) || matches_base(fresh, binding) {
+    if fresh["binding_id"].as_str() == Some(binding) {
         return true;
     }
     let prev_browser = previous["browser_id"].as_str().unwrap_or("");
@@ -2247,8 +2036,14 @@ fn same_tab_after_navigation(
     !prev_browser.is_empty()
         && !prev_target.is_empty()
         && fresh["browser_id"].as_str() == Some(prev_browser)
-        && fresh["target_id"].as_str() == Some(prev_target)
+        && fresh_target == prev_target
         && matches_base(previous, binding)
+}
+
+#[derive(Default)]
+struct WsInputSession {
+    client: Option<Client>,
+    authority: Option<(String, Value, u64)>,
 }
 
 fn refresh_input_selection(db: &Database, chat: &str, client: &mut Client, start: bool) -> io::Result<Value> {
@@ -2263,32 +2058,19 @@ fn refresh_input_selection(db: &Database, chat: &str, client: &mut Client, start
 fn dispatch_ws_input(
     db: &Database,
     chat: &str,
-    client_slot: &mut Option<Client>,
+    session: &mut WsInputSession,
     payload: &Value,
 ) -> io::Result<Value> {
     let action = payload["action"].as_str().unwrap_or("");
-    if !matches!(
-        action,
-        "click"
-            | "mousedown"
-            | "mouseup"
-            | "move"
-            | "wheel"
-            | "type"
-            | "press"
-            | "keyup"
-            | "resize"
-            | "layout"
-            | "auto_take"
-    ) {
+    if !matches!(action, "click" | "mousedown" | "mouseup" | "move" | "wheel" | "type" | "press" | "copy" | "resize" | "layout") {
         return Err(io::Error::other("Unsupported browser action"));
     }
-    let client = match client_slot.as_mut() {
+    let client = match session.client.as_mut() {
         Some(client) => client,
         None => {
             let fresh = connect_with_start(db, chat, "user", false)?;
-            *client_slot = Some(fresh);
-            client_slot.as_mut().unwrap()
+            session.client = Some(fresh);
+            session.client.as_mut().unwrap()
         }
     };
     if matches!(action, "resize" | "layout") {
@@ -2309,89 +2091,108 @@ fn dispatch_ws_input(
         }));
     }
     let payload_binding = payload["bindingId"].as_str();
+    let payload_target = payload["targetId"].as_str().filter(|s| !s.is_empty());
     let mut selected = match cached_selection(chat, payload_binding) {
         Some(selection) => selection,
-        None => {
-            refresh_input_selection(db, chat, client, false)?
-        }
+        None => refresh_input_selection(db, chat, client, false)?,
     };
-    if selected["binding_id"] != payload["bindingId"] {
-        if let Some(binding) = payload_binding.filter(|b| matches_base(&selected, b)) {
-            let _ = binding;
-        } else {
-            let fresh = match client.selection() {
-                Ok(s) => s,
-                Err(_) => {
-                    invalidate_selection_cache(chat);
-                    return Err(io::Error::other(
-                        "The browser view changed. Wait for the live preview and try again.",
-                    ));
-                }
-            };
-            cache_selection(chat, &fresh);
-            if same_tab_after_navigation(&selected, &fresh, payload_binding) {
-                selected = fresh;
-            } else {
+    let target_mismatch = payload_target.is_some_and(|t| selected["target_id"].as_str() != Some(t));
+    if selected["binding_id"] != payload["bindingId"] || target_mismatch {
+        let fresh = match client.selection() {
+            Ok(s) => s,
+            Err(_) => {
                 invalidate_selection_cache(chat);
                 return Err(io::Error::other(
                     "The browser view changed. Wait for the live preview and try again.",
                 ));
             }
+        };
+        cache_selection(chat, &fresh);
+        if same_tab_after_navigation(&selected, &fresh, payload_binding, payload_target) {
+            selected = fresh;
+        } else {
+            invalidate_selection_cache(chat);
+            return Err(io::Error::other(
+                "The browser view changed. Wait for the live preview and try again.",
+            ));
         }
     }
-    let auto_take = payload["autoTake"] == true || action == "auto_take";
+    let auto_take = payload["autoTake"] == true;
+    let passive_wheel = action == "wheel" && payload["inspect"] == true && !auto_take;
     let mut lease_acquired = false;
     let mut generation_synced = false;
-    let authority = match control(db, chat, &client.epoch)? {
-        Some((owner, authority)) if owner == "user" => {
-            if payload["controlGeneration"] != authority["generation"] {
-                generation_synced = true;
+    let now_ms = browser_client::milliseconds();
+    let cached_auth = session.authority.as_ref().and_then(|(epoch, auth, exp)| {
+        (*epoch == client.epoch && *exp > now_ms && payload["controlGeneration"] == auth["generation"])
+            .then(|| auth.clone())
+    });
+    let authority: Option<Value> = if let Some(auth) = cached_auth {
+        Some(auth)
+    } else {
+        match control(db, chat, &client.epoch)? {
+            Some((owner, authority)) if owner == "user" => {
+                if payload["controlGeneration"] != authority["generation"] {
+                    generation_synced = true;
+                }
+                session.authority = Some((client.epoch.clone(), authority.clone(), now_ms + 15_000));
+                Some(authority)
             }
-            authority
-        }
-        Some(_) => {
-            return Err(io::Error::other("The agent is using this browser"));
-        }
-        None if auto_take => {
-            let (_, authority) = claim(db, chat, "user", false)?;
-            crate::browser_user_session::began(chat, &selected);
-            if let Ok(Some(handoff)) = tab_handoff(db, chat, &selected) {
-                let _ = mark_handoff_taken(db, chat, &handoff, &authority);
+            Some(_) => {
+                session.authority = None;
+                return Err(io::Error::other("The agent is using this browser"));
             }
-            crate::ui_session_events::notify();
-            lease_acquired = true;
-            authority
-        }
-        None => {
-            return Err(io::Error::other("Take control before sending input"));
+            None if passive_wheel => {
+                session.authority = None;
+                None
+            }
+            None if auto_take => {
+                let (_, authority) = claim(db, chat, "user", false)?;
+                crate::browser_user_session::began(chat, &selected);
+                if let Ok(Some(handoff)) = tab_handoff(db, chat, &selected) {
+                    let _ = mark_handoff_taken(db, chat, &handoff, &authority);
+                }
+                crate::ui_session_events::notify();
+                lease_acquired = true;
+                session.authority = Some((client.epoch.clone(), authority.clone(), now_ms + 15_000));
+                Some(authority)
+            }
+            None => {
+                session.authority = None;
+                return Err(io::Error::other("Take control before sending input"));
+            }
         }
     };
-    if action == "auto_take" {
-        return Ok(json!({
-            "kind": "ack",
-            "ok": true,
-            "bindingId": selected["binding_id"],
-            "leaseAcquired": lease_acquired,
-            "controlGeneration": authority["generation"],
-        }));
-    }
     let command = build_panel_command(action, payload, &selected)?;
-    let params = panel_input_params(db, chat, &selected, &authority, command)?;
+    let params = panel_input_params(&selected, command);
     let result = client
-        .call("panel_action", params, Some(&authority))
-        .inspect_err(|_| invalidate_selection_cache(chat))?;
+        .call("panel_action", params, authority.as_ref())
+        .inspect_err(|err| {
+            invalidate_selection_cache(chat);
+            if matches!(
+                browser_error_code(err).as_deref(),
+                Some("control_authority_invalid" | "control_authority_required")
+            ) {
+                session.authority = None;
+            }
+        })?;
     let mut ack = json!({
         "kind": "ack",
         "ok": true,
         "bindingId": selected["binding_id"],
+        "targetId": selected["target_id"],
         "fileChooser": result["file_chooser"],
         "cssCursor": result["css_cursor"],
     });
+    if let Some(text) = result["clipboard"].as_str() {
+        ack["clipboard"] = json!(text);
+    }
     if lease_acquired {
         ack["leaseAcquired"] = json!(true);
-        ack["controlGeneration"] = authority["generation"].clone();
-    } else if auto_take || generation_synced {
-        ack["controlGeneration"] = authority["generation"].clone();
+        if let Some(auth) = &authority {
+            ack["controlGeneration"] = auth["generation"].clone();
+        }
+    } else if (auto_take || generation_synced) && authority.is_some() {
+        ack["controlGeneration"] = authority.as_ref().unwrap()["generation"].clone();
     }
     Ok(ack)
 }
@@ -2433,7 +2234,7 @@ fn attach_panel_files(db: &Database, chat: &str, request: &mut Request) -> io::R
         size = size.saturating_add(file.size);
     }
     if size > crate::ui_uploads::MAX_BYTES as u64 {
-        return Err(io::Error::other("Select files totaling 16 MiB or less."));
+        return Err(io::Error::other("Select files totaling 64 MiB or less."));
     }
 
     let mut client = connect(db, chat, "user")?;
@@ -2466,10 +2267,10 @@ fn attach_panel_files(db: &Database, chat: &str, request: &mut Request) -> io::R
     }
     let names: Vec<_> = upload.files.iter().map(|file| &file.name).collect();
     let batch_id = batch.path().file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?;
-    let params = panel_input_params(db, chat, &selected, &authority, json!({
+    let params = panel_input_params(&selected, json!({
         "action":"attach_files", "chooser_id":upload.chooser_id,
         "batch":batch_id, "names":names,
-    }))?;
+    }));
     client.call("panel_action", params, Some(&authority)).map_err(|error| {
         match browser_error_code(&error).as_deref() {
             Some("file_chooser_unavailable" | "browser_binding_changed" | "cdp_command_failed") =>
@@ -2482,7 +2283,10 @@ fn attach_panel_files(db: &Database, chat: &str, request: &mut Request) -> io::R
 }
 
 fn handle_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::Result<()> {
-    let mut client = take_pooled_client(chat, "user");
+    let mut session = WsInputSession {
+        client: take_pooled_client(chat, "user"),
+        authority: None,
+    };
     loop {
         let Some((opcode, data)) = stream.recv()? else {
             break;
@@ -2502,13 +2306,13 @@ fn handle_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::Result
                 let payload: Value = serde_json::from_str(&text)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid JSON"))?;
                 let id = payload.get("id").cloned();
-                let reply = ws_ack_envelope(id, dispatch_ws_input(db, chat, &mut client, &payload));
+                let reply = ws_ack_envelope(id, dispatch_ws_input(db, chat, &mut session, &payload));
                 stream.send(0x1, reply.to_string().as_bytes())?;
             }
             _ => {}
         }
     }
-    if let Some(client) = client {
+    if let Some(client) = session.client {
         return_pooled_client(chat, "user", client);
     }
     Ok(())
@@ -2579,8 +2383,7 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
                 ])
                 .to_string();
                 if last_state_fingerprint.as_deref() != Some(fp.as_str()) {
-                    let env = live_state_envelope(view_json);
-                    stream.send(0x1, env.to_string().as_bytes())?;
+                    stream.send(0x1, json!({"kind":"state","state":view_json}).to_string().as_bytes())?;
                     last_write = Instant::now();
                     last_state_push = Instant::now();
                     last_state_fingerprint = Some(fp);
@@ -2604,6 +2407,27 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
                 consecutive_errors = 0;
                 first = false;
                 seq = meta["sequence"].as_u64().unwrap_or(seq);
+
+                // Send updated frame geometry/metadata BEFORE pixels so the frontend
+                // maps pointer coordinates against the exact painted CSS viewport.
+                let next_meta = extract_live_meta(&meta, selected, last_meta.as_ref());
+                let mut nav_changed = false;
+                if last_meta.as_ref() != Some(&next_meta) {
+                    nav_changed = last_meta.as_ref().is_some_and(|prev| {
+                        prev.binding_id != next_meta.binding_id
+                            || (!next_meta.url.is_empty() && prev.url != next_meta.url)
+                    });
+                    if !next_meta.binding_id.is_empty()
+                        && selected["binding_id"].as_str() != Some(next_meta.binding_id.as_str())
+                    {
+                        selected["binding_id"] = json!(next_meta.binding_id);
+                    }
+                    let env = live_meta_envelope(&next_meta);
+                    stream.send(0x1, env.to_string().as_bytes())?;
+                    last_write = Instant::now();
+                    last_meta = Some(next_meta);
+                }
+
                 if let Some(bytes) = maybe_bytes {
                     stream.send(0x2, &bytes)?;
                     last_write = Instant::now();
@@ -2623,33 +2447,15 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
                     }
                 }
 
-                let next_meta = extract_live_meta(&meta, selected, last_meta.as_ref());
-                if last_meta.as_ref() != Some(&next_meta) {
-                    let nav_changed = last_meta.as_ref().is_some_and(|prev| {
-                        prev.binding_id != next_meta.binding_id
-                            || (!next_meta.url.is_empty() && prev.url != next_meta.url)
-                    });
-                    if !next_meta.binding_id.is_empty()
-                        && selected["binding_id"].as_str() != Some(next_meta.binding_id.as_str())
-                    {
-                        selected["binding_id"] = json!(next_meta.binding_id);
-                    }
-                    let env = live_meta_envelope(&next_meta);
-                    stream.send(0x1, env.to_string().as_bytes())?;
-                    last_write = Instant::now();
-                    last_meta = Some(next_meta);
-
-                    if nav_changed && last_state_push.elapsed() >= STATE_PUSH_MIN_INTERVAL {
-                        if let Ok(fresh) = client.selection() {
-                            cache_selection(chat, &fresh);
-                            *selected = fresh;
-                            if let Ok(view_json) = view(db, chat, client, selected.clone()) {
-                                let env = live_state_envelope(view_json);
-                                stream.send(0x1, env.to_string().as_bytes())?;
-                                last_write = Instant::now();
-                                last_state_push = Instant::now();
-                                last_state_fingerprint = None;
-                            }
+                if nav_changed && last_state_push.elapsed() >= STATE_PUSH_MIN_INTERVAL {
+                    if let Ok(fresh) = client.selection() {
+                        cache_selection(chat, &fresh);
+                        *selected = fresh;
+                        if let Ok(view_json) = view(db, chat, client, selected.clone()) {
+                            stream.send(0x1, json!({"kind":"state","state":view_json}).to_string().as_bytes())?;
+                            last_write = Instant::now();
+                            last_state_push = Instant::now();
+                            last_state_fingerprint = None;
                         }
                     }
                 }
@@ -2680,13 +2486,6 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
     }
 }
 
-fn respond_json(request: Request, result: io::Result<Value>) {
-    match result {
-        Ok(value) => server::response(request, 200, value),
-        Err(error) => server::response(request, 409, json!({"error":error.to_string()})),
-    }
-}
-
 pub(crate) fn handle(
     mut request: Request,
     db: &Database,
@@ -2695,10 +2494,6 @@ pub(crate) fn handle(
 ) -> io::Result<()> {
     if let Err(error) = crate::ui_uploads::root_path(db, chat) {
         server::response(request, 404, json!({"error":error.to_string()}));
-        return Ok(());
-    }
-    if request.method() == &Method::Get && name == "drafts" {
-        server::response(request, 200, json!({"drafts":[],"input_sent":false}));
         return Ok(());
     }
     let url = request.url().to_owned();
@@ -2718,105 +2513,22 @@ pub(crate) fn handle(
     }
     let binding =
         super::webui::form_decode(&super::webui::query(&url, "binding")).unwrap_or_default();
-    if request.method() == &Method::Post && name == "refresh-snapshot" {
-        let result = (|| -> io::Result<Value> {
-            let saved = crate::lean_browser::saved_mode(db, chat)
-                .filter(|v| v["transport"] == "applescript")
-                .ok_or_else(|| io::Error::other("No active AppleScript browser"))?;
-            let browser = browser_client::profiles::find(saved["mode"].as_str().unwrap_or("safari"))
-                .ok_or_else(|| io::Error::other("Browser is no longer available"))?;
-            let prior = saved["screenshot_path"].as_str().map(str::to_owned);
-            sync_applescript_browser(db, chat, &browser, true, prior)?;
-            state(db, chat)
-        })();
-        respond_json(request, result);
-        return Ok(());
-    }
-    if request.method() == &Method::Post && name == "paint" {
-        let payload = super::webui::body(&mut request)?;
-        let result = (|| -> io::Result<Value> {
-            let selection = if let Some(cached) = cached_selection(chat, payload["bindingId"].as_str()) {
-                cached
-            } else {
-                let mut client = take_pooled_client(chat, "user")
-                    .map_or_else(|| connect(db, chat, "user"), Ok)?;
-                let selection = refresh_input_selection(db, chat, &mut client, true)?;
-                return_pooled_client(chat, "user", client);
-                selection
-            };
-            matches(&selection, &payload["bindingId"])?;
-            if payload["displayed"] == false {
-                database(db)?
-                    .execute("DELETE FROM ui_browser_preview WHERE chat_id=? AND binding_id=?",
-                        params![chat, payload["bindingId"].as_str().unwrap_or("")])
-                    .map_err(io::Error::other)?;
-                return preview_status(db, chat, &selection);
-            }
-            if payload["displayed"] != true {
-                return Err(io::Error::other("A paint acknowledgment needs displayed=true or false"));
-            }
-            if selection["target_id"].as_str().is_none_or(str::is_empty) {
-                return Err(io::Error::other("No tab is selected"));
-            }
-            database(db)?
-                .execute(
-                    "INSERT INTO ui_browser_preview(chat_id,binding_id,painted_ms) VALUES (?,?,?)
-                     ON CONFLICT(chat_id) DO UPDATE SET binding_id=excluded.binding_id,painted_ms=excluded.painted_ms",
-                    params![chat, payload["bindingId"].as_str().unwrap_or(""), browser_client::milliseconds()],
-                ).map_err(io::Error::other)?;
-            preview_status(db, chat, &selection)
-        })();
-        respond_json(request, result);
-        return Ok(());
-    }
-    if request.method() == &Method::Get && matches!(name, "frame" | "stream") {
-        let setup = (|| -> io::Result<_> {
+    if request.method() == &Method::Get && name == "frame" {
+        let bytes = (|| -> io::Result<Vec<u8>> {
             let mut client = connect(db, chat, "user")?;
             let selected = client.selection()?;
             matches(&selected, &json!(binding))?;
-            Ok((client, selected))
+            client.frame(&selected)
         })();
-        let (mut client, selected) = match setup {
-            Ok(value) => value,
-            Err(error) => {
-                server::response(request, 409, json!({"error":error.to_string()}));
-                return Ok(());
+        match bytes {
+            Ok(bytes) => {
+                let _ = request.respond(
+                    Response::from_data(bytes)
+                        .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
+                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+                );
             }
-        };
-        if name == "frame" {
-            let bytes = match client.frame(&selected) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    server::response(request, 409, json!({"error":error.to_string()}));
-                    return Ok(());
-                }
-            };
-            let _ = request.respond(
-                Response::from_data(bytes)
-                    .with_header(Header::from_bytes("Content-Type", "image/jpeg").unwrap())
-                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-            );
-        } else {
-            let viewport = super::webui::query(&url, "viewport");
-            let mut frames = Frames {
-                client,
-                selected,
-                viewport,
-                first: true,
-                sequence: 0,
-            };
-            let mut writer = request.into_stream_writer(
-                200,
-                &[
-                    ("Content-Type", "multipart/x-mixed-replace; boundary=kageha-frame"),
-                    ("Cache-Control", "no-store"),
-                    ("X-Accel-Buffering", "no"),
-                ],
-            );
-            return match frames.write_stream(&mut writer) {
-                Err(error) if server::client_disconnected(&error) => Ok(()),
-                result => result,
-            };
+            Err(error) => server::response(request, 409, json!({"error": error.to_string()})),
         }
         return Ok(());
     }
@@ -2824,13 +2536,6 @@ pub(crate) fn handle(
         state(db, chat)
     } else if request.method() == &Method::Post && name == "attach-files" {
         attach_panel_files(db, chat, &mut request)
-    } else if request.method() == &Method::Post && name == "visible" {
-        let payload = super::webui::body(&mut request)?;
-        let binding = payload["bindingId"].as_str()
-            .ok_or_else(|| io::Error::other("browser_binding_changed"))?;
-        connect(db, chat, "user").and_then(|mut client| client.call(
-            "note_private_browser_view", json!({"binding_id":binding}), None,
-        ))
     } else if request.method() == &Method::Post {
         let payload = super::webui::body(&mut request)?;
         operation(db, chat, name, &payload)
@@ -2904,31 +2609,6 @@ mod preview_tests {
 
 
     #[test]
-    fn preview_resets_its_cursor_once_after_a_dropped_connection() {
-        let mut reads = Vec::new();
-        let frame = read_preview_frame(81, 1500, |sequence, wait| {
-            reads.push((sequence, wait));
-            if sequence == 0 {
-                Ok((Some(vec![1]), 1, 800, 600))
-            } else {
-                Err(io::Error::other(r#"{"error_code":"cdp_disconnected"}"#))
-            }
-        }).unwrap();
-        assert_eq!(reads, [(81, 1500), (0, 4000)]);
-        assert_eq!(frame, (Some(vec![1]), 1, 800, 600));
-
-        for (code, expected_reads) in [("cdp_disconnected", 2), ("browser_binding_changed", 1)] {
-            let mut reads = 0;
-            let error = read_preview_frame(81, 1500, |_, _| {
-                reads += 1;
-                Err(io::Error::other(json!({"error_code":code}).to_string()))
-            }).unwrap_err();
-            assert_eq!(reads, expected_reads);
-            assert!(error.to_string().contains(code));
-        }
-    }
-
-    #[test]
     fn panel_switch_steers_only_the_current_run_in_the_same_chat() {
         use kageha_runtime::lifecycle::RunStore;
         let temp = tempfile::tempdir().unwrap();
@@ -2979,30 +2659,6 @@ mod preview_tests {
     }
 
     #[test]
-    fn panel_passes_the_submission_only_for_input_on_the_taken_verification_tab() {
-        let connection = test_connection(false);
-        let selection = json!({"browser_id":"browser","profile":"private","target_id":"apply"});
-        let record = json!({"identity":handoff_target(&selection),"kind":"verification",
-            "outcome_id":"apply-outcome","request_id":"submit-receipt"});
-        connection.execute("INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state)
-             VALUES ('chat','turn','verification','handoff',?,'waiting')", [record.to_string()]).unwrap();
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let authority = json!({"generation":7});
-        let params = |selected: &Value, authority: &Value, action: &str| {
-            panel_input_params(&db, "chat", selected, authority, json!({"action":action})).unwrap()
-        };
-        assert!(params(&selection, &authority, "type")["verification_request_id"].is_null());
-        let handoff = tab_handoff(&db, "chat", &selection).unwrap().unwrap();
-        mark_handoff_taken(&db, "chat", &handoff, &authority).unwrap();
-        assert_eq!(params(&selection, &authority, "type")["verification_request_id"], "submit-receipt");
-        assert!(params(&selection, &authority, "navigate")["verification_request_id"].is_null());
-        assert!(params(&selection, &json!({"generation":8}), "type")["verification_request_id"].is_null());
-        let mut other = selection.clone();
-        other["target_id"] = json!("other");
-        assert!(params(&other, &authority, "type")["verification_request_id"].is_null());
-    }
-
-    #[test]
     fn managed_panel_choice_fences_the_active_turn() {
         let connection = test_connection(true);
         connection.execute_batch("CREATE TABLE native_chat_turns(chat_id,request_id,status);
@@ -3040,49 +2696,8 @@ mod preview_tests {
 
     #[test]
     fn signed_in_choices_do_not_depend_on_launcher_environment() {
-        let profiles=available_profiles(&json!({}));
+        let profiles=available_profiles(&json!({}), &[]);
         for name in ["private","chrome","comet"] {assert!(profiles.iter().any(|profile|profile==name));}
-    }
-
-    #[test]
-    fn displayed_preview_requires_fresh_evidence_for_the_current_binding() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        initialize(&connection).unwrap();
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let selected = json!({"binding_id": "epoch:tab:1", "target_id": "original"});
-        assert_eq!(preview_status(&db, "chat", &selected).unwrap()["displayed"], false);
-        let now = browser_client::milliseconds();
-        for (binding, at, expected) in [
-            ("epoch:tab:1", now, true),
-            ("epoch:other:2", now, false),
-            ("epoch:tab:1", now - 16000, false),
-            ("epoch:tab:1", now + 60000, false),
-        ] {
-            db.lock().unwrap().execute(
-                "INSERT OR REPLACE INTO ui_browser_preview(chat_id,binding_id,painted_ms) VALUES (?,?,?)",
-                params!["chat", binding, at],
-            ).unwrap();
-            assert_eq!(preview_status(&db, "chat", &selected).unwrap()["displayed"], expected);
-            assert_eq!(preview_status(&db, "another-chat", &selected).unwrap()["displayed"], false);
-        }
-    }
-
-    #[test]
-    fn opening_a_page_without_a_connected_browser_fails_with_a_specific_non_retryable_error() {
-        let detail = |selection: Value| -> Value {
-            let error = require_connected(&selection).unwrap_err();
-            serde_json::from_str(&error.to_string()).unwrap()
-        };
-        let comet = detail(json!({"profile":"comet","browser_id":null,"binding_id":"b:1"}));
-        assert_eq!(comet["error_code"], "browser_profile_disconnected");
-        assert_eq!(comet["retryable"], false);
-        let text = comet["summary"].as_str().unwrap();
-        assert!(text.contains("nothing was sent") && text.contains("Browser panel"), "{text}");
-        // An empty id is the same as no browser.
-        assert_eq!(detail(json!({"profile":"private","browser_id":""}))["error_code"], "browser_not_connected");
-        assert!(detail(json!({"profile":"private"}))["summary"].as_str().unwrap().contains("browser(action='status')"));
-        // A connected browser passes.
-        assert!(require_connected(&json!({"profile":"comet","browser_id":"d0d6"})).is_ok());
     }
 
     #[test]
@@ -3106,8 +2721,9 @@ mod preview_tests {
         assert_eq!(wheel, json!({"action": "wheel", "x": 5, "y": 6, "delta_x": 0, "delta_y": 120, "modifiers": 2}));
         let dbl = build_panel_command("click", &json!({"x": 5, "y": 6, "button": "right", "clickCount": 2}), &selected).unwrap();
         assert_eq!(dbl, json!({"action": "click", "x": 5, "y": 6, "button": "right", "click_count": 2}));
-        let keyup = build_panel_command("keyup", &json!({"key": "Shift"}), &selected).unwrap();
-        assert_eq!(keyup, json!({"action": "keyup", "key": "Shift"}));
+        assert_eq!(build_panel_command("copy", &json!({}), &selected).unwrap(), json!({"action": "copy"}));
+        assert!(build_panel_command("cut", &json!({}), &selected).is_err());
+        assert!(build_panel_command("keyup", &json!({"key": "Shift"}), &selected).is_err());
     }
 
     #[test]
@@ -3131,12 +2747,14 @@ mod preview_tests {
         let resize = ws_layout_command("resize", &json!({"width": 960, "height": 720, "dpr": 2.0})).unwrap();
         assert_eq!(resize, json!({"action": "layout", "size": {"width": 960, "height": 720, "dpr": 2.0, "mobile": false}}));
 
-        // Same-tab navigation bumps binding revision while preserving browser_id + target_id.
-        let prev = json!({"binding_id": "epoch:b1:t1:1", "browser_id": "b1", "target_id": "t1"});
-        let fresh_same_tab = json!({"binding_id": "epoch:b1:t1:2", "browser_id": "b1", "target_id": "t1"});
-        let fresh_other_tab = json!({"binding_id": "epoch:b1:t2:2", "browser_id": "b1", "target_id": "t2"});
-        assert!(same_tab_after_navigation(&prev, &fresh_same_tab, Some("epoch:b1:t1:1")));
-        assert!(!same_tab_after_navigation(&prev, &fresh_other_tab, Some("epoch:b1:t1:1")));
+        // Same-tab navigation bumps binding revision while preserving browser_id + target_id;
+        // cross-tab input must be rejected even if the base binding matches.
+        let prev = json!({"binding_id": "epoch:b1:1", "browser_id": "b1", "target_id": "t1"});
+        let fresh_same_tab = json!({"binding_id": "epoch:b1:2", "browser_id": "b1", "target_id": "t1"});
+        let fresh_other_tab = json!({"binding_id": "epoch:b1:2", "browser_id": "b1", "target_id": "t2"});
+        assert!(same_tab_after_navigation(&prev, &fresh_same_tab, Some("epoch:b1:1"), Some("t1")));
+        assert!(!same_tab_after_navigation(&prev, &fresh_other_tab, Some("epoch:b1:1"), Some("t1")));
+        assert!(!same_tab_after_navigation(&prev, &fresh_other_tab, Some("epoch:b1:1"), None));
 
         // Live-ws envelopes preserve exact wire keys.
         let meta = extract_live_meta(
@@ -3313,5 +2931,51 @@ mod preview_tests {
             .query_row("SELECT state FROM ui_browser_handoffs WHERE id='h-defer'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(state, "deferred");
+    }
+
+    #[test]
+    fn taken_handoff_does_not_auto_return_when_lease_expires() {
+        let connection = test_connection(false);
+        let expired_ms = browser_client::milliseconds().saturating_sub(5_000);
+        let auth = json!({"generation": 7, "grant_id": "g7"});
+        connection
+            .execute(
+                "INSERT INTO ui_browser_control(chat_id,epoch,owner,authority,expires_ms) VALUES ('chat','ep','user',?,?)",
+                params![auth.to_string(), expired_ms],
+            )
+            .unwrap();
+        let target = json!({"identity":{"browser":"b","profile":"chrome","tab":"t1"},"kind":"session","offered_turn":"turn-1"});
+        connection
+            .execute(
+                "INSERT INTO ui_browser_handoffs(chat,turn,call_id,id,target,state,generation) VALUES ('chat','turn-1','session:t1','h-durable',?,'taken','7')",
+                [target.to_string()],
+            )
+            .unwrap();
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        let cancel = AtomicBool::new(false);
+        let outcome = wait_for_handoff(&db, "chat", "h-durable", &cancel, Duration::from_millis(600)).unwrap();
+        assert!(outcome.is_none(), "taken handoff must stay waiting for explicit Hand Back");
+        let conn = database(&db).unwrap();
+        let state: String = conn
+            .query_row("SELECT state FROM ui_browser_handoffs WHERE id='h-durable'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "taken");
+    }
+
+    #[test]
+    fn presentation_state_tracks_window_and_applescript_takeover() {
+        let connection = test_connection(false);
+        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
+        assert!(!applescript_user_control(&db, "chat"));
+        set_presentation_state(
+            &db,
+            "chat",
+            json!({"presentation": "window", "applescript_user": true, "mode": "safari"}),
+        );
+        assert!(applescript_user_control(&db, "chat"));
+        assert_eq!(presentation_state(&db, "chat")["presentation"], "window");
+        clear_presentation_state(&db, "chat");
+        assert!(!applescript_user_control(&db, "chat"));
+        assert!(presentation_state(&db, "chat").is_null());
     }
 }

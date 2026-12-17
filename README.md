@@ -32,7 +32,43 @@ Created and maintained by [Rakesh Pandey](https://github.com/veerupandey).
 
 ## Quick start
 
-### Option 1 — Prebuilt release (recommended)
+### Option 1 — One-line installer (recommended)
+
+Detects your OS and architecture (Apple silicon macOS, including Rosetta 2, or Ubuntu 24.04 Linux x64), downloads and SHA-256 verifies the matching release, installs a `kageha` launcher command, and checks optional capabilities (Chrome/Chromium, `bubblewrap`, Codex CLI):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/veerupandey/kageha/main/install.sh | sh
+```
+
+Then start Kageha and connect a model provider in **Settings → Models**:
+
+```sh
+kageha open    # Desktop: starts Kageha, opens your browser, and copies the access token
+# or on headless Linux:
+kageha start   # Run `kageha token` in a second terminal to print the sign-in token
+```
+
+Useful installer options:
+- `--configure-llm` — optionally configure an LLM provider interactively during install (OpenAI-compatible endpoints like Ollama/vLLM/OpenRouter/LiteLLM, OpenAI, Anthropic, or Gemini)
+- `--llm-provider`, `--llm-base-url`, `--llm-model`, `--llm-test` (with `KAGEHA_LLM_API_KEY` env var) — configure an OpenAI- or Anthropic-compatible endpoint headlessly in one command (or pass `--llm-only` to configure an existing install)
+- `--version v0.2.0` — install a specific release tag
+- `--from-source` — build and install locally (useful on Intel macOS, Linux ARM64, or older glibc distros)
+- `--check-only` — inspect OS detection and local readiness without installing
+- `--uninstall` — remove installed binaries while keeping your data in `~/.kageha-local`
+
+Example one-shot install with an OpenAI-compatible endpoint (e.g. Ollama or OpenRouter):
+
+```sh
+# Local Ollama (no API key needed; model auto-discovered if --llm-model is omitted)
+curl -fsSL https://raw.githubusercontent.com/veerupandey/kageha/main/install.sh | sh -s -- \
+  --llm-provider ollama --llm-base-url http://127.0.0.1:11434/v1 --llm-model qwen2.5:14b --llm-test
+
+# Hosted OpenAI-compatible gateway
+KAGEHA_LLM_API_KEY="sk-..." curl -fsSL https://raw.githubusercontent.com/veerupandey/kageha/main/install.sh | sh -s -- \
+  --llm-provider openrouter --llm-base-url https://openrouter.ai/api/v1 --llm-model openai/gpt-4.1
+```
+
+### Option 2 — Manual download from GitHub Releases
 
 1. **Download the release** for your platform from [Kageha releases](https://github.com/veerupandey/kageha/releases) (`kageha-macos-arm64.dmg` / `kageha-macos-arm64.tar.gz` for Apple silicon, or `kageha-linux-x64.tar.gz` for Ubuntu 24.04 x64).
 2. **Start Kageha:**
@@ -43,7 +79,7 @@ Created and maintained by [Rakesh Pandey](https://github.com/veerupandey).
 
 See [docs/SETUP.md](docs/SETUP.md) for checksum verification, headless setup, and macOS Privacy & Security permissions.
 
-### Option 2 — Build from source
+### Option 3 — Build from source
 
 Requires stable **Rust** (`cargo`), **Node.js 24** (`npm`), **Git**, and **OpenSSL** (plus Xcode Command Line Tools on macOS for native Computer Use).
 
@@ -76,14 +112,14 @@ The workspace listens on `http://127.0.0.1:8788` and writes its sign-in token to
 
 | Surface | What it does |
 | --- | --- |
-| **Autonomous agent loop** | Executes multi-step tasks in Rust (`kageha-loop` + `kageha-runtime`), tracks live task plans, recovers from routine failures, and pauses only at real human boundaries. |
+| **Autonomous agent loop** | Executes multi-step tasks in Rust (`kageha-loop` + `kageha-runtime`) in **Freehand**, **Guided**, or **Lean** harness modes, tracks live task plans and prompt-cache/token usage, recovers from routine failures, and pauses only at real human boundaries. |
 | **Parallel multi-tab browser** | Runs `headless`, `private`, or discovered signed-in browsers (Chrome, Comet, Brave, Arc, Safari, Edge) via `kageha-browser`. Subagents claim independent tabs with live streaming, per-tab **Take Over**, and automatic LRU idle cleanup. |
 | **Native Computer Use** | Controls macOS apps (Accessibility, Screen Recording, Input Monitoring) or Linux X11/Xvfb windows with live streaming and instant user takeover. |
 | **Remote Linux VMs (SSH)** | 1-click setup in **Settings → Remote VMs** (**Fetch key** to pin Ed25519 host keys, **Test**, and switch VMs in the thread header) for remote shell, background jobs, remote Chromium browser, and live X11 GUI desktop control. |
-| **Interactive Preview & Canvas** | Opens generated HTML apps, SVG charts, Markdown briefs, and rich interactive boards right beside the chat thread. |
+| **Files, Preview & Canvas** | Opens images, GIFs, MP4/WebM videos, audio, PDFs, HTML, and source files in **Files**, serves live static/dev web apps in **Preview**, and renders interactive boards and charts in **Canvas**. |
 | **Image & media generation** | Built-in `generate_image` supporting **Gemini Nano Banana 3.0** (`gemini-nano-banana-3`), OpenAI Image, and Codex Image with automatic provider failover, plus `text_to_speech` and `transcribe_audio`. |
 | **Cross-thread continuity** | Maintains bounded global and per-session memory (`Knowledge → Memory`) with background consolidation and automatic context compaction. |
-| **Multi-provider routing & failover** | Supports ChatGPT/Codex (multiple named accounts), OpenAI, Anthropic, Gemini, and compatible endpoints with automatic fallback on rate limits or transient outages. |
+| **Multi-provider routing & failover** | Supports ChatGPT/Codex (multiple named accounts), OpenAI, Anthropic, Gemini, Z.ai, LM Studio, and compatible endpoints with provider-diversified automatic fallback and live model switching on **Continue**. |
 | **Inline human-in-the-loop** | Structured single-select, multi-select, and quick-option question cards (each with an automatic inline **Other** custom-text option), plus approval gates for sensitive actions. |
 | **Integrations, MCP & schedules** | Connects Gmail, Google Calendar/Drive, GitHub, Telegram, Twilio voice, custom MCP servers, reusable skills, and recurring scheduled runs. |
 
@@ -108,7 +144,8 @@ Kageha keeps your workspaces, credentials, and run state on the machine that run
 ## Documentation
 
 - [Setup guide](docs/SETUP.md) — downloads, checksums, provider sign-in, and macOS packaging
-- [Using Kageha](docs/USAGE.md) — chats, plans, files, approvals, and skills
+- [Using Kageha](docs/USAGE.md) — chats, harness modes, plans, files, approvals, and skills
+- [Codex runtime](docs/CODEX_RUNTIME.md) — ChatGPT/Codex CLI sign-in, multi-account setup, and turn reuse
 - [Architecture](docs/ARCHITECTURE.md) — Rust host, runtime loop, storage, and security model
 - [Browser architecture](docs/BROWSER.md) — `headless`, `private`, and signed-in browser modes
 - [Agents & teams](docs/AGENTS.md) — specialist personas, parallel delegation, and workspaces

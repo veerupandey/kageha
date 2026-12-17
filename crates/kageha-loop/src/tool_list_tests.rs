@@ -571,12 +571,15 @@ fn remote_skill_install_respects_configured_permissions() {
     for name in ["skill_search", "skill_preview", "skill_install", "skill_status"] {
         assert!(names(&tools.specs()).contains(&name));
     }
-    let mut worker = fixture.tools();
-    worker.depth = 1;
-    assert!(!names(&worker.specs()).contains(&"skill_install"));
+    let mut full_worker = fixture.tools();
+    full_worker.depth = 1;
+    assert!(names(&full_worker.specs()).contains(&"skill_install"));
 
-    // Ask mode prompts and obeys user denial.
+    // Ask mode prompts, denies workers, and obeys user denial.
     journal.set_profile(CHAT, PermissionProfile::Ask).unwrap();
+    let mut ask_worker = fixture.tools();
+    ask_worker.depth = 1;
+    assert!(!names(&ask_worker.specs()).contains(&"skill_install"));
     let call = json!({"id":"deny-import","name":"skill_install","arguments":{"preview_id":id}});
     let denied = std::thread::scope(|scope| {
         let running = scope.spawn(|| fixture.tools().invoke(&call));

@@ -65,7 +65,7 @@ kageha agent create researcher \
 kageha agent create job-hunter \
   --name "Job Hunter" \
   --avatar "💼" \
-  --prompt "You find and apply to senior AI engineering jobs for Rakesh." \
+  --prompt "You find and summarize relevant senior AI engineering roles for the owner." \
   --skill job-apply \
   --restrict-to-pinned
 

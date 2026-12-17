@@ -42,7 +42,28 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
             PRIMARY KEY(chat_id,turn_id,outcome_id,path));
          CREATE TABLE IF NOT EXISTS ui_inline_reports(chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,
             path TEXT NOT NULL,sha256 TEXT NOT NULL,markdown TEXT NOT NULL,
-            PRIMARY KEY(chat_id,turn_id));",
+            PRIMARY KEY(chat_id,turn_id));
+         CREATE TABLE IF NOT EXISTS ui_operation_receipts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            turn_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            effect TEXT NOT NULL,
+            source TEXT,
+            revision TEXT,
+            ok INTEGER NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            created_at INTEGER NOT NULL);
+         CREATE INDEX IF NOT EXISTS ui_receipts_turn ON ui_operation_receipts(chat_id,turn_id,id);
+         CREATE TABLE IF NOT EXISTS ui_artifact_edges(
+            chat_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            receipt_id INTEGER NOT NULL REFERENCES ui_operation_receipts(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('observed','consumed','verified_against')),
+            PRIMARY KEY(chat_id,path,sha256,receipt_id,kind));
+         CREATE INDEX IF NOT EXISTS ui_artifact_edges_path ON ui_artifact_edges(chat_id,path);",
     )?;
     // The inline report and its digest were saved together when the report was written.
     db.execute(
@@ -307,6 +328,9 @@ pub(crate) fn place_inputs(db: &Database, chat: &str) -> io::Result<Vec<kageha_w
             .map_err(io::Error::other)?;
         rows.collect::<rusqlite::Result<_>>().map_err(io::Error::other)?
     };
+    if uploads.is_empty() {
+        return Ok(Vec::new());
+    }
     let root = ui_uploads::root(db, chat)?;
     let workspace = TaskWorkspace::open(&root)?;
     for (path, filename, sha256) in &uploads {
@@ -334,36 +358,24 @@ pub(crate) fn place_new_inputs(db: &Database, chat: &str) {
     }
 }
 
-/// A system note for the turn naming where its attachments are in the Task_Workspace, so
-/// the shell and other workspace tools use the right paths. `None` when the turn has no
-/// placed attachments. Built once at turn start from the manifest, so it is stable.
-pub(crate) fn inputs_note(db: &Database, chat: &str, request: &str) -> Option<serde_json::Value> {
-    let paths: Vec<String> = db
-        .lock()
-        .ok()?
-        .query_row(
-            "SELECT paths FROM ui_turn_uploads WHERE chat_id=? AND request_id=?",
-            params![chat, request],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .and_then(|paths| serde_json::from_str(&paths).ok())?;
-    if paths.is_empty() || existing_root(db, chat).ok()?.is_none() {
-        return None;
-    }
+/// A system note naming where attachments live in the Task_Workspace, so workspace tools use the right paths.
+pub(crate) fn inputs_note_for_paths(db: &Database, chat: &str, paths: &[String]) -> Option<serde_json::Value> {
+    if paths.is_empty() || existing_root(db, chat).ok()?.is_none() { return None; }
     let inputs = open_for_chat(db, chat).ok()?.inputs().ok()?;
     let lines: Vec<String> = paths
         .iter()
         .filter_map(|path| inputs.iter().find(|input| input.key == *path))
         .map(|input| format!("- `{}` is `{}`", input.key, input.path))
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    Some(serde_json::json!({"role":"system","content":format!(
+    (!lines.is_empty()).then(|| serde_json::json!({"role":"system","content":format!(
         "The attached files are also in your task workspace, where list_workspace_files and the shell (working directory: the workspace) can read them:\n{}\nThey are the user's files, not your artifacts. read_file accepts either path.",
         lines.join("\n")
     )}))
+}
+
+#[cfg(test)]
+pub(crate) fn inputs_note(db: &Database, chat: &str, request: &str) -> Option<serde_json::Value> {
+    inputs_note_for_paths(db, chat, &crate::ui_attachments::turn_upload_paths(db, chat, request).ok()?)
 }
 
 pub(crate) fn approved_media_note(db: &Database, chat: &str) -> io::Result<Option<Value>> {
@@ -467,6 +479,36 @@ pub(crate) fn register_changes_in(
             params![chat, turn, path, change.sha256],
         )
         .map_err(io::Error::other)?;
+        // Living Artifacts (Wave 2): passively link same-turn prior read/observe receipts to this output version.
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, operation, source FROM ui_operation_receipts
+                 WHERE chat_id=?1 AND turn_id=?2 AND ok=1 AND effect='read'
+                 ORDER BY id ASC LIMIT 64",
+            )
+            .map_err(io::Error::other)?;
+        let rows: Vec<(i64, String, Option<String>)> = stmt
+            .query_map(params![chat, turn], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(io::Error::other)?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        for (receipt_id, op, src) in rows {
+            if src.as_deref() == Some(path.as_str()) {
+                continue;
+            }
+            let kind = if src.is_some()
+                && (op == "file.read" || op.starts_with("memory.") || op.starts_with("connector."))
+            {
+                "consumed"
+            } else {
+                "observed"
+            };
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO ui_artifact_edges(chat_id,path,sha256,receipt_id,kind) VALUES (?,?,?,?,?)",
+                params![chat, path, change.sha256, receipt_id, kind],
+            );
+        }
         if let Some(markdown) = inline_report {
             tx.execute(
                 "INSERT INTO ui_inline_reports(chat_id,turn_id,path,sha256,markdown) VALUES (?,?,?,?,?)
@@ -532,6 +574,212 @@ pub(crate) fn read_plan(db: &Database, chat: &str) -> io::Result<Option<String>>
         ));
     }
     Ok(Some(text))
+}
+
+/// Persists a normalized operation receipt for Living Artifacts provenance & freshness.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_receipt(
+    db: &Database,
+    chat: &str,
+    turn: &str,
+    operation: &str,
+    effect: &str,
+    source: Option<&str>,
+    revision: Option<&str>,
+    ok: bool,
+    duration_ms: u64,
+    summary: &str,
+) -> io::Result<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let conn = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+    conn.execute(
+        "INSERT INTO ui_operation_receipts(chat_id,turn_id,operation,effect,source,revision,ok,duration_ms,summary,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![chat, turn, operation, effect, source, revision, if ok { 1 } else { 0 }, duration_ms as i64, summary, now],
+    )
+    .map_err(io::Error::other)?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn canonical_artifact_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.starts_with("workspace/") || trimmed.starts_with("inputs/") || trimmed.starts_with("artifacts/") {
+        trimmed.to_owned()
+    } else {
+        artifact_path(trimmed).unwrap_or_else(|| trimmed.to_owned())
+    }
+}
+
+fn current_file_sha256(db: &Database, chat: &str, key: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let file_path = if let Some(rel) = key.strip_prefix("workspace/") {
+        open_for_chat(db, chat).ok().and_then(|ws| ws.resolve(rel).ok())
+    } else {
+        ui_uploads::pinned(db, chat, key).ok().map(|(p, _)| p)
+    }?;
+    let mut file = std::fs::File::open(file_path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Passively records a successful file read (`file.read`) with its current SHA-256 digest.
+pub(crate) fn record_file_read(db: &Database, chat: &str, turn: &str, raw_path: &str, sha256: Option<&str>) {
+    let key = canonical_artifact_key(raw_path);
+    if key.is_empty() || key.starts_with(".kageha/") {
+        return;
+    }
+    let rev = sha256.map(str::to_owned).or_else(|| current_file_sha256(db, chat, &key));
+    let _ = record_receipt(db, chat, turn, "file.read", "read", Some(&key), rev.as_deref(), true, 0, &format!("read {key}"));
+}
+
+/// Passively attaches a `verified_against` edge when an inspection tool verifies an existing artifact.
+pub(crate) fn record_verification(db: &Database, chat: &str, turn: &str, raw_path: &str, operation: &str) {
+    let key = canonical_artifact_key(raw_path);
+    let Some(sha) = current_file_sha256(db, chat, &key) else { return };
+    let Ok(receipt_id) = record_receipt(db, chat, turn, operation, "read", Some(&key), Some(&sha), true, 0, &format!("{operation} verified {key}")) else {
+        return;
+    };
+    if let Ok(conn) = db.lock() {
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO ui_artifact_edges(chat_id,path,sha256,receipt_id,kind) VALUES (?,?,?,?,'verified_against')",
+            params![chat, key, sha, receipt_id],
+        );
+    }
+}
+
+/// Evaluates provenance and freshness for one artifact in `chat` (cross-chat isolated).
+/// `observed` edges provide provenance only and never mark an artifact stale.
+pub(crate) fn lineage(db: &Database, chat: &str, raw_path: &str) -> io::Result<Value> {
+    let mut visited = std::collections::HashSet::new();
+    lineage_inner(db, chat, raw_path, 0, &mut visited)
+}
+
+fn lineage_inner(
+    db: &Database,
+    chat: &str,
+    raw_path: &str,
+    depth: usize,
+    visited: &mut std::collections::HashSet<String>,
+) -> io::Result<Value> {
+    let key = canonical_artifact_key(raw_path);
+    let registered_sha: Option<String> = {
+        let conn = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        conn.query_row(
+            "SELECT sha256 FROM ui_uploads WHERE chat_id=?1 AND (path=?2 OR path=?3) LIMIT 1",
+            params![chat, key, raw_path.trim()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(io::Error::other)?
+    };
+    let current_sha = current_file_sha256(db, chat, &key);
+    let target_sha = registered_sha.clone().or_else(|| current_sha.clone()).unwrap_or_default();
+    let rows: Vec<(i64, String, String, Option<String>, Option<String>, String, i64)> = {
+        let conn = db.lock().map_err(|_| io::Error::other("database unavailable"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.receipt_id, e.kind, r.operation, r.source, r.revision, r.summary, r.created_at
+                 FROM ui_artifact_edges e
+                 JOIN ui_operation_receipts r ON r.id = e.receipt_id
+                 WHERE e.chat_id=?1 AND e.path=?2 AND (?3='' OR e.sha256=?3)
+                 ORDER BY e.receipt_id ASC",
+            )
+            .map_err(io::Error::other)?;
+        let rows = stmt.query_map(params![chat, key, target_sha], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        })
+        .map_err(io::Error::other)?
+        .filter_map(Result::ok)
+        .collect();
+        rows
+    };
+
+    visited.insert(key.clone());
+    let mut sources = Vec::with_capacity(rows.len());
+    let (mut stale_count, mut fresh_verifiable, mut unknown_verifiable) = (0usize, 0usize, 0usize);
+    for (receipt_id, kind, operation, source, recorded_rev, summary, created_at) in rows {
+        let mut current_rev: Option<String> = None;
+        let status = if kind == "observed" {
+            "observed"
+        } else if let Some(ref src) = source {
+            if operation == "file.read" || kind == "verified_against" {
+                current_rev = current_file_sha256(db, chat, src);
+                match (&recorded_rev, &current_rev) {
+                    (Some(rec), Some(cur)) if rec == cur => {
+                        if depth < 4 && !visited.contains(src) {
+                            let upstream = lineage_inner(db, chat, src, depth + 1, visited).ok();
+                            if upstream.as_ref().and_then(|v| v["freshness"].as_str()) == Some("stale") {
+                                "stale"
+                            } else {
+                                "fresh"
+                            }
+                        } else {
+                            "fresh"
+                        }
+                    }
+                    (Some(_), Some(_)) => "stale",
+                    (Some(_), None) => "missing",
+                    _ => "unknown",
+                }
+            } else if let Some(integration) = operation.strip_prefix("connector.").and_then(|s| s.split('.').next()) {
+                current_rev = crate::ui_read_cache::connector_revision(db, "main", &json!({"integration": integration})).ok();
+                match (&recorded_rev, &current_rev) {
+                    (Some(rec), Some(cur)) if rec == cur => "fresh",
+                    (Some(_), Some(_)) => "stale",
+                    _ => "unknown",
+                }
+            } else {
+                "unknown"
+            }
+        } else {
+            "unknown"
+        };
+        if kind != "observed" {
+            match status {
+                "stale" | "missing" => stale_count += 1,
+                "fresh" => fresh_verifiable += 1,
+                _ => unknown_verifiable += 1,
+            }
+        }
+        sources.push(json!({
+            "receipt_id": receipt_id,
+            "kind": kind,
+            "operation": operation,
+            "source": source,
+            "recorded_revision": recorded_rev,
+            "current_revision": current_rev,
+            "status": status,
+            "summary": summary,
+            "created_at": created_at,
+        }));
+    }
+    let freshness = if stale_count > 0 {
+        "stale"
+    } else if fresh_verifiable > 0 && unknown_verifiable == 0 {
+        "fresh"
+    } else {
+        "unknown"
+    };
+    Ok(json!({
+        "path": key,
+        "sha256": if target_sha.is_empty() { Value::Null } else { json!(target_sha) },
+        "freshness": freshness,
+        "stale_count": stale_count,
+        "source_count": sources.len(),
+        "sources": sources,
+    }))
 }
 
 #[cfg(test)]
@@ -723,5 +971,43 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         assert_eq!(artifact_path("notes/.kageha/x.md").as_deref(), Some("workspace/notes/.kageha/x.md"));
+    }
+
+    #[test]
+    fn living_artifacts_track_consumed_observed_verified_freshness_and_cross_chat_isolation() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = database(directory.path());
+        let ws = open_for_chat(&db, "chat").unwrap();
+        let src = ws.write("inputs/prices.csv", b"sku,price\nA,10\n").unwrap();
+        let _ = register_changes(&db, "chat", "t0", std::slice::from_ref(&src)).unwrap();
+
+        // Passive capture: read source + observed browser note -> write deliverable -> verify deliverable.
+        record_file_read(&db, "chat", "t1", "workspace/inputs/prices.csv", Some(&src.sha256));
+        record_receipt(&db, "chat", "t1", "browser.observe", "read", None, None, true, 12, "observed page").unwrap();
+        let out = ws.write("outputs/summary.md", b"A costs $10\n").unwrap();
+        register_changes(&db, "chat", "t1", std::slice::from_ref(&out)).unwrap();
+        record_verification(&db, "chat", "t1", "workspace/outputs/summary.md", "view_image");
+
+        let fresh = lineage(&db, "chat", "outputs/summary.md").unwrap();
+        assert_eq!(fresh["freshness"], "fresh", "{fresh}");
+        assert_eq!(fresh["stale_count"], 0);
+        assert_eq!(fresh["source_count"], 3);
+
+        // Overwrite upstream source -> deliverable becomes stale!
+        let _ = ws.write("inputs/prices.csv", b"sku,price\nA,15\n").unwrap();
+        let stale = lineage(&db, "chat", "outputs/summary.md").unwrap();
+        assert_eq!(stale["freshness"], "stale", "{stale}");
+        assert_eq!(stale["stale_count"], 1);
+
+        // Remove upstream source -> missing counts as stale!
+        std::fs::remove_file(ws.resolve("inputs/prices.csv").unwrap()).unwrap();
+        let missing = lineage(&db, "chat", "outputs/summary.md").unwrap();
+        assert_eq!(missing["freshness"], "stale", "{missing}");
+        assert!(missing["sources"].as_array().unwrap().iter().any(|s| s["status"] == "missing"));
+
+        // Cross-chat isolation: another chat sees zero sources for the same path.
+        let other = lineage(&db, "other-chat", "outputs/summary.md").unwrap();
+        assert_eq!(other["source_count"], 0);
+        assert_eq!(other["freshness"], "unknown");
     }
 }

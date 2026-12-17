@@ -99,6 +99,37 @@ describe("Settings dialog", () => {
     expect(calls.map((call) => call.path)).toContain("/api/provider-setup/codex/refresh");
   });
 
+  it("discovers models and submits generic endpoint capabilities", async () => {
+    const orig = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => String(input) === "/api/provider-setup/discover"
+      ? (calls.push({ path: "/api/provider-setup/discover", body: JSON.parse(String(init?.body || "{}")) }),
+        new Response(JSON.stringify({ ok: true, models: [{ id: "custom-1" }] }), { headers: { "content-type": "application/json" } }))
+      : orig(input, init));
+    render(<ModelsTab />);
+    await screen.findByText("provider");
+    fireEvent.click(screen.getByText("Add provider connection"));
+    fireEvent.change(screen.getByLabelText("Provider ID"), { target: { value: "my-gw" } });
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "gw-key" } });
+    fireEvent.click(screen.getByLabelText("Add a model endpoint"));
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://api.example.test/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discover" }));
+    await waitFor(() => expect((screen.getByLabelText("Model ID") as HTMLInputElement).value).toBe("custom-1"));
+    fireEvent.change(screen.getByLabelText("Display name (optional)"), { target: { value: "Custom 1" } });
+    fireEvent.change(screen.getByLabelText("Context window (optional)"), { target: { value: "1048576" } });
+    fireEvent.click(screen.getByLabelText("Supports image input (vision)"));
+    for (const tier of ["none", "low", "high", "xhigh"]) fireEvent.click(screen.getByRole("button", { name: tier }));
+    fireEvent.click(screen.getByRole("button", { name: "Save connection" }));
+    await screen.findByText("Provider connection saved.");
+    expect(calls).toContainEqual({ path: "/api/provider-setup/discover", body: { base_url: "https://api.example.test/v1", protocol: "openai_compat", api_key: "gw-key" } });
+    expect(calls).toContainEqual({
+      path: "/api/provider-setup/connect",
+      body: {
+        provider: "my-gw", base_url: "https://api.example.test/v1", model: "custom-1", protocol: "openai_compat",
+        vision: true, display_name: "Custom 1", context_window: 1048576, reasoning_efforts: ["none", "low", "high", "xhigh"], api_key: "gw-key",
+      },
+    });
+  });
+
   it("requires a second explicit action for Full and uses the supported session mode", async () => {
     render(<PermissionsTab />);
     const full = screen.getByRole("button", { name: "Full" });
@@ -380,4 +411,43 @@ it("adds, fetches key, tests a remote VM, and switches chat target via RemoteTar
   fireEvent.click(await screen.findByRole("button", { name: "Execution target" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: /GCP U24/ }));
   await waitFor(() => expect(activated).toEqual({ session_id: "s1", active: true, host_id: "vm1" }));
+});
+
+it("manages multiple OAuth accounts per provider (e.g. 2 Gmails), labels them, and adds another", async () => {
+  const original = fetchMock.getMockImplementation()!;
+  vi.stubGlobal("open", vi.fn());
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (init?.method && init.method !== "GET") calls.push({ path, body });
+    if (path === "/api/integrations/gmail" && (!init?.method || init.method === "GET")) {
+      return new Response(JSON.stringify({
+        connected: true, email: "personal@gmail.com", label: "Personal", revision: 4,
+        accounts: [{ id: "gmail-11112222333344445555666677778888", connected: true, email: "work@company.com", revision: 7 }],
+      }), { headers: { "content-type": "application/json" } });
+    }
+    if (path === "/api/integrations/gmail/accounts" && init?.method === "POST") {
+      return new Response(JSON.stringify({ sign_in_url: "https://accounts.google.com/o/oauth2/auth", account: "gmail-new" }), { headers: { "content-type": "application/json" } });
+    }
+    if (path.endsWith("/label") || init?.method === "DELETE") {
+      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+    }
+    return original(input, init);
+  });
+  render(<McpIntegrationsTab />);
+  expect(await screen.findByText(/2 accounts connected/)).toBeTruthy();
+  expect(screen.getByText("personal@gmail.com")).toBeTruthy();
+  expect(screen.getByText("work@company.com")).toBeTruthy();
+
+  const gmailRow = screen.getByText("work@company.com").closest("div.rounded-lg") as HTMLElement;
+  fireEvent.click(gmailRow.querySelector("button:nth-of-type(2)")!);
+  fireEvent.change(screen.getByLabelText("Label for work@company.com"), { target: { value: "Work" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save label" }));
+  await waitFor(() => expect(calls).toContainEqual({
+    path: "/api/integrations/gmail/accounts/gmail-11112222333344445555666677778888/label",
+    body: { label: "Work" },
+  }));
+
+  fireEvent.click(screen.getByRole("button", { name: /Add another Gmail account/ }));
+  await waitFor(() => expect(calls).toContainEqual({ path: "/api/integrations/gmail/accounts", body: {} }));
 });

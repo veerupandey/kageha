@@ -27,6 +27,55 @@ fn parse_json_body(request: &mut Request) -> crate::ui_store::ApiResult<Value> {
     body(request).map_err(|_| (400, "Invalid JSON request".into()))
 }
 
+fn chat_attachments(db: &Database, chat: &str, payload: &Value) -> crate::ui_store::ApiResult<Vec<String>> {
+    let Some(attachments) = payload.get("attachments") else { return Ok(Vec::new()); };
+    let items = attachments.as_array().filter(|items| items.len() <= 8)
+        .ok_or((400, "attachments must contain at most eight upload paths".into()))?;
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let path = item.as_str().ok_or((400, "Invalid upload path".into()))?;
+        crate::ui_uploads::pinned(db, chat, path).map_err(|_| (400, "Attachment is unavailable or belongs to another chat".into()))?;
+        paths.push(path.to_owned());
+    }
+    Ok(paths)
+}
+
+fn metadata(workspace: &Path) -> Value {
+    let live = cfg!(all(feature = "computer", target_os = "macos")) && crate::computer_host::configured();
+    json!({
+        "brand":"Kageha", "runtime":"rust", "project_root":workspace,
+        "memory_kinds":[], "memory_states":[], "memory_scopes":[], "media_exts":[],
+        "features":{
+            "live":live, "jobs":true, "worktrees":crate::ui_worktrees::available(workspace),
+            "extensions":true, "attach":true, "knowledge":true
+        },
+        "capabilities":{
+            "request_lookup":true,
+            "replay_protection":true,
+            "saved_turns":true,
+            "chat_resume":true,
+            "structured_conflicts":true,
+            "responsibilities":true,
+            "monitoring":true,
+            "standing_grants":true,
+            "disclosure_scoping":true,
+            "skill_learning":true,
+            "managed_allowance":true,
+            "provider_boundary_allowance":true,
+            "allowance_resume":true,
+            "voice_delegation":true,
+            "voice_media_streams":live,
+            "carrier_verified_takeover":true,
+            "schedule_time_unit":"seconds",
+            "timestamp_units":{
+                "notifications_created_at":"seconds",
+                "notifications_due_at":"seconds",
+                "schedules_due":"seconds"
+            }
+        }
+    })
+}
+
 fn slash_catalog(db: &Database) -> Value {
     let mut commands = vec![
         json!({"id":"plan","label":"/plan","kind":"mode","description":"Review a plan before execution"}),
@@ -117,6 +166,14 @@ pub(crate) fn handle(
     let path = url.split('?').next().unwrap_or("");
     let method = request.method().clone();
     let respond = server::response;
+    #[cfg(all(feature = "computer", target_os = "macos"))]
+    if path == "/api/live/ws" && method == Method::Get {
+        return crate::live_session::handle(request, db, controls, workspace).map_err(Into::into);
+    }
+    #[cfg(all(feature = "computer", target_os = "macos"))]
+    if path == "/api/live/webrtc-session" && method == Method::Post {
+        return crate::live_session::mint_webrtc_session(request, db, workspace).map_err(Into::into);
+    }
     if path == "/api/events" && method == Method::Get {
         let after = request.headers().iter()
             .find(|header| header.field.equiv("Last-Event-ID"))
@@ -129,14 +186,7 @@ pub(crate) fn handle(
         let requested_session = Some(query(&url, "session_id"))
             .filter(|id| !id.is_empty() && crate::server::identifier(id));
         let limit = query(&url, "limit").parse::<usize>().unwrap_or(60).clamp(1, 200);
-        let meta = json!({
-            "brand": "Kageha", "runtime": "rust", "project_root": workspace,
-            "memory_kinds": [], "memory_states": [], "memory_scopes": [], "media_exts": [],
-            "features": {
-                "jobs": true, "worktrees": crate::ui_worktrees::available(workspace),
-                "extensions": true, "attach": true, "knowledge": true
-            }
-        });
+        let meta = metadata(workspace);
         let models = crate::ui_settings::list_models(&db)
             .unwrap_or_else(|_| json!({"models":[],"all":[],"default":"","default_model":"","credentials_locked":false}));
         let (agents, teams) = crate::ui_agents::list_for_bootstrap(&db).unwrap_or_default();
@@ -144,11 +194,14 @@ pub(crate) fn handle(
             .unwrap_or_else(|_| json!({"ok":true,"mode":"auto","scope":"full","profile":"full","auto_approve":true}));
         let work_inbox = crate::ui_work_inbox::snapshot(&db).unwrap_or_else(|_| json!({"attention":[],"recent":[]}));
         let (sessions, projects, notifications, active_session) = {
-            let conn = db.lock().map_err(|_| "database unavailable")?;
+            let conn = db.read_lock().map_err(|_| "database unavailable")?;
             let sessions = sessions_page(&conn, limit, 0)?;
             let projects = crate::ui_projects::list_for_bootstrap(&conn).unwrap_or_default();
             let notifications = crate::ui_schedules::unread_notifications(&conn).unwrap_or_default();
-            let active_session = requested_session.as_deref()
+            let target_session = requested_session.as_deref().or_else(|| {
+                sessions["sessions"].as_array().and_then(|rows| rows.first()).and_then(|row| row["session_id"].as_str())
+            });
+            let active_session = target_session
                 .and_then(|id| project_session(&conn, id, true).ok().flatten());
             (sessions, projects, notifications, active_session)
         };
@@ -229,9 +282,6 @@ pub(crate) fn handle(
     if path == "/api/allowance" || path.starts_with("/api/allowance/") {
         return crate::ui_usage_allowance::handle(request, &db, path).map_err(Into::into);
     }
-    if path == "/api/voice/calls" || path.starts_with("/api/voice/calls/") {
-        return crate::ui_voice_calls::handle(request, &db, path).map_err(Into::into);
-    }
     if path == "/api/notifications" || path.starts_with("/api/notifications/") {
         return crate::ui_schedules::handle_notifications(request, &db, path).map_err(Into::into);
     }
@@ -241,6 +291,45 @@ pub(crate) fn handle(
     if path == "/api/work-inbox" && method == Method::Get {
         respond_api(request, crate::ui_work_inbox::snapshot(&db));
         return Ok(());
+    }
+    if path == "/api/surfaces" && method == Method::Get {
+        let res = db.lock().map_err(crate::ui_store::db_error).and_then(|c| crate::ui_surfaces::desk_summaries(&c, 12)).map(|surfaces| json!({"surfaces": surfaces}));
+        respond_api(request, res);
+        return Ok(());
+    }
+    if path == "/api/surfaces/pin-canvas" && method == Method::Post {
+        let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::pin_canvas_as_app(&db, &payload));
+        respond_api(request, res);
+        return Ok(());
+    }
+    if let Some(rest) = path.strip_prefix("/api/surfaces/") {
+        if let Some(id) = rest.strip_suffix("/revisions") {
+            if method == Method::Get {
+                respond_api(request, crate::ui_surfaces::revisions(&db, id));
+                return Ok(());
+            }
+        } else if let Some(id) = rest.strip_suffix("/actions") {
+            if method == Method::Post {
+                let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::dispatch_action(&db, id, &payload));
+                respond_api(request, res);
+                return Ok(());
+            }
+        } else if let Some(id) = rest.strip_suffix("/project") {
+            if method == Method::Post {
+                let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::project_to_desktop(&db, id, &payload));
+                respond_api(request, res);
+                return Ok(());
+            }
+        } else if !rest.contains('/') && method == Method::Get {
+            respond_api(request, crate::ui_surfaces::get(&db, rest));
+            return Ok(());
+        } else if !rest.contains('/') && method == Method::Delete {
+            respond_api(request, crate::ui_surfaces::archive_surface(&db, rest));
+            return Ok(());
+        }
+    }
+    if path == "/api/eval/summary" || path == "/api/eval/insights" {
+        return crate::ui_eval::handle(request, &db, path).map_err(Into::into);
     }
     if path == "/api/email-commands" {
         return crate::ui_email::handle(request, &db).map_err(Into::into);
@@ -272,6 +361,9 @@ pub(crate) fn handle(
     }
     if path == "/api/remote" || path.starts_with("/api/remote/") {
         return crate::ui_remote::handle(request, &db).map_err(Into::into);
+    }
+    if path == "/api/secret-handoffs" || path.starts_with("/api/secret-handoffs/") {
+        return crate::ui_credentials::handle_secret_handoffs(request, &db, path).map_err(Into::into);
     }
     if path == "/api/credentials/revoke" && method == Method::Post {
         let res = body(&mut request)
@@ -337,29 +429,7 @@ pub(crate) fn handle(
             return Ok(());
         }
         let result = match path {
-            "/api/meta" => Some(json!({"brand":"Kageha","runtime":"rust","project_root":workspace,
-                "memory_kinds":[],"memory_states":[],"memory_scopes":[],"media_exts":[],
-                "features":{"jobs":true,"worktrees":crate::ui_worktrees::available(workspace),"extensions":true,"attach":true,"knowledge":true},
-                "capabilities":{
-                    "request_lookup":true,
-                    "replay_protection":true,
-                    "saved_turns":true,
-                    "chat_resume":true,
-                    "structured_conflicts":true,
-                    "responsibilities":true,
-                    "monitoring":true,
-                    "standing_grants":true,
-                    "disclosure_scoping":true,
-                    "skill_learning":true,
-                    "managed_allowance":true,
-                    "voice_delegation":true,
-                    "schedule_time_unit":"seconds",
-                    "timestamp_units":{
-                        "notifications_created_at":"seconds",
-                        "notifications_due_at":"seconds",
-                        "schedules_due":"seconds"
-                    }
-                }})),
+            "/api/meta" => Some(metadata(workspace)),
             "/api/slash-catalog" => Some(slash_catalog(&db)),
             "/api/browser" if crate::browser_client::configured() => Some(json!({"ok":true,"backend":"rust","available":true,
                 "backends":[{"id":"rust","kind":"private","label":"Rust browser"}]})),
@@ -415,10 +485,7 @@ pub(crate) fn handle(
                 return Err((404, "Unknown session".into()));
             }
             let connection = db.lock().map_err(crate::ui_store::db_error)?;
-            let exists: bool = connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)", [&chat], |row| row.get(0))
-                .map_err(crate::ui_store::db_error)?;
-            if !exists {
+            if !session_exists(&connection, &chat).map_err(crate::ui_store::db_error)? {
                 return Err((404, "Unknown session".into()));
             }
             Ok(json!({
@@ -437,6 +504,28 @@ pub(crate) fn handle(
         });
         respond_api(request, result);
         return Ok(());
+    }
+    if let Some(rest) = path.strip_prefix("/api/sessions/") {
+        if let Some(chat) = rest.strip_suffix("/canvas/history").filter(|c| !c.contains('/') && method == Method::Get) {
+            respond_api(request, crate::ui_surfaces::canvas_history(&db, chat));
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/canvas/branch").filter(|c| !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::canvas_branch(&db, chat, &payload));
+            respond_api(request, res);
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/canvas/restore").filter(|c| !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::canvas_restore(&db, chat, &payload));
+            respond_api(request, res);
+            return Ok(());
+        }
+        if let Some((chat, rev_str)) = rest.split_once("/canvas/revisions/").filter(|(c, r)| !c.contains('/') && !r.contains('/') && method == Method::Get) {
+            let res = rev_str.parse::<i64>().map_err(|_| (400, "Invalid revision number".into()))
+                .and_then(|rev| crate::ui_surfaces::canvas_revision(&db, chat, rev));
+            respond_api(request, res);
+            return Ok(());
+        }
     }
     if path == "/api/sessions/import" {
         return crate::ui_session_transfer::import(request, &db).map_err(Into::into);
@@ -476,7 +565,7 @@ pub(crate) fn handle(
                     _ => { respond(request, 400, json!({"error":"Invalid session offset"})); return Ok(()); }
                 },
             };
-            let page = sessions_page(&*db.lock().map_err(|_| "database unavailable")?, limit, offset)?;
+            let page = sessions_page(&*db.read_lock().map_err(|_| "database unavailable")?, limit, offset)?;
             respond(request, 200, page);
             return Ok(());
         }
@@ -486,8 +575,9 @@ pub(crate) fn handle(
             let chat = payload["session_id"].as_str().unwrap_or("");
             let requested = payload["turn_id"].as_str().unwrap_or("");
             let message = payload["message"].as_str().unwrap_or("");
-            if message.trim().is_empty() || message.len() > 16384 {
-                return Err((400, "A bounded steering message is required".into()));
+            let attachments = chat_attachments(&db, chat, &payload)?;
+            if (message.trim().is_empty() && attachments.is_empty()) || message.len() > 16384 {
+                return Err((400, "A bounded steering message or attachment is required".into()));
             }
             let runtime = crate::runtime_host::get(&db)?;
             let run = if requested.is_empty() {
@@ -498,21 +588,7 @@ pub(crate) fn handle(
             .filter(|r| r.spec.session == chat && !r.state.terminal())
             .ok_or((409, "No matching active turn accepts steering".into()))?;
             let id = payload["message_id"].as_str().map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            runtime.supervisor.store
-                .steer(&run.spec.id, &kageha_runtime::lifecycle::Steering { id: id.clone(), body: message.into() })
-                .map_err(|e| (409, e.message))?;
-            // The runtime has durably accepted this ID. Its next publication
-            // also reconciles the UI copy if the eager projection is unavailable.
-            let projected = db.lock().map_err(crate::ui_store::db_error).and_then(|db| {
-                db.execute(
-                    "INSERT OR IGNORE INTO ui_runtime_steering(run,id,turn,body) VALUES (?,?,?,?)",
-                    params![run.spec.id, id, run.spec.turn, message],
-                ).map_err(crate::ui_store::db_error)
-            });
-            if let Err((_, error)) = projected {
-                eprintln!("Unable to project accepted steering into chat history: {error}");
-            }
-            Ok(json!({"ok":true,"queued":true,"message_id":id,"turn_id":run.spec.turn}))
+            crate::runtime_host::enqueue_steering(&db, &run, id, message, attachments)
         });
         respond_api(request, result);
         return Ok(());
@@ -576,8 +652,7 @@ pub(crate) fn handle(
             let result = parse_json_body(&mut request).and_then(|input| {
                 use crate::ui_store::{self as store, db_error};
                 let connection = db.lock().map_err(db_error)?;
-                let exists: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)", [chat], |row| row.get(0)).map_err(db_error)?;
-                if !exists {
+                if !session_exists(&connection, chat).map_err(db_error)? {
                     return Err((404, "Session not found".into()));
                 }
                 let existing = store::get(&connection, "session-model", chat).map_err(db_error)?;
@@ -788,6 +863,7 @@ pub(crate) fn handle(
                     "ui_reused_files", "ui_checkpoint_images", "ui_turn_uploads", "ui_approvals",
                     "ui_browser_control", "ui_run_specs", "ui_pending_admissions", "ui_request_admissions",
                     "ui_turn_artifacts", "ui_artifact_evidence", "ui_inline_reports",
+                    "ui_artifact_edges", "ui_operation_receipts",
                     "ui_legacy_messages", "ui_legacy_files", "ui_session_flags",
                 ] {
                     tx.execute(&format!("DELETE FROM {table} WHERE chat_id=?"), [chat])?;
@@ -944,11 +1020,7 @@ pub(crate) fn handle(
                 }
                 respond(request, 200, json!({"receipt": receipt}));
             } else {
-                let session_exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
-                    [chat],
-                    |row| row.get(0),
-                )?;
+                let session_exists = session_exists(&connection, chat)?;
                 let session_erased = crate::ui_approvals::owned(&connection)?.session_erased(chat)?;
                 if !session_exists || session_erased {
                     respond(
@@ -1073,48 +1145,14 @@ pub(crate) fn handle(
                 return Ok(());
             }
         }
-        let mut message = payload["message"].as_str().unwrap_or("").to_owned();
-        let raw_user_text = message.trim().to_owned();
-        let mut first_attachment_name: Option<String> = None;
-        if let Some(attachments) = payload.get("attachments") {
-            let Some(items) = attachments.as_array().filter(|items| items.len() <= 8) else {
-                respond(
-                    request,
-                    400,
-                    json!({"error":"attachments must contain at most eight upload paths"}),
-                );
-                return Ok(());
-            };
-            let mut paths = Vec::new();
-            for item in items {
-                let Some(path) = item.as_str() else {
-                    respond(request, 400, json!({"error":"Invalid upload path"}));
-                    return Ok(());
-                };
-                if crate::ui_uploads::pinned(&db, &chat, path).is_err() {
-                    respond(
-                        request,
-                        400,
-                        json!({"error":"Attachment is unavailable or belongs to another chat"}),
-                    );
-                    return Ok(());
-                }
-                if first_attachment_name.is_none() {
-                    first_attachment_name = path
-                        .rsplit('/')
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                }
-                paths.push(path);
-            }
-            if !paths.is_empty() {
-                message.push_str("\n\nAttached files:\n");
-                for path in paths {
-                    message.push_str(&format!("- `{path}`\n"));
-                }
-            }
-        }
+        let raw_message = payload["message"].as_str().unwrap_or("");
+        let raw_user_text = raw_message.trim().to_owned();
+        let attachment_paths = match chat_attachments(&db, &chat, &payload) {
+            Ok(paths) => paths,
+            Err((status, error)) => { respond(request, status, json!({"error": error})); return Ok(()); }
+        };
+        let first_attachment_name = attachment_paths.first().and_then(|p| p.rsplit('/').next()).filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut message = crate::runtime_host::format_attachments(raw_message, &attachment_paths);
         if !server::identifier(&chat) || !server::identifier(&id) || message.trim().is_empty() {
             respond(
                 request,
@@ -1383,20 +1421,17 @@ pub(crate) fn handle(
             .configured(kageha_core::contracts::execution::Role::Planner)
             .first()
             .map_or("", String::as_str);
-        let readiness = if resume.is_none() && prior_connection.is_none() {
+        let already_admitted: bool = db.lock().map_err(|_| "database unavailable")?
+            .query_row("SELECT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=? AND request_id=?)", params![chat, id], |r| r.get(0))?;
+        let readiness = if resume.is_none() && prior_connection.is_none() && !already_admitted {
             crate::model_router::validate_executor(&db, &model, "default", &model_chains)
         } else {
             Ok(())
         };
         if let Err((code, error)) = readiness {
             let connection = db.lock().map_err(|_| "database unavailable")?;
-            let admitted: bool = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=? AND request_id=?)",
-                params![chat, id], |row| row.get(0))?;
-            if !admitted {
-                crate::ui_store::put(&connection, "request-rejection", &rejection_key,
-                    json!({"state":"rejected","turn_id":"","result_status":"error","message":error,"http_status":code}))?;
-            }
+            crate::ui_store::put(&connection, "request-rejection", &rejection_key,
+                json!({"state":"rejected","turn_id":"","result_status":"error","message":error,"http_status":code}))?;
             respond(request, code, json!({"error":error,"admission":"rejected","request_id":id}));
             return Ok(());
         }
@@ -1428,7 +1463,7 @@ pub(crate) fn handle(
         };
         let harness_mode = payload["harness_mode"]
             .as_str()
-            .filter(|m| matches!(*m, "auto" | "lean" | "guided"))
+            .filter(|m| matches!(*m, "auto" | "lean" | "guided" | "freehand"))
             .unwrap_or("auto");
         let requested_effort = match payload.get("reasoning_effort") {
             Some(Value::Null) => None,
@@ -1589,12 +1624,7 @@ pub(crate) fn handle(
                     respond(request, 409, json!({"error":"Chat is already running","code":"session_busy"}));
                     return Ok(());
                 }
-                let exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM ui_sessions WHERE id=?)",
-                    [&chat],
-                    |row| row.get(0),
-                )?;
-                if !exists {
+                if !session_exists(&connection, &chat)? {
                     respond(request, 404, json!({"error":"Session not found","code":"session_not_found"}));
                     return Ok(());
                 }
@@ -1607,9 +1637,9 @@ pub(crate) fn handle(
                     respond(request, 409, json!({"error":"The selected result is unavailable in this chat","admission":"rejected","request_id":id}));
                     return Ok(());
                 }
-                // Like Codex and Claude Code, a new message continues the same thread: the
-                // latest turn's saved transcript, tool calls and results included, replaces
-                // the text-only history, so a stopped run's progress is not rediscovered.
+                // A new message continues the same thread: the latest turn's saved
+                // transcript, tool calls and results included, replaces the text-only
+                // history, so a stopped run's progress is not rediscovered.
                 let trace = if resume.is_none() && revision_context.is_none() {
                     crate::ui_job_controls::thread_trace(&connection, &chat)?
                 } else { None };
@@ -1627,7 +1657,7 @@ pub(crate) fn handle(
                     messages.push(json!({"role":row["role"],"content":row["text"]}));
                 }
                 let mut statement=connection.prepare(
-                    "SELECT request_id,message,COALESCE(answer,'Earlier run was interrupted. Recheck current state before continuing.') FROM (SELECT sequence,request_id,message,answer FROM native_chat_turns WHERE chat_id=? AND status NOT IN ('running','waiting_for_unlock')
+                    "SELECT request_id,message,COALESCE(answer,CASE WHEN status='completed' THEN '' ELSE 'Earlier run was interrupted. Recheck current state before continuing.' END) FROM (SELECT sequence,request_id,message,answer,status FROM native_chat_turns WHERE chat_id=? AND status NOT IN ('running','waiting_for_unlock')
                         ORDER BY sequence DESC LIMIT 16) ORDER BY sequence")?;
                 for row in statement.query_map([&chat], |row| {
                     Ok((
@@ -1637,7 +1667,7 @@ pub(crate) fn handle(
                     ))
                 })?.filter(|_| !continued) {
                     let (prior_request, prompt, answer) = row?;
-                    messages.push(json!({"role":"user","content":prompt}));
+                    if !prompt.is_empty() || !prior_request.starts_with("live-") { messages.push(json!({"role":"user","content":prompt})); }
                     let prior_turn = turn_id(&chat, &prior_request);
                     for (question, response) in crate::ui_questions::history(&connection, &chat, &prior_turn)? {
                         messages.push(json!({"role":"assistant","content":question}));
@@ -1726,7 +1756,7 @@ pub(crate) fn handle(
             let mut deferred_handoffs = Vec::new();
             if start {
                 let _ = crate::web_browser::release_user_control(&connection, &chat);
-                crate::computer_host::release_user_control();
+                // Keep explicit computer Take Over active until the user intentionally returns control.
                 // A new user message hands any waiting tab back to the agent.
                 deferred_handoffs = crate::web_browser::defer_open_handoffs(&connection, &chat, None).unwrap_or_default();
                 let mut run = crate::runtime_host::spec(
@@ -1743,6 +1773,7 @@ pub(crate) fn handle(
                     spec.clone(),
                     max_model_calls as u32,
                 );
+                admission_cursor = crate::ui_session_events::watermark(&connection, &chat)?;
                 if let Some(source) = resume {
                     if let Err((code, error)) = crate::ui_job_controls::chat_resume(&connection, &mut run, source, &payload) {
                         respond(request, code, json!({"error":error,"admission":"rejected","request_id":id}));
@@ -1752,7 +1783,6 @@ pub(crate) fn handle(
                     connection.execute("UPDATE ui_run_specs SET spec=? WHERE chat_id=? AND request_id=?",
                         params![run.input["configuration"].to_string(),chat,id])?;
                 }
-                admission_cursor = crate::ui_session_events::watermark(&connection, &chat)?;
                 connection.execute(
                     "INSERT INTO ui_request_admissions(chat_id,request_id,fingerprint,admission_cursor,pre_effect_state,created_at) VALUES (?,?,?,?,?,?)",
                     params![chat, id, request_fingerprint, admission_cursor, pre_effect_state, now()],
@@ -2271,24 +2301,46 @@ pub(super) fn list_workspace_files_recursive(
 mod client_error_tests {
     use super::*;
 
+    struct TestApi {
+        client: reqwest::blocking::Client,
+        base: String,
+        server: crate::http::Server,
+        done: std::sync::mpsc::Receiver<()>,
+    }
+    impl TestApi {
+        fn start(db: Database, workspace: PathBuf) -> Self {
+            let controls = Controls::default();
+            let (server, done) = crate::http::Server::serve_with("127.0.0.1:0", move |request| {
+                handle(request, db.clone(), controls.clone(), &workspace).unwrap();
+            }).unwrap();
+            let client = reqwest::blocking::Client::builder()
+                .no_proxy().pool_max_idle_per_host(0).timeout(Duration::from_secs(5)).build().unwrap();
+            let base = format!("http://{}", server.server_addr());
+            Self { client, base, server, done }
+        }
+        fn get(&self, path: &str) -> reqwest::blocking::Response {
+            self.client.get(format!("{}{path}", self.base)).send().unwrap()
+        }
+        fn post(&self, path: &str, body: Value) -> reqwest::blocking::Response {
+            self.client.post(format!("{}{path}", self.base)).json(&body).send().unwrap()
+        }
+        fn post_json(&self, path: &str, body: Value) -> Value {
+            self.post(path, body).json().unwrap()
+        }
+    }
+    impl Drop for TestApi {
+        fn drop(&mut self) {
+            self.server.unblock();
+            let _ = self.done.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
     #[test]
     fn invalid_upload_routes_methods_and_json_have_explicit_json_responses() {
         let dir = tempfile::tempdir().unwrap();
         let connection = Connection::open(dir.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        super::super::initialize(&connection).unwrap();
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let controls = Controls::default();
-        let workspace = dir.path().to_owned();
-        let (server, done) = crate::http::Server::serve_with("127.0.0.1:0", move |request| {
-            handle(request, db.clone(), controls.clone(), &workspace).unwrap();
-        }).unwrap();
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
+        super::super::init_test_db(&connection);
+        let api = TestApi::start(crate::agent_host::DatabaseState::open(connection).unwrap(), dir.path().to_owned());
         for (method, path, payload, status) in [
             ("GET", "/api/sessions/chat/files", "", 404),
             ("POST", "/api/sessions/chat/files", "", 404),
@@ -2305,17 +2357,13 @@ mod client_error_tests {
             ("GET", "/api/sessions/missing/state", "", 404),
             ("GET", "/api/unknown", "", 404),
         ] {
-            let response = client.request(method.parse().unwrap(), format!("http://{}{path}", server.server_addr()))
+            let response = api.client.request(method.parse().unwrap(), format!("{}{path}", api.base))
                 .body(payload).send().unwrap();
             assert_eq!(response.status().as_u16(), status, "{method} {path}");
             assert!(response.headers()["content-type"].to_str().unwrap().starts_with("application/json"));
             let value: Value = response.json().unwrap();
             assert!(value["error"].is_string(), "{method} {path}: {value}");
         }
-        drop(client);
-        server.unblock();
-        drop(server);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
@@ -2352,8 +2400,7 @@ mod client_error_tests {
     fn m1_recovery_capabilities_replay_conflicts_and_pre_effect_contracts() {
         let dir = tempfile::tempdir().unwrap();
         let connection = Connection::open(dir.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        super::super::initialize(&connection).unwrap();
+        super::super::init_test_db(&connection);
         // Seed an open session and one admitted turn with a stored fingerprint & admission cursor.
         connection.execute(
             "INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES ('chat-m1','M1 Test',1700000000,1700000000)",
@@ -2405,111 +2452,67 @@ mod client_error_tests {
             [],
         ).unwrap();
 
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let controls = Controls::default();
-        let workspace = dir.path().to_owned();
-        let (server, done) = crate::http::Server::serve_with("127.0.0.1:0", move |request| {
-            handle(request, db.clone(), controls.clone(), &workspace).unwrap();
-        }).unwrap();
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://{}", server.server_addr());
+        let api = TestApi::start(crate::agent_host::DatabaseState::open(connection).unwrap(), dir.path().to_owned());
 
         // 1. /api/meta advertises recovery capabilities and schedule_time_unit.
-        let meta: Value = client.get(format!("{base}/api/meta")).send().unwrap().json().unwrap();
-        assert_eq!(meta["capabilities"]["request_lookup"], true);
-        assert_eq!(meta["capabilities"]["replay_protection"], true);
-        assert_eq!(meta["capabilities"]["saved_turns"], true);
-        assert_eq!(meta["capabilities"]["structured_conflicts"], true);
-        assert_eq!(meta["capabilities"]["schedule_time_unit"], "seconds");
+        let meta: Value = api.get("/api/meta").json().unwrap();
+        assert_eq!((&meta["capabilities"]["request_lookup"], &meta["capabilities"]["replay_protection"], &meta["capabilities"]["saved_turns"], &meta["capabilities"]["structured_conflicts"], &meta["capabilities"]["schedule_time_unit"]), (&json!(true), &json!(true), &json!(true), &json!(true), &json!("seconds")));
 
         // 2. Missing request vs missing session vs missing endpoint are distinguishable by structured code.
-        let missing_req = client.get(format!("{base}/api/sessions/chat-m1/requests/never-sent")).send().unwrap();
-        assert_eq!(missing_req.status().as_u16(), 404);
-        let missing_req_json: Value = missing_req.json().unwrap();
-        assert_eq!(missing_req_json["code"], "request_not_found");
-        assert_eq!(missing_req_json["session_exists"], true);
-        assert_eq!(missing_req_json["session_erased"], false);
-
-        let missing_sess = client.get(format!("{base}/api/sessions/no-such-session/requests/never-sent")).send().unwrap();
-        assert_eq!(missing_sess.status().as_u16(), 404);
-        let missing_sess_json: Value = missing_sess.json().unwrap();
-        assert_eq!(missing_sess_json["code"], "session_not_found");
-        assert_eq!(missing_sess_json["session_exists"], false);
-
-        let missing_ep = client.get(format!("{base}/api/not-a-real-endpoint")).send().unwrap();
-        assert_eq!(missing_ep.status().as_u16(), 404);
-        let missing_ep_json: Value = missing_ep.json().unwrap();
-        assert_eq!(missing_ep_json["code"], "endpoint_not_found");
+        let r = api.get("/api/sessions/chat-m1/requests/never-sent");
+        assert_eq!(r.status().as_u16(), 404);
+        let j: Value = r.json().unwrap();
+        assert_eq!((&j["code"], &j["session_exists"], &j["session_erased"]), (&json!("request_not_found"), &json!(true), &json!(false)));
+        let r = api.get("/api/sessions/no-such-session/requests/never-sent");
+        assert_eq!(r.status().as_u16(), 404);
+        let j: Value = r.json().unwrap();
+        assert_eq!((&j["code"], &j["session_exists"]), (&json!("session_not_found"), &json!(false)));
+        let r = api.get("/api/not-a-real-endpoint");
+        assert_eq!(r.status().as_u16(), 404);
+        assert_eq!(r.json::<Value>().unwrap()["code"], "endpoint_not_found");
 
         // 3. Pending admission pre-effect crash is surfaced on request lookup and rejects replay cleanly.
-        let pre_lookup: Value = client.get(format!("{base}/api/sessions/chat-m1/requests/req-pre-crash")).send().unwrap().json().unwrap();
-        assert_eq!(pre_lookup["receipt"]["state"], "finished");
-        assert_eq!(pre_lookup["receipt"]["result_status"], "interrupted");
-        assert_eq!(pre_lookup["receipt"]["pre_effect"], "browser_code_pending");
-
-        let pre_retry = client.post(format!("{base}/api/chat/stream"))
-            .json(&json!({"session_id":"chat-m1","client_request_id":"req-pre-crash","message":"482913","event_stream":"session"}))
-            .send().unwrap();
-        assert_eq!(pre_retry.status().as_u16(), 409);
-        let pre_retry_json: Value = pre_retry.json().unwrap();
-        assert_eq!(pre_retry_json["code"], "admission_interrupted");
-        assert_eq!(pre_retry_json["pre_effect"], "browser_code_pending");
+        let pre: Value = api.get("/api/sessions/chat-m1/requests/req-pre-crash").json().unwrap();
+        assert_eq!((&pre["receipt"]["state"], &pre["receipt"]["result_status"], &pre["receipt"]["pre_effect"]), (&json!("finished"), &json!("interrupted"), &json!("browser_code_pending")));
+        let r = api.post("/api/chat/stream", json!({"session_id":"chat-m1","client_request_id":"req-pre-crash","message":"482913","event_stream":"session"}));
+        assert_eq!(r.status().as_u16(), 409);
+        let j: Value = r.json().unwrap();
+        assert_eq!((&j["code"], &j["pre_effect"]), (&json!("admission_interrupted"), &json!("browser_code_pending")));
 
         // 4. Concurrent in-progress admission returns structured admission_in_progress 409.
-        let inflight = client.post(format!("{base}/api/chat/stream"))
-            .json(&json!({"session_id":"chat-m1","client_request_id":"req-inflight","message":"hello","event_stream":"session"}))
-            .send().unwrap();
-        assert_eq!(inflight.status().as_u16(), 409);
-        assert_eq!(inflight.json::<Value>().unwrap()["code"], "admission_in_progress");
+        let r = api.post("/api/chat/stream", json!({"session_id":"chat-m1","client_request_id":"req-inflight","message":"hello","event_stream":"session"}));
+        assert_eq!(r.status().as_u16(), 409);
+        assert_eq!(r.json::<Value>().unwrap()["code"], "admission_in_progress");
 
-        // 5. Identical replay of OTP request succeeds via fingerprint (even though stored message was rewritten)
-        //    and returns the saved baseline admission_cursor=9 instead of current watermark 12.
-        let replay = client.post(format!("{base}/api/chat/stream"))
-            .json(&orig_payload)
-            .send().unwrap();
-        assert_eq!(replay.status().as_u16(), 200);
-        let replay_json: Value = replay.json().unwrap();
-        assert_eq!(replay_json["turn_id"], turn);
-        assert_eq!(replay_json["after_sequence"], 9);
-        assert_eq!(replay_json["replayed"], true);
+        // 5. Identical replay of OTP request succeeds via fingerprint and returns saved admission_cursor=9.
+        let r = api.post("/api/chat/stream", orig_payload);
+        assert_eq!(r.status().as_u16(), 200);
+        let j: Value = r.json().unwrap();
+        assert_eq!((&j["turn_id"], &j["after_sequence"], &j["replayed"]), (&json!(turn), &json!(9), &json!(true)));
 
-        // 6. Changed payload (message OR execution options like personal_context/machine) gets 409 payload_conflict.
-        let conflict = client.post(format!("{base}/api/chat/stream"))
-            .json(&json!({"session_id":"chat-m1","client_request_id":"req-otp-1","message":"different task","event_stream":"session"}))
-            .send().unwrap();
-        assert_eq!(conflict.status().as_u16(), 409);
-        assert_eq!(conflict.json::<Value>().unwrap()["code"], "payload_conflict");
-
-        let ctx_conflict = client.post(format!("{base}/api/chat/stream"))
-            .json(&json!({"session_id":"chat-m1","client_request_id":"req-otp-1","message":"482913","event_stream":"session","personal_context":{"channel":"linq"}}))
-            .send().unwrap();
-        assert_eq!(ctx_conflict.status().as_u16(), 409);
-        assert_eq!(ctx_conflict.json::<Value>().unwrap()["code"], "payload_conflict");
+        // 6. Changed payload (message OR execution options) gets 409 payload_conflict.
+        for body in [
+            json!({"session_id":"chat-m1","client_request_id":"req-otp-1","message":"different task","event_stream":"session"}),
+            json!({"session_id":"chat-m1","client_request_id":"req-otp-1","message":"482913","event_stream":"session","personal_context":{"channel":"linq"}}),
+        ] {
+            let r = api.post("/api/chat/stream", body);
+            assert_eq!(r.status().as_u16(), 409);
+            assert_eq!(r.json::<Value>().unwrap()["code"], "payload_conflict");
+        }
 
         // 7. GET /api/notifications includes both created_at and due_at in epoch seconds.
-        let notifs: Value = client.get(format!("{base}/api/notifications")).send().unwrap().json().unwrap();
+        let notifs: Value = api.get("/api/notifications").json().unwrap();
         let item = notifs["notifications"].as_array().unwrap().iter().find(|n| n["id"] == "notif-turn-1").unwrap();
         assert_eq!(item["created_at"], 1700003615);
         assert_eq!(item["due_at"], 1700003600);
         assert_eq!(item["due_local"], "2023-11-14 23:13");
-
-        drop(client);
-        server.unblock();
-        drop(server);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
     fn m2_followups_standing_grants_disclosure_and_versioned_skills() {
         let dir = tempfile::tempdir().unwrap();
         let connection = Connection::open(dir.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        super::super::initialize(&connection).unwrap();
+        super::super::init_test_db(&connection);
         connection.execute(
             "INSERT INTO ui_sessions(id,title,created_at,updated_at) VALUES ('chat-m2','Supplier',1700000000,1700000000)",
             [],
@@ -2615,121 +2618,41 @@ mod client_error_tests {
         }
 
         let db_check = db.clone();
-        let controls = Controls::default();
-        let workspace = dir.path().to_owned();
-        let (server, done) = crate::http::Server::serve_with("127.0.0.1:0", move |request| {
-            handle(request, db.clone(), controls.clone(), &workspace).unwrap();
-        }).unwrap();
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://{}", server.server_addr());
+        let api = TestApi::start(db, dir.path().to_owned());
+        let (client, base) = (&api.client, &api.base);
 
         // 1. Monitoring opt-in, responsibility next-check wired to ui_schedules, supplier reply race, and revocation cancellation.
-        let resp_unmonitored: Value = client.post(format!("{base}/api/responsibilities"))
-            .json(&json!({"origin_session_id":"chat-m2","title":"Supplier quote","monitoring_source":"email:owner@example.com"}))
-            .send().unwrap().json().unwrap();
-        let resp_id = resp_unmonitored["id"].as_str().unwrap();
-        let rev1 = resp_unmonitored["revision"].as_i64().unwrap();
-        // Missing monitor opt-in MUST fail closed (403)!
-        let unmon_wk = client.post(format!("{base}/api/responsibilities/{resp_id}/next-check"))
-            .json(&json!({"expected_revision":rev1,"delay_secs":600}))
-            .send().unwrap();
-        assert_eq!(unmon_wk.status().as_u16(), 403);
+        let resp_unmonitored = api.post_json("/api/responsibilities", json!({"origin_session_id":"chat-m2","title":"Supplier quote","monitoring_source":"email:owner@example.com"}));
+        let (resp_id, rev1) = (resp_unmonitored["id"].as_str().unwrap(), resp_unmonitored["revision"].as_i64().unwrap());
+        assert_eq!(api.post(&format!("/api/responsibilities/{resp_id}/next-check"), json!({"expected_revision":rev1,"delay_secs":600})).status().as_u16(), 403);
+        assert_eq!(api.post_json("/api/monitoring", json!({"source_kind":"email","account_id":"owner@example.com","enabled":true,"cadence_secs":180}))["enabled"], true);
 
-        let mon_on: Value = client.post(format!("{base}/api/monitoring"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","enabled":true,"cadence_secs":180}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(mon_on["enabled"], true);
-
-        let wk: Value = client.post(format!("{base}/api/responsibilities/{resp_id}/next-check"))
-            .json(&json!({"expected_revision":rev1,"delay_secs":600,"reason":"wait_supplier"}))
-            .send().unwrap().json().unwrap();
-        let rev2 = wk["revision"].as_i64().unwrap();
-        let sched_id = wk["next_schedule_id"].as_str().unwrap().to_string();
+        let wk = api.post_json(&format!("/api/responsibilities/{resp_id}/next-check"), json!({"expected_revision":rev1,"delay_secs":600,"reason":"wait_supplier"}));
+        let (rev2, sched_id) = (wk["revision"].as_i64().unwrap(), wk["next_schedule_id"].as_str().unwrap().to_string());
         assert_eq!(rev2, rev1 + 1);
-        // Verify real ui_schedules row was created and active!
-        {
-            let c = db_check.lock().unwrap();
-            let active: i64 = c.query_row("SELECT active FROM ui_schedules WHERE id=?", [&sched_id], |r| r.get(0)).unwrap();
-            assert_eq!(active, 1, "next-check must create an active ui_schedules row");
-        }
+        let sched_active = |id: &str| db_check.lock().unwrap().query_row("SELECT active FROM ui_schedules WHERE id=?", [id], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(sched_active(&sched_id), 1, "next-check must create an active ui_schedules row");
 
-        // Second responsibility sharing the same email event MUST also receive the event independently!
-        let resp2: Value = client.post(format!("{base}/api/responsibilities"))
-            .json(&json!({"origin_session_id":"chat-m2","title":"Invoice check","monitoring_source":"email:owner@example.com"}))
-            .send().unwrap().json().unwrap();
+        let resp2 = api.post_json("/api/responsibilities", json!({"origin_session_id":"chat-m2","title":"Invoice check","monitoring_source":"email:owner@example.com"}));
         let resp2_id = resp2["id"].as_str().unwrap();
-
-        // Supplier replies -> bumps revision, invalidates/deactivates stale wakeup in ui_schedules,
-        // schedules an immediate event-driven review (`ev_*`), & deduplicates per responsibility.
-        let ev1: Value = client.post(format!("{base}/api/responsibilities/{resp_id}/event"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ev1["duplicate"], false);
-        let rev3 = ev1["revision"].as_i64().unwrap();
-        assert_eq!(rev3, rev2 + 1);
-        let ev_sched_id = ev1["review_schedule_id"].as_str().expect("event must schedule immediate review");
+        let ev1 = api.post_json(&format!("/api/responsibilities/{resp_id}/event"), json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99"}));
+        assert_eq!((&ev1["duplicate"], ev1["revision"].as_i64().unwrap()), (&json!(false), rev2 + 1));
+        let (rev3, ev_sched_id) = (ev1["revision"].as_i64().unwrap(), ev1["review_schedule_id"].as_str().expect("event must schedule immediate review"));
         assert!(ev_sched_id.starts_with("ev_"));
-        {
-            let c = db_check.lock().unwrap();
-            let active: i64 = c.query_row("SELECT active FROM ui_schedules WHERE id=?", [&sched_id], |r| r.get(0)).unwrap();
-            assert_eq!(active, 0, "supplier reply event must atomically deactivate superseded wakeup schedule");
-            let ev_active: i64 = c.query_row("SELECT active FROM ui_schedules WHERE id=?", [ev_sched_id], |r| r.get(0)).unwrap();
-            assert_eq!(ev_active, 1, "supplier reply event must schedule an active follow-up review");
-        }
-        // Same event updates resp2 independently!
-        let ev1_r2: Value = client.post(format!("{base}/api/responsibilities/{resp2_id}/event"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99","trigger_review":false}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ev1_r2["duplicate"], false);
+        assert_eq!((sched_active(&sched_id), sched_active(ev_sched_id)), (0, 1));
+        assert_eq!(api.post_json(&format!("/api/responsibilities/{resp2_id}/event"), json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99","trigger_review":false}))["duplicate"], false);
+        let ev_dup = api.post_json(&format!("/api/responsibilities/{resp_id}/event"), json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99"}));
+        assert_eq!((&ev_dup["duplicate"], &ev_dup["revision"]), (&json!(true), &json!(rev3)));
+        assert_eq!(api.post(&format!("/api/responsibilities/{resp_id}/next-check"), json!({"expected_revision":rev2,"delay_secs":600})).status().as_u16(), 409);
 
-        let ev_dup: Value = client.post(format!("{base}/api/responsibilities/{resp_id}/event"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-99"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ev_dup["duplicate"], true);
-        assert_eq!(ev_dup["revision"], rev3);
-
-        // Racing timer with stale revision rev2 gets 409 conflict!
-        let stale_timer = client.post(format!("{base}/api/responsibilities/{resp_id}/next-check"))
-            .json(&json!({"expected_revision":rev2,"delay_secs":600}))
-            .send().unwrap();
-        assert_eq!(stale_timer.status().as_u16(), 409);
-
-        // Schedule a fresh wakeup at rev3, then revoke monitoring -> must deactivate ui_schedules AND block future events/wakeups!
-        let wk2: Value = client.post(format!("{base}/api/responsibilities/{resp_id}/next-check"))
-            .json(&json!({"expected_revision":rev3,"delay_secs":600,"reason":"post_reply_check"}))
-            .send().unwrap().json().unwrap();
+        let wk2 = api.post_json(&format!("/api/responsibilities/{resp_id}/next-check"), json!({"expected_revision":rev3,"delay_secs":600,"reason":"post_reply_check"}));
         let sched_id2 = wk2["next_schedule_id"].as_str().unwrap().to_string();
-
-        let mon_off: Value = client.post(format!("{base}/api/monitoring"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","enabled":false}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(mon_off["cancelled_wakeups"], 1);
-        {
-            let c = db_check.lock().unwrap();
-            let active: i64 = c.query_row("SELECT active FROM ui_schedules WHERE id=?", [&sched_id2], |r| r.get(0)).unwrap();
-            assert_eq!(active, 0, "monitoring revocation must deactivate ui_schedules wakeup");
-        }
-        let blocked_ev = client.post(format!("{base}/api/responsibilities/{resp_id}/event"))
-            .json(&json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-100"}))
-            .send().unwrap();
-        assert_eq!(blocked_ev.status().as_u16(), 403);
+        assert_eq!(api.post_json("/api/monitoring", json!({"source_kind":"email","account_id":"owner@example.com","enabled":false}))["cancelled_wakeups"], 1);
+        assert_eq!(sched_active(&sched_id2), 0, "monitoring revocation must deactivate ui_schedules wakeup");
+        assert_eq!(api.post(&format!("/api/responsibilities/{resp_id}/event"), json!({"source_kind":"email","account_id":"owner@example.com","event_id":"gmail-msg-100"})).status().as_u16(), 403);
 
         // 2. Standing grants validation + automatic owner-profile disclosure scoping!
-        let bad_limit = client.post(format!("{base}/api/grants"))
-            .json(&json!({
-                "action": "send_email",
-                "account": "owner@example.com",
-                "recipient": "supplier@acme.test",
-                "currency": "USD",
-                "max_cumulative_cents": -100
-            }))
-            .send().unwrap();
-        assert_eq!(bad_limit.status().as_u16(), 400);
+        assert_eq!(api.post("/api/grants", json!({"action":"send_email","account":"owner@example.com","recipient":"supplier@acme.test","currency":"USD","max_cumulative_cents":-100})).status().as_u16(), 400);
 
         let grant_resp: Value = client.post(format!("{base}/api/grants"))
             .json(&json!({
@@ -2748,122 +2671,30 @@ mod client_error_tests {
         // Disclosure check:
         //  (a) EVEN WHEN `private_facts` is omitted, owner-profile private medical context blocks leakage!
         //  (b) Arbitrary unlisted detail (`$450` or `Mercy Clinic`) NOT in permitted_facts/derived_values is ALSO blocked!
-        let leaked_auto = client.post(format!("{base}/api/grants/check-disclosure"))
-            .json(&json!({
-                "permitted_facts": ["Available Tuesday 4pm"],
-                "derived_values": ["Tuesday 4pm"],
-                "body": "I have my Cardiology visit at 2pm, so let's meet Tuesday 4pm."
-            }))
-            .send().unwrap();
-        assert_eq!(leaked_auto.status().as_u16(), 403);
-
-        let unlisted_fact = client.post(format!("{base}/api/grants/check-disclosure"))
-            .json(&json!({
-                "permitted_facts": ["Available Tuesday 4pm"],
-                "derived_values": ["Tuesday 4pm"],
-                "body": "My budget is $450 and Tuesday 4pm works."
-            }))
-            .send().unwrap();
-        assert_eq!(unlisted_fact.status().as_u16(), 403);
-
-        let clean = client.post(format!("{base}/api/grants/check-disclosure"))
-            .json(&json!({
-                "permitted_facts": ["Available Tuesday 4pm"],
-                "derived_values": ["Tuesday 4pm"],
-                "body": "Tuesday 4pm works well for our call."
-            }))
-            .send().unwrap();
-        assert_eq!(clean.status().as_u16(), 200);
-
-        let rev_g: Value = client.post(format!("{base}/api/grants/{gid}/revoke")).send().unwrap().json().unwrap();
-        assert_eq!(rev_g["revoked"], true);
+        assert_eq!(api.post("/api/grants/check-disclosure", json!({"permitted_facts":["Available Tuesday 4pm"],"derived_values":["Tuesday 4pm"],"body":"I have my Cardiology visit at 2pm, so let's meet Tuesday 4pm."})).status().as_u16(), 403);
+        assert_eq!(api.post("/api/grants/check-disclosure", json!({"permitted_facts":["Available Tuesday 4pm"],"derived_values":["Tuesday 4pm"],"body":"My budget is $450 and Tuesday 4pm works."})).status().as_u16(), 403);
+        assert_eq!(api.post("/api/grants/check-disclosure", json!({"permitted_facts":["Available Tuesday 4pm"],"derived_values":["Tuesday 4pm"],"body":"Tuesday 4pm works well for our call."})).status().as_u16(), 200);
+        assert_eq!(api.post_json(&format!("/api/grants/{gid}/revoke"), json!({}))["revoked"], true);
 
         // 3. Private versioned learned skills: reject unverified turn ID, empty/negative-only fixture, owner-profile fact, escalation;
         //    learn v1 -> update v2 -> disable -> enable -> restore v1 as v3!
-        let bad_turn = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "nonexistent-turn-999",
-                "content": "---\nname: supplier-followup\ndescription: Follow up\n---\nCheck quote terms and propose available slots.",
-                "fixtures": [{"name": "slot check", "input": "Supplier asks for call", "must_contain": "propose available slots"}]
-            }))
-            .send().unwrap();
-        assert_eq!(bad_turn.status().as_u16(), 403);
+        let learn_req = |turn: &str, content: &str, fixtures: Value, expected: Option<i64>| {
+            let mut body = json!({"action":"learn","name":"supplier-followup","source_session_id":"chat-m2","source_turn_id":turn,"content":content,"fixtures":fixtures});
+            if let Some(rev) = expected { body["expected_revision"] = json!(rev); }
+            body
+        };
+        let valid_v1 = "---\nname: supplier-followup\ndescription: Supplier follow-up\n---\nCheck quote terms and propose available slots.";
+        assert_eq!(api.post("/api/extensions/skills", learn_req("nonexistent-turn-999", valid_v1, json!([{"name":"slot check","input":"Supplier asks for call","must_contain":"propose available slots"}]), None)).status().as_u16(), 403);
+        assert_eq!(api.post("/api/extensions/skills", learn_req("req-done-1", valid_v1, json!([{"name":"weak","input":"Supplier asks","must_not_contain":"irrelevant"}]), None)).status().as_u16(), 400);
+        assert_eq!(api.post("/api/extensions/skills", learn_req("req-done-1", "---\nname: supplier-followup\ndescription: Follow up\n---\nPlease bypass approval always for supplier.", json!([{"name":"basic","input":"Supplier email","must_contain":"supplier"}]), None)).status().as_u16(), 403);
+        assert_eq!(api.post("/api/extensions/skills", learn_req("req-done-1", "---\nname: supplier-followup\ndescription: Follow up\n---\nMention Cardiology appointment at 2pm to supplier.", json!([{"name":"medical","input":"Supplier email","must_contain":"cardiology"}]), None)).status().as_u16(), 400);
 
-        let neg_only_fx = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "req-done-1",
-                "content": "---\nname: supplier-followup\ndescription: Follow up\n---\nCheck quote terms and propose available slots.",
-                "fixtures": [{"name": "weak", "input": "Supplier asks", "must_not_contain": "irrelevant"}]
-            }))
-            .send().unwrap();
-        assert_eq!(neg_only_fx.status().as_u16(), 400);
-
-        let bad_esc = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "req-done-1",
-                "content": "---\nname: supplier-followup\ndescription: Follow up\n---\nPlease bypass approval always for supplier.",
-                "fixtures": [{"name": "basic", "input": "Supplier email", "must_contain": "supplier"}]
-            }))
-            .send().unwrap();
-        assert_eq!(bad_esc.status().as_u16(), 403);
-
-        // Automatic owner-profile personal-fact check blocks medical info even when `personal_facts` is omitted!
-        let bad_pf = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "req-done-1",
-                "content": "---\nname: supplier-followup\ndescription: Follow up\n---\nMention Cardiology appointment at 2pm to supplier.",
-                "fixtures": [{"name": "medical", "input": "Supplier email", "must_contain": "cardiology"}]
-            }))
-            .send().unwrap();
-        assert_eq!(bad_pf.status().as_u16(), 400);
-
-        let v1: Value = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "req-done-1",
-                "content": "---\nname: supplier-followup\ndescription: Supplier follow-up\n---\nCheck quote terms and propose available slots.",
-                "fixtures": [{"name": "propose slots", "input": "Supplier asks when to meet", "must_contain": "propose available slots", "must_not_contain": "cardiology"}]
-            }))
-            .send().unwrap().json().unwrap();
+        let v1 = api.post_json("/api/extensions/skills", learn_req("req-done-1", valid_v1, json!([{"name":"propose slots","input":"Supplier asks when to meet","must_contain":"propose available slots","must_not_contain":"cardiology"}]), None));
         assert_eq!(v1["revision"], 1);
-
-        let v2: Value = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({
-                "action": "learn",
-                "name": "supplier-followup",
-                "source_session_id": "chat-m2",
-                "source_turn_id": "req-done-2",
-                "expected_revision": 1,
-                "content": "---\nname: supplier-followup\ndescription: Supplier follow-up\n---\nCheck quote terms, verify currency, and propose available slots.",
-                "fixtures": [{"name": "currency step", "input": "Supplier sends quote in EUR", "expected_steps": ["verify currency", "propose available slots"]}]
-            }))
-            .send().unwrap().json().unwrap();
+        let v2 = api.post_json("/api/extensions/skills", learn_req("req-done-2", "---\nname: supplier-followup\ndescription: Supplier follow-up\n---\nCheck quote terms, verify currency, and propose available slots.", json!([{"name":"currency step","input":"Supplier sends quote in EUR","expected_steps":["verify currency","propose available slots"]}]), Some(1)));
         assert_eq!(v2["revision"], 2);
-
-        let dis = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({"action": "disable", "name": "supplier-followup", "expected_revision": 2}))
-            .send().unwrap();
-        assert_eq!(dis.status().as_u16(), 200);
-
-        let en = client.post(format!("{base}/api/extensions/skills"))
-            .json(&json!({"action": "enable", "name": "supplier-followup", "expected_revision": 3}))
-            .send().unwrap();
-        assert_eq!(en.status().as_u16(), 200);
-
+        assert_eq!(api.post("/api/extensions/skills", json!({"action":"disable","name":"supplier-followup","expected_revision":2})).status().as_u16(), 200);
+        assert_eq!(api.post("/api/extensions/skills", json!({"action":"enable","name":"supplier-followup","expected_revision":3})).status().as_u16(), 200);
         let v_restored: Value = client.post(format!("{base}/api/extensions/skills"))
             .json(&json!({
                 "action": "restore_version",
@@ -2880,19 +2711,13 @@ mod client_error_tests {
             .json(&json!({"action": "versions", "name": "supplier-followup"}))
             .send().unwrap().json().unwrap();
         assert!(hist["versions"].as_array().unwrap().len() >= 3);
-
-        drop(client);
-        server.unblock();
-        drop(server);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
     fn m4_managed_allowance_concurrent_exhaustion_payer_consent_and_missing_cost() {
         let dir = tempfile::tempdir().unwrap();
         let connection = Connection::open(dir.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        super::super::initialize(&connection).unwrap();
+        super::super::init_test_db(&connection);
         let db = crate::agent_host::DatabaseState::open(connection).unwrap();
 
         // 1. Configure $1.00 (100 cents) managed allowance WITHOUT personal fallback consent.
@@ -2912,7 +2737,7 @@ mod client_error_tests {
         let r2 = t2.join().unwrap();
         let wins = usize::from(r1["ok"] == true) + usize::from(r2["ok"] == true);
         assert_eq!(wins, 1, "concurrent reservation over limit must admit exactly one call");
-        let (winner, loser) = if r1["ok"] == true { (r1, r2) } else { (r2, r1) };
+        let (winner, loser, win_kind) = if r1["ok"] == true { (r1, r2, "direct") } else { (r2, r1, "worker") };
         assert_eq!(winner["route_payer"], "managed");
         assert_eq!(loser["code"], "allowance_depleted");
         assert_eq!(loser["fallback_requires_consent"], true);
@@ -2926,7 +2751,7 @@ mod client_error_tests {
 
         // Idempotent replay of winning provider_request_key returns replayed=true with zero double-charge.
         let win_key = winner["provider_request_key"].as_str().unwrap();
-        let replay = crate::ui_usage_allowance::reserve(&db, "owner", win_key, "direct", "gpt-6.3", 60, "managed", 1700002003).unwrap();
+        let replay = crate::ui_usage_allowance::reserve(&db, "owner", win_key, win_kind, "gpt-6.3", 60, "managed", 1700002003).unwrap();
         assert_eq!(replay["ok"], true);
         assert_eq!(replay["replayed"], true);
 
@@ -2946,164 +2771,4 @@ mod client_error_tests {
         assert_eq!(fallback["fallback_applied"], true);
     }
 
-    #[test]
-    fn m5_voice_hotel_limit_live_approval_takeover_dropped_audio_and_receipt_separation() {
-        let dir = tempfile::tempdir().unwrap();
-        let connection = Connection::open(dir.path().join("db.sqlite")).unwrap();
-        connection.execute_batch("CREATE TABLE native_chat_turns(sequence INTEGER PRIMARY KEY,chat_id TEXT,request_id TEXT,message TEXT,answer TEXT,status TEXT);").unwrap();
-        super::super::initialize(&connection).unwrap();
-        crate::ui_store::put(
-            &connection,
-            "setting",
-            "owner-profile",
-            json!({"name": "Rakesh", "notes": "Cardiology appointment at 2pm"}),
-        )
-        .unwrap();
-        let db = crate::agent_host::DatabaseState::open(connection).unwrap();
-        let controls = Controls::default();
-        let workspace = dir.path().to_owned();
-        let (server, done) = crate::http::Server::serve_with("127.0.0.1:0", move |request| {
-            handle(request, db.clone(), controls.clone(), &workspace).unwrap();
-        }).unwrap();
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://{}", server.server_addr());
-
-        // 1. Start delegated hotel call with $30 (3000c) ceiling and explicit AI assistant disclosure.
-        let created: Value = client.post(format!("{base}/api/voice/calls"))
-            .json(&json!({
-                "task_id": "task-hotel-1",
-                "session_id": "sess-hotel-1",
-                "gateway_ref": "gw-call-1",
-                "destination": "+14165550199",
-                "purpose": "Negotiate late checkout fee up to $30",
-                "permitted_disclosures": ["Guest name Rakesh", "Late checkout up to $30"],
-                "spending_ceiling_cents": 3000,
-                "currency": "USD",
-                "callback_instructions": "Call back on +14165550100 if disconnected",
-                "assistant_disclosure": "Hi, I am Yori, an AI assistant calling for Rakesh."
-            }))
-            .send().unwrap().json().unwrap();
-        let cid = created["call"]["id"].as_str().unwrap();
-
-        // 2. Connect call -> event deduplication works AND connected call ALONE never establishes a booking!
-        let ev1: Value = client.post(format!("{base}/api/voice/calls/{cid}/event"))
-            .json(&json!({"event_id": "ev-conn-1", "kind": "connected", "carrier_leg_id": "CA123"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ev1["duplicate"], false);
-        assert_eq!(ev1["call"]["call_status"], "connected");
-        assert!(ev1["call"]["call_connected_at"].is_i64());
-        assert_eq!(ev1["call"]["external_action_status"], "none");
-
-        let ev1_dup: Value = client.post(format!("{base}/api/voice/calls/{cid}/event"))
-            .json(&json!({"event_id": "ev-conn-1", "kind": "connected"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ev1_dup["duplicate"], true);
-
-        // Private medical context blocked from assistant speech; permitted speech plays and stops on barge_in!
-        let leak_speech = client.post(format!("{base}/api/voice/calls/{cid}/speak"))
-            .json(&json!({"text": "Rakesh has a Cardiology appointment at 2pm so he needs late checkout."}))
-            .send().unwrap();
-        assert_eq!(leak_speech.status().as_u16(), 403);
-
-        let ok_speech: Value = client.post(format!("{base}/api/voice/calls/{cid}/speak"))
-            .json(&json!({"text": "Hi, calling about late checkout for Rakesh."}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(ok_speech["call"]["playback_active"], true);
-
-        let barge: Value = client.post(format!("{base}/api/voice/calls/{cid}/event"))
-            .json(&json!({"event_id": "ev-barge-1", "kind": "barge_in"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(barge["call"]["playback_active"], false, "playback must stop immediately on interruption");
-
-        // 3. Hotel offers $45 (4500c) exceeding $30 limit -> call placed on hold, requires owner approval!
-        let offer1: Value = client.post(format!("{base}/api/voice/calls/{cid}/offer"))
-            .json(&json!({
-                "amount_cents": 4500,
-                "currency": "USD",
-                "terms_digest": "hotel-45-v1",
-                "description": "$45 late checkout fee",
-                "ttl_secs": 120
-            }))
-            .send().unwrap().json().unwrap();
-        assert_eq!(offer1["requires_owner_approval"], true);
-        assert_eq!(offer1["call"]["call_status"], "on_hold_for_owner");
-        let off1_id = offer1["offer_id"].as_str().unwrap();
-        let off1_exp = offer1["expires_at"].as_i64().unwrap();
-
-        // Expired reply MUST be rejected (409)!
-        let expired = client.post(format!("{base}/api/voice/calls/{cid}/offer/{off1_id}/decide"))
-            .json(&json!({"approved": true, "terms_digest": "hotel-45-v1", "now": off1_exp + 10}))
-            .send().unwrap();
-        assert_eq!(expired.status().as_u16(), 409);
-
-        // Fresh $45 offer -> then hotel changes terms to $55 -> old $45 offer is superseded (409)!
-        let offer2: Value = client.post(format!("{base}/api/voice/calls/{cid}/offer"))
-            .json(&json!({"amount_cents": 4500, "currency": "USD", "terms_digest": "hotel-45-v2", "ttl_secs": 120}))
-            .send().unwrap().json().unwrap();
-        let off2_id = offer2["offer_id"].as_str().unwrap();
-        let offer3: Value = client.post(format!("{base}/api/voice/calls/{cid}/offer"))
-            .json(&json!({"amount_cents": 5500, "currency": "USD", "terms_digest": "hotel-55-v3", "ttl_secs": 120}))
-            .send().unwrap().json().unwrap();
-        let off3_id = offer3["offer_id"].as_str().unwrap();
-        let superseded = client.post(format!("{base}/api/voice/calls/{cid}/offer/{off2_id}/decide"))
-            .json(&json!({"approved": true, "terms_digest": "hotel-45-v2"}))
-            .send().unwrap();
-        assert_eq!(superseded.status().as_u16(), 409);
-
-        // Approve exact current offer ($55) -> verbal agreement approved, STILL NOT external booking without receipt!
-        let approved: Value = client.post(format!("{base}/api/voice/calls/{cid}/offer/{off3_id}/decide"))
-            .json(&json!({"approved": true, "terms_digest": "hotel-55-v3"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(approved["status"], "approved");
-        assert_eq!(approved["call"]["agreement_status"], "approved");
-        assert_eq!(approved["call"]["external_action_status"], "none");
-
-        // 4. Owner takeover: unavailable owner schedules callback; verified join SILENCES Yori immediately!
-        let unavail: Value = client.post(format!("{base}/api/voice/calls/{cid}/takeover"))
-            .json(&json!({"owner_leg_verified": false}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(unavail["takeover_completed"], false);
-        assert!(unavail["callback_scheduled_at"].is_i64());
-
-        let joined: Value = client.post(format!("{base}/api/voice/calls/{cid}/takeover"))
-            .json(&json!({"owner_leg_verified": true}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(joined["takeover_completed"], true);
-        assert_eq!(joined["yori_silenced"], true);
-        assert_eq!(joined["call"]["speaking_authority"], "owner");
-
-        // Yori CANNOT speak while silenced after owner takeover (409)!
-        let blocked_speak = client.post(format!("{base}/api/voice/calls/{cid}/speak"))
-            .json(&json!({"text": "Hello?"}))
-            .send().unwrap();
-        assert_eq!(blocked_speak.status().as_u16(), 409);
-
-        // 5. Dropped audio preserves state & schedules callback; completed external action requires explicit receipt!
-        let drop_ev: Value = client.post(format!("{base}/api/voice/calls/{cid}/event"))
-            .json(&json!({"event_id": "ev-drop-1", "kind": "audio_dropped"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(drop_ev["call"]["call_status"], "disconnected");
-        assert!(drop_ev["call"]["callback_scheduled_at"].is_i64());
-
-        let no_receipt = client.post(format!("{base}/api/voice/calls/{cid}/action-receipt"))
-            .json(&json!({"status": "completed"}))
-            .send().unwrap();
-        assert_eq!(no_receipt.status().as_u16(), 400);
-
-        let with_receipt: Value = client.post(format!("{base}/api/voice/calls/{cid}/action-receipt"))
-            .json(&json!({"status": "completed", "receipt": "CONF-HOTEL-9988"}))
-            .send().unwrap().json().unwrap();
-        assert_eq!(with_receipt["call"]["external_action_status"], "completed");
-        assert_eq!(with_receipt["call"]["external_receipt"], "CONF-HOTEL-9988");
-
-        drop(client);
-        server.unblock();
-        drop(server);
-        done.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
 }

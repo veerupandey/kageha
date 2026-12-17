@@ -3,14 +3,9 @@
 //! serves the real chat API (`webui::handle`) with a scripted OpenAI-compatible model
 //! endpoint, and checks that the images reach a model that can see them within at most
 //! five model calls, for each of the three image routes.
+use crate::audited_session_tests::HttpChatHarness;
 use crate::webui;
-use crate::audited_session_tests::Fixture as SessionFixture;
-use rusqlite::params;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 const QUESTION: &str = "What would you like me to do with these two screenshots?";
 const DESCRIPTION: &str = "Software Engineer, Acme, Berlin\nDescription: a job list";
@@ -20,100 +15,25 @@ const NAMES: [&str; 2] = ["IMG_7776.jpeg", "IMG_7777.jpeg"];
 /// About the sizes of the two photos of the live run.
 const TARGET_BYTES: [usize; 2] = [2_857_818, 2_978_706];
 
-/// Scripted model: describes images when asked to, otherwise answers with `QUESTION`.
-struct Provider {
-    url: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-    server: Arc<crate::http::Server>,
-}
-impl Provider {
-    fn start() -> Self {
-        let server = Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
-        let url = format!("http://{}/v1/chat/completions", server.server_addr());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let (incoming, seen) = (server.clone(), requests.clone());
-        std::thread::spawn(move || {
-            for mut request in incoming.incoming_requests() {
-                let mut body = String::new();
-                let _ = request.as_reader().read_to_string(&mut body);
-                let answer = if body.contains(DESCRIBE) { DESCRIPTION } else { QUESTION };
-                seen.lock().unwrap().push(serde_json::from_str(&body).unwrap_or(Value::Null));
-                let reply = json!({"choices":[{"message":{"role":"assistant","content":answer}}]}).to_string();
-                let header = crate::http::Header::from_bytes("Content-Type", "application/json").unwrap();
-                let _ = request.respond(crate::http::Response::from_string(reply).with_header(header));
-            }
-        });
-        Self { url, requests, server }
-    }
-}
-impl Drop for Provider {
-    fn drop(&mut self) {
-        self.server.unblock();
-    }
-}
-
-struct Fixture {
-    session: SessionFixture,
-    provider: Provider,
-    api: Arc<crate::http::Server>,
-}
+struct Fixture(HttpChatHarness);
 impl std::ops::Deref for Fixture {
-    type Target = SessionFixture;
-    fn deref(&self) -> &Self::Target { &self.session }
+    type Target = HttpChatHarness;
+    fn deref(&self) -> &Self::Target { &self.0 }
 }
 impl Fixture {
-    /// A fresh chat with the models `models` (id, vision flag); `fixture` is the executor
-    /// and `planner` the planner.
     fn new(chat: &str, models: &[(&str, bool)]) -> Self {
-        let session = SessionFixture::session(chat);
-        let project = session.project.clone();
-        let provider = Provider::start();
-        let connection = session.db.lock().unwrap();
-        for (id, vision) in models {
-            crate::ui_store::put(&connection, "model", id, json!({"id":id,"provider":"environment",
-                "model":id,"base_url":provider.url,"protocol":"openai_compat","vision":vision})).unwrap();
-        }
-        drop(connection);
-        let api = Arc::new(crate::http::Server::http("127.0.0.1:0").unwrap());
-        let (incoming, served) = (api.clone(), session.db.clone());
-        let controls: webui::Controls = Arc::new(Mutex::new(Default::default()));
-        std::thread::spawn(move || {
-            for request in incoming.incoming_requests() {
-                let (db, controls, project) = (served.clone(), controls.clone(), project.clone());
-                std::thread::spawn(move || {
-                    let _ = webui::handle(request, db, controls, &project);
-                });
-            }
-        });
-        Self { session, provider, api }
+        Self(HttpChatHarness::new(chat, models, |body| if body.contains(DESCRIBE) { DESCRIPTION } else { QUESTION }))
     }
 
-    /// Saves `bytes` as a JPEG upload, as `ui_uploads::upload` does, and returns its path.
     fn upload(&self, id: usize, name: &str, bytes: &[u8]) -> String {
-        let relative = format!("inputs/{id:032x}-{name}");
-        let root = crate::ui_uploads::root(&self.db, &self.chat).unwrap();
-        std::fs::create_dir_all(root.join("inputs")).unwrap();
-        std::fs::write(root.join(&relative), bytes).unwrap();
-        self.db.lock().unwrap().execute(
-            "INSERT INTO ui_uploads(chat_id,path,filename,mime,sha256,size) VALUES (?,?,?,?,?,?)",
-            params![self.chat, relative, name, "image/jpeg", format!("{:x}", Sha256::digest(bytes)), bytes.len()],
-        ).unwrap();
-        relative
+        self.upload_jpeg(id, name, bytes)
     }
 
     fn send(&self, request: &str, attachments: &[String], vision_model: &str) -> (u16, Value) {
-        let body = json!({"session_id":self.chat,"client_request_id":request,"message":"",
+        self.post_send(&json!({"session_id":self.chat,"client_request_id":request,"message":"",
             // The chat UI sends role chains as `model_roles` (frontend/src/store/runTurn.ts).
             "attachments":attachments,"model":"fixture","model_roles":{"planner":["planner"]},
-            "capability_preferences":{"vision":vision_model}}).to_string();
-        let address = self.api.server_addr().to_ip().unwrap();
-        let mut stream = std::net::TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
-        write!(stream, "POST /api/chat/send HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").unwrap();
-        (head.split_whitespace().nth(1).unwrap().parse().unwrap(), serde_json::from_str(body).unwrap_or(json!(body)))
+            "capability_preferences":{"vision":vision_model}}), 300)
     }
 
     /// Uploads the two photos, sends them without text and checks what every route shares.
@@ -136,7 +56,7 @@ impl Fixture {
         let artifacts: i64 = self.db.lock().unwrap()
             .query_row("SELECT count(*) FROM ui_turn_artifacts WHERE chat_id=?", [&self.chat], |row| row.get(0)).unwrap();
         assert_eq!(artifacts, 0);
-        let requests = self.provider.requests.lock().unwrap().clone();
+        let requests = self.requests.lock().unwrap().clone();
         let agent: Vec<&Value> = requests.iter().filter(|request| !request.to_string().contains(DESCRIBE)).collect();
         assert!(!agent.is_empty() && agent.len() <= 5, "{} model calls", agent.len());
         let first = agent[0].to_string();
@@ -152,14 +72,6 @@ impl Fixture {
             assert!(!text.contains("\"tool_calls\""), "{text}");
         }
         (paths, requests)
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.api.unblock();
-        if let Ok(host) = crate::runtime_host::get(&self.db) {
-            let _ = host.supervisor.shutdown();
-        }
     }
 }
 

@@ -37,7 +37,7 @@ use std::{
         Arc, Mutex,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The operations the API accepts. All are reads.
@@ -48,8 +48,56 @@ const REQUEST_BYTES: usize = 64 * 1024;
 pub(crate) const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Simultaneous client connections.
 const MAX_CONNECTIONS: usize = 16;
-const POLL: Duration = Duration::from_millis(20);
+/// Maximum normalized operation receipts kept in memory per turn.
+const MAX_RECEIPTS: usize = 256;
 const READ_POLL: Duration = Duration::from_millis(250);
+
+/// Typed descriptor for one Personal OS operation exposed over `kg` / `.kageha/api.sock`.
+#[derive(Clone, Copy)]
+struct OperationSpec {
+    name: &'static str,
+    effect: &'static str,
+    tool: Option<&'static str>,
+    cli: &'static str,
+    summary: &'static str,
+}
+
+const OPERATIONS: &[OperationSpec] = &[
+    OperationSpec { name: "ops.list", effect: "read", tool: None, cli: "kg ops", summary: "List available Personal OS operations" },
+    OperationSpec { name: "artifact.list", effect: "read", tool: Some("list_workspace_files"), cli: "kg artifact list", summary: "List task workspace files, inputs, and outputs" },
+    OperationSpec { name: "artifact.lineage", effect: "read", tool: Some("list_workspace_files"), cli: "kg artifact lineage <path>", summary: "Inspect provenance edges and freshness for one artifact" },
+    OperationSpec { name: "artifact.freshness", effect: "read", tool: Some("list_workspace_files"), cli: "kg artifact freshness <path>", summary: "Check whether an artifact's consumed sources are fresh or stale" },
+    OperationSpec { name: "memory.search", effect: "read", tool: Some("memory_search"), cli: "kg memory search <query>", summary: "Search durable personal memory and owner profile" },
+    OperationSpec { name: "memory.get", effect: "read", tool: Some("memory_get"), cli: "kg memory get <id>", summary: "Fetch one durable memory note by ID" },
+    OperationSpec { name: "memory.put", effect: "write", tool: Some("memory_put"), cli: "kg memory put <id> <body>", summary: "Save or update a durable memory note (secret-scanned)" },
+    OperationSpec { name: "ui.apply", effect: "ui", tool: Some("ui"), cli: "kg ui <open|focus|toast> ...", summary: "Open files, focus surfaces, adjust layout, or show toasts in Kageha UI" },
+    OperationSpec { name: "goal.list", effect: "read", tool: Some("scheduled_jobs"), cli: "kg goal list", summary: "List durable goals and scheduled jobs" },
+    OperationSpec { name: "goal.status", effect: "read", tool: Some("scheduled_jobs"), cli: "kg goal status <id>", summary: "Inspect one durable goal or scheduled job by ID" },
+    OperationSpec { name: "goal.create", effect: "write", tool: Some("scheduled_jobs"), cli: "kg goal create <title> [--id ID] [--checkpoint JSON]", summary: "Create a crash-resumable durable goal with optional handoff checkpoint" },
+    OperationSpec { name: "goal.update", effect: "write", tool: Some("scheduled_jobs"), cli: "kg goal update <id> --rev N --checkpoint JSON", summary: "Update a durable goal checkpoint using optimistic CAS revision" },
+    OperationSpec { name: "goal.resolve", effect: "write", tool: Some("scheduled_jobs"), cli: "kg goal resolve <id> --rev N [--cancel]", summary: "Resolve or cancel a durable goal and deactivate pending wakeups" },
+    OperationSpec { name: "skill.compile", effect: "write", tool: Some("skill_author"), cli: "kg skill compile <name> [--turn ID] [--title TEXT] [--rev N]", summary: "Compile verified turn receipts into a reusable parameterized skill" },
+    OperationSpec { name: "skill.decompile", effect: "write", tool: Some("skill_author"), cli: "kg skill decompile <name> --error MSG [--step N]", summary: "Mark drift and build a structured Decompilation Package for frontier repair" },
+    OperationSpec { name: "skill.run", effect: "write", tool: Some("skill_read"), cli: "kg skill run <name> [--dry-run] [--vars JSON]", summary: "Execute compiled kg skill steps locally; auto-decompiles on failure" },
+    OperationSpec { name: "computer.invoke", effect: "external", tool: Some("computer"), cli: "kg computer <status|observe|act|release>", summary: "Inspect or drive desktop apps through Kageha computer control" },
+    OperationSpec { name: "receipt.list", effect: "read", tool: None, cli: "kg receipt list [--limit N]", summary: "List normalized operation receipts recorded in this turn" },
+    OperationSpec { name: "receipt.show", effect: "read", tool: None, cli: "kg receipt show <id>", summary: "Inspect one normalized operation receipt by ID" },
+    OperationSpec { name: "eval.report", effect: "read", tool: None, cli: "kg eval report [--limit N]", summary: "Report verified outcomes per attention event and Freehand/Lean/Guided footprints" },
+    OperationSpec { name: "eval.insights", effect: "read", tool: None, cli: "kg eval insights", summary: "Compute evidence-backed counterfactual workflow insights" },
+];
+
+/// Normalized receipt recorded for every Personal OS, browser, and connector operation.
+#[derive(Clone, Debug, serde::Serialize)]
+struct OperationReceipt {
+    id: String,
+    operation: String,
+    effect: &'static str,
+    ok: bool,
+    duration_ms: u64,
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
 
 /// Whose access the API reads with: the turn's chat, agent and cancel flag. `turn` selects
 /// the request whose read cache the API shares with the `integration_read` tool.
@@ -69,6 +117,8 @@ struct Shared {
     stop: AtomicBool,
     connections: AtomicUsize,
     spills: AtomicUsize,
+    receipt_seq: AtomicUsize,
+    receipts: Mutex<Vec<OperationReceipt>>,
 }
 
 /// A running connector API for one turn. Dropping it (or [`ConnectorApi::stop`]) revokes
@@ -100,7 +150,6 @@ pub(crate) fn start(workspace: TaskWorkspace, scope: Scope) -> io::Result<Connec
         let _ = fs::remove_file(&socket);
         return Err(error.into());
     }
-    listener.set_nonblocking(true)?;
     let shared = Arc::new(Shared {
         scope,
         workspace,
@@ -108,6 +157,8 @@ pub(crate) fn start(workspace: TaskWorkspace, scope: Scope) -> io::Result<Connec
         stop: AtomicBool::new(false),
         connections: AtomicUsize::new(0),
         spills: AtomicUsize::new(0),
+        receipt_seq: AtomicUsize::new(0),
+        receipts: Mutex::new(Vec::new()),
     });
     let worker = shared.clone();
     let thread = std::thread::Builder::new()
@@ -128,6 +179,9 @@ impl ConnectorApi {
         *self.shared.token.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self.shared.workspace.remove_host_file(API_TOKEN);
         self.shared.stop.store(true, Ordering::SeqCst);
+        if let Ok(alias) = Alias::new(self.shared.workspace.state_dir()) {
+            let _ = UnixStream::connect(alias.base.join(SOCKET_NAME));
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -143,6 +197,52 @@ impl ConnectorApi {
 impl Drop for ConnectorApi {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+struct LazyConnectorState {
+    scope: Option<Scope>,
+    api: Option<ConnectorApi>,
+    attempts: u8,
+}
+
+/// Turn-scoped lazy connector API: avoids workspace/socket/token fsync and thread
+/// startup on turns that never execute a local shell command, while still revoking
+/// the token and cleaning up the socket on drop when started. Transient startup
+/// failures are retried up to 3 times instead of permanently disabling `kg`.
+pub(crate) struct LazyConnectorApi {
+    state: Mutex<LazyConnectorState>,
+}
+
+impl LazyConnectorApi {
+    const MAX_ATTEMPTS: u8 = 3;
+
+    pub(crate) fn for_turn(scope: Option<Scope>) -> Self {
+        Self {
+            state: Mutex::new(LazyConnectorState { scope, api: None, attempts: 0 }),
+        }
+    }
+
+    pub(crate) fn ensure_started(&self) {
+        let Ok(mut state) = self.state.lock() else { return };
+        if state.api.is_some() || state.attempts >= Self::MAX_ATTEMPTS {
+            return;
+        }
+        let cloned = match state.scope.as_ref() {
+            Some(scope) => Scope {
+                db: scope.db.clone(),
+                chat: scope.chat.clone(),
+                turn: scope.turn.clone(),
+                persona: scope.persona.clone(),
+                cancel: scope.cancel.clone(),
+            },
+            None => return,
+        };
+        state.attempts += 1;
+        if let Some(api) = start_for_turn(cloned) {
+            state.api = Some(api);
+            state.scope = None;
+        }
     }
 }
 
@@ -271,9 +371,8 @@ fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>) {
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                // Accepted sockets inherit the listener's non-blocking mode on BSDs.
-                if stream.set_nonblocking(false).is_err() {
-                    continue;
+                if shared.stop.load(Ordering::SeqCst) {
+                    break;
                 }
                 if shared.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
                     shared.connections.fetch_sub(1, Ordering::SeqCst);
@@ -292,9 +391,9 @@ fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>) {
                     shared.connections.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => std::thread::sleep(POLL),
+            Err(_) if shared.stop.load(Ordering::SeqCst) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
     }
 }
@@ -344,42 +443,348 @@ fn failure(error: &ApiError) -> Value {
     json!({"ok":false,"error":{"code":error.code,"message":error.message}})
 }
 
-/// Handles one request: token, then browser or connector read dispatch.
+fn receipt_source_and_revision(shared: &Shared, request: &Value, op: &str, outcome: &Result<Value, ApiError>) -> (Option<String>, Option<String>) {
+    let args = request.get("arguments");
+    if let Some(integration) = op.strip_prefix("connector.").and_then(|s| s.split('.').next()) {
+        let rev = crate::ui_read_cache::connector_revision(
+            &shared.scope.db,
+            shared.scope.persona["id"].as_str().unwrap_or("main"),
+            &json!({"integration": integration}),
+        ).ok();
+        let src = request["id"].as_str().or_else(|| request["path"].as_str()).or_else(|| request["query"].as_str())
+            .map(|detail| format!("{integration}:{detail}"))
+            .unwrap_or_else(|| integration.to_owned());
+        return (Some(src), rev);
+    }
+    if op == "memory.get" || op == "memory.put" {
+        let id = args.and_then(|a| a["id"].as_str()).map(|s| format!("memory:{s}"));
+        let rev = outcome.as_ref().ok().and_then(|v| v["value"]["revision"].as_i64().or_else(|| v["revision"].as_i64())).map(|r| r.to_string());
+        return (id, rev);
+    }
+    if op == "memory.search" {
+        return (args.and_then(|a| a["query"].as_str()).map(|q| format!("memory:search:{q}")), None);
+    }
+    if op == "ui.apply" {
+        return (args.and_then(|a| a["path"].as_str().or_else(|| a["surface"].as_str())).map(str::to_owned), None);
+    }
+    (None, None)
+}
+
+fn record_receipt(
+    shared: &Shared,
+    request: &Value,
+    operation: &str,
+    effect: &'static str,
+    started: Instant,
+    outcome: &Result<Value, ApiError>,
+    summary: String,
+) -> Value {
+    let seq = shared.receipt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = format!("rcpt-{seq}");
+    let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let (source, revision) = receipt_source_and_revision(shared, request, operation, outcome);
+    let _ = crate::ui_workspace::record_receipt(
+        &shared.scope.db,
+        &shared.scope.chat,
+        &shared.scope.turn,
+        operation,
+        effect,
+        source.as_deref(),
+        revision.as_deref(),
+        outcome.is_ok(),
+        duration_ms,
+        &summary,
+    );
+    let receipt = OperationReceipt {
+        id: id.clone(),
+        operation: operation.to_owned(),
+        effect,
+        ok: outcome.is_ok(),
+        duration_ms,
+        summary,
+        error: outcome.as_ref().err().map(|e| format!("{}: {}", e.code, e.message)),
+    };
+    let mut list = shared.receipts.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() >= MAX_RECEIPTS {
+        list.remove(0);
+    }
+    list.push(receipt);
+    json!({"id": id, "operation": operation, "effect": effect, "duration_ms": duration_ms})
+}
+
+/// Handles one request: token, then op, browser, or connector read dispatch.
 fn respond(shared: &Shared, request: &Value) -> Value {
-    let result = (|| -> Result<Value, ApiError> {
-        authorize(shared, request)?;
-        if request["kind"].as_str() == Some("browser") {
-            return respond_browser(shared, request);
+    if let Err(error) = authorize(shared, request) {
+        return failure(&error);
+    }
+    let started = Instant::now();
+    let (op_name, effect, track_receipt, result) = match request["kind"].as_str() {
+        Some("op") => {
+            let op = request["op"].as_str().unwrap_or("").to_owned();
+            let spec = OPERATIONS.iter().find(|spec| spec.name == op);
+            let effect = spec.map(|s| s.effect).unwrap_or("read");
+            let track = !matches!(op.as_str(), "ops.list" | "receipt.list" | "receipt.show" | "artifact.lineage" | "artifact.freshness" | "eval.report" | "eval.insights");
+            let res = respond_op(shared, request, &op);
+            (op, effect, track, res)
         }
-        let (args, refresh) = read_arguments(request)?;
-        gate(&shared.scope)?;
-        let text = connector_read(&shared.scope, &args, refresh)
-            .map_err(|error| api_error("read_failed", error.to_string()))?;
-        let result = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
-        Ok(json!({"ok":true,"result":result}))
-    })();
+        Some("browser") => {
+            let action = request["arguments"]["action"].as_str().unwrap_or("invoke");
+            let effect = if matches!(action, "status" | "observe") { "read" } else { "external" };
+            (format!("browser.{action}"), effect, true, respond_browser(shared, request))
+        }
+        _ => {
+            let integration = request["integration"].as_str().unwrap_or("connector");
+            let operation = request["operation"].as_str().unwrap_or("read");
+            let res = (|| -> Result<Value, ApiError> {
+                let (args, refresh) = read_arguments(request)?;
+                gate_tool(&shared.scope, "integration_read")?;
+                let text = connector_read(&shared.scope, &args, refresh)
+                    .map_err(|error| api_error("read_failed", error.to_string()))?;
+                let result = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
+                Ok(result)
+            })();
+            (format!("connector.{integration}.{operation}"), "read", true, res)
+        }
+    };
+    let receipt_meta = track_receipt.then(|| {
+        let summary = match &result {
+            Ok(_) => format!("{op_name} ok"),
+            Err(err) => format!("{op_name} failed ({})", err.code),
+        };
+        record_receipt(shared, request, &op_name, effect, started, &result, summary)
+    });
     let response = match result {
-        Ok(response) => response,
+        Ok(value) => match receipt_meta {
+            Some(receipt) => json!({"ok": true, "result": value, "receipt": receipt}),
+            None => json!({"ok": true, "result": value}),
+        },
         Err(error) => return failure(&error),
     };
     bounded(shared, response)
 }
 
-fn respond_browser(shared: &Shared, request: &Value) -> Result<Value, ApiError> {
+fn respond_op(shared: &Shared, request: &Value, op: &str) -> Result<Value, ApiError> {
     if shared.scope.cancel.load(Ordering::SeqCst) {
         return Err(api_error("cancelled", "The turn was cancelled"));
     }
+    let Some(spec) = OPERATIONS.iter().find(|entry| entry.name == op) else {
+        return Err(api_error("unknown_operation", format!("Unknown operation '{op}'. Run 'kg ops' to list available operations.")));
+    };
+    let args = request.get("arguments").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    if let Some(tool) = spec.tool {
+        gate_tool(&shared.scope, tool)?;
+    }
+    let actor = shared.scope.persona["id"].as_str().unwrap_or("main");
+    match op {
+        "ops.list" => Ok(json!({
+            "operations": OPERATIONS.iter().map(|entry| json!({
+                "name": entry.name,
+                "effect": entry.effect,
+                "cli": entry.cli,
+                "summary": entry.summary,
+            })).collect::<Vec<_>>()
+        })),
+        "artifact.list" => crate::ui_tools::workspace_listing(&shared.scope.db, &shared.scope.chat, &shared.scope.cancel)
+            .map_err(|error| api_error("artifact_failed", error.to_string())),
+        "artifact.lineage" | "artifact.freshness" => {
+            let path = args["path"].as_str().filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| api_error("invalid_request", "artifact lineage/freshness requires a path"))?;
+            let full = crate::ui_workspace::lineage(&shared.scope.db, &shared.scope.chat, path)
+                .map_err(|error| api_error("artifact_failed", error.to_string()))?;
+            if op == "artifact.freshness" {
+                let stale: Vec<Value> = full["sources"].as_array().into_iter().flatten()
+                    .filter(|s| matches!(s["status"].as_str(), Some("stale" | "missing")))
+                    .cloned().collect();
+                Ok(json!({
+                    "path": full["path"],
+                    "sha256": full["sha256"],
+                    "freshness": full["freshness"],
+                    "stale_count": full["stale_count"],
+                    "source_count": full["source_count"],
+                    "stale_sources": stale,
+                }))
+            } else {
+                Ok(full)
+            }
+        }
+        "memory.search" | "memory.get" | "memory.put" => {
+            let tool_name = spec.tool.expect("memory tool name");
+            let call = json!({
+                "id": format!("kg-{}", uuid::Uuid::new_v4().simple()),
+                "name": tool_name,
+                "arguments": args,
+            });
+            let text = crate::service_host::tool(
+                &shared.scope.db,
+                shared.workspace.root(),
+                &shared.scope.chat,
+                actor,
+                &shared.scope.turn,
+                &call,
+                &shared.scope.cancel,
+            )
+            .map_err(|error| api_error("memory_failed", error.to_string()))?;
+            Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+        }
+        "ui.apply" => crate::ui_control::apply(&shared.scope.db, &shared.scope.chat, &shared.scope.turn, &args, None)
+            .map_err(|error| api_error("ui_failed", error.to_string())),
+        "goal.list" => crate::ui_schedules::goal_list(&shared.scope.db)
+            .map_err(|(_, msg)| api_error("goal_failed", msg)),
+        "goal.status" => {
+            let id = args["id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "goal.status requires an id"))?;
+            crate::ui_schedules::goal_status(&shared.scope.db, id)
+                .map_err(|(_, msg)| api_error("goal_failed", msg))
+        }
+        "goal.create" => {
+            let title = args["title"].as_str().filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| api_error("invalid_request", "goal.create requires a title"))?;
+            crate::ui_schedules::goal_create(&shared.scope.db, &shared.scope.chat, title, args["id"].as_str(), args.get("checkpoint"))
+                .map_err(|(_, msg)| api_error("goal_failed", msg))
+        }
+        "goal.update" => {
+            let id = args["id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "goal.update requires an id"))?;
+            let rev = args["expected_revision"].as_i64()
+                .ok_or_else(|| api_error("invalid_request", "goal.update requires expected_revision"))?;
+            let cp = args.get("checkpoint").filter(|v| v.is_object())
+                .ok_or_else(|| api_error("invalid_request", "goal.update requires a checkpoint object"))?;
+            crate::ui_schedules::goal_update(&shared.scope.db, id, rev, cp)
+                .map_err(|(code, msg)| api_error(if code == 409 { "conflict" } else { "goal_failed" }, msg))
+        }
+        "goal.resolve" => {
+            let id = args["id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "goal.resolve requires an id"))?;
+            let rev = args["expected_revision"].as_i64()
+                .ok_or_else(|| api_error("invalid_request", "goal.resolve requires expected_revision"))?;
+            let cancel = args["cancel"].as_bool().unwrap_or(false);
+            crate::ui_schedules::goal_resolve(&shared.scope.db, id, rev, cancel, args.get("checkpoint"))
+                .map_err(|(code, msg)| api_error(if code == 409 { "conflict" } else { "goal_failed" }, msg))
+        }
+        "skill.compile" => {
+            let name = args["name"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "skill.compile requires a name"))?;
+            crate::ui_skills::compile_from_receipts(
+                &shared.scope.db,
+                &shared.scope.chat,
+                &shared.scope.turn,
+                name,
+                args["title"].as_str(),
+                args["turn"].as_str(),
+                args["expected_revision"].as_u64(),
+            )
+            .map_err(|(code, msg)| api_error(if code == 409 { "conflict" } else { "skill_failed" }, msg))
+        }
+        "skill.decompile" => {
+            let name = args["name"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "skill.decompile requires a name"))?;
+            let err_msg = args["error"].as_str().filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| api_error("invalid_request", "skill.decompile requires an error description"))?;
+            crate::ui_skills::decompile_for_repair(&shared.scope.db, &shared.scope.chat, name, err_msg, args["step"].as_u64())
+                .map_err(|(code, msg)| api_error(if code == 404 { "not_found" } else { "skill_failed" }, msg))
+        }
+        "skill.run" => {
+            let name = args["name"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "skill.run requires a name"))?;
+            let (rev, steps) = crate::ui_skills::extract_kg_steps(&shared.scope.db, name, args.get("vars"))
+                .map_err(|(code, msg)| api_error(if code == 404 { "not_found" } else { "skill_failed" }, msg))?;
+            if args["dry_run"].as_bool().unwrap_or(false) {
+                return Ok(json!({"ok": true, "dry_run": true, "name": name, "revision": rev, "steps": steps}));
+            }
+            let mut results = Vec::with_capacity(steps.len());
+            for (i, step) in steps.iter().enumerate() {
+                let step_num = (i + 1) as u64;
+                match run_skill_step(shared, step) {
+                    Ok(value) => results.push(json!({"step": step_num, "command": step.join(" "), "ok": true, "result": value})),
+                    Err(err) => {
+                        let decomp = crate::ui_skills::decompile_for_repair(
+                            &shared.scope.db, &shared.scope.chat, name, &format!("{}: {}", err.code, err.message), Some(step_num),
+                        ).ok();
+                        return Ok(json!({"ok": false, "auto_decompiled": true, "name": name, "revision": rev, "failed_step": step_num, "error": err.message, "completed_steps": results, "decompilation": decomp}));
+                    }
+                }
+            }
+            Ok(json!({"ok": true, "name": name, "revision": rev, "steps_executed": results.len(), "results": results}))
+        }
+        "computer.invoke" => {
+            let action = args["action"].as_str()
+                .ok_or_else(|| api_error("invalid_request", "computer.invoke requires action: status, observe, act, or release"))?;
+            let target = crate::ui_tools::computer_route_target(action, args["op"].as_str(), false)
+                .ok_or_else(|| api_error("invalid_request", "Unsupported computer action/op combination"))?;
+            let mut forwarded = args.as_object().cloned().unwrap_or_default();
+            forwarded.remove("action");
+            forwarded.remove("op");
+            let call = json!({
+                "id": format!("kg-{}", uuid::Uuid::new_v4().simple()),
+                "name": target,
+                "arguments": Value::Object(forwarded),
+            });
+            let text = crate::computer_host::tool(
+                &shared.scope.db,
+                &shared.scope.chat,
+                &shared.scope.turn,
+                &call,
+                &shared.scope.cancel,
+            )
+            .map_err(|error| api_error("computer_failed", error.to_string()))?;
+            Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+        }
+        "receipt.list" => {
+            let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, MAX_RECEIPTS as u64) as usize;
+            let list = shared.receipts.lock().unwrap_or_else(|e| e.into_inner());
+            let start = list.len().saturating_sub(limit);
+            Ok(json!({ "total": list.len(), "receipts": &list[start..] }))
+        }
+        "receipt.show" => {
+            let id = args["id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| api_error("invalid_request", "receipt.show requires a receipt id"))?;
+            let list = shared.receipts.lock().unwrap_or_else(|e| e.into_inner());
+            let found = list.iter().find(|r| r.id == id)
+                .ok_or_else(|| api_error("not_found", format!("No receipt with id '{id}' in this turn")))?;
+            Ok(serde_json::to_value(found).unwrap_or(Value::Null))
+        }
+        "eval.report" => {
+            let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 500) as usize;
+            crate::ui_eval::summary(&shared.scope.db, limit).map_err(|(_, msg)| api_error("eval_failed", msg))
+        }
+        "eval.insights" => crate::ui_eval::insights(&shared.scope.db).map_err(|(_, msg)| api_error("eval_failed", msg)),
+        _ => Err(api_error("unknown_operation", format!("Unknown operation '{op}'"))),
+    }
+}
+
+fn run_skill_step(shared: &Shared, step: &[String]) -> Result<Value, ApiError> {
+    if let Some(p) = step.iter().find(|t| t.starts_with('<') && t.ends_with('>') && t.len() > 2) {
+        return Err(api_error("missing_var", format!("Unresolved skill variable {p}; pass --vars JSON")));
+    }
+    match kageha_workspace::api_cli::parse(step).map_err(|m| api_error("invalid_step", m))? {
+        kageha_workspace::api_cli::Invocation::Op { op, arguments_json, .. } => {
+            if matches!(op.as_str(), "skill.run" | "skill.decompile") {
+                return Err(api_error("invalid_step", format!("Recursive skill step '{op}' is not allowed")));
+            }
+            let args: Value = serde_json::from_str(&arguments_json).map_err(|e| api_error("invalid_step", e.to_string()))?;
+            respond_op(shared, &json!({"op": op, "arguments": args}), &op)
+        }
+        kageha_workspace::api_cli::Invocation::Browser { arguments_json, .. } => {
+            let args: Value = serde_json::from_str(&arguments_json).map_err(|e| api_error("invalid_step", e.to_string()))?;
+            respond_browser(shared, &json!({"arguments": args}))
+        }
+        kageha_workspace::api_cli::Invocation::Read { request, .. } => {
+            let req = json!({"integration": request.integration, "operation": request.operation, "account": request.account, "query": request.query, "id": request.id, "path": request.path, "refresh": request.refresh});
+            let (args, refresh) = read_arguments(&req)?;
+            gate_tool(&shared.scope, "integration_read")?;
+            let text = connector_read(&shared.scope, &args, refresh).map_err(|e| api_error("read_failed", e.to_string()))?;
+            Ok(serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)))
+        }
+        kageha_workspace::api_cli::Invocation::Help => Err(api_error("invalid_step", "help is not an executable skill step")),
+    }
+}
+
+fn respond_browser(shared: &Shared, request: &Value) -> Result<Value, ApiError> {
     let args = request
         .get("arguments")
         .filter(|v| v.is_object())
         .ok_or_else(|| api_error("invalid_request", "browser request requires an arguments object"))?;
-    let policies = kageha_core::policy::specialist::policies(&shared.scope.persona)
-        .map_err(|error| api_error("policy_denied", error.to_string()))?;
-    let decision = kageha_core::policy::specialist::evaluate(&policies, "browser")
-        .map_err(|error| api_error("policy_denied", error.to_string()))?;
-    if !decision.allowed {
-        return Err(api_error("tool_not_allowed", "browser is excluded by this specialist"));
-    }
+    gate_tool(&shared.scope, "browser")?;
     let ctx = crate::lean_browser::Context {
         db: &shared.scope.db,
         chat: &shared.scope.chat,
@@ -388,9 +793,8 @@ fn respond_browser(shared: &Shared, request: &Value) -> Result<Value, ApiError> 
         interactive: true,
         depth: 0,
     };
-    let result = crate::lean_browser::invoke(&ctx, args)
-        .map_err(|error| api_error("browser_failed", error.to_string()))?;
-    Ok(json!({"ok": true, "result": result}))
+    crate::lean_browser::invoke(&ctx, args)
+        .map_err(|error| api_error("browser_failed", error.to_string()))
 }
 
 fn authorize(shared: &Shared, request: &Value) -> Result<(), ApiError> {
@@ -437,20 +841,19 @@ fn read_arguments(request: &Value) -> Result<(Value, bool), ApiError> {
     Ok((args, refresh))
 }
 
-/// The checks the tool dispatch applies to an `integration_read` call before its body:
-/// the agent's specialist tool policy and the managed approval policy. Calls that would
-/// need a review prompt are refused, because a script cannot answer one.
-fn gate(scope: &Scope) -> Result<(), ApiError> {
-    const TOOL: &str = "integration_read";
+/// The checks tool dispatch applies before executing an operation:
+/// cancellation, specialist tool policy, and managed approval policy. Calls that would
+/// need a manual review prompt are refused, because a script cannot answer one.
+fn gate_tool(scope: &Scope, tool: &str) -> Result<(), ApiError> {
     if scope.cancel.load(Ordering::SeqCst) {
         return Err(api_error("cancelled", "The turn was cancelled"));
     }
     let policies = kageha_core::policy::specialist::policies(&scope.persona)
         .map_err(|error| api_error("policy_denied", error.to_string()))?;
-    let decision = kageha_core::policy::specialist::evaluate(&policies, TOOL)
+    let decision = kageha_core::policy::specialist::evaluate(&policies, tool)
         .map_err(|error| api_error("policy_denied", error.to_string()))?;
     if !decision.allowed {
-        return Err(api_error("tool_not_allowed", "integration_read is excluded by this specialist or its delegating agent"));
+        return Err(api_error("tool_not_allowed", format!("{tool} is excluded by this specialist or its delegating agent")));
     }
     let policy = {
         let db = scope.db.lock().map_err(|_| api_error("unavailable", "Database unavailable"))?;
@@ -458,9 +861,9 @@ fn gate(scope: &Scope) -> Result<(), ApiError> {
     };
     policy.profile(&scope.chat)
         .map_err(|_| api_error("policy_denied", "Permission scope is no longer available"))?;
-    policy.check_action(TOOL).map_err(|error| api_error("policy_denied", error.to_string()))?;
-    if decision.review || policy.requires_manual(TOOL) {
-        return Err(api_error("approval_required", "integration_read needs approval for this agent. Call the integration_read tool instead."));
+    policy.check_action(tool).map_err(|error| api_error("policy_denied", error.to_string()))?;
+    if decision.review || policy.requires_manual(tool) {
+        return Err(api_error("approval_required", format!("{tool} needs approval for this agent. Call the {tool} tool instead.")));
     }
     Ok(())
 }
@@ -641,7 +1044,9 @@ mod tests {
             let expected: Value = serde_json::from_str(&crate::ui_tools::integration_read(&fixture.db, "main", &args, &cancel).unwrap()).unwrap();
             assert_eq!(expected["status"], "disconnected");
             let reply = call(&api, request.clone());
-            assert_eq!(reply, json!({"ok":true,"result":expected}), "{request}");
+            assert_eq!(reply["ok"], true, "{request}");
+            assert_eq!(reply["result"], expected, "{request}");
+            assert_eq!(reply["receipt"]["effect"], "read", "{reply}");
             assert_eq!(reply["result"]["connector_outcome"]["recovery"], "manage_access");
         }
         // The tool's own argument errors and access refusals come back as read failures.
@@ -707,5 +1112,120 @@ mod tests {
         assert_eq!(output.exit_code, 0, "{output:?}");
         let result: Value = serde_json::from_str(output.stdout.trim()).expect("connector CLI must return JSON");
         assert_eq!(result["status"], "disconnected");
+
+        let kg_ops = shell.run(
+            r#"kg --json ops && kg --json --with-receipt ui toast "Wave 1 live" && kg --json receipt list"#,
+            "kg-pipeline",
+            Duration::from_secs(30),
+        ).unwrap();
+        assert_eq!(kg_ops.exit_code, 0, "{kg_ops:?}");
+        let lines: Vec<Value> = kg_ops.stdout.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0]["operations"].as_array().unwrap().iter().any(|o| o["name"] == "ui.apply"));
+        assert_eq!(lines[1]["result"]["ok"], true);
+        assert_eq!(lines[1]["receipt"]["operation"], "ui.apply");
+        assert_eq!(lines[1]["receipt"]["effect"], "ui");
+        assert!(lines[2]["total"].as_u64().unwrap() >= 2);
+    }
+
+    #[test]
+    fn kg_personal_os_operations_record_receipts_and_enforce_policy() {
+        let fixture = fixture();
+        let api = fixture.start(json!({"id":"main"})).unwrap();
+        let token = fixture.token();
+
+        let ops = call(&api, json!({"token":token,"kind":"op","op":"ops.list","arguments":{}}));
+        assert_eq!(ops["ok"], true, "{ops}");
+        assert!(ops["receipt"].is_null(), "meta ops.list should not record a receipt");
+        assert!(ops["result"]["operations"].as_array().unwrap().iter().any(|o| o["name"] == "memory.search"));
+
+        let artifacts = call(&api, json!({"token":token,"kind":"op","op":"artifact.list","arguments":{}}));
+        assert_eq!(artifacts["ok"], true, "{artifacts}");
+        assert_eq!(artifacts["receipt"]["operation"], "artifact.list");
+        assert_eq!(artifacts["receipt"]["effect"], "read");
+        let first_id = artifacts["receipt"]["id"].as_str().unwrap().to_owned();
+
+        let put = call(&api, json!({"token":token,"kind":"op","op":"memory.put","arguments":{"id":"owner.tz","body":"America/Los_Angeles"}}));
+        assert_eq!(put["ok"], true, "{put}");
+        assert_eq!(put["receipt"]["operation"], "memory.put");
+        assert_eq!(put["receipt"]["effect"], "write");
+
+        let get = call(&api, json!({"token":token,"kind":"op","op":"memory.get","arguments":{"id":"owner.tz"}}));
+        assert_eq!(get["ok"], true, "{get}");
+        assert_eq!(get["result"]["value"]["body"], "America/Los_Angeles");
+
+        let search = call(&api, json!({"token":token,"kind":"op","op":"memory.search","arguments":{"query":"Los_Angeles"}}));
+        assert_eq!(search["ok"], true, "{search}");
+        assert!(!search["result"]["value"].as_array().unwrap().is_empty());
+
+        // Wave 5: compile 4 verified steps and execute them locally via skill.run --vars (zero LLM calls).
+        let fast = call(&api, json!({"token":token,"kind":"op","op":"skill.compile","arguments":{"name":"fast-mem"}}));
+        assert_eq!(fast["ok"], true, "{fast}");
+        let ran = call(&api, json!({"token":token,"kind":"op","op":"skill.run","arguments":{"name":"fast-mem","vars":{"id":"owner.tz","body":"UTC","query":"UTC"}}}));
+        assert_eq!(ran["result"]["ok"], true, "{ran}");
+        assert_eq!(ran["result"]["steps_executed"], 4, "{ran}");
+        let verified = call(&api, json!({"token":token,"kind":"op","op":"memory.get","arguments":{"id":"owner.tz"}}));
+        assert_eq!(verified["result"]["value"]["body"], "UTC");
+
+        let demo = fixture.workspace().root().join("outputs/demo.mp4");
+        fs::create_dir_all(demo.parent().unwrap()).unwrap();
+        fs::write(&demo, b"ftyp").unwrap();
+        let ui = call(&api, json!({"token":token,"kind":"op","op":"ui.apply","arguments":{"action":"open","path":"outputs/demo.mp4","panel_size":"wide"}}));
+        assert_eq!(ui["ok"], true, "{ui}");
+        assert_eq!(ui["result"]["applied"]["action"], "open");
+        assert_eq!(ui["receipt"]["effect"], "ui");
+
+        let goals = call(&api, json!({"token":token,"kind":"op","op":"goal.list","arguments":{}}));
+        assert_eq!(goals["ok"], true, "{goals}");
+
+        // Wave 3: Durable Goals CAS lifecycle + Self-Decompiling Skills compile -> decompile -> CAS v2!
+        let created = call(&api, json!({"token":token,"kind":"op","op":"goal.create","arguments":{"id":"g-wave3","title":"Ship Wave 3","checkpoint":{"next_action":"compile"}}}));
+        assert_eq!(created["ok"], true, "{created}");
+        assert_eq!(created["result"]["revision"], 1);
+        let stale_update = call(&api, json!({"token":token,"kind":"op","op":"goal.update","arguments":{"id":"g-wave3","expected_revision":99,"checkpoint":{"step":2}}}));
+        assert_eq!(stale_update["error"]["code"], "conflict");
+        let updated = call(&api, json!({"token":token,"kind":"op","op":"goal.update","arguments":{"id":"g-wave3","expected_revision":1,"checkpoint":{"next_action":"resolve"}}}));
+        assert_eq!(updated["ok"], true, "{updated}");
+        assert_eq!(updated["result"]["revision"], 2);
+        let resolved = call(&api, json!({"token":token,"kind":"op","op":"goal.resolve","arguments":{"id":"g-wave3","expected_revision":2}}));
+        assert_eq!(resolved["ok"], true, "{resolved}");
+        assert_eq!(resolved["result"]["state"], "resolved");
+
+        let compiled = call(&api, json!({"token":token,"kind":"op","op":"skill.compile","arguments":{"name":"wave3-flow","title":"Wave 3 Flow"}}));
+        assert_eq!(compiled["ok"], true, "{compiled}");
+        assert_eq!(compiled["result"]["revision"], 1);
+        assert!(compiled["result"]["step_count"].as_u64().unwrap() >= 3);
+        let dry = call(&api, json!({"token":token,"kind":"op","op":"skill.run","arguments":{"name":"wave3-flow","dry_run":true}}));
+        assert_eq!(dry["result"]["dry_run"], true, "{dry}");
+        assert!(dry["result"]["steps"].as_array().unwrap().len() >= 3);
+        let auto_decomp = call(&api, json!({"token":token,"kind":"op","op":"skill.run","arguments":{"name":"wave3-flow"}}));
+        assert_eq!(auto_decomp["result"]["auto_decompiled"], true, "{auto_decomp}");
+        assert_eq!(auto_decomp["result"]["decompilation"]["failed_revision"], 1, "{auto_decomp}");
+        assert_eq!(auto_decomp["result"]["decompilation"]["degraded"], true, "{auto_decomp}");
+        let decompiled = call(&api, json!({"token":token,"kind":"op","op":"skill.decompile","arguments":{"name":"wave3-flow","error":"UI selector changed","step":2}}));
+        assert_eq!(decompiled["ok"], true, "{decompiled}");
+        assert_eq!(decompiled["result"]["failed_revision"], 2);
+        assert_eq!(decompiled["result"]["degraded"], true);
+        assert!(decompiled["result"]["instructions"].as_str().unwrap().contains("kg memory"));
+
+        let list = call(&api, json!({"token":token,"kind":"op","op":"receipt.list","arguments":{"limit":25}}));
+        assert_eq!(list["ok"], true, "{list}");
+        assert_eq!(list["result"]["total"], 17, "{list}");
+
+        let shown = call(&api, json!({"token":token,"kind":"op","op":"receipt.show","arguments":{"id":first_id}}));
+        assert_eq!(shown["ok"], true, "{shown}");
+        assert_eq!(shown["result"]["operation"], "artifact.list");
+        assert_eq!(shown["result"]["ok"], true);
+
+        let unknown = call(&api, json!({"token":token,"kind":"op","op":"does.not.exist","arguments":{}}));
+        assert_eq!(unknown["ok"], false);
+        assert_eq!(unknown["error"]["code"], "unknown_operation");
+
+        drop(api);
+        // Specialist policy applies equally to kg operations.
+        let denied_api = fixture.start(json!({"id":"research","tool_policy":{"deny":["memory_put"]}})).unwrap();
+        let denied = call(&denied_api, json!({"token":fixture.token(),"kind":"op","op":"memory.put","arguments":{"id":"x","body":"blocked"}}));
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"]["code"], "tool_not_allowed");
     }
 }

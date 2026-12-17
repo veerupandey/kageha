@@ -7,7 +7,7 @@ import type { CanvasCard } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 import { Markdown } from "../chat/Markdown";
 import { CanvasChart } from "./CanvasChart";
-import { ACTION_BUTTON_STYLES, ASPECTS, CopyButton, OVERLAY_BTN_CLS, useCanvasAction, useCopyState } from "./canvasShared";
+import { ACTION_BUTTON_STYLES, ASPECTS, CopyButton, OVERLAY_BTN_CLS, useCanvasAction, useCopyState, type SurfaceActionHandler } from "./canvasShared";
 import { SandboxedWidgetFrame } from "./SandboxedWidgetFrame";
 
 export { BlockIcon } from "./canvasShared";
@@ -73,11 +73,11 @@ function FieldShell({ label, trailing, children }: { label: string; trailing?: R
   );
 }
 
-type BlockActionProps = { block: CanvasCard; sessionId: string; version: number; turnId?: string };
+type BlockActionProps = { block: CanvasCard; sessionId: string; version: number; turnId?: string; onSurfaceAction?: SurfaceActionHandler };
 
-function ActionsBlock({ block, sessionId, version, turnId }: BlockActionProps) {
+function ActionsBlock({ block, sessionId, version, turnId, onSurfaceAction }: BlockActionProps) {
   const buttons = asRecords(block.data?.buttons).filter((i) => /^[\w-]{1,64}$/.test(asString(i.id)) && asString(i.label));
-  const { busyId, confirmed, error, submit } = useCanvasAction({ sessionId, blockId: block.id, version, turnId });
+  const { busyId, confirmed, error, submit } = useCanvasAction({ sessionId, blockId: block.id, version, turnId, onSurfaceAction });
 
   return (
     <div className="space-y-2">
@@ -122,7 +122,7 @@ function buildInitialControlValues(fields: Record<string, unknown>[]): Record<st
   return init;
 }
 
-function ControlsBlock({ block, sessionId, version, turnId }: BlockActionProps) {
+function ControlsBlock({ block, sessionId, version, turnId, onSurfaceAction }: BlockActionProps) {
   const data = block.data ?? {};
   const actionId = asString(data.actionId);
   const submitLabel = asString(data.submitLabel) || "Apply";
@@ -130,7 +130,7 @@ function ControlsBlock({ block, sessionId, version, turnId }: BlockActionProps) 
   const [values, setValues] = useState<Record<string, unknown>>(() => buildInitialControlValues(fields));
   const dirtyRef = useRef(false);
   const { busyId, confirmed, error, clearConfirmed, submit } = useCanvasAction({
-    sessionId, blockId: block.id, version, turnId, confirmMs: 2500, defaultConfirm: "Applied",
+    sessionId, blockId: block.id, version, turnId, onSurfaceAction, confirmMs: 2500, defaultConfirm: "Applied",
     failureMessage: "Could not submit controls.", notStartedMessage: "The controls could not start a turn. Try again when ready.",
   });
 
@@ -302,7 +302,7 @@ function CodeBlockCard({ content, language }: { content: string; language?: stri
 }
 
 export function CanvasBlockContent({
-  block, sessionId, version, turnId, fullBleed = false, inline = false,
+  block, sessionId, version, turnId, onSurfaceAction, fullBleed = false, inline = false,
 }: BlockActionProps & { fullBleed?: boolean; inline?: boolean }) {
   const openFileInInspector = useAppStore((state) => state.openFileInInspector);
   const data = block.data ?? {};
@@ -386,9 +386,9 @@ export function CanvasBlockContent({
     case "link-card":
       return <Markdown text={legacyMarkdown(data)} sessionId={sessionId} onOpenFile={openFileInInspector} />;
     case "actions":
-      return <ActionsBlock block={block} sessionId={sessionId} version={version} turnId={turnId} />;
+      return <ActionsBlock block={block} sessionId={sessionId} version={version} turnId={turnId} onSurfaceAction={onSurfaceAction} />;
     case "controls":
-      return <ControlsBlock block={block} sessionId={sessionId} version={version} turnId={turnId} />;
+      return <ControlsBlock block={block} sessionId={sessionId} version={version} turnId={turnId} onSurfaceAction={onSurfaceAction} />;
     case "html":
       return <SandboxedWidgetFrame key={block.id} block={block} html={block.html ?? asString(data.html)} sessionId={sessionId} version={version} turnId={turnId} fullBleed={fullBleed} inline={inline} />;
     default:

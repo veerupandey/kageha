@@ -117,7 +117,6 @@ struct Service {
     active_reads: Mutex<HashSet<(String, String, String)>>,
     shutdown: watch::Sender<bool>,
     browsers: Option<browser::Browsers>,
-    canary_workspace: Option<String>,
 }
 
 struct ActiveRead<'a> {
@@ -155,13 +154,6 @@ impl Service {
             || request.state_root != self.state.root.to_string_lossy()
         {
             return (reply.reject("instance_mismatch"), false);
-        }
-        if self
-            .canary_workspace
-            .as_ref()
-            .is_some_and(|workspace| workspace != &request.workspace_id)
-        {
-            return (reply.reject("browser_workspace_mismatch"), false);
         }
         if request.method == "handshake" {
             if authenticated.is_some() {
@@ -211,8 +203,6 @@ impl Service {
                 | "shutdown"
                 | "browser_selection"
                 | private_idle::CANDIDATES
-                | private_idle::VIEW
-                | "browser_adapters"
                 | "list_tabs"
                 | "list_user_tabs"
                 | "preview_tab"
@@ -267,7 +257,10 @@ impl Service {
                 }
                 reply.result = json!({"state_root": self.state.root, "browser_execution": false,
                     "methods": methods, "limits": {
-                        "message_bytes": limit("message_bytes"), "connections": limit("connections") }});
+                        "message_bytes": limit("message_bytes"),
+                        "connections": limit("connections"),
+                        "requests_per_connection": limit("requests_per_connection"),
+                        "idle_ms": limit("idle_ms") }});
                 if self.browsers.is_some() {
                     reply.result["action_backend"] = json!("standalone");
                 }
@@ -422,18 +415,9 @@ async fn serve(
     chromium: Option<PathBuf>,
     standalone: bool,
     adapters: browser::Adapters,
-    canary_workspace: Option<String>,
-    initial_profile: &str,
     http_config: Option<http_api::Config>,
     persist_private: bool,
 ) -> io::Result<()> {
-    let managed = canary_workspace
-        .as_ref()
-        .map(|_| {
-            state::managed_profile(&state.root, initial_profile)
-                .map(|profile| (state.epoch.clone(), profile))
-        })
-        .transpose()?;
     let listener = UnixListener::bind(&state.socket)?;
     state.publish()?;
     {
@@ -456,7 +440,6 @@ async fn serve(
                 chromium,
                 state.root.clone(),
                 adapters,
-                managed,
                 persist_private.then(|| state.epoch.clone()),
                 standalone.then(|| state.epoch.clone()),
             )
@@ -465,7 +448,6 @@ async fn serve(
         seen: Mutex::new(RecentRequests::default()),
         active_reads: Mutex::new(HashSet::new()),
         shutdown,
-        canary_workspace,
     });
     let permits = Arc::new(Semaphore::new(limit("connections")));
     let mut tasks = JoinSet::new();
@@ -541,7 +523,7 @@ async fn run() {
         return;
     }
     if args == ["--help"] {
-        println!("kageha-browser --state-dir ABSOLUTE_PRIVATE_DIR --instance-id ID --application-id ID [--chromium ABSOLUTE_EXECUTABLE] [--curl ABSOLUTE_EXECUTABLE] [--standalone on | --fixture-actions on | --application-bridge on]\nStandalone private profile retention: --persist-private on\nStandalone HTTP: --http-listen IP:PORT --http-token-file ABSOLUTE_PRIVATE_FILE\nUse --canary-workspace ID with application mode to restrict the daemon to one workspace and private Chromium. --schema prints the contract.");
+        println!("kageha-browser --state-dir ABSOLUTE_PRIVATE_DIR --instance-id ID --application-id ID [--chromium ABSOLUTE_EXECUTABLE] [--curl ABSOLUTE_EXECUTABLE] [--standalone on] [--persist-private on]\nStandalone HTTP: --http-listen IP:PORT --http-token-file ABSOLUTE_PRIVATE_FILE\n--schema prints the contract.");
         return;
     }
     let mut root = None;
@@ -549,15 +531,10 @@ async fn run() {
     let mut application = None;
     let mut chromium = None;
     let mut curl = None;
-    let mut fixture_actions = None;
-    let mut application_bridge = None;
     let mut standalone = None;
     let mut persist_private = None;
-    let mut canary_workspace = None;
-    let mut initial_profile = None;
     let mut http_listen = None;
     let mut http_token_file = None;
-    let mut decision_config = None;
     for pair in args.chunks(2) {
         if pair.len() != 2 {
             eprintln!("expected explicit state, instance and application flags");
@@ -569,15 +546,10 @@ async fn run() {
             "--application-id" => &mut application,
             "--chromium" => &mut chromium,
             "--curl" => &mut curl,
-            "--fixture-actions" => &mut fixture_actions,
-            "--application-bridge" => &mut application_bridge,
             "--standalone" => &mut standalone,
             "--persist-private" => &mut persist_private,
-            "--canary-workspace" => &mut canary_workspace,
-            "--initial-profile" => &mut initial_profile,
             "--http-listen" => &mut http_listen,
             "--http-token-file" => &mut http_token_file,
-            "--decision-config" => &mut decision_config,
             _ => {
                 eprintln!("unsupported argument");
                 std::process::exit(2);
@@ -604,7 +576,6 @@ async fn run() {
     }
     let adapters = browser::Adapters { curl };
     let is_standalone = standalone.as_deref() == Some("on");
-    let _ = (&fixture_actions, &application_bridge, &decision_config);
     let persist_private = match persist_private.as_deref() {
         None => false,
         Some("on") if is_standalone && chromium.is_some() => true,
@@ -613,23 +584,9 @@ async fn run() {
             std::process::exit(2);
         }
     };
-    if canary_workspace.as_ref().is_some_and(|workspace| {
-        workspace.is_empty()
-            || workspace.len() > limit("id_bytes")
-            || workspace.chars().any(char::is_control)
-    }) {
-        eprintln!("invalid --canary-workspace");
-        std::process::exit(2);
-    }
-    if initial_profile.as_deref().is_some_and(|profile| {
-        canary_workspace.is_none() || !matches!(profile, "private" | "chrome" | "comet")
-    }) {
-        eprintln!("--initial-profile requires --canary-workspace and private, chrome, or comet");
-        std::process::exit(2);
-    }
     let http_config = match (http_listen.as_deref(), http_token_file.as_deref()) {
         (None, None) => None,
-        (Some(address), Some(file)) if is_standalone && canary_workspace.is_none() => {
+        (Some(address), Some(file)) if is_standalone => {
             match http_api::Config::load(address, std::path::Path::new(file)) {
                 Ok(config) => Some(config),
                 Err(error) => {
@@ -647,26 +604,11 @@ async fn run() {
         (Some(root), Some(instance), Some(application)) => {
             match state::State::open(&PathBuf::from(root), instance, application) {
                 Ok(state) => {
-                    let backend = if canary_workspace.is_some() {
-                        Some("private-canary")
-                    } else if is_standalone {
-                        Some("standalone")
-                    } else {
-                        None
-                    };
-                    if let Some(backend) = backend {
-                        if let Err(error) = state.claim_action_backend(backend) {
-                            eprintln!("kageha-browser: {error}");
-                            std::process::exit(1);
-                        }
-                    }
                     serve(
                         state,
                         chromium,
                         is_standalone,
                         adapters,
-                        canary_workspace,
-                        initial_profile.as_deref().unwrap_or("private"),
                         http_config,
                         persist_private,
                     )
@@ -696,7 +638,7 @@ mod tests {
         let state = state::State::open(&root, "auth-test".into(), "test-app".into()).unwrap();
         let (shutdown, _) = watch::channel(false);
         let service = Service { state, seen: Mutex::new(RecentRequests::default()), active_reads: Mutex::new(HashSet::new()), shutdown,
-            browsers: None, canary_workspace: None };
+            browsers: None };
         let fixtures: Value = serde_json::from_str(include_str!("../protocol/fixtures.json")).unwrap();
         let mut request: Request = serde_json::from_value(fixtures["Request"][0].clone()).unwrap();
         request.instance_id = service.state.instance_id.clone();
@@ -729,7 +671,6 @@ mod tests {
             active_reads: Mutex::new(HashSet::new()),
             shutdown,
             browsers: None,
-            canary_workspace: None,
         };
         let fixtures: Value =
             serde_json::from_str(include_str!("../protocol/fixtures.json")).unwrap();

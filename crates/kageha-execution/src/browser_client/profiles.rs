@@ -296,6 +296,20 @@ pub fn display_name(id: &str) -> String {
         .join(" ")
 }
 
+/// Resolves the macOS application bundle name for a discovered browser profile ID.
+pub fn macos_app_name(id: &str) -> Option<String> {
+    if id == "safari" {
+        return Some("Safari".into());
+    }
+    if let Some(known) = known_by_id(id) {
+        return Some(known.macos_app.into());
+    }
+    discover_all().into_iter().find(|b| b.id == id).and_then(|b| match b.transport {
+        Transport::AppleScript { app_name, .. } => Some(app_name),
+        _ => None,
+    })
+}
+
 /// Validates a loopback CDP HTTP or WebSocket endpoint and returns its port.
 pub fn loopback_endpoint_port(endpoint: &str) -> Option<u16> {
     let rest = endpoint

@@ -28,6 +28,8 @@ use std::{
 
 /// Command name on the shell `PATH`.
 pub const SHIM_NAME: &str = "kageha";
+/// Short Personal OS CLI alias installed alongside [`SHIM_NAME`] on the shell `PATH`.
+pub const KG_SHIM_NAME: &str = "kg";
 /// Directory inside the Toolchain_Cache that holds the shim; first on the shell `PATH`.
 pub const BIN_DIR: &str = "bin";
 /// The compiled shim. Empty when built with `KAGEHA_SKIP_API_SHIM=1`.
@@ -44,8 +46,14 @@ pub fn shim_path(toolchain_cache: &Path) -> PathBuf {
     toolchain_cache.join(BIN_DIR).join(SHIM_NAME)
 }
 
-/// Makes sure `<toolchain_cache>/bin/kageha` is the embedded shim, executable. Returns its
-/// path. Fails with `Unsupported` when this build has no shim.
+/// `<toolchain_cache>/bin/kg`.
+pub fn kg_shim_path(toolchain_cache: &Path) -> PathBuf {
+    toolchain_cache.join(BIN_DIR).join(KG_SHIM_NAME)
+}
+
+/// Makes sure `<toolchain_cache>/bin/kageha` and `<toolchain_cache>/bin/kg` are the
+/// embedded shim, executable. Returns the `kageha` path. Fails with `Unsupported` when
+/// this build has no shim.
 pub fn install(toolchain_cache: &Path) -> io::Result<PathBuf> {
     if SHIM_BINARY.is_empty() {
         return Err(io::Error::new(
@@ -54,14 +62,20 @@ pub fn install(toolchain_cache: &Path) -> io::Result<PathBuf> {
         ));
     }
     let bin = super::ensure_private_dir(&toolchain_cache.join(BIN_DIR))?;
-    let target = bin.join(SHIM_NAME);
+    let primary = install_one(&bin, SHIM_NAME)?;
+    install_one(&bin, KG_SHIM_NAME)?;
+    Ok(primary)
+}
+
+fn install_one(bin: &Path, name: &str) -> io::Result<PathBuf> {
+    let target = bin.join(name);
     if is_installed(&target)? {
         return Ok(target);
     }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let temp = bin.join(format!(
-        ".{SHIM_NAME}-install-{}-{nanos}-{}",
+        ".{name}-install-{}-{nanos}-{}",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
@@ -82,7 +96,7 @@ pub fn install(toolchain_cache: &Path) -> io::Result<PathBuf> {
         return Err(error);
     }
     if !is_installed(&target)? {
-        return Err(io::Error::other("the installed kageha CLI shim does not match the embedded hash"));
+        return Err(io::Error::other(format!("the installed {name} CLI shim does not match the embedded hash")));
     }
     Ok(target)
 }
@@ -164,9 +178,11 @@ mod tests {
         assert!(!is_installed(&path).unwrap());
         install(&cache).unwrap();
         assert!(fs::symlink_metadata(&path).unwrap().is_file());
-        // No temp files are left behind.
-        let names: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(names, vec![std::ffi::OsString::from(SHIM_NAME)]);
+        // No temp files are left behind; both kageha and kg are installed.
+        let mut names: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from(SHIM_NAME), std::ffi::OsString::from(KG_SHIM_NAME)]);
+        assert!(is_installed(&kg_shim_path(&cache.canonicalize().unwrap())).unwrap());
     }
 
     /// The installed shim against a minimal peer speaking the connector API protocol:
@@ -244,6 +260,8 @@ mod tests {
         let t = Duration::from_secs(20);
         let which = shell.run("command -v kageha", "c", t).unwrap();
         assert_eq!(which.stdout.trim_end(), shim_path(&paths.toolchain_cache).to_str().unwrap());
+        let which_kg = shell.run("command -v kg", "c", t).unwrap();
+        assert_eq!(which_kg.stdout.trim_end(), kg_shim_path(&paths.toolchain_cache).to_str().unwrap());
         let help = shell.run("kageha --help", "c", t).unwrap();
         assert_eq!(help.exit_code, 0, "{help:?}");
         assert!(help.stdout.contains("kageha [--json] [--refresh] gmail search <query>"));

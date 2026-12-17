@@ -34,6 +34,7 @@ use std::{
 };
 pub const TEXT_LIMIT: usize = 65536;
 pub const DOCUMENT_LIMIT: usize = 16 * 1024 * 1024;
+pub const ATTACHMENT_LIMIT: usize = 64 * 1024 * 1024;
 pub const EXTRACT_LIMIT: usize = 1024 * 1024;
 /// A directory capability pins the actual root, including when paths are renamed.
 pub struct ReadWorkspace {
@@ -110,6 +111,9 @@ impl ReadWorkspace {
         limit: usize,
         control: &Control<'_>,
     ) -> io::Result<Snapshot> {
+        if limit > DOCUMENT_LIMIT {
+            return Err(io::Error::other("Workspace read limit exceeds 16 MiB"));
+        }
         control.check()?;
         snapshot(self.open(path)?, limit, control)
     }
@@ -198,9 +202,6 @@ pub struct TextRange {
     pub total: u64,
 }
 fn snapshot(mut file: File, limit: usize, control: &Control<'_>) -> io::Result<Snapshot> {
-    if limit > DOCUMENT_LIMIT {
-        return Err(io::Error::other("Workspace read limit exceeds 16 MiB"));
-    }
     control.check()?;
     let before = file.metadata()?;
     if !before.is_file() || before.len() > limit as u64 {
@@ -222,19 +223,8 @@ fn snapshot(mut file: File, limit: usize, control: &Control<'_>) -> io::Result<S
         bytes.extend_from_slice(&buffer[..n]);
     }
     let after = file.metadata()?;
-    if (
-        before.dev(),
-        before.ino(),
-        before.len(),
-        before.mtime(),
-        before.mtime_nsec(),
-    ) != (
-        after.dev(),
-        after.ino(),
-        after.len(),
-        after.mtime(),
-        after.mtime_nsec(),
-    ) {
+    let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if identity(&before) != identity(&after) || bytes.len() as u64 != after.len() {
         return Err(io::Error::other("Workspace file changed during read"));
     }
     control.check()?;
@@ -249,11 +239,28 @@ pub fn file_snapshot(
     expected_sha256: Option<&str>,
     control: &Control<'_>,
 ) -> io::Result<Snapshot> {
+    verified_snapshot(path, DOCUMENT_LIMIT, expected_sha256, control)
+}
+/// Like [`file_snapshot`], bounded by [`ATTACHMENT_LIMIT`] for verified chat attachments.
+pub fn attachment_snapshot(
+    path: &Path,
+    expected_sha256: Option<&str>,
+    control: &Control<'_>,
+) -> io::Result<Snapshot> {
+    verified_snapshot(path, ATTACHMENT_LIMIT, expected_sha256, control)
+}
+fn verified_snapshot(
+    path: &Path,
+    limit: usize,
+    expected_sha256: Option<&str>,
+    control: &Control<'_>,
+) -> io::Result<Snapshot> {
+    control.check()?;
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
-    let result = snapshot(file, DOCUMENT_LIMIT, control)?;
+    let result = snapshot(file, limit, control)?;
     if expected_sha256.is_some_and(|expected| expected != result.sha256) {
         return Err(denied("Authorized file bytes changed"));
     }

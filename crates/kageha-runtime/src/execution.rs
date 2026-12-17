@@ -151,6 +151,7 @@ pub fn execute_turn(
     let outcome = (|| -> io::Result<(String, &str)> {
         for step in 1..=model_limit {
             control.check()?;
+            let context_edit_error = tools.sync_context(&mut turn.messages);
             if let Some(summary) = turn.prepare_step(compact_window, tool_tokens) {
                 observe(&json!({"kind":"compaction","step":step,"summary":summary}))?;
                 recovery.compacted = turn.compacted.clone();
@@ -180,6 +181,7 @@ pub fn execute_turn(
                 &mut turn,
                 &mut last_good_messages,
                 &mut recovery,
+                context_edit_error.as_deref(),
                 model,
                 tools,
                 control,
@@ -197,28 +199,52 @@ pub fn execute_turn(
             reply.validate_envelope()?;
             let message = context_message(&reply);
             if reply.tool_calls.is_empty() {
-                if reply.truncated && trunc_retries < 3 && step < model_limit {
-                    trunc_retries += 1;
-                    if let Some(partial) = reply.content.as_str().filter(|t| !t.trim().is_empty()) {
-                        truncated_prefix.push_str(partial);
-                        turn.messages.push(json!({"role":"assistant","content":partial}));
+                let text = match reply.content.as_str().filter(|t| !t.trim().is_empty()) {
+                    Some(t) => {
+                        empty_retries = 0;
+                        t
                     }
-                    turn.messages.push(json!({"role":"user","content":"[truncated: max_tokens] Continue exactly from where you left off without repeating earlier text."}));
-                    last_good_messages = turn.messages.clone();
-                    observe(&json!({"kind":"continuation","step":step,"reason":"max_tokens"}))?;
-                    continue;
-                }
-                let candidate = match reply.content.as_str().filter(|text| !text.trim().is_empty()) {
-                    Some(text) if truncated_prefix.is_empty() => text.to_owned(),
-                    Some(text) => format!("{truncated_prefix}{text}"),
-                    None if !truncated_prefix.is_empty() => std::mem::take(&mut truncated_prefix),
-                    None if empty_retries < 1 && step < model_limit => {
+                    None if !truncated_prefix.is_empty() => {
+                        empty_retries = 0;
+                        ""
+                    }
+                    None if empty_retries < 3 && step < model_limit => {
+                        if empty_retries == 0 {
+                            turn.messages.push(json!({"role":"user","content":"[harness] Your previous reply was empty. Provide your final answer or call a tool to continue."}));
+                            last_good_messages = turn.messages.clone();
+                        }
                         empty_retries += 1;
-                        turn.messages.push(json!({"role":"user","content":"[harness] Your previous reply was empty. Provide your final answer or call a tool to continue."}));
-                        last_good_messages = turn.messages.clone();
                         continue;
                     }
-                    None => "Done.".to_owned(),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Model returned no visible text or tool calls",
+                        ));
+                    }
+                };
+                if reply.truncated {
+                    if trunc_retries < 3 && step < model_limit {
+                        trunc_retries += 1;
+                        if !text.is_empty() {
+                            truncated_prefix.push_str(text);
+                            turn.messages.push(json!({"role":"assistant","content":text}));
+                        }
+                        turn.messages.push(json!({"role":"user","content":"[truncated: max_tokens] Continue exactly from where you left off without repeating earlier text."}));
+                        last_good_messages = turn.messages.clone();
+                        observe(&json!({"kind":"continuation","step":step,"reason":"max_tokens"}))?;
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Model response remained truncated after continuation retries",
+                    ));
+                }
+                let had_truncated_prefix = !truncated_prefix.is_empty();
+                let candidate = if !had_truncated_prefix {
+                    text.to_owned()
+                } else {
+                    format!("{}{text}", std::mem::take(&mut truncated_prefix))
                 };
                 let check = tools.completion_check(&candidate, control)?;
                 control.check()?;
@@ -243,16 +269,18 @@ pub fn execute_turn(
                     turn.append_stop_feedback(step, &candidate, &check);
                     continue;
                 }
-                // Re-check steering before finishing so mid-turn user messages keep the loop alive.
-                let final_steering = tools.checkpoint()?;
-                if !final_steering.is_empty() && step < model_limit {
-                    turn.messages.push(json!({"role":"assistant","content":candidate}));
-                    turn.append_steering(final_steering);
-                    last_good_messages = turn.messages.clone();
-                    truncated_prefix.clear();
-                    continue;
+                // Re-check steering before finishing only when another model step remains.
+                if step < model_limit {
+                    let final_steering = tools.checkpoint()?;
+                    if !final_steering.is_empty() {
+                        turn.messages.push(json!({"role":"assistant","content":candidate}));
+                        turn.append_steering(final_steering);
+                        last_good_messages = turn.messages.clone();
+                        truncated_prefix.clear();
+                        continue;
+                    }
                 }
-                let completed_msg = if truncated_prefix.is_empty() {
+                let completed_msg = if !had_truncated_prefix {
                     message
                 } else {
                     json!({"role":"assistant","content":candidate,"tool_calls":[]})
@@ -380,6 +408,7 @@ fn complete_with_recovery(
     turn: &mut Turn,
     last_good: &mut Vec<Value>,
     recovery: &mut RecoveryState,
+    context_edit_error: Option<&str>,
     model: &dyn ModelPort,
     tools: &dyn ToolPort,
     control: &Control<'_>,
@@ -389,6 +418,9 @@ fn complete_with_recovery(
     let mut overflow_trims = 0u8;
     for _ in 0..5 {
         let mut messages = turn.messages.clone();
+        if let Some(error) = context_edit_error {
+            messages.push(json!({"role":"system","content":format!("Working context error: {error}")}));
+        }
         if !turn_tools.is_empty() {
             if let Some(extra) = tools.meter_context() {
                 let estimate = tool_tokens + turn::estimate_tokens(&messages);
@@ -435,16 +467,28 @@ fn complete_with_recovery(
                         let _ = observe(&json!({"kind":"recovery","step":step,"status":"strip_images"}));
                         continue;
                     }
-                    if !reverted && mf.is_transcript_rejection() && turn.messages != *last_good {
-                        reverted = true;
-                        turn.messages = last_good.clone();
-                        let snippet = bounded_text(&mf.message, 600);
-                        turn.messages.push(json!({
-                            "role": "user",
-                            "content": format!("[harness] Provider rejected the transcript ({snippet}); restored last accepted transcript.")
-                        }));
-                        let _ = observe(&json!({"kind":"recovery","step":step,"status":"transcript_rollback"}));
-                        continue;
+                    if !reverted && mf.is_transcript_rejection() {
+                        if let Some(restored) = tools.rollback_context() {
+                            reverted = true;
+                            turn.messages = restored;
+                            let snippet = bounded_text(&mf.message, 600);
+                            turn.messages.push(json!({
+                                "role": "user",
+                                "content": format!("[harness] Provider rejected edited context ({snippet}); restored last accepted context.")
+                            }));
+                            let _ = observe(&json!({"kind":"recovery","step":step,"status":"transcript_rollback"}));
+                            continue;
+                        } else if turn.messages != *last_good {
+                            reverted = true;
+                            turn.messages = last_good.clone();
+                            let snippet = bounded_text(&mf.message, 600);
+                            turn.messages.push(json!({
+                                "role": "user",
+                                "content": format!("[harness] Provider rejected the transcript ({snippet}); restored last accepted transcript.")
+                            }));
+                            let _ = observe(&json!({"kind":"recovery","step":step,"status":"transcript_rollback"}));
+                            continue;
+                        }
                     }
                     if overflow_trims < 2 && mf.is_context_overflow() {
                         if let Some(summary) = turn.force_compact(context_window, tool_tokens) {

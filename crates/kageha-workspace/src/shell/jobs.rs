@@ -49,8 +49,8 @@
 //!   a timed-out foreground command that is when its session started, which can be earlier
 //!   than the command.
 use super::{
-    host_environment, new_nonce, shell_environment, shell_program, single_quoted, spawn_shell, valid_chat,
-    CommandOutput, RunStep, ShellPaths, ShellSession, EXCERPT_BYTES,
+    host_environment, new_nonce, shell_environment, shell_program, single_quoted, spawn_shell,
+    unconfined_shell_environment, valid_chat, CommandOutput, RunStep, ShellPaths, ShellSession, EXCERPT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,7 +64,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard, TryLockError},
+    sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -574,6 +574,7 @@ impl SessionRoots {
 
 struct SessionEntry {
     paths: ShellPaths,
+    unconfined: bool,
     session: Arc<Mutex<ShellSession>>,
 }
 
@@ -624,75 +625,37 @@ impl ShellManager {
         lock(&self.jobs)
     }
 
-    /// Opens the chat's shell session, or reuses it when it is usable and has the same
-    /// paths. A broken session is replaced (and its process group killed).
-    pub fn open_session(
-        &self,
-        chat: &str,
-        workspace: &Path,
-        read_roots: Vec<PathBuf>,
-    ) -> io::Result<SessionInfo> {
-        self.open_session_in(chat, workspace, &SessionRoots { read_roots, ..SessionRoots::default() })
+    pub fn open_session(&self, chat: &str, workspace: &Path, read_roots: Vec<PathBuf>) -> io::Result<SessionInfo> {
+        self.open_session_in(chat, workspace, &SessionRoots { read_roots, ..SessionRoots::default() }, false)
     }
 
-    /// [`ShellManager::open_session`] with the workspace's state directory and the extra
-    /// read and hidden roots in `roots`.
-    pub fn open_session_in(
-        &self,
-        chat: &str,
-        workspace: &Path,
-        roots: &SessionRoots,
-    ) -> io::Result<SessionInfo> {
-        if !valid_chat(chat) {
-            return Err(invalid("Invalid chat id"));
-        }
-        if !workspace.is_absolute() || !roots.absolute() {
-            return Err(invalid("Paths must be absolute"));
-        }
+    /// Opens or reuses `chat`'s persistent shell (`unconfined` runs directly on the host for Full permission).
+    pub fn open_session_in(&self, chat: &str, workspace: &Path, roots: &SessionRoots, unconfined: bool) -> io::Result<SessionInfo> {
+        if !valid_chat(chat) { return Err(invalid("Invalid chat id")); }
+        if !workspace.is_absolute() || !roots.absolute() { return Err(invalid("Paths must be absolute")); }
         let paths = self.prepare(workspace, roots)?;
-        // Do not hold the map lock while waiting for a session that is running a command.
-        let existing = self.sessions().get(chat).map(|entry| entry.session.clone());
-        if let Some(existing) = existing {
+        let existing = self.sessions().get(chat).map(|e| (e.unconfined, e.session.clone()));
+        if let Some((was_unconfined, existing)) = existing {
             let session = lock(&existing);
-            if session.broken().is_none() {
-                if session.paths() != &paths {
-                    return Err(io::Error::other("Chat already has a session with other paths"));
-                }
-                return Ok(SessionInfo {
-                    pid: session.pid(),
-                    reused: true,
-                    restored: false,
-                });
+            if session.broken().is_none() && was_unconfined == unconfined {
+                if session.paths() != &paths { return Err(io::Error::other("Chat already has a session with other paths")); }
+                return Ok(SessionInfo { pid: session.pid(), reused: true, restored: false });
             }
         }
-        let mut session = ShellSession::open(paths.clone()).map_err(|e| {
-            io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
-        })?;
-        // A chat that had a session before (it broke, became a job, or this process is a
-        // restarted server) continues in its saved directory and variables.
-        let restored = match session.restore_state() {
-            Ok(restored) => restored,
-            Err(error) => {
-                eprintln!("kageha-workspace: shell state for chat {chat} not restored: {error}");
-                false
-            }
-        };
-        let restored = if session.broken().is_some() {
-            // The restore itself ended the session: start clean in the workspace root.
-            eprintln!("kageha-workspace: shell state for chat {chat} ended its session; starting without it");
-            session = ShellSession::open(paths.clone()).map_err(|e| {
-                io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
-            })?;
-            false
+        let open = |p: ShellPaths| if unconfined {
+            ShellSession::open_unconfined(p).map_err(|e| io::Error::new(e.kind(), format!("Cannot start unconfined shell: {e}")))
         } else {
-            restored
+            ShellSession::open(p).map_err(|e| io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}")))
         };
+        let mut session = open(paths.clone())?;
+        let restored = session.restore_state().unwrap_or_else(|e| { eprintln!("kageha-workspace: shell state for chat {chat} not restored: {e}"); false });
+        let restored = if session.broken().is_some() {
+            eprintln!("kageha-workspace: shell state for chat {chat} ended its session; starting without it");
+            session = open(paths.clone())?;
+            false
+        } else { restored };
         let pid = session.pid();
-        let entry = SessionEntry {
-            paths,
-            session: Arc::new(Mutex::new(session)),
-        };
-        self.sessions().insert(chat.to_owned(), entry);
+        self.sessions().insert(chat.to_owned(), SessionEntry { paths, unconfined, session: Arc::new(Mutex::new(session)) });
         Ok(SessionInfo { pid, reused: false, restored })
     }
 
@@ -708,36 +671,21 @@ impl ShellManager {
         true
     }
 
-    fn session(&self, chat: &str) -> io::Result<(ShellPaths, Arc<Mutex<ShellSession>>)> {
-        self.sessions()
-            .get(chat)
-            .map(|entry| (entry.paths.clone(), entry.session.clone()))
+    fn session(&self, chat: &str) -> io::Result<(ShellPaths, bool, Arc<Mutex<ShellSession>>)> {
+        self.sessions().get(chat)
+            .map(|e| (e.paths.clone(), e.unconfined, e.session.clone()))
             .ok_or_else(|| io::Error::other("No session for chat"))
     }
 
-    /// Runs `command` in the chat's session (see [`ShellSession::run`]). If it is still
-    /// running after `timeout`, or when `cancel` is set, it continues as a job and the
-    /// session is removed; call [`ShellManager::open_session`] before the next command.
-    pub fn run(
-        &self,
-        chat: &str,
-        command: &str,
-        call_id: &str,
-        timeout: Duration,
-        cancel: &AtomicBool,
-    ) -> io::Result<Foreground> {
-        let (_, session) = self.session(chat)?;
+    pub fn run(&self, chat: &str, command: &str, call_id: &str, timeout: Duration, cancel: &AtomicBool) -> io::Result<Foreground> {
+        let (_, _, session) = self.session(chat)?;
         self.run_in(chat, session, command, call_id, timeout, cancel, true)
     }
-    /// The working directory of the chat's session (see [`ShellSession::current_dir`]),
-    /// or `None` when the chat has no usable session or it is busy. Never waits.
+
     pub fn session_dir(&self, chat: &str) -> Option<PathBuf> {
-        let (_, session) = self.session(chat).ok()?;
+        let (_, _, session) = self.session(chat).ok()?;
         let mut session = session.try_lock().ok()?;
-        if session.broken().is_some() {
-            return None;
-        }
-        Some(session.current_dir())
+        session.broken().is_none().then(|| session.current_dir())
     }
     /// Runs `command` once in a new sandboxed shell for `chat`, apart from the chat's
     /// session: its `cd`, `export` and other state changes don't reach the session, and the
@@ -746,59 +694,29 @@ impl ShellManager {
     /// inside the workspace. Like [`ShellManager::run`], a command still running at
     /// `timeout`, or when `cancel` is set, continues as a job of `chat`.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_once(
-        &self,
-        chat: &str,
-        workspace: &Path,
-        cwd: &Path,
-        write_roots: Vec<PathBuf>,
-        command: &str,
-        call_id: &str,
-        timeout: Duration,
-        cancel: &AtomicBool,
-    ) -> io::Result<Foreground> {
-        self.run_once_in(chat, workspace, &SessionRoots::default(), cwd, write_roots, command, call_id, timeout, cancel)
+    pub fn run_once(&self, chat: &str, workspace: &Path, cwd: &Path, write_roots: Vec<PathBuf>, command: &str, call_id: &str, timeout: Duration, cancel: &AtomicBool) -> io::Result<Foreground> {
+        self.run_once_in(chat, workspace, &SessionRoots::default(), cwd, write_roots, command, call_id, timeout, cancel, false)
     }
 
-    /// [`ShellManager::run_once`] with the workspace's state directory and the extra read
-    /// and hidden roots in `roots`, as for the chat's session.
+    /// Runs `command` once in a separate shell (`unconfined` skips the OS sandbox for Full permission).
     #[allow(clippy::too_many_arguments)]
-    pub fn run_once_in(
-        &self,
-        chat: &str,
-        workspace: &Path,
-        roots: &SessionRoots,
-        cwd: &Path,
-        write_roots: Vec<PathBuf>,
-        command: &str,
-        call_id: &str,
-        timeout: Duration,
-        cancel: &AtomicBool,
-    ) -> io::Result<Foreground> {
-        if !valid_chat(chat) {
-            return Err(invalid("Invalid chat id"));
-        }
+    pub fn run_once_in(&self, chat: &str, workspace: &Path, roots: &SessionRoots, cwd: &Path, write_roots: Vec<PathBuf>, command: &str, call_id: &str, timeout: Duration, cancel: &AtomicBool, unconfined: bool) -> io::Result<Foreground> {
+        if !valid_chat(chat) { return Err(invalid("Invalid chat id")); }
         if !workspace.is_absolute() || !cwd.is_absolute() || write_roots.iter().any(|p| !p.is_absolute()) || !roots.absolute() {
             return Err(invalid("Paths must be absolute"));
         }
         let mut paths = self.prepare(workspace, roots)?;
         let cwd = cwd.canonicalize()?;
-        if !cwd.starts_with(&paths.workspace) {
-            return Err(invalid("The working directory must be inside the workspace"));
-        }
-        paths.extra_write_roots = write_roots;
-        let mut session = ShellSession::open(paths).map_err(|e| {
-            io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}"))
-        })?;
+        if !cwd.starts_with(&paths.workspace) { return Err(invalid("The working directory must be inside the workspace")); }
+        let mut session = if unconfined {
+            ShellSession::open_unconfined(paths).map_err(|e| io::Error::new(e.kind(), format!("Cannot start unconfined shell: {e}")))?
+        } else {
+            paths.extra_write_roots = write_roots;
+            ShellSession::open(paths).map_err(|e| io::Error::new(e.kind(), format!("Cannot start sandboxed shell: {e}")))?
+        };
         if cwd != session.paths().workspace {
-            let moved = session.run(
-                &format!("cd {}", single_quoted(&cwd.to_string_lossy())),
-                call_id,
-                Duration::from_secs(10),
-            )?;
-            if moved.exit_code != 0 {
-                return Err(io::Error::other(format!("Cannot change to {}", cwd.display())));
-            }
+            let moved = session.run(&format!("cd {}", single_quoted(&cwd.to_string_lossy())), call_id, Duration::from_secs(10))?;
+            if moved.exit_code != 0 { return Err(io::Error::other(format!("Cannot change to {}", cwd.display()))); }
         }
         // Not in the session map: dropping it after the command ends its process group.
         self.run_in(chat, Arc::new(Mutex::new(session)), command, call_id, timeout, cancel, false)
@@ -870,12 +788,10 @@ impl ShellManager {
         if command.trim().is_empty() || command.contains('\0') {
             return Err(invalid("A non-empty command without NUL bytes is required"));
         }
-        let (paths, session) = self.session(chat)?;
+        let (paths, unconfined, session) = self.session(chat)?;
         let cwd = match session.try_lock() {
-            Ok(mut session) if session.broken().is_none() => session.current_dir(),
-            Ok(_) | Err(TryLockError::Poisoned(_)) | Err(TryLockError::WouldBlock) => {
-                paths.workspace.clone()
-            }
+            Ok(mut s) if s.broken().is_none() => s.current_dir(),
+            _ => paths.workspace.clone(),
         };
         let job_id = new_job_id()?;
         let files = JobFiles::new(&job_id);
@@ -896,14 +812,13 @@ impl ShellManager {
             exit_path.to_string_lossy().into_owned(),
         ]);
         let spawned = (|| {
-            let mut child = paths.sandbox().command(program, &args)?;
-            child
-                .env_clear()
-                .envs(shell_environment(&host_environment(), &paths))
-                .current_dir(&cwd)
-                .stdin(Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log);
+            let (mut child, env) = if unconfined && !kageha_core::sandbox::required()? {
+                let mut c = std::process::Command::new(program); c.args(&args);
+                (c, unconfined_shell_environment(&host_environment(), &paths))
+            } else {
+                (paths.sandbox().command(program, &args)?, shell_environment(&host_environment(), &paths))
+            };
+            child.env_clear().envs(env).current_dir(&cwd).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
             // A new session and process group, so the job outlives the chat's shell and
             // can be signalled as a group.
             unsafe {

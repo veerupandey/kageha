@@ -111,9 +111,9 @@ struct ConfiguredChain {
 fn configure_chain(
     chain: &[ModelRef],
     mut configure: impl FnMut(&str) -> ApiResult<Provider>,
-    policy: impl FnOnce(&str) -> Vec<Provider>,
+    policy: impl FnOnce(&str, &Provider) -> Vec<Provider>,
 ) -> ConfiguredChain {
-    let same = |a: &Provider, b: &Provider| a.protocol == b.protocol && a.url == b.url && a.model == b.model;
+    let same = |a: &Provider, b: &Provider| a.same_route(b);
     let mut configured = ConfiguredChain { providers: Vec::new(), skipped: Vec::new(), error: None };
     let mut head = None;
     for model in chain {
@@ -130,8 +130,8 @@ fn configure_chain(
             }
         }
     }
-    if let Some(head) = head {
-        for provider in policy(&head) {
+    if let Some((head, first)) = head.zip(configured.providers.first().cloned()) {
+        for provider in policy(&head, &first) {
             if !configured.providers.iter().any(|known| same(known, &provider)) {
                 configured.providers.push(provider);
             }
@@ -192,9 +192,11 @@ pub(crate) fn setup(db: &Database, requested: &str, setting: &str, chains: &Role
         chains
     };
     let configure = |chain: &[ModelRef], setting: &str| {
-        configure_chain(chain, |model| crate::ui_settings::routable(db, model, setting), |head| {
-            crate::ui_settings::candidates(db, head, setting).map(|all| all.into_iter().skip(1).collect()).unwrap_or_default()
-        })
+        configure_chain(
+            chain,
+            |model| crate::ui_settings::routable(db, model, setting),
+            |head, first| crate::ui_settings::fallback_candidates(db, head, first, setting).unwrap_or_default(),
+        )
     };
     let mut fallbacks = Vec::new();
     let executor = if let Some(chain) = executor_chain(chains, requested) {
@@ -369,7 +371,7 @@ mod tests {
         configure_chain(
             &chain,
             |model| if ready.contains(&model) { Ok(provider(model)) } else { Err((400, format!("{model} is not configured"))) },
-            |_| policy,
+            |_, _| policy,
         )
     }
     fn models(chain: &ConfiguredChain) -> Vec<&str> {

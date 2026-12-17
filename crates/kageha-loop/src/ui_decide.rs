@@ -143,9 +143,15 @@ fn decide(db: &Database, call: &Call) -> Value {
             return last_failure.unwrap_or_else(|| failure("timeout", Some(&provider.model), started, None));
         }
         let model = provider.model.clone();
+        let alw_key = crate::ui_usage_allowance::next_attempt_key(&format!("decide:{}", call.purpose));
+        let alw_reserved = match crate::ui_usage_allowance::reserve_if_configured(db, "owner", &alw_key, "reflection", &model, 1, crate::ui_schedules::timestamp()) {
+            Ok(opt) => opt.is_some(),
+            Err((_, msg)) => return failure("allowance_depleted", Some(&model), started, Some(msg)),
+        };
         let adapter = match crate::ui_credentials::model(vec![provider]) {
             Ok(adapter) => adapter,
             Err(error) => {
+                if alw_reserved { let _ = crate::ui_usage_allowance::settle(db, &alw_key, Some(0), "released", crate::ui_schedules::timestamp()); }
                 last_failure = Some(failure("unavailable", Some(&model), started, Some(error.to_string())));
                 continue;
             }
@@ -158,6 +164,11 @@ fn decide(db: &Database, call: &Call) -> Value {
             if !reply.tool_calls.is_empty() { return Err(io::Error::other("The model returned tool calls")); }
             reply.content.as_str().map(str::to_owned).ok_or_else(|| io::Error::other("The model returned no text"))
         });
+        if alw_reserved {
+            // `invalid_output` still completed a billable provider call and must settle.
+            let st = if result["ok"] == true || result["error"] == "invalid_output" { "settled" } else if result["error"] == "timeout" { "uncertain" } else { "released" };
+            let _ = crate::ui_usage_allowance::settle(db, &alw_key, None, st, crate::ui_schedules::timestamp());
+        }
         if result["ok"] == true {
             return result;
         }

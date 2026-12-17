@@ -25,6 +25,18 @@ fn compact_job(job: Value) -> Value {
 }
 
 impl Tools<'_> {
+    fn metered_media<T>(&self, suffix: &str, provider: &str, est: i64, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let key = crate::ui_usage_allowance::next_attempt_key(&format!("{}:media:{suffix}", self.turn));
+        let reserved = match crate::ui_usage_allowance::reserve_if_configured(self.db, "owner", &key, "media", provider, est, crate::ui_schedules::timestamp()) {
+            Ok(opt) => opt.is_some(),
+            Err((_, msg)) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("allowance_depleted: {msg}"))),
+        };
+        let res = f();
+        if reserved {
+            let _ = crate::ui_usage_allowance::settle(self.db, &key, None, if res.is_ok() { "settled" } else { "released" }, crate::ui_schedules::timestamp());
+        }
+        res
+    }
     /// Returns the browser tool spec(s) for this turn: lean `browser` (+ conditional `browser_secret`)
     /// on interactive/unattended turns, or the legacy workflow-scoped suite when constrained.
     pub(crate) fn lean_browser_specs(&self, protected_mailboxes: &[String], mailbox_help: &str) -> Vec<Value> {
@@ -42,7 +54,7 @@ impl Tools<'_> {
         let name = call["name"].as_str().unwrap_or("");
         let args = &call["arguments"];
         if name == "skill_author" {
-            if self.depth != 0 || self.scheduled || !self.remote.is_null() || !self.workflow.is_null() {
+            if !self.local_admin_allowed() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Author skills from the local main chat"));
             }
             return crate::ui_skills::author_from_agent(self.db, self.chat, self.turn, args)
@@ -50,7 +62,7 @@ impl Tools<'_> {
                 .map_err(api_failure);
         }
         if name == "mcp_manage" {
-            if self.depth != 0 || self.scheduled || !self.remote.is_null() || !self.workflow.is_null() {
+            if !self.local_admin_allowed() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Manage MCP servers from the local main chat"));
             }
             let op = args["op"].as_str().unwrap_or("list");
@@ -111,8 +123,8 @@ impl Tools<'_> {
                 return Err(tool_error(io::ErrorKind::PermissionDenied, "tool_unavailable", false,
                     &format!("The {name} tool is only available to the main agent of a local turn")));
             }
-            let apply = if name == "canvas" { crate::ui_canvas::apply } else { crate::ui_control::apply };
-            return apply(self.db, self.chat, self.turn, args).map(|result| result.to_string());
+            return (if name == "canvas" { crate::ui_canvas::apply(self.db, self.chat, self.turn, args) }
+                else { crate::ui_control::apply(self.db, self.chat, self.turn, args, Some(self.workspace)) }).map(|r| r.to_string());
         }
         if name == "ask_human" && self.depth == 0 {
             let call_id = call["id"].as_str();
@@ -132,7 +144,7 @@ impl Tools<'_> {
         // load_skill is the earlier name of skill_read, kept for old checkpoints and transcripts.
         if matches!(name, "skill_read" | "load_skill") {
             let name = argument_text(&args["name"], |_| true, "Skill name required")?;
-            let crate::ui_skills::LoadedSkill { text: body, dependencies, .. } =
+            let crate::ui_skills::LoadedSkill { text: body, dependencies } =
                 crate::ui_skills::load_for_model(self.db, &self.persona, name, self.shell_listed())?;
             if dependencies.is_empty() { return Ok(body); }
             let catalog = self.mcp_catalog();
@@ -145,7 +157,7 @@ impl Tools<'_> {
             return self.discover_capabilities(args);
         }
         if name == "plugin_app_bridge" {
-            if self.depth != 0 || self.persona["id"] != "main" || !self.remote.is_null() {
+            if !self.main_or_full() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied,"App connection setup is available to the local main agent"));
             }
             let plugin=argument_text(&args["plugin"], crate::server::identifier, "Provide the installed plugin name")?;
@@ -200,7 +212,7 @@ impl Tools<'_> {
             return Ok(result.to_string());
         }
         if name == "plugin_connection" {
-            if self.depth != 0 || self.persona["id"] != "main" || !self.remote.is_null() {
+            if !self.main_or_full() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Plugin connection setup is available to the local main agent"));
             }
             let plugin=args["plugin"].as_str().filter(|s|crate::server::identifier(s))
@@ -286,7 +298,7 @@ impl Tools<'_> {
                 .map(|result| result.to_string());
         }
         if matches!(name, "plugin_preview" | "plugin_install" | "plugin_status") {
-            if self.depth != 0 || self.persona["id"] != "main" || !self.remote.is_null() {
+            if !self.main_or_full() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Plugin installation is available to the local main agent"));
             }
             if name == "plugin_preview" {
@@ -313,7 +325,7 @@ impl Tools<'_> {
                 .map(|value| value.to_string());
         }
         if matches!(name, "find_past_files" | "attach_past_file" | "attach_past_files") {
-            if self.depth != 0 || self.persona["id"] != "main" || !self.remote.is_null() {
+            if !self.main_or_full() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Past file search is available to the local main agent"));
             }
             if name == "find_past_files" {
@@ -385,7 +397,7 @@ impl Tools<'_> {
             return Ok(if legacy { files.remove(0) } else { json!({"files":files}) }.to_string());
         }
         if name == "search_past_chats" {
-            if self.depth != 0 || self.persona["id"] != "main" || !self.remote.is_null() {
+            if !self.main_or_full() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Past chat search is available to the local main agent"));
             }
             let query = args["query"].as_str().unwrap_or("");
@@ -441,21 +453,25 @@ impl Tools<'_> {
             return crate::ui_agents::knowledge_context(self.db,self.persona["id"].as_str().unwrap_or("main"))
                 .map(|v|json!({"files":v,"shared":shared,"capabilities":kageha_workspace::knowledge::capabilities()}).to_string()).map_err(|(_,e)|io::Error::other(e));
         }
-        if name.starts_with("computer_") {
+        if name.starts_with("computer_") || matches!(name, "overlay_draw" | "overlay_clear") {
             if crate::linux_session::mode(&self.remote) == Some("desktop") {
                 return crate::docker_desktop::tool(self, call);
             }
             if !self.remote.is_null() { return Err(io::Error::other("Desktop control is unavailable on the selected SSH destination")); }
             crate::supervisor::require("computer")?;
             let reply = crate::computer_host::tool(self.db, self.chat, self.turn, call, self.cancel)?;
-            if matches!(name, "computer_observe" | "computer_inspect" | "computer_inspect_region") {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&reply) {
+            if matches!(name, "computer_display" | "computer_observe" | "computer_inspect" | "computer_inspect_region") {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(&reply) {
                     if let Some(shot) = parsed["result"]["screenshot_file_path"]
                         .as_str()
                         .or_else(|| parsed["screenshot_file_path"].as_str())
                         .filter(|p| !p.trim().is_empty())
                     {
-                        let _ = crate::ui_vision::read_file(self, shot, None);
+                        let vision = crate::ui_vision::read_file(self, shot, None);
+                        if parsed["result"].is_object() {
+                            parsed["result"]["vision"] = json!(vision);
+                            return Ok(parsed.to_string());
+                        }
                     }
                 }
             }
@@ -492,11 +508,11 @@ impl Tools<'_> {
             } else {
                 args
             };
-            return crate::gmail_send::prepare_for_chat(self.db, self.persona["id"].as_str().unwrap_or("main"), args, Some((self.chat,self.turn)))
+            return crate::gmail_send::prepare_for_chat(self.db, self.integration_agent(), args, Some((self.chat,self.turn)))
                 .map(|value| value.to_string()).map_err(api_failure);
         }
         if name == "gmail_download_attachment" {
-            let agent = self.persona["id"].as_str().unwrap_or("main");
+            let agent = self.integration_agent();
             let account = crate::native_auth::gmail_account(args)
                 .map_err(|(_, error)| io::Error::new(io::ErrorKind::InvalidInput, error))?;
             let message = args["message_id"].as_str().unwrap_or_default();
@@ -519,8 +535,7 @@ impl Tools<'_> {
             return save_gmail_attachment(self.db, self.chat, self.turn, &result.0, &result.1);
         }
         if name == "integration_read" {
-            let agent = self.persona["id"].as_str().unwrap_or("main");
-            return integration_read(self.db, agent, args, self.cancel);
+            return integration_read(self.db, self.integration_agent(), args, self.cancel);
         }
         if name == "mcp_receipts" {
             return crate::ui_mcp::receipts(self.db, self.chat).map(|v| v.to_string());
@@ -732,14 +747,10 @@ impl Tools<'_> {
             if name == "transcribe_audio" {
                 let (file, metadata) =
                     ui_uploads::pinned(self.db, self.chat, args["path"].as_str().unwrap_or(""))?;
-                return crate::native_media::transcribe(
-                    self.db,
-                    provider,
-                    &std::fs::read(file)?,
-                    metadata["filename"].as_str().unwrap_or("audio.wav"),
-                    self.cancel,
-                )
-                .map_err(api_failure);
+                let bytes = std::fs::read(file)?;
+                return self.metered_media("stt", provider, 2, || {
+                    crate::native_media::transcribe(self.db, provider, &bytes, metadata["filename"].as_str().unwrap_or("audio.wav"), self.cancel).map_err(api_failure)
+                });
             }
             let prompt = args["prompt"].as_str().unwrap_or("");
             let edit = if name == "generate_image" {
@@ -766,34 +777,16 @@ impl Tools<'_> {
                 None => json!({"provider":provider,"arguments":args}),
             };
             return crate::ui_effects::run(self.db, self.turn, call, &scope, || {
-                let (bytes, filename) = if name == "text_to_speech" {
-                    (
-                        crate::native_media::speech(
-                            self.db,
-                            provider,
-                            args["text"].as_str().unwrap_or(""),
-                            args["voice"]
-                                .as_str()
-                                .or_else(|| self.media_preferences["tts_voice"].as_str())
-                                .unwrap_or(""),
-                            self.cancel,
-                        )
-                        .map_err(api_failure)?,
-                        "speech.wav",
-                    )
-                } else if let Some((provider, references)) = &edit {
-                    provider.edit(prompt, references, self.cancel)
-                        .map_err(api_failure)?
-                } else {
-                    crate::native_media::image_for(
-                        self.db,
-                        provider,
-                        self.providers.first(),
-                        prompt,
-                        self.cancel,
-                    )
-                    .map_err(api_failure)?
-                };
+                let (bytes, filename) = self.metered_media(name, provider, if name == "generate_image" { 5 } else { 2 }, || {
+                    if name == "text_to_speech" {
+                        crate::native_media::speech(self.db, provider, args["text"].as_str().unwrap_or(""), args["voice"].as_str().or_else(|| self.media_preferences["tts_voice"].as_str()).unwrap_or(""), self.cancel)
+                            .map(|b| (b, "speech.wav")).map_err(api_failure)
+                    } else if let Some((provider, references)) = &edit {
+                        provider.edit(prompt, references, self.cancel).map_err(api_failure)
+                    } else {
+                        crate::native_media::image_for(self.db, provider, self.providers.first(), prompt, self.cancel).map_err(api_failure)
+                    }
+                })?;
                 crate::native_media::artifact(self.db, self.chat, self.turn, &bytes, filename)
             })
             .map(|v| v.to_string());
@@ -924,6 +917,9 @@ impl Tools<'_> {
             return crate::ui_host_files::import(self.db,self.chat,self.turn,args,self.cancel);
         }
         if matches!(name, "shell" | "shell_job") {
+            if let Some(api) = self.connector_api {
+                api.ensure_started();
+            }
             return crate::ui_shell::tool(self.db, self.chat, self.turn, call, self.cancel);
         }
         if name == "list_workspace_files" && self.remote.is_null() {
@@ -975,14 +971,18 @@ impl Tools<'_> {
             let path = args["path"].as_str().filter(|path| !path.trim().is_empty())
                 .ok_or_else(|| tool_error(io::ErrorKind::InvalidInput, "invalid_arguments", false, "path required"))?;
             let question = args["question"].as_str().filter(|question| !question.trim().is_empty());
-            return crate::ui_vision::read_file(self, path, question).ok_or_else(|| tool_error(io::ErrorKind::NotFound, "not_found", false,
-                &format!("No image at {path}. Pass a chat upload, workspace/<path> (including inputs/) or project path ending in .png, .jpg, .jpeg, .gif, .webp or .heic.")));
+            let result = crate::ui_vision::read_file(self, path, question).ok_or_else(|| tool_error(io::ErrorKind::NotFound, "not_found", false,
+                &format!("No image at {path}. Pass a chat upload, workspace/<path> (including inputs/) or project path ending in .png, .jpg, .jpeg, .gif, .webp or .heic.")))?;
+            ui_workspace::record_verification(self.db, self.chat, self.turn, path, "view_image");
+            return Ok(result);
         }
         if name == "view_video" && self.remote.is_null() {
             let path = args["path"].as_str().filter(|path| !path.trim().is_empty())
                 .ok_or_else(|| tool_error(io::ErrorKind::InvalidInput, "invalid_arguments", false, "path required"))?;
             let question = args["question"].as_str().filter(|question| !question.trim().is_empty());
-            return crate::ui_vision::read_video(self, path, question, control);
+            let result = crate::ui_vision::read_video(self, path, question, control)?;
+            ui_workspace::record_verification(self.db, self.chat, self.turn, path, "view_video");
+            return Ok(result);
         }
         if name == "read_file" {
             let path = args["path"]
@@ -1031,7 +1031,11 @@ impl Tools<'_> {
                 }
                 match read_workspace_file(self.db, self.chat, relative, offset) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    result => return result,
+                    Ok(content) => {
+                        ui_workspace::record_file_read(self.db, self.chat, self.turn, path, None);
+                        return Ok(content);
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             if path.starts_with("skills/") {
@@ -1072,7 +1076,9 @@ impl Tools<'_> {
                     }
                 }
                 let (file, metadata) = pinned.map_err(ui_uploads::read_failure)?;
-                return crate::documents::read_verified(&file,metadata["sha256"].as_str(),self.cancel);
+                let content = crate::documents::read_verified(&file,metadata["sha256"].as_str(),self.cancel)?;
+                ui_workspace::record_file_read(self.db, self.chat, self.turn, path, metadata["sha256"].as_str());
+                return Ok(content);
             }
             if !self.remote.is_null() {
                 return crate::ui_remote::read(&self.remote, path, self.cancel);

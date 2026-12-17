@@ -7,37 +7,28 @@ const LIMIT: usize = 8 * 1024 * 1024;
 
 fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut frame = Vec::new();
-    loop {
-        let part = reader.fill_buf()?;
-        if part.is_empty() {
-            return if frame.is_empty() {
-                Ok(None)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unterminated JSON frame",
-                ))
-            };
-        }
-        let count = part
-            .iter()
-            .position(|b| *b == b'\n')
-            .map(|n| n + 1)
-            .unwrap_or(part.len());
-        if frame.len() + count > LIMIT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request exceeds 8 MiB",
-            ));
-        }
-        let complete = part[count - 1] == b'\n';
-        frame.extend_from_slice(&part[..count]);
-        reader.consume(count);
-        if complete {
-            return Ok(Some(frame));
-        }
+    let size = io::Read::take(reader, LIMIT as u64 + 1).read_until(b'\n', &mut frame)?;
+    match frame.last() {
+        None => Ok(None),
+        _ if size > LIMIT => Err(io::Error::new(io::ErrorKind::InvalidData, "request exceeds 8 MiB")),
+        Some(b'\n') => Ok(Some(frame)),
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unterminated JSON frame")),
     }
 }
+
+fn valid_control(frame: &Value, shared: bool) -> bool {
+    frame["id"].is_u64() && frame["method"] == "control" && frame["args"].is_object()
+        && frame.as_object().is_some_and(|m| m.keys().all(|k| match k.as_str() {
+            "id" | "method" | "args" => true,
+            "allow_input" | "resume_control" => shared,
+            _ => false,
+        }))
+}
+
+fn invalid_control() -> Value {
+    json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}})
+}
+
 fn write_json_frame<W: Write>(writer: &mut W, response: &Value, oversize_msg: &str) -> io::Result<()> {
     let mut encoded = serde_json::to_vec(response)?;
     if encoded.len() >= LIMIT {
@@ -103,36 +94,16 @@ fn serve_control(
                 .and_then(|frame| serde_json::from_slice::<Value>(&frame).ok())
                 .and_then(|req| req["id"].as_u64())
                 .unwrap_or(1);
-            let reply = json!({
-                "id": id,
-                "error": {
-                    "code": "startup_failed",
-                    "message": message,
-                }
-            });
-            if let Ok(encoded) = serde_json::to_vec(&reply) {
-                let _ = writer.write_all(&encoded);
-                let _ = writer.write_all(b"\n");
-                let _ = writer.flush();
-            }
+            let reply = json!({"id":id, "error":{"code":"startup_failed","message":message}});
+            let _ = write_json_frame(&mut writer, &reply, "startup failed");
             return Err(io::Error::other(message));
         }
     };
     while let Some(frame) = read_frame(&mut reader)? {
         let response = match serde_json::from_slice::<Value>(&frame) {
-            Ok(request)
-                if request["id"].is_u64()
-                    && request["method"] == "control"
-                    && request.as_object().is_some_and(|map| {
-                        map.keys()
-                            .all(|key| ["id", "method", "args"].contains(&key.as_str()))
-                    }) =>
-            {
-                json!({"id":request["id"],"result":controller.handle(request["args"].clone())})
-            }
-            _ => {
-                json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}})
-            }
+            Ok(request) if valid_control(&request, false) =>
+                json!({"id":request["id"],"result":controller.handle(request["args"].clone())}),
+            _ => invalid_control(),
         };
         write_json_frame(&mut writer, &response, "reduce observation scope; do not replay input")?;
     }
@@ -155,12 +126,33 @@ fn handle_shared_client(
     let mut reader = io::BufReader::new(stream);
     while let Ok(Some(bytes)) = read_frame(&mut reader) {
         let response = match serde_json::from_slice::<Value>(&bytes) {
+            // A separate local connection must be able to interrupt an in-flight batch.
+            #[cfg(all(target_os = "macos", feature = "native-macos"))]
+            Ok(frame) if frame["method"] == "input_generation" => {
+                extern "C" { fn kageha_input_generation(interrupt: bool) -> u64; }
+                let generation = unsafe { kageha_input_generation(frame["interrupt"] == true) };
+                if let Some(working) = frame["working"].as_bool() {
+                    extern "C" {
+                        fn kageha_hud_state(
+                            working: bool,
+                            stopped: *mut bool,
+                            yielding: *mut bool,
+                            quiet_ms: *mut f64,
+                        ) -> f64;
+                    }
+                    let (mut stopped, mut yielding, mut quiet_ms) = (false, false, 0.0f64);
+                    let elapsed = unsafe {
+                        kageha_hud_state(working, &mut stopped, &mut yielding, &mut quiet_ms)
+                    };
+                    json!([generation, stopped, elapsed, yielding, quiet_ms])
+                } else { json!(generation) }
+            }
             Ok(frame) => {
                 let (reply, rx) = std::sync::mpsc::channel();
                 if tx.send(DaemonMsg::Request { conn_id, frame, reply }).is_err() { break; }
                 match rx.recv() { Ok(resp) => resp, Err(_) => break }
             }
-            Err(_) => json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}}),
+            Err(_) => invalid_control(),
         };
         if write_json_frame(&mut writer, &response, "reduce observation scope; do not replay input").is_err() {
             break;
@@ -239,13 +231,16 @@ fn serve_shared_control(
     let mut conn_owners: HashMap<u64, String> = HashMap::new();
 
     loop {
-        match rx.recv_timeout(Duration::from_secs(1)) {
+        #[cfg(all(target_os = "macos", feature = "native-macos"))]
+        unsafe {
+            extern "C" { fn kageha_overlay_tick(); }
+            kageha_overlay_tick();
+        }
+        match rx.recv_timeout(Duration::from_millis(if cfg!(target_os = "macos") { 16 } else { 1000 })) {
             Ok(DaemonMsg::Request { conn_id, frame, reply }) => {
                 idle_since = None;
-                let valid_envelope = frame["id"].is_u64() && frame["method"] == "control" && frame["args"].is_object()
-                    && frame.as_object().is_some_and(|m| m.keys().all(|k| ["id", "method", "args", "allow_input", "resume_control"].contains(&k.as_str())));
-                let response = if !valid_envelope {
-                    json!({"id":null,"error":{"code":"invalid_request","message":"control mode requires {id:unsigned,method:control,args:object}; legacy operations are not permitted"}})
+                let response = if !valid_control(&frame, true) {
+                    invalid_control()
                 } else {
                     let req_allow = frame.get("allow_input").and_then(Value::as_bool).unwrap_or(daemon_allow_input);
                     let req_resume = frame.get("resume_control").and_then(Value::as_bool).unwrap_or(false);

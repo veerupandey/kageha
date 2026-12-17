@@ -244,12 +244,65 @@ fn finish_approval(
     tx.commit().map_err(db_error)
 }
 
+fn parse_workspace_approval_reply(text: &str) -> Option<(bool, &'static str, Option<String>)> {
+    let mut parts = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('>'))?
+        .split_whitespace().map(|t| t.trim_matches(|c: char| ".,!:;".contains(c))).filter(|t| !t.is_empty());
+    let approved = match parts.next()?.to_ascii_lowercase().as_str() {
+        "approve" | "approved" | "allow" | "yes" => true,
+        "deny" | "denied" | "decline" | "declined" | "reject" | "no" => false,
+        _ => return None,
+    };
+    let (mut scope, mut code) = ("once", None);
+    for tok in parts {
+        match (approved, tok.to_ascii_lowercase().as_str()) {
+            (true, "full" | "always") => scope = "full",
+            (true, "session") => scope = "session",
+            (true, "once") => scope = "once",
+            _ if code.is_none() && (6..=64).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_alphanumeric()) => code = Some(tok.to_ascii_uppercase()),
+            _ => return None,
+        }
+    }
+    Some((approved, scope, code))
+}
+
+fn workspace_approval_reply(db: &Database, pair: &Pair, item: &InboxItem, incoming: &message::Incoming) -> ApiResult<bool> {
+    let Some((approved, scope, supplied_code)) = parse_workspace_approval_reply(&incoming.text) else { return Ok(false); };
+    let pending: Option<(String, String, String, f64)> = {
+        let c = db.lock().map_err(db_error)?;
+        require_pair(&c, pair)?;
+        c.query_row(
+            "SELECT approval_id,chat,code,expires FROM ui_email_workspace_approvals WHERE pair=? AND thread=? AND state='waiting' ORDER BY rowid DESC LIMIT 1",
+            params![pair.id, incoming.thread.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).optional().map_err(db_error)?
+    };
+    let Some((approval_id, chat, saved_code, expires)) = pending else { return Ok(false); };
+    let mark = |st: &str| { if let Ok(c) = db.lock() { let _ = c.execute("UPDATE ui_email_workspace_approvals SET state=? WHERE approval_id=?", params![st, approval_id]); } };
+    let note = if incoming.to.len() != 1 || !incoming.files.is_empty() {
+        "Reply only to Kageha with no attachments (e.g. APPROVE or DENY)."
+    } else if supplied_code.as_deref().is_some_and(|code| hash(code) != saved_code) {
+        "That approval code did not match the latest pending request in this thread."
+    } else if store::now() > expires {
+        mark("expired"); "This permission request expired. Send your request again if needed."
+    } else {
+        match crate::ui_approvals::decide(db, &json!({"approval_id": approval_id, "session_id": chat, "approved": approved, "scope": scope})) {
+            Ok(_) => { mark("used"); if approved { "Approved — continuing now. I'll reply here once done." } else { "Declined — stopped that action." } }
+            Err((404 | 409, _)) => { mark("used"); "This permission request was already resolved." }
+            Err(error) => return Err(error),
+        }
+    };
+    finish_approval(db, pair, item, &incoming.thread, note)?;
+    Ok(true)
+}
+
 pub(super) fn approval_reply(
     db: &Database,
     pair: &Pair,
     item: &InboxItem,
     incoming: &message::Incoming,
 ) -> ApiResult<bool> {
+    if workspace_approval_reply(db, pair, item, incoming)? {
+        return Ok(true);
+    }
     let code = message::approval_code(&incoming.text).map(hash);
     let looks_like_code = incoming
         .text
@@ -364,16 +417,25 @@ fn completed_commands(db: &Database, pair: &Pair) -> ApiResult<()> {
         }
         if matches!(status.as_str(), "running" | "waiting_for_unlock") {
             if let Some(approval) = crate::ui_approvals::pending(&tx, &chat).map_err(db_error)? {
-                let id = format!(
-                    "mail-{}",
-                    hash(format!(
-                        "workspace-approval\0{}\0{}\0{}",
-                        pair.id, message_id, approval["approval_id"]
-                    ))
-                );
-                queue(&tx,pair,&id,"Kageha workspace approval",
-                    "This request is waiting for a workspace approval. Open the corresponding chat in Kageha to review it.",
-                    Some(&thread),&Value::Null)?;
+                let approval_id = approval["approval_id"].as_str().unwrap_or("");
+                let seen: bool = !approval_id.is_empty() && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ui_email_workspace_approvals WHERE approval_id=?)",
+                    [approval_id], |r| r.get(0),
+                ).map_err(db_error)?;
+                if !approval_id.is_empty() && !seen {
+                    let code = uuid::Uuid::new_v4().simple().to_string()[..8].to_ascii_uppercase();
+                    let id = format!("mail-{}", hash(format!("workspace-approval\0{}\0{}\0{}", pair.id, message_id, approval_id)));
+                    let action = approval["action"].as_str().unwrap_or("action");
+                    let detail = approval["detail"].as_str().unwrap_or("(no detail provided)");
+                    let body = format!(
+                        "Approval needed to continue your email request:\n\nAction: {action}\nDetail: {detail}\n\nReply in this Gmail thread with APPROVE {code}, APPROVE FULL {code}, or DENY {code} (or simply APPROVE / DENY). Expires in 90 min."
+                    );
+                    queue(&tx, pair, &id, "Kageha permission needed", &body, Some(&thread), &Value::Null)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO ui_email_workspace_approvals(approval_id,pair,chat,thread,code,notice,state,expires) VALUES (?,?,?,?,?,?,'waiting',?)",
+                        params![approval_id, pair.id, chat, thread.id, hash(&code), id, store::now() + APPROVAL_LIFETIME],
+                    ).map_err(db_error)?;
+                }
             }
             continue;
         }
@@ -704,4 +766,16 @@ pub(super) fn tick(db: &Database, pair: &Pair) -> ApiResult<()> {
     let deliveries = reconcile(db, pair);
     let approvals = resolve_notices(db, pair);
     deliveries.and(approvals)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_workspace_approval_and_denial_email_replies() {
+        use super::parse_workspace_approval_reply as parse;
+        assert_eq!(parse("APPROVE"), Some((true, "once", None)));
+        assert_eq!(parse("APPROVE FULL ab12cd34\n\n> quoted"), Some((true, "full", Some("AB12CD34".into()))));
+        assert_eq!(parse("DENY ab12cd34"), Some((false, "once", Some("AB12CD34".into()))));
+        assert_eq!(parse("Please check my calendar"), None);
+    }
 }

@@ -87,86 +87,47 @@ fn valid_openai_image_model(model: &str) -> bool {
 }
 
 pub(crate) fn saved_image_generation_setting(db: &rusqlite::Connection) -> ApiResult<Value> {
-    let raw = store::get(db, "setting", IMAGE_SETTING_KEY)
-        .map_err(db_error)?
-        .unwrap_or_else(|| json!({}));
+    let raw = store::get(db, "setting", IMAGE_SETTING_KEY).map_err(db_error)?.unwrap_or_else(|| json!({}));
     let provider = match raw["provider"].as_str() {
         Some(p @ ("auto" | GEMINI_IMAGES | OPENAI_IMAGES | CODEX_IMAGES)) => p,
         _ => "auto",
     };
-    let gemini_model = raw["models"][GEMINI_IMAGES]
-        .as_str()
-        .filter(|m| valid_gemini_image_model(m))
-        .unwrap_or(GEMINI_IMAGES_MODEL);
-    let openai_model = raw["models"][OPENAI_IMAGES]
-        .as_str()
-        .filter(|m| valid_openai_image_model(m))
-        .unwrap_or(OPENAI_IMAGES_MODEL);
-    Ok(json!({
-        "provider": provider,
-        "models": {
-            GEMINI_IMAGES: gemini_model,
-            OPENAI_IMAGES: openai_model,
-        }
-    }))
+    let gemini_model = raw["models"][GEMINI_IMAGES].as_str().filter(|m| valid_gemini_image_model(m)).unwrap_or(GEMINI_IMAGES_MODEL);
+    let openai_model = raw["models"][OPENAI_IMAGES].as_str().filter(|m| valid_openai_image_model(m)).unwrap_or(OPENAI_IMAGES_MODEL);
+    Ok(json!({"provider": provider, "models": { GEMINI_IMAGES: gemini_model, OPENAI_IMAGES: openai_model }}))
 }
 
 pub(crate) fn configured_image_default(db: &rusqlite::Connection) -> String {
-    if let Ok(setting) = saved_image_generation_setting(db) {
-        if let Some(p) = setting["provider"].as_str().filter(|p| !p.is_empty() && *p != "auto") {
-            return p.to_owned();
-        }
-    }
-    std::env::var("KAGEHA_DEFAULT_IMAGE_PROVIDER").unwrap_or_default()
+    saved_image_generation_setting(db).ok()
+        .and_then(|s| s["provider"].as_str().filter(|p| !p.is_empty() && *p != "auto").map(str::to_owned))
+        .unwrap_or_else(|| std::env::var("KAGEHA_DEFAULT_IMAGE_PROVIDER").unwrap_or_default())
 }
 
 fn active_connection_id<'a>(active: Option<&'a ui_settings::Provider>, provider_name: &str) -> Option<&'a str> {
     let src = active?.source.as_ref()?;
-    if src.provider == provider_name {
-        ui_settings::connection_id(&src.id)
-    } else {
-        None
-    }
+    (src.provider == provider_name).then(|| ui_settings::connection_id(&src.id)).flatten()
 }
 
 // Reuse the saved OpenAI API credential only at its official API origin (including named connections).
-fn openai_image_for(
-    db: &rusqlite::Connection,
-    active: Option<&ui_settings::Provider>,
-    model_override: Option<&str>,
-) -> ApiResult<Option<Value>> {
-    let preferred_conn = active_connection_id(active, "openai");
-    let mut key = if let Some(cid) = preferred_conn {
-        ui_settings::provider_connection_key(db, "openai", Some(cid))?.unwrap_or_default()
-    } else {
-        String::new()
+fn openai_image_for(db: &rusqlite::Connection, active: Option<&ui_settings::Provider>, model_override: Option<&str>) -> ApiResult<Option<Value>> {
+    let mut key = match active_connection_id(active, "openai") {
+        Some(cid) => ui_settings::provider_connection_key(db, "openai", Some(cid))?.unwrap_or_default(),
+        None => String::new(),
     };
     if key.is_empty() {
-        key = ui_settings::model_key(
-            db,
-            &json!({"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}),
-        )?;
+        key = ui_settings::model_key(db, &json!({"provider":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}))?;
     }
     if key.is_empty() {
-        if let Some(conn_key) = ui_settings::provider_connection_key(db, "openai", None)? {
-            key = conn_key;
-        }
+        key = ui_settings::provider_connection_key(db, "openai", None)?.unwrap_or_default();
     }
-    let chosen_model = model_override
-        .filter(|m| valid_openai_image_model(m))
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            saved_image_generation_setting(db)
-                .ok()
-                .and_then(|s| s["models"][OPENAI_IMAGES].as_str().map(str::to_owned))
-                .unwrap_or_else(|| OPENAI_IMAGES_MODEL.to_owned())
-        });
+    let chosen_model = model_override.filter(|m| valid_openai_image_model(m)).map(str::to_owned).unwrap_or_else(|| {
+        saved_image_generation_setting(db).ok()
+            .and_then(|s| s["models"][OPENAI_IMAGES].as_str().map(str::to_owned))
+            .unwrap_or_else(|| OPENAI_IMAGES_MODEL.to_owned())
+    });
     Ok((!key.is_empty()).then(|| json!({
-        "id": OPENAI_IMAGES,
-        "protocol": "openai_compat",
-        "base_url": "https://api.openai.com/v1",
-        "api_key": key,
-        "models": {"image": chosen_model}
+        "id": OPENAI_IMAGES, "protocol": "openai_compat", "base_url": "https://api.openai.com/v1",
+        "api_key": key, "models": {"image": chosen_model}
     })))
 }
 
@@ -174,86 +135,41 @@ fn default_gemini_images() -> Value {
     json!({"id":GEMINI_IMAGES,"protocol":"gemini","base_url":GEMINI_API,"models":{"image":GEMINI_IMAGES_MODEL}})
 }
 
-fn gemini_image_keys_for(
-    db: &rusqlite::Connection,
-    active: Option<&ui_settings::Provider>,
-) -> ApiResult<Vec<String>> {
+fn gemini_image_keys_for(db: &rusqlite::Connection, active: Option<&ui_settings::Provider>) -> ApiResult<Vec<String>> {
     let mut keys = Vec::new();
-    let mut push_unique = |k: String| {
-        if !k.is_empty() && !keys.contains(&k) {
-            keys.push(k);
-        }
-    };
+    let mut push_unique = |k: String| { if !k.is_empty() && !keys.contains(&k) { keys.push(k); } };
     let dedicated = ui_settings::secret(db, GEMINI_IMAGES_CREDENTIAL)?;
-    if dedicated.is_empty() && crate::ui_credentials::managed(db, GEMINI_IMAGES_CREDENTIAL)? {
-        return Ok(keys);
-    }
+    if dedicated.is_empty() && crate::ui_credentials::managed(db, GEMINI_IMAGES_CREDENTIAL)? { return Ok(keys); }
     push_unique(dedicated);
     if let Some(cid) = active_connection_id(active, "gemini") {
-        if let Some(conn_key) = ui_settings::provider_connection_key(db, "gemini", Some(cid))? {
-            push_unique(conn_key);
-        }
+        if let Some(k) = ui_settings::provider_connection_key(db, "gemini", Some(cid))? { push_unique(k); }
     }
     push_unique(ui_settings::secret(db, "gemini")?);
-    if let Some(conn_key) = ui_settings::provider_connection_key(db, "gemini", None)? {
-        push_unique(conn_key);
-    }
-    if let Some(env_key) = ui_settings::model_env("GEMINI_API_KEY").filter(|key| {
-        !key.trim().is_empty() && key.len() <= 8192 && !key.chars().any(char::is_control)
-    }) {
-        push_unique(env_key);
+    if let Some(k) = ui_settings::provider_connection_key(db, "gemini", None)? { push_unique(k); }
+    if let Some(k) = ui_settings::model_env("GEMINI_API_KEY").filter(|k| !k.trim().is_empty() && k.len() <= 8192 && !k.chars().any(char::is_control)) {
+        push_unique(k);
     }
     Ok(keys)
 }
 
-fn gemini_image_key_for(
-    db: &rusqlite::Connection,
-    active: Option<&ui_settings::Provider>,
-) -> ApiResult<String> {
-    Ok(gemini_image_keys_for(db, active)?.into_iter().next().unwrap_or_default())
-}
-
 fn gemini_image_key(db: &rusqlite::Connection) -> ApiResult<String> {
-    gemini_image_key_for(db, None)
+    Ok(gemini_image_keys_for(db, None)?.into_iter().next().unwrap_or_default())
 }
 
-fn gemini_image_candidates_for(
-    db: &rusqlite::Connection,
-    active: Option<&ui_settings::Provider>,
-    model_override: Option<&str>,
-) -> ApiResult<Vec<Value>> {
-    let base = store::get(db, KIND, GEMINI_IMAGES)
-        .map_err(db_error)?
-        .unwrap_or_else(default_gemini_images);
-    if base["enabled"] == false || base["protocol"] != "gemini" {
-        return Ok(Vec::new());
-    }
-    let saved_model = saved_image_generation_setting(db)
-        .ok()
-        .and_then(|s| s["models"][GEMINI_IMAGES].as_str().map(str::to_owned));
-    let effective_model = model_override
-        .filter(|m| valid_gemini_image_model(m))
-        .map(str::to_owned)
+fn gemini_image_candidates_for(db: &rusqlite::Connection, active: Option<&ui_settings::Provider>, model_override: Option<&str>) -> ApiResult<Vec<Value>> {
+    let base = store::get(db, KIND, GEMINI_IMAGES).map_err(db_error)?.unwrap_or_else(default_gemini_images);
+    if base["enabled"] == false || base["protocol"] != "gemini" { return Ok(Vec::new()); }
+    let saved_model = saved_image_generation_setting(db).ok().and_then(|s| s["models"][GEMINI_IMAGES].as_str().map(str::to_owned));
+    let effective_model = model_override.filter(|m| valid_gemini_image_model(m)).map(str::to_owned)
         .or(saved_model)
-        .or_else(|| {
-            let stored = base["models"]["image"].as_str()?;
-            if stored == "gemini-3.1-flash-image" {
-                Some(GEMINI_IMAGES_MODEL.to_owned())
-            } else {
-                Some(stored.to_owned())
-            }
-        })
+        .or_else(|| base["models"]["image"].as_str().map(|s| if s == "gemini-3.1-flash-image" { GEMINI_IMAGES_MODEL } else { s }.to_owned()))
         .unwrap_or_else(|| GEMINI_IMAGES_MODEL.to_owned());
     let keys = gemini_image_keys_for(db, active)?;
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut models = vec![effective_model.clone()];
+    if keys.is_empty() { return Ok(Vec::new()); }
+    let mut models = vec![effective_model];
     if model_override.is_none() {
         for &(id, _) in GEMINI_IMAGE_MODELS {
-            if !models.iter().any(|m| m == id) {
-                models.push(id.to_owned());
-            }
+            if !models.iter().any(|m| m == id) { models.push(id.to_owned()); }
         }
     }
     let mut out = Vec::new();
@@ -261,20 +177,13 @@ fn gemini_image_candidates_for(
         for model in &models {
             let mut row = base.clone();
             row["models"]["image"] = json!(model);
-            if validate_gemini(&row).is_ok() {
-                row["api_key"] = json!(key);
-                out.push(row);
-            }
+            if validate_gemini(&row).is_ok() { row["api_key"] = json!(key); out.push(row); }
         }
     }
     Ok(out)
 }
 
-fn gemini_image_for(
-    db: &rusqlite::Connection,
-    active: Option<&ui_settings::Provider>,
-    model_override: Option<&str>,
-) -> ApiResult<Option<Value>> {
+fn gemini_image_for(db: &rusqlite::Connection, active: Option<&ui_settings::Provider>, model_override: Option<&str>) -> ApiResult<Option<Value>> {
     Ok(gemini_image_candidates_for(db, active, model_override)?.into_iter().next())
 }
 
@@ -365,100 +274,49 @@ pub(crate) fn gemini_image_status(db: &rusqlite::Connection) -> ApiResult<Value>
 pub(crate) fn image_generation_status(db: &rusqlite::Connection) -> ApiResult<Value> {
     let setting = saved_image_generation_setting(db)?;
     let selected = setting["provider"].as_str().unwrap_or("auto");
-    let gemini_model = setting["models"][GEMINI_IMAGES].as_str().unwrap_or(GEMINI_IMAGES_MODEL);
-    let openai_model = setting["models"][OPENAI_IMAGES].as_str().unwrap_or(OPENAI_IMAGES_MODEL);
-    let gemini_ready = gemini_image_for(db, None, Some(gemini_model))?.is_some();
-    let openai_ready = openai_image_for(db, None, Some(openai_model))?.is_some();
-    let codex_ready = codex_image_for(db, None, false).is_some();
-    let model_list = |items: &[(&str, &str)]| -> Vec<Value> {
-        items.iter().map(|(id, label)| json!({"id": id, "label": label})).collect()
-    };
-
+    let gm = setting["models"][GEMINI_IMAGES].as_str().unwrap_or(GEMINI_IMAGES_MODEL);
+    let om = setting["models"][OPENAI_IMAGES].as_str().unwrap_or(OPENAI_IMAGES_MODEL);
+    let (gr, or_, cr) = (gemini_image_for(db, None, Some(gm))?.is_some(), openai_image_for(db, None, Some(om))?.is_some(), codex_image_for(db, None, false).is_some());
+    let list = |items: &[(&str, &str)]| items.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>();
     Ok(json!({
         "selected": selected,
-        "models": { GEMINI_IMAGES: gemini_model, OPENAI_IMAGES: openai_model },
+        "models": { GEMINI_IMAGES: gm, OPENAI_IMAGES: om },
         "options": [
-            {
-                "id": "auto",
-                "label": "Auto",
-                "description": "Matches active thread model (Codex → Codex Image, Gemini → Gemini, OpenAI → OpenAI); otherwise Gemini or any ready provider.",
-                "ready": gemini_ready || openai_ready || codex_ready,
-                "models": []
-            },
-            {
-                "id": GEMINI_IMAGES,
-                "label": "Gemini Image",
-                "description": "Google Nano Banana 3.0 & Gemini image models (uses Gemini API key).",
-                "ready": gemini_ready,
-                "model": gemini_model,
-                "models": model_list(GEMINI_IMAGE_MODELS)
-            },
-            {
-                "id": OPENAI_IMAGES,
-                "label": "OpenAI Image",
-                "description": "OpenAI GPT Image 2.6 / 2.5 / 1 models (uses OpenAI API key).",
-                "ready": openai_ready,
-                "model": openai_model,
-                "models": model_list(OPENAI_IMAGE_MODELS)
-            },
-            {
-                "id": CODEX_IMAGES,
-                "label": "Codex Image",
-                "description": "Codex built-in image generation using your signed-in ChatGPT/Codex account.",
-                "ready": codex_ready,
-                "model": CODEX_IMAGES_MODEL,
-                "models": []
-            }
+            {"id": "auto", "label": "Auto", "description": "Matches active thread model (Codex → Codex Image, Gemini → Gemini, OpenAI → OpenAI); otherwise Gemini or any ready provider.", "ready": gr || or_ || cr, "models": []},
+            {"id": GEMINI_IMAGES, "label": "Gemini Image", "description": "Google Nano Banana 3.0 & Gemini image models (uses Gemini API key).", "ready": gr, "model": gm, "models": list(GEMINI_IMAGE_MODELS)},
+            {"id": OPENAI_IMAGES, "label": "OpenAI Image", "description": "OpenAI GPT Image 2.6 / 2.5 / 1 models (uses OpenAI API key).", "ready": or_, "model": om, "models": list(OPENAI_IMAGE_MODELS)},
+            {"id": CODEX_IMAGES, "label": "Codex Image", "description": "Codex built-in image generation using your signed-in ChatGPT/Codex account.", "ready": cr, "model": CODEX_IMAGES_MODEL, "models": []}
         ]
     }))
 }
 
 pub(crate) fn save_image_generation_setting(db: &rusqlite::Connection, payload: &Value) -> ApiResult<Value> {
     let mut current = saved_image_generation_setting(db)?;
-    if let Some(provider) = payload.get("provider").and_then(Value::as_str) {
-        if !matches!(provider, "auto" | GEMINI_IMAGES | OPENAI_IMAGES | CODEX_IMAGES) {
+    if let Some(p) = payload.get("provider").and_then(Value::as_str) {
+        if !matches!(p, "auto" | GEMINI_IMAGES | OPENAI_IMAGES | CODEX_IMAGES) {
             return Err((400, "Choose Auto, Gemini, OpenAI, or Codex for image generation".into()));
         }
-        current["provider"] = json!(provider);
+        current["provider"] = json!(p);
     }
-    let set_model = |current: &mut Value, provider: &str, model: &str| -> ApiResult<()> {
+    let set_model = |cur: &mut Value, provider: &str, model: &str| -> ApiResult<()> {
         match provider {
-            GEMINI_IMAGES if valid_gemini_image_model(model) => {
-                current["models"][GEMINI_IMAGES] = json!(model);
-                Ok(())
-            }
+            GEMINI_IMAGES if valid_gemini_image_model(model) => { cur["models"][GEMINI_IMAGES] = json!(model); Ok(()) }
             GEMINI_IMAGES => Err((400, "Unsupported Gemini image model ID".into())),
-            OPENAI_IMAGES if valid_openai_image_model(model) => {
-                current["models"][OPENAI_IMAGES] = json!(model);
-                Ok(())
-            }
+            OPENAI_IMAGES if valid_openai_image_model(model) => { cur["models"][OPENAI_IMAGES] = json!(model); Ok(()) }
             OPENAI_IMAGES => Err((400, "Unsupported OpenAI image model ID".into())),
-            _ if valid_gemini_image_model(model) => {
-                current["models"][GEMINI_IMAGES] = json!(model);
-                Ok(())
-            }
-            _ if valid_openai_image_model(model) => {
-                current["models"][OPENAI_IMAGES] = json!(model);
-                Ok(())
-            }
+            _ if valid_gemini_image_model(model) => { cur["models"][GEMINI_IMAGES] = json!(model); Ok(()) }
+            _ if valid_openai_image_model(model) => { cur["models"][OPENAI_IMAGES] = json!(model); Ok(()) }
             _ if model == CODEX_IMAGES_MODEL => Ok(()),
             _ => Err((400, "Unsupported image model ID".into())),
         }
     };
     if let Some(models_obj) = payload.get("models").and_then(Value::as_object) {
-        for provider in [GEMINI_IMAGES, OPENAI_IMAGES] {
-            if let Some(m) = models_obj.get(provider).and_then(Value::as_str) {
-                set_model(&mut current, provider, m)?;
-            }
+        for p in [GEMINI_IMAGES, OPENAI_IMAGES] {
+            if let Some(m) = models_obj.get(p).and_then(Value::as_str) { set_model(&mut current, p, m)?; }
         }
     }
     if let Some(model) = payload.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-        let target = payload
-            .get("provider")
-            .and_then(Value::as_str)
-            .or_else(|| current["provider"].as_str())
-            .unwrap_or("auto")
-            .to_owned();
+        let target = payload.get("provider").and_then(Value::as_str).or_else(|| current["provider"].as_str()).unwrap_or("auto").to_owned();
         set_model(&mut current, &target, model)?;
     }
     if let Some(mut row) = store::get(db, KIND, GEMINI_IMAGES).map_err(db_error)? {
@@ -560,136 +418,66 @@ pub(crate) fn catalog(db: &Database) -> ApiResult<Value> {
         && openai_image_for(&connection, None, Some(openai_selected_model)).is_ok_and(|cfg| cfg.is_some())
     {
         let all_models: Vec<&str> = OPENAI_IMAGE_MODELS.iter().map(|(id, _)| *id).collect();
-        result["image"].as_array_mut().unwrap().push(json!({
-            "id": OPENAI_IMAGES, "protocol": "openai_compat", "ready": true,
-            "models": all_models, "default_model": openai_selected_model
-        }));
+        result["image"].as_array_mut().unwrap().push(json!({"id": OPENAI_IMAGES, "protocol": "openai_compat", "ready": true, "models": all_models, "default_model": openai_selected_model}));
     }
     if codex_image_for(&connection, None, false).is_some() {
-        result["image"].as_array_mut().unwrap().push(json!({
-            "id": CODEX_IMAGES, "protocol": "codex_image", "ready": true,
-            "models": [CODEX_IMAGES_MODEL], "default_model": CODEX_IMAGES_MODEL
-        }));
+        result["image"].as_array_mut().unwrap().push(json!({"id": CODEX_IMAGES, "protocol": "codex_image", "ready": true, "models": [CODEX_IMAGES_MODEL], "default_model": CODEX_IMAGES_MODEL}));
     }
     result["video"] = json!([]);
     Ok(json!({"ok":true,"providers":result,"image_generation":image_generation_status(&connection)?}))
 }
 
-fn resolve_image_candidates(
-    db: &Database,
-    id: &str,
-    active: Option<&ui_settings::Provider>,
-) -> ApiResult<Vec<Value>> {
+fn resolve_image_candidates(db: &Database, id: &str, active: Option<&ui_settings::Provider>) -> ApiResult<Vec<Value>> {
     let connection = db.lock().map_err(db_error)?;
     let requested = id.trim();
     if matches!(requested, "" | "auto") {
-        let mut order: Vec<&'static str> = Vec::with_capacity(4);
-        if let Some(family) = active_image_family(active) {
-            order.push(family);
-        }
-        for fallback in [GEMINI_IMAGES, OPENAI_IMAGES, CODEX_IMAGES] {
-            if !order.contains(&fallback) {
-                order.push(fallback);
-            }
+        let mut order: Vec<&'static str> = active_image_family(active).into_iter().collect();
+        for fb in [GEMINI_IMAGES, OPENAI_IMAGES, CODEX_IMAGES] {
+            if !order.contains(&fb) { order.push(fb); }
         }
         let mut out = Vec::new();
         for candidate in order {
             match candidate {
                 GEMINI_IMAGES => out.extend(gemini_image_candidates_for(&connection, active, None)?),
-                OPENAI_IMAGES => {
-                    if let Some(cfg) = openai_image_for(&connection, active, None)? {
-                        out.push(cfg);
-                    }
-                }
-                CODEX_IMAGES => {
-                    if let Some(cfg) = codex_image_for(&connection, active, false) {
-                        out.push(cfg);
-                    }
-                }
+                OPENAI_IMAGES => out.extend(openai_image_for(&connection, active, None)?),
+                CODEX_IMAGES => out.extend(codex_image_for(&connection, active, false)),
                 _ => {}
             }
         }
         for mut row in configured_media(&connection)? {
             let row_id = row["id"].as_str().unwrap_or("");
-            if matches!(row_id, GEMINI_IMAGES | OPENAI_IMAGES | CODEX_IMAGES) {
-                continue;
-            }
-            if row["enabled"] != false && row["models"]["image"].as_str().is_some_and(|s| !s.is_empty()) {
-                let key = ui_settings::secret(&connection, &format!("media:{row_id}"))?;
-                if !key.is_empty() || !crate::ui_credentials::managed(&connection, &format!("media:{row_id}"))? {
-                    row["api_key"] = json!(key);
-                    out.push(row);
-                }
+            if matches!(row_id, GEMINI_IMAGES | OPENAI_IMAGES | CODEX_IMAGES)
+                || row["enabled"] == false || !row["models"]["image"].as_str().is_some_and(|s| !s.is_empty()) { continue; }
+            let key = ui_settings::secret(&connection, &format!("media:{row_id}"))?;
+            if !key.is_empty() || !crate::ui_credentials::managed(&connection, &format!("media:{row_id}"))? {
+                row["api_key"] = json!(key);
+                out.push(row);
             }
         }
-        if out.is_empty() {
-            return Err((409, "Configure an image provider first (Gemini, OpenAI, or Codex in Settings → Models)".into()));
-        }
-        return Ok(out);
+        return if out.is_empty() {
+            Err((409, "Configure an image provider first (Gemini, OpenAI, or Codex in Settings → Models)".into()))
+        } else { Ok(out) };
     }
     let alias = requested.to_ascii_lowercase().replace([' ', '-', '_'], "");
-    if valid_gemini_image_model(requested)
-        || matches!(alias.as_str(), "gemini" | "nanobanana" | "nanobanana3" | "nanobanana2" | "gemininanobanana" | "geminiimage")
-    {
-        let model_override = valid_gemini_image_model(requested).then_some(requested);
-        let candidates = gemini_image_candidates_for(&connection, active, model_override)?;
-        if !candidates.is_empty() {
-            return Ok(candidates);
-        }
-        return Err((409, "Gemini Image is not configured. Add a Gemini API key in Settings → Models.".into()));
+    if valid_gemini_image_model(requested) || matches!(alias.as_str(), "gemini" | "nanobanana" | "nanobanana3" | "nanobanana2" | "gemininanobanana" | "geminiimage") {
+        let c = gemini_image_candidates_for(&connection, active, valid_gemini_image_model(requested).then_some(requested))?;
+        return if c.is_empty() { Err((409, "Gemini Image is not configured. Add a Gemini API key in Settings → Models.".into())) } else { Ok(c) };
+    }
+    if valid_openai_image_model(requested) || matches!(alias.as_str(), "openai" | "openaiimages" | "openaiimage") {
+        return openai_image_for(&connection, active, valid_openai_image_model(requested).then_some(requested))?
+            .map(|c| vec![c]).ok_or((409, "OpenAI Image is not configured. Add an OpenAI API key in Settings → Models.".into()));
+    }
+    if matches!(alias.as_str(), "codex" | "codeximages" | "codeximage" | "codeximagegeneration") {
+        return codex_image_for(&connection, active, true)
+            .map(|c| vec![c]).ok_or((409, "Codex Image is unavailable. Sign in to a Codex account in Settings → Models.".into()));
     }
     drop(connection);
-    Ok(vec![resolve_image_config(db, id, active)?])
+    Ok(vec![config(db, requested, "image")?])
 }
 
-fn resolve_image_config(
-    db: &Database,
-    id: &str,
-    active: Option<&ui_settings::Provider>,
-) -> ApiResult<Value> {
-    let requested = id.trim();
-    if matches!(requested, "" | "auto") {
-        return resolve_image_candidates(db, id, active)?
-            .into_iter()
-            .next()
-            .ok_or((409, "Configure an image provider first (Gemini, OpenAI, or Codex in Settings → Models)".into()));
-    }
-    let connection = db.lock().map_err(db_error)?;
-    let alias = requested.to_ascii_lowercase().replace([' ', '-', '_'], "");
-
-    // 2. Explicit Gemini provider or explicit Gemini image model ID.
-    if valid_gemini_image_model(requested)
-        || matches!(alias.as_str(), "gemini" | "nanobanana" | "nanobanana3" | "nanobanana2" | "gemininanobanana" | "geminiimage")
-    {
-        let model_override = valid_gemini_image_model(requested).then_some(requested);
-        if let Some(cfg) = gemini_image_for(&connection, active, model_override)? {
-            return Ok(cfg);
-        }
-        return Err((409, "Gemini Image is not configured. Add a Gemini API key in Settings → Models.".into()));
-    }
-
-    // 3. Explicit OpenAI provider or explicit OpenAI image model ID.
-    if valid_openai_image_model(requested)
-        || matches!(alias.as_str(), "openai" | "openaiimages" | "openaiimage")
-    {
-        let model_override = valid_openai_image_model(requested).then_some(requested);
-        if let Some(cfg) = openai_image_for(&connection, active, model_override)? {
-            return Ok(cfg);
-        }
-        return Err((409, "OpenAI Image is not configured. Add an OpenAI API key in Settings → Models.".into()));
-    }
-
-    // 4. Explicit Codex Image provider.
-    if matches!(alias.as_str(), "codex" | "codeximages" | "codeximage" | "codeximagegeneration") {
-        if let Some(cfg) = codex_image_for(&connection, active, true) {
-            return Ok(cfg);
-        }
-        return Err((409, "Codex Image is unavailable. Sign in to a Codex account in Settings → Models.".into()));
-    }
-
-    // 5. Custom configured media-provider row by exact ID.
-    drop(connection);
-    config(db, requested, "image")
+fn resolve_image_config(db: &Database, id: &str, active: Option<&ui_settings::Provider>) -> ApiResult<Value> {
+    resolve_image_candidates(db, id, active)?.into_iter().next()
+        .ok_or((409, "Configure an image provider first (Gemini, OpenAI, or Codex in Settings → Models)".into()))
 }
 
 fn config(db: &Database, id: &str, kind: &str) -> ApiResult<Value> {
@@ -1150,72 +938,38 @@ pub(crate) fn validate_image_prompt(prompt: &str) -> ApiResult<()> {
     Ok(())
 }
 
-pub(crate) fn image_for(
-    db: &Database,
-    provider: &str,
-    active: Option<&ui_settings::Provider>,
-    prompt: &str,
-    cancel: &AtomicBool,
-) -> ApiResult<(Vec<u8>, &'static str)> {
+pub(crate) fn image_for(db: &Database, provider: &str, active: Option<&ui_settings::Provider>, prompt: &str, cancel: &AtomicBool) -> ApiResult<(Vec<u8>, &'static str)> {
     validate_image_prompt(prompt)?;
-    let candidates = resolve_image_candidates(db, provider, active)?;
     let mut last_err = None;
-    for cfg in candidates {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err((499, "Image generation cancelled".into()));
-        }
-        match image_with_config(&cfg, prompt, &[], cancel) {
-            Ok(out) => return Ok(out),
-            Err(err) => last_err = Some(err),
-        }
+    for cfg in resolve_image_candidates(db, provider, active)? {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err((499, "Image generation cancelled".into())); }
+        match image_with_config(&cfg, prompt, &[], cancel) { Ok(out) => return Ok(out), Err(err) => last_err = Some(err) }
     }
     Err(last_err.unwrap_or((409, "Configure an image provider first".into())))
 }
 
-fn image_with_config(cfg: &Value, prompt: &str, references: &[ImageReference], cancel: &AtomicBool)
-    -> ApiResult<(Vec<u8>, &'static str)>
-{
+fn image_with_config(cfg: &Value, prompt: &str, references: &[ImageReference], cancel: &AtomicBool) -> ApiResult<(Vec<u8>, &'static str)> {
     if cfg["protocol"] == "codex_image" {
         let home = cfg["codex_home"].as_str().map(std::path::PathBuf::from);
-        let model = cfg["models"]["image"]
-            .as_str()
-            .filter(|m| !m.is_empty() && *m != CODEX_IMAGES_MODEL);
-        let refs: Vec<(&[u8], &str)> = references
-            .iter()
-            .map(|r| (r.bytes.as_slice(), r.format.extensions_str()[0]))
-            .collect();
-        let control = Control { cancelled: cancel, deadline: None };
-        return kageha_models::codex::generate_image(home.as_deref(), model, prompt, &refs, &control)
-            .map_err(|e| (502, e.to_string()));
+        let model = cfg["models"]["image"].as_str().filter(|m| !m.is_empty() && *m != CODEX_IMAGES_MODEL);
+        let refs: Vec<(&[u8], &str)> = references.iter().map(|r| (r.bytes.as_slice(), r.format.extensions_str()[0])).collect();
+        return kageha_models::codex::generate_image(home.as_deref(), model, prompt, &refs, &Control { cancelled: cancel, deadline: None }).map_err(|e| (502, e.to_string()));
     }
     let (url, body, request_headers) = image_request(cfg, prompt, references)?;
     let gemini = cfg["protocol"] == "gemini";
-    let response = native_io::http(
-        &url,
-        "POST",
-        &request_headers,
-        body,
-        cancel,
-        Duration::from_secs(120),
-        24 * 1024 * 1024,
-    )
-    .map_err(|_| (502, "Image provider connection failed or timed out".into()))?;
+    let response = native_io::http(&url, "POST", &request_headers, body, cancel, Duration::from_secs(120), 24 * 1024 * 1024)
+        .map_err(|_| (502, "Image provider connection failed or timed out".into()))?;
     if !(200..300).contains(&response.status) {
-        if gemini && response.status == 429 {
-            return Err((429, gemini_quota_error(&response.bytes).into()));
-        }
-        let detail = serde_json::from_slice::<Value>(&response.bytes)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-            .map(|m| m.chars().take(160).collect::<String>())
+        if gemini && response.status == 429 { return Err((429, gemini_quota_error(&response.bytes).into())); }
+        let detail = serde_json::from_slice::<Value>(&response.bytes).ok()
+            .and_then(|v| v["error"]["message"].as_str().map(|m| m.chars().take(160).collect::<String>()))
             .filter(|m| !m.is_empty());
         return Err((502, match detail {
             Some(msg) => format!("Image provider returned HTTP {}: {msg}", response.status),
             None => format!("Image provider returned HTTP {}", response.status),
         }));
     }
-    let response: Value = serde_json::from_slice(&response.bytes)
-        .map_err(|_| (502, "Image provider returned invalid JSON".into()))?;
+    let response: Value = serde_json::from_slice(&response.bytes).map_err(|_| (502, "Image provider returned invalid JSON".into()))?;
     image_bytes(&response, gemini)
 }
 
@@ -1330,94 +1084,44 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> io::Result<()> {
     let path = request.url().split('?').next().unwrap_or("").to_owned();
     let method = request.method().clone();
     let parts: Vec<_> = path.split('/').collect();
-    let chat = if parts.len() == 5 && parts[2] == "sessions" {
-        parts[3]
-    } else {
-        ""
-    };
+    let chat = if parts.len() == 5 && parts[2] == "sessions" { parts[3] } else { "" };
     if !chat.is_empty() && ui_uploads::root(db, chat).is_err() {
         server::response(request, 404, json!({"error":"Chat not found"}));
         return Ok(());
     }
+    let chat_prefs = || -> ApiResult<Value> {
+        if chat.is_empty() { return Ok(json!({})); }
+        Ok(store::get(&*db.lock().map_err(db_error)?, "capability-preferences", chat).map_err(db_error)?.unwrap_or(json!({})))
+    };
     if path.ends_with("/stt") && method == Method::Post {
-        let result = ui_uploads::upload(&mut request, db, chat)
-            .map_err(|e| (400, e.to_string()))
-            .and_then(|upload| {
-                let (file, _) = ui_uploads::pinned(db, chat, upload["path"].as_str().unwrap_or(""))
-                    .map_err(db_error)?;
-                let bytes = std::fs::read(file).map_err(db_error)?;
-                let prefs = store::get(
-                    &*db.lock().map_err(db_error)?,
-                    "capability-preferences",
-                    chat,
-                )
-                .map_err(db_error)?
-                .unwrap_or(json!({}));
-                let text = transcribe(
-                    db,
-                    prefs["stt"].as_str().unwrap_or("auto"),
-                    &bytes,
-                    upload["filename"].as_str().unwrap_or("voice.webm"),
-                    &AtomicBool::new(false),
-                )?;
-                Ok(json!({"session_id":chat,"text":text}))
-            });
-        match result {
-            Ok(v) => server::response(request, 200, v),
-            Err((c, e)) => server::response(request, c, json!({"error":e})),
-        }
+        let result = ui_uploads::upload(&mut request, db, chat).map_err(|e| (400, e.to_string())).and_then(|upload| {
+            let (file, _) = ui_uploads::pinned(db, chat, upload["path"].as_str().unwrap_or("")).map_err(db_error)?;
+            let bytes = std::fs::read(file).map_err(db_error)?;
+            let prefs = chat_prefs()?;
+            let text = transcribe(db, prefs["stt"].as_str().unwrap_or("auto"), &bytes, upload["filename"].as_str().unwrap_or("voice.webm"), &AtomicBool::new(false))?;
+            Ok(json!({"session_id":chat,"text":text}))
+        });
+        match result { Ok(v) => server::response(request, 200, v), Err((c, e)) => server::response(request, c, json!({"error":e})) }
         return Ok(());
     }
     let body = if matches!(method, Method::Post | Method::Put) {
         let mut bytes = Vec::new();
-        request
-            .as_reader()
-            .take(17 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 17 * 1024 * 1024 {
-            Err((400, "Media request exceeds limit".into()))
-        } else {
-            serde_json::from_slice(&bytes).map_err(|_| (400, "Invalid JSON".into()))
-        }
-    } else {
-        Ok(json!({}))
-    };
+        request.as_reader().take(17 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 17 * 1024 * 1024 { Err((400, "Media request exceeds limit".into())) }
+        else { serde_json::from_slice(&bytes).map_err(|_| (400, "Invalid JSON".into())) }
+    } else { Ok(json!({})) };
     if path == "/api/voice-preview" || path.ends_with("/tts") {
         let audio = body.and_then(|p| {
-            let prefs = if chat.is_empty() {
-                json!({})
-            } else {
-                store::get(
-                    &*db.lock().map_err(db_error)?,
-                    "capability-preferences",
-                    chat,
-                )
-                .map_err(db_error)?
-                .unwrap_or(json!({}))
-            };
-            speech(
-                db,
-                p["provider"]
-                    .as_str()
-                    .or_else(|| prefs["tts"].as_str())
-                    .unwrap_or("auto"),
-                p["text"]
-                    .as_str()
-                    .unwrap_or("Hello, I am Kageha. Your local voice assistant is ready."),
-                p["voice"]
-                    .as_str()
-                    .or_else(|| prefs["tts_voice"].as_str())
-                    .unwrap_or(""),
-                &AtomicBool::new(false),
-            )
+            let prefs = chat_prefs()?;
+            speech(db, p["provider"].as_str().or_else(|| prefs["tts"].as_str()).unwrap_or("auto"),
+                p["text"].as_str().unwrap_or("Hello, I am Kageha. Your local voice assistant is ready."),
+                p["voice"].as_str().or_else(|| prefs["tts_voice"].as_str()).unwrap_or(""), &AtomicBool::new(false))
         });
         match audio {
             Ok(bytes) => {
-                let _ = request.respond(
-                    Response::from_data(bytes)
-                        .with_header(Header::from_bytes("Content-Type", "audio/wav").unwrap())
-                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-                );
+                let _ = request.respond(Response::from_data(bytes)
+                    .with_header(Header::from_bytes("Content-Type", "audio/wav").unwrap())
+                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()));
             }
             Err((c, e)) => server::response(request, c, json!({"error":e})),
         }
@@ -1426,10 +1130,7 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> io::Result<()> {
     let result=body.and_then(|payload|{if path=="/api/media-providers"{if method==Method::Post{let id=store::text(&payload,"id",64)?;if !server::identifier(id)||!matches!(payload["protocol"].as_str(),Some("openai_compat"|"audio8_http"|"gemini")){return Err((400,"Choose a native media protocol and valid provider ID".into()));}native_io::valid_url(store::text(&payload,"base_url",2048)?).map_err(|_|(400,"Invalid media URL".into()))?;if payload["protocol"]=="gemini"{validate_gemini(&payload)?;}let mut public=payload.clone();let key=public.as_object_mut().unwrap().remove("api_key").and_then(|v|v.as_str().map(str::to_owned));let connection=db.lock().map_err(db_error)?;if let Some(key)=key{ui_settings::save_secret(&connection,&format!("media:{id}"),&key)?;}store::put(&connection,KIND,id,public).map_err(db_error)?;}return catalog(db);}
  if path=="/api/voice-profiles"{if method==Method::Get{return Ok(json!({"profiles":store::list(&*db.lock().map_err(db_error)?,"voice").map_err(db_error)?}));}if method==Method::Post{let name=store::text(&payload,"name",100)?;let transcript=store::text(&payload,"transcript",2000)?;let encoded=store::text(&payload,"audio_base64",16*1024*1024+4)?;let bytes=data_encoding::BASE64.decode(encoded.as_bytes()).map_err(|_|(400,"Reference recording is not valid base64".into()))?;if bytes.len()>12*1024*1024{return Err((400,"Reference WAV exceeds 12 MiB".into()));}let duration=wav(&bytes)?;let id=crate::browser_client::unique_id();let profile=json!({"id":id,"name":name,"transcript":transcript,"duration_seconds":duration,"sha256":format!("{:x}",Sha256::digest(bytes))});let mut connection=db.lock().map_err(db_error)?;let tx=connection.transaction().map_err(db_error)?;ui_settings::save_secret(&tx,&format!("voice:{id}"),encoded)?;store::put(&tx,"voice",&id,profile.clone()).map_err(db_error)?;tx.commit().map_err(db_error)?;return Ok(json!({"ok":true,"profile":profile}));}}
  if let Some(id)=path.strip_prefix("/api/voice-profiles/").filter(|_|method==Method::Delete){let mut c=db.lock().map_err(db_error)?;let tx=c.transaction().map_err(db_error)?;tx.execute("DELETE FROM ui_documents WHERE kind='voice' AND id=?",[id]).map_err(db_error)?;crate::ui_credentials::delete(&tx,&format!("voice:{id}"))?;tx.commit().map_err(db_error)?;return Ok(json!({"ok":true}));}Err((405,"Unsupported media operation".into()))});
-    match result {
-        Ok(v) => server::response(request, 200, v),
-        Err((c, e)) => server::response(request, c, json!({"error":e})),
-    }
+    match result { Ok(v) => server::response(request, 200, v), Err((c, e)) => server::response(request, c, json!({"error":e})) }
     Ok(())
 }
 #[cfg(test)]
@@ -1665,7 +1366,7 @@ mod tests {
         ui_settings::save_secret(&conn, "openai", "oai-key-1").unwrap();
         let db = crate::agent_host::DatabaseState::open(conn).unwrap();
 
-        let codex_home = dir.path().join("mapleveda-codex");
+        let codex_home = dir.path().join("work-codex");
         std::fs::create_dir_all(&codex_home).unwrap();
         let codex_url: String = reqwest::Url::from_file_path(&codex_home).unwrap().into();
 
@@ -1765,18 +1466,150 @@ mod tests {
     }
 }
 
-fn turn_artifact_paths(db: &rusqlite::Connection, chat: &str, turn: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn turn_artifact_paths(db: &rusqlite::Connection, chat: &str, turn: &str) -> rusqlite::Result<Vec<String>> {
     let mut query = db.prepare("SELECT path FROM ui_turn_artifacts WHERE chat_id=? AND turn_id=? ORDER BY path")?;
     let rows = query.query_map(params![chat, turn], |r| r.get::<_, String>(0))?;
     rows.collect()
 }
 
+#[cfg(test)]
 pub(crate) fn turn_artifacts(db: &rusqlite::Connection, chat: &str, turn: &str) -> rusqlite::Result<Value> {
     Ok(json!(turn_artifact_paths(db, chat, turn)?))
 }
 
-pub(crate) fn curated_chat_artifacts(db: &rusqlite::Connection, chat: &str, turn: &str) -> rusqlite::Result<Value> {
-    turn_artifacts(db, chat, turn)
+fn strip_ws(path: &str) -> &str { path.strip_prefix("workspace/").unwrap_or(path) }
+
+fn is_browser_capture(path: &str) -> bool {
+    let rel = strip_ws(path);
+    rel.starts_with("artifacts/browser/")
+        || rel.rsplit('/').next().unwrap_or(rel).strip_prefix("shot-").and_then(|s| s.rsplit_once('.')).is_some_and(|(n, ext)| {
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                && matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif")
+        })
+}
+
+fn is_delivery_root(path: &str) -> bool {
+    let rel = strip_ws(path);
+    !is_browser_capture(path) && (rel.starts_with("outputs/") || rel.starts_with("artifacts/"))
+}
+
+fn is_working_path(path: &str) -> bool {
+    strip_ws(path).split('/').any(|seg| {
+        seg.starts_with('.') || matches!(seg.to_ascii_lowercase().as_str(),
+            "notes" | "tmp" | "temp" | "scratch" | "cache" | "caches" | "swcache" | "logs" | "work" | "__pycache__")
+    })
+}
+
+pub(crate) fn curate_chat_artifacts(chat: &str, paths: &[String], answer: &str, completed: bool) -> Vec<String> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    use std::collections::HashMap;
+    if paths.is_empty() { return Vec::new(); }
+    let mut exact: HashMap<&str, usize> = HashMap::with_capacity(paths.len());
+    let mut unique_base: HashMap<&str, Option<usize>> = HashMap::with_capacity(paths.len());
+    for (i, p) in paths.iter().enumerate() {
+        exact.insert(p.as_str(), i);
+        let base = p.rsplit('/').next().unwrap_or(p.as_str());
+        unique_base.entry(base).and_modify(|v| *v = None).or_insert(Some(i));
+    }
+    let resolve = |raw: &str| -> Option<usize> {
+        let trimmed = raw.trim().trim_matches(|c| matches!(c, '`' | '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';'));
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains("://")
+            || trimmed.starts_with("mailto:") || trimmed.starts_with("data:") || trimmed.starts_with("blob:") {
+            return None;
+        }
+        let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim_end_matches('.');
+        let mut norm = crate::ui_preview::percent_decode_path(clean).replace('\\', "/");
+        while let Some(s) = norm.strip_prefix("./").or_else(|| norm.strip_prefix('/')) { norm = s.to_owned(); }
+        if let Some(rest) = norm.strip_prefix("api/sessions/") {
+            let (sess, tail) = rest.split_once("/files/")?;
+            if sess != chat { return None; }
+            norm = tail.to_owned();
+        }
+        if norm.is_empty() { return None; }
+        exact.get(norm.as_str()).copied()
+            .or_else(|| exact.get(format!("workspace/{norm}").as_str()).copied())
+            .or_else(|| norm.strip_prefix("workspace/").and_then(|s| exact.get(s).copied()))
+            .or_else(|| (!norm.contains('/')).then(|| unique_base.get(norm.as_str()).copied().flatten()).flatten())
+    };
+    let (mut strong, mut weak, mut in_code_block, mut prose) = (Vec::new(), Vec::new(), false, String::new());
+    let mut strong_seen = vec![false; paths.len()];
+    let mut weak_seen = vec![false; paths.len()];
+    let spaced: Vec<usize> = paths.iter().enumerate().filter(|(_, p)| p.contains(' ')).map(|(i, _)| i).take(32).collect();
+    for ev in Parser::new(answer) {
+        match ev {
+            Event::Start(Tag::CodeBlock(_)) => { in_code_block = true; prose.push('\n'); }
+            Event::End(TagEnd::CodeBlock) => in_code_block = false,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) if !in_code_block => {
+                if let Some(i) = resolve(&dest_url) { if !strong_seen[i] { strong_seen[i] = true; strong.push(i); } }
+                prose.push('\n');
+            }
+            Event::Code(code) if !in_code_block && !code.contains('\n') && (code.contains('.') || code.contains('/')) => {
+                if let Some(i) = resolve(&code) { if !weak_seen[i] { weak_seen[i] = true; weak.push(i); } }
+                prose.push('\n');
+            }
+            Event::Text(text) if !in_code_block => {
+                prose.push_str(&text);
+                let own_prefix = format!("{chat}/files/");
+                for line in text.lines() {
+                    if line.split("api/sessions/").skip(1).any(|r| !r.starts_with(&own_prefix)) { continue; }
+                    for tok in line.split_whitespace().filter(|t| t.contains('.') || t.contains('/')) {
+                        if let Some(i) = resolve(tok) { if !weak_seen[i] { weak_seen[i] = true; weak.push(i); } }
+                    }
+                }
+            }
+            _ => if !in_code_block { prose.push('\n'); }
+        }
+    }
+    let mut rest = prose.as_str();
+    while let Some(pos) = rest.find("](") {
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find(')') else { break };
+        let dest = &after[..end];
+        if !dest.contains('\n') {
+            if let Some(i) = resolve(dest) { if !strong_seen[i] { strong_seen[i] = true; strong.push(i); } }
+        }
+        rest = &after[end + 1..];
+    }
+    if !spaced.is_empty() && prose.contains(' ') {
+        for &i in &spaced {
+            if strong_seen[i] || weak_seen[i] { continue; }
+            let p = paths[i].as_str();
+            let matched = [p, strip_ws(p)].into_iter().any(|needle| {
+                prose.match_indices(needle).any(|(pos, _)| {
+                    let prev = prose[..pos].chars().next_back();
+                    let boundary = prev.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '"' | '\'' | '`' | '<' | '[' | ','));
+                    let line_start = prose[..pos].rfind('\n').map_or(0, |k| k + 1);
+                    boundary && !prose[line_start..pos].contains("api/sessions/")
+                })
+            });
+            if matched { weak_seen[i] = true; weak.push(i); }
+        }
+    }
+    if !completed { return strong.into_iter().map(|i| paths[i].clone()).collect(); }
+    let mut out_seen = vec![false; paths.len()];
+    let mut out = Vec::new();
+    let mut push = |i: usize| { if !out_seen[i] { out_seen[i] = true; out.push(paths[i].clone()); } };
+    if !strong.is_empty() {
+        for i in strong { push(i); }
+        for i in weak { if is_delivery_root(&paths[i]) { push(i); } }
+    } else {
+        let deliveries: Vec<usize> = (0..paths.len()).filter(|&i| is_delivery_root(&paths[i])).collect();
+        if !deliveries.is_empty() {
+            for i in deliveries { push(i); }
+        } else if !weak.is_empty() {
+            for i in weak { push(i); }
+        } else {
+            let non_work: Vec<usize> = (0..paths.len()).filter(|&i| !is_browser_capture(&paths[i]) && !is_working_path(&paths[i])).collect();
+            if !non_work.is_empty() { for i in non_work { push(i); } }
+            else { for i in 0..paths.len() { if !is_browser_capture(&paths[i]) { push(i); } } }
+        }
+    }
+    for (i, p) in paths.iter().enumerate() { if is_browser_capture(p) { push(i); } }
+    out
+}
+
+pub(crate) fn curated_chat_artifacts(db: &rusqlite::Connection, chat: &str, turn: &str, answer: &str, completed: bool) -> rusqlite::Result<Value> {
+    Ok(json!(curate_chat_artifacts(chat, &turn_artifact_paths(db, chat, turn)?, answer, completed)))
 }
 
 pub(crate) fn turn_artifact_hashes(
@@ -1808,7 +1641,42 @@ fn registered_artifacts_are_exposed_without_filename_filtering_and_scoped_to_the
     }
     db.execute("INSERT INTO ui_turn_artifacts(chat_id,turn_id,path) VALUES ('other-chat','turn','secret'),('chat','other-turn','old')", []).unwrap();
     assert_eq!(turn_artifacts(&db, "chat", "turn").unwrap(), json!(paths));
-    assert_eq!(curated_chat_artifacts(&db, "chat", "turn").unwrap(), json!(paths));
+    assert_eq!(curated_chat_artifacts(&db, "chat", "turn", "Built the project.", true).unwrap(), json!(paths));
+}
+
+#[test]
+fn curate_chat_artifacts_selects_deliverables_without_caging_the_agent() {
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    // 1. Explicit links pick exact deliverables (order, dedup, encoded/unescaped spaces, query, session URL check).
+    let mut glasshouse = s(&["workspace/outputs/My Film.mp4", "workspace/outputs/Cover.jpg", "workspace/gardenref.mp4"]);
+    glasshouse.extend((0..10).map(|i| format!("workspace/flyframes/{i}.jpg")));
+    assert_eq!(
+        curate_chat_artifacts("s1", &glasshouse, "[Cover](/api/sessions/s1/files/workspace/outputs/Cover.jpg?v=1#t) [Foreign](/api/sessions/other/files/workspace/gardenref.mp4) [Watch](outputs/My Film.mp4) [Again](outputs/Cover.jpg)", true),
+        s(&["workspace/outputs/Cover.jpg", "workspace/outputs/My Film.mp4"]),
+    );
+    // 2. Weak ref (gardenref.mp4 / notes/debug.png) & fenced code NEVER suppress outputs/ deliverables; embedded image + inline code delivery-root combine!
+    assert_eq!(
+        curate_chat_artifacts("s1", &glasshouse, "Used `gardenref.mp4` as reference.\n```\nflyframes/0.jpg\n```", true),
+        s(&["workspace/outputs/My Film.mp4", "workspace/outputs/Cover.jpg"]),
+    );
+    assert_eq!(
+        curate_chat_artifacts("s1", &glasshouse, "![Cover](outputs/Cover.jpg)\nFinal video: `outputs/My Film.mp4`.", true),
+        s(&["workspace/outputs/Cover.jpg", "workspace/outputs/My Film.mp4"]),
+    );
+    // 3. Mixed delivery roots + workspace/artifacts/browser/* capture + autonomous root files without caging.
+    assert_eq!(
+        curate_chat_artifacts("s1", &s(&["artifacts/gen.png", "workspace/artifacts/film.mp4", "workspace/artifacts/browser/panel-123.jpg", "workspace/g0.jpg"]), "Done.", true),
+        s(&["artifacts/gen.png", "workspace/artifacts/film.mp4", "workspace/artifacts/browser/panel-123.jpg"]),
+    );
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/poster.png", "workspace/notes/debug.png"]), "Saved poster.png.", true), s(&["workspace/poster.png"]));
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/a1.png", "workspace/book.pdf"]), "Finished.", true), s(&["workspace/a1.png", "workspace/book.pdf"]));
+    // 4. Explicit reference to working file or browser capture promotes & deduplicates it; failed/cancelled turns only keep strong links.
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/notes/chart.png", "workspace/artifacts/browser/panel-1.png"]), "See [chart](notes/chart.png) and ![shot](workspace/artifacts/browser/panel-1.png).", true), s(&["workspace/notes/chart.png", "workspace/artifacts/browser/panel-1.png"]));
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/a/demo.png", "workspace/b/demo.png"]), "Check `demo.png`.", true), s(&["workspace/a/demo.png", "workspace/b/demo.png"]));
+    assert_eq!(curate_chat_artifacts("s1", &glasshouse, "Used `gardenref.mp4`", false), Vec::<String>::new());
+    assert_eq!(curate_chat_artifacts("s1", &glasshouse, "[Partial](outputs/My Film.mp4)", false), s(&["workspace/outputs/My Film.mp4"]));
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/outputs/My Film.mp4", "workspace/other.txt"]), "See /api/sessions/other/files/workspace/outputs/My Film.mp4", false), Vec::<String>::new());
+    assert_eq!(curate_chat_artifacts("s1", &s(&["workspace/My Film.mp4", "workspace/Film.mp4", "workspace/other.txt"]), "See /api/sessions/other/files/workspace/outputs/My Film.mp4", true), s(&["workspace/My Film.mp4", "workspace/Film.mp4", "workspace/other.txt"]));
 }
 
 }

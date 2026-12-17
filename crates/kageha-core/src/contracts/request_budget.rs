@@ -17,6 +17,10 @@ pub trait BudgetPort: Send + Sync {
     fn finish(&self) -> io::Result<()> {
         Ok(())
     }
+    /// Optional diagnostics. None denotes a charged dispatch. Some denotes
+    /// a usage snapshot, which can arrive after a later dispatch.
+    fn observe_provider(&self, _protocol: &str, _source: Option<&str>,
+        _usage: Option<&crate::contracts::execution::ModelUsage>) {}
     /// Called after each completed provider call with the usage the provider
     /// reported. Usage is a metric: it never charges or refunds the budget.
     fn record_usage(&self, _usage: &crate::contracts::execution::ModelUsage) -> io::Result<()> {

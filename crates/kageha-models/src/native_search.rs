@@ -3,7 +3,6 @@ use super::{model_route, CredentialBinding, HttpModel, Provider};
 use kageha_core::contracts::{
     credentials::CredentialResolver,
     execution::{Control, ModelUsage, ToolCall},
-    request_budget,
 };
 use serde_json::{json, Value};
 use std::{
@@ -256,7 +255,7 @@ impl Call {
             deadline: Some(control.deadline.map_or(end, |outer| outer.min(end))),
         };
         let response = model.request_json(&provider, binding.as_ref(), body, &deadline)?;
-        let _ = request_budget::record_usage(&usage(self.backend, &response));
+        crate::record_http_usage(&provider, binding.as_ref(), usage(self.backend, &response));
         let sources = parse_sources(self.backend, &response);
         if !sources.is_empty() && !verified(self.backend, &self.provider.model) {
             if let Ok(mut routes) = verified_routes().lock() {

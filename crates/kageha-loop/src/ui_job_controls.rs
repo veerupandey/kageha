@@ -383,7 +383,7 @@ pub(crate) fn chat_resume(
     source: &str,
     recovery: &Value,
 ) -> ApiResult<()> {
-    resume_checkpoint(db, next, source, recovery, false)
+    resume_checkpoint(db, next, source, recovery, false).map(|_| ())
 }
 
 fn resume_checkpoint(
@@ -392,7 +392,7 @@ fn resume_checkpoint(
     source: &str,
     recovery: &Value,
     automatic: bool,
-) -> ApiResult<()> {
+) -> ApiResult<Option<Value>> {
     let conflict = |message: &str| (409, message.to_owned());
     let chat = &next.session;
     let (request, status): (String, String) = db.query_row(
@@ -443,13 +443,36 @@ fn resume_checkpoint(
         return Err(conflict("The saved task belongs to another chat."));
     }
     config["browser_decisions"] = current["browser_decisions"].clone();
+    if !automatic {
+        let model_override = recovery.get("model").is_some()
+            || recovery.get("model_roles").is_some()
+            || current["model"].as_str().is_some_and(|m| !m.is_empty())
+            || current["model_chains"]["executor"].as_array().is_some_and(|a| !a.is_empty());
+        if model_override {
+            config["model"] = current["model"].clone();
+            config["model_chains"] = current["model_chains"].clone();
+            config["planner_model"] = current["planner_model"].clone();
+            config["reasoning_effort"] = current["reasoning_effort"].clone();
+        } else if recovery.get("reasoning_effort").is_some() || current["reasoning_effort"].is_string() {
+            config["reasoning_effort"] = current["reasoning_effort"].clone();
+        }
+        if recovery.get("harness_mode").is_some() {
+            config["harness_mode"] = current["harness_mode"].clone();
+        }
+    }
     config["resume_checkpoint"] = json!(true);
     config["resumed_from_turn"] = json!(source);
     config["plan_transition"] = json!(false);
     config["resume_receipts"] = json!(completed_receipts(&messages));
+    let carried_plan = crate::ui_task_plan::carry_over(db, chat, source, &next.turn).map_err(db_error)?;
+    let plan_summary = carried_plan.as_ref().and_then(crate::ui_task_plan::resume_summary);
     if !in_flight {
         if !automatic {
-            messages.push(json!({"role":"user","content":CHAT_RESUME_NOTE}));
+            let note = match &plan_summary {
+                Some(summary) => format!("{CHAT_RESUME_NOTE}\n{summary}"),
+                None => CHAT_RESUME_NOTE.to_owned(),
+            };
+            messages.push(json!({"role":"user","content":note}));
         }
         if !automatic && config["request_budget_id"].is_null() {
             // Without persistence, the runtime has no recovery keys to resolve at
@@ -477,43 +500,142 @@ fn resume_checkpoint(
     if status != "completed" || recovery["recovery_mode"] == "continue" {
         crate::ui_schedules::continue_email_result(db, chat, &request, &next.request)?;
     }
-    Ok(())
+    Ok(carried_plan)
 }
 
-// Strip legacy rate-limit continuation metadata when explicitly resuming an old run.
-const THROTTLE_KEYS: [&str; 3] = ["throttle_continuation", "throttle_resumes", "resume_not_before"];
+// Strip continuation/throttle metadata when resuming an old run.
+const THROTTLE_KEYS: [&str; 5] = [
+    "throttle_continuation", "throttle_resumes", "resume_not_before",
+    "auto_recovery_continuation", "auto_recovery_resumes",
+];
+const MAX_AUTO_RECOVERY_RESUMES: u64 = 2;
+
+fn latest_turn(db: &Connection, chat: &str) -> io::Result<Option<(String, String)>> {
+    db.query_row(
+        "SELECT request_id,status FROM native_chat_turns WHERE chat_id=? ORDER BY sequence DESC LIMIT 1",
+        [chat], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(io::Error::other)
+}
+
+fn chat_open_for_continuation(db: &Connection, chat: &str) -> io::Result<bool> {
+    let busy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM ui_pending_admissions WHERE chat_id=?1 AND interrupted=0
+                      UNION ALL SELECT 1 FROM ui_session_flags WHERE chat_id=?1 AND archived=1)",
+        [chat], |r| r.get(0),
+    ).map_err(io::Error::other)?;
+    Ok(!busy && crate::ui_session_lifecycle::status(db, chat).map_err(io::Error::other)?["status"] == "open")
+}
+
+fn remote_target_matches(db: &Connection, chat: &str, cfg: &Value) -> io::Result<bool> {
+    let binding = store::get(db, "remote-session", chat).map_err(io::Error::other)?
+        .filter(|v| v["active"] == true);
+    let matched = match binding {
+        Some(b) => crate::ui_remote::saved_host(db, b["host_id"].as_str().unwrap_or_default())
+            .map_err(io::Error::other)?.as_ref() == Some(&cfg["remote"]),
+        None => cfg["remote"].is_null(),
+    };
+    Ok(matched && !cfg["machine"].is_string())
+}
+
+fn stage_continuation(
+    db: &Connection, chat: &str, source: &str, next: &kageha_runtime::lifecycle::RunSpec,
+    user_msg: &str, status_label: &str,
+) -> io::Result<()> {
+    db.execute(
+        "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
+        params![chat, next.request, user_msg],
+    ).map_err(io::Error::other)?;
+    db.execute("INSERT INTO ui_run_specs VALUES (?,?,?)", params![chat, next.request, next.input["configuration"].to_string()])
+        .map_err(io::Error::other)?;
+    crate::runtime_host::prepare(db, next).map_err(io::Error::other)?;
+    crate::native_channels::inherit_telegram_origin(db, chat, source, &next.turn).map_err(io::Error::other)?;
+    webui::insert_event(db, chat, &next.turn, "status", json!({"label": status_label})).map_err(io::Error::other)
+}
+
+fn recoverable_failure(native_status: &str, detail: &Value) -> bool {
+    if detail["uncertain"] == true || detail["not_dispatched"] == true || detail["delivery_status"] == "uncertain" {
+        return false;
+    }
+    native_status == "interrupted" || (native_status == "failed" && match detail["failure_code"].as_str() {
+        Some("runtime_disconnected" | "provider_throttled" | "provider_timeout") => true,
+        Some("execution_failed") => {
+            let lower = detail["failure_detail"].as_str().unwrap_or("").to_ascii_lowercase();
+            !["401", "403", "unauthorized", "invalid_api_key", "permission denied", "quota", "billing"].iter().any(|n| lower.contains(n))
+        }
+        _ => false,
+    })
+}
+
+pub(crate) fn prepare_failure_resume(db: &Connection, chat: &str, source: &str, native_status: &str, detail: &Value) -> io::Result<bool> {
+    if !recoverable_failure(native_status, detail) { return Ok(false); }
+    let Some((request, status)) = latest_turn(db, chat)? else { return Ok(false) };
+    if webui::turn_id(chat, &request) != source || !matches!(status.as_str(), "interrupted" | "failed") || !chat_open_for_continuation(db, chat)? {
+        return Ok(false);
+    }
+    let Some((spec, phase)): Option<(String, Option<String>)> = db.query_row(
+        "SELECT r.spec,c.phase FROM ui_runtime_runs r LEFT JOIN ui_turn_checkpoints c ON c.turn_id=r.id WHERE r.id=?",
+        [source], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(io::Error::other)? else { return Ok(false) };
+    if phase.as_deref() != Some("ready") { return Ok(false); }
+    let mut next: kageha_runtime::lifecycle::RunSpec = serde_json::from_str(&spec)?;
+    let cfg = &next.input["configuration"];
+    let attempts = cfg["auto_recovery_resumes"].as_u64().unwrap_or(0);
+    if next.session != chat || next.turn != source || next.depth != 0 || !cfg["workflow"].is_null()
+        || attempts >= MAX_AUTO_RECOVERY_RESUMES
+        || chat_resume_blocker(db, source, &status).map_err(io::Error::other)?.is_some()
+        || exhausted_budget(db, source).map_err(io::Error::other)?.is_some()
+        || !remote_target_matches(db, chat, cfg)?
+    {
+        return Ok(false);
+    }
+    let next_request = format!("recover-{source}");
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM native_chat_turns WHERE chat_id=? AND request_id=?)", params![chat, &next_request], |r| r.get::<_, bool>(0)).map_err(io::Error::other)? {
+        return Ok(false);
+    }
+    next.request = next_request;
+    next.turn = webui::turn_id(chat, &next.request);
+    next.id = next.turn.clone();
+    let carried = resume_checkpoint(db, &mut next, source, &Value::Null, true).map_err(|(_, e)| io::Error::other(e))?;
+    let cause = if native_status == "interrupted" { "Kageha restarted while working" } else { detail["failure_code"].as_str().unwrap_or("a transient interruption") };
+    let mut note = format!("The previous turn stopped unexpectedly ({cause}). Continue seamlessly from the saved checkpoint without repeating completed work.");
+    if let Some(s) = carried.as_ref().and_then(crate::ui_task_plan::resume_summary) { note.push('\n'); note.push_str(&s); }
+    next.input["messages"].as_array_mut().ok_or_else(|| io::Error::other("Resumed checkpoint messages are missing"))?.push(json!({"role":"system","content":note}));
+    let delay = if let Some(ms) = detail["retry_after_ms"].as_u64() {
+        (ms as f64 / 1000.0).clamp(1.5, 60.0)
+    } else if native_status == "interrupted" || detail["failure_code"] == "runtime_disconnected" {
+        1.5
+    } else {
+        4.0
+    };
+    let cfg = &mut next.input["configuration"];
+    cfg["auto_recovery_continuation"] = json!(true);
+    cfg["auto_recovery_resumes"] = json!(attempts + 1);
+    cfg["resume_not_before"] = json!(store::now() + delay);
+    cfg["chat_resume_source"] = json!(source);
+    let label = carried.as_ref().and_then(crate::ui_task_plan::next_step_hint)
+        .map(|(i, l)| format!("Resuming step {i}: {l}…"))
+        .unwrap_or_else(|| "Resuming from saved checkpoint…".into());
+    stage_continuation(db, chat, source, &next, "", &label)?;
+    Ok(true)
+}
 
 /// Called with the resolution or terminal projection transaction open. The
 /// latest native turn is the eligibility fence, so concurrent resolutions
 /// share its one deterministic successor and cannot revive a superseded task.
 pub(crate) fn prepare_input_resume(db: &Connection, chat: &str) -> io::Result<()> {
-    let latest: Option<(String, String)> = db.query_row(
-        "SELECT request_id,status FROM native_chat_turns WHERE chat_id=? ORDER BY sequence DESC LIMIT 1",
-        [chat], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional().map_err(io::Error::other)?;
-    let Some((request, status)) = latest.filter(|(_, status)| status == "unverified") else { return Ok(()) };
+    let Some((request, status)) = latest_turn(db, chat)?.filter(|(_, s)| s == "unverified") else { return Ok(()) };
     let source = webui::turn_id(chat, &request);
-    let parked: Option<(String, String, Option<String>)> = db.query_row(
+    let Some((spec, result, phase)): Option<(String, String, Option<String>)> = db.query_row(
         "SELECT r.spec,x.result,c.phase FROM ui_runtime_runs r JOIN ui_runtime_results x ON x.turn=r.id
          LEFT JOIN ui_turn_checkpoints c ON c.turn_id=r.id
          WHERE r.id=? AND x.status='unverified' AND json_extract(x.result,'$.task_completion_status')='waiting_input'
          AND COALESCE(json_extract(x.result,'$.input_wait_cancelled'),0)=0",
-        [&source], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    ).optional().map_err(io::Error::other)?;
-    let Some((spec, result, phase)) = parked else { return Ok(()) };
-    let busy: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ui_pending_admissions WHERE chat_id=?1 AND interrupted=0
-                      UNION ALL SELECT 1 FROM ui_session_flags WHERE chat_id=?1 AND archived=1)",
-        [chat], |row| row.get(0),
-    ).map_err(io::Error::other)?;
-    if busy || crate::ui_session_lifecycle::status(db, chat).map_err(io::Error::other)?["status"] != "open" {
-        return Ok(());
-    }
+        [&source], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(io::Error::other)? else { return Ok(()) };
+    if !chat_open_for_continuation(db, chat)? { return Ok(()); }
     let mut next: kageha_runtime::lifecycle::RunSpec = serde_json::from_str(&spec)?;
     let configuration = &next.input["configuration"];
-    if next.session != chat || next.turn != source || next.depth != 0 || !configuration["workflow"].is_null() {
-        return Ok(());
-    }
+    if next.session != chat || next.turn != source || next.depth != 0 || !configuration["workflow"].is_null() { return Ok(()); }
     let result: Value = serde_json::from_str(&result)?;
     let root = crate::ui_persistence::task_scope(db, &source)?;
     let mut consumed = configuration["input_resume_resolutions"].as_object().cloned().unwrap_or_default();
@@ -523,9 +645,9 @@ pub(crate) fn prepare_input_resume(db: &Connection, chat: &str) -> io::Result<()
             let returned: Option<(String, String)> = db.query_row(
                 "SELECT json_extract(target,'$.identity.tab'),generation FROM ui_browser_handoffs
                  WHERE chat=? AND turn=? AND id=? AND state='returned' AND generation IS NOT NULL",
-                params![chat, root, id], |row| Ok((row.get(0)?, row.get(1)?)),
+                params![chat, root, id], |r| Ok((r.get(0)?, r.get(1)?)),
             ).optional().map_err(io::Error::other)?;
-            if let Some((tab, generation)) = returned.filter(|(_, revision)| consumed.get(key).and_then(Value::as_str) != Some(revision.as_str())) {
+            if let Some((tab, generation)) = returned.filter(|(_, rev)| consumed.get(key).and_then(Value::as_str) != Some(rev.as_str())) {
                 consumed.insert(key.to_owned(), json!(generation));
                 resolved.push(json!({"handoff_id":id,"tab_handle":tab}));
             }
@@ -538,55 +660,31 @@ pub(crate) fn prepare_input_resume(db: &Connection, chat: &str) -> io::Result<()
     }
     if resolved.is_empty() { return Ok(()); }
 
-    let stop = if let Some(reason) = chat_resume_blocker(db, &source, &status).map_err(io::Error::other)? {
-        Some(reason)
-    } else if phase.as_deref() != Some("ready") {
-        Some("The last step needs review before automatic continuation. Resume the task to check its saved results.".into())
-    } else if configuration["request_budget_id"].as_str().is_none() {
-        Some("Automatic continuation was disabled for this request. Resume the task to continue.".into())
-    } else if let Some(reason) = exhausted_budget(db, &source).map_err(io::Error::other)? {
-        Some(reason)
-    } else {
-        let binding = store::get(db, "remote-session", chat).map_err(io::Error::other)?
-            .filter(|value| value["active"] == true);
-        let remote_matches = match binding {
-            Some(binding) => crate::ui_remote::saved_host(db, binding["host_id"].as_str().unwrap_or_default())
-                .map_err(io::Error::other)?.as_ref() == Some(&configuration["remote"]),
-            None => configuration["remote"].is_null(),
-        };
-        (!remote_matches || configuration["machine"].is_string())
-            .then(|| "The execution target changed. Restore the original target and resume the task.".into())
-    };
+    let stop = if let Some(reason) = chat_resume_blocker(db, &source, &status).map_err(io::Error::other)? { Some(reason) }
+        else if phase.as_deref() != Some("ready") { Some("The last step needs review before automatic continuation. Resume the task to check its saved results.".into()) }
+        else if configuration["request_budget_id"].as_str().is_none() { Some("Automatic continuation was disabled for this request. Resume the task to continue.".into()) }
+        else if let Some(reason) = exhausted_budget(db, &source).map_err(io::Error::other)? { Some(reason) }
+        else if !remote_target_matches(db, chat, configuration)? { Some("The execution target changed. Restore the original target and resume the task.".into()) }
+        else { None };
     if let Some(reason) = stop {
-        db.execute("UPDATE ui_runtime_results SET result=json_set(result,'$.input_wait_blocker',?) WHERE turn=?",
-            params![reason, source]).map_err(io::Error::other)?;
+        db.execute("UPDATE ui_runtime_results SET result=json_set(result,'$.input_wait_blocker',?) WHERE turn=?", params![reason, source]).map_err(io::Error::other)?;
         return Ok(());
     }
 
     next.request = format!("input-{source}");
     next.turn = webui::turn_id(chat, &next.request);
     next.id = next.turn.clone();
-    resume_checkpoint(db, &mut next, &source, &Value::Null, true).map_err(|(_, error)| io::Error::other(error))?;
-    let notes = format!("The owner resolved these waiting items. For a browser return, inspect the original tab and verify the current field before any input. The tab may still need work. {}", json!(resolved));
-    next.input["messages"].as_array_mut().ok_or_else(|| io::Error::other("Resumed checkpoint messages are missing"))?
-        .push(json!({"role":"system","content":notes}));
-    let configuration = &mut next.input["configuration"];
-    configuration["input_continuation"] = json!(true);
-    configuration["input_resume_resolutions"] = Value::Object(consumed);
-    if configuration["input_origin_request"].is_null() {
-        configuration["input_origin_request"] = json!(request);
-    }
-    configuration["chat_resume_source"] = json!(source);
-    db.execute(
-        "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",
-        params![chat, next.request, "Continuing after your input"],
-    ).map_err(io::Error::other)?;
-    db.execute("INSERT INTO ui_run_specs VALUES (?,?,?)", params![chat, next.request, configuration.to_string()]).map_err(io::Error::other)?;
-    crate::runtime_host::prepare(db, &next).map_err(io::Error::other)?;
-    crate::native_channels::inherit_telegram_origin(db, chat, &source, &next.turn).map_err(io::Error::other)?;
-    db.execute("UPDATE ui_runtime_results SET result=json_set(json_remove(result,'$.input_wait_blocker'),'$.continued_turn',?) WHERE turn=?",
-        params![next.turn, source]).map_err(io::Error::other)?;
-    webui::insert_event(db, chat, &next.turn, "status", json!({"label":"Continuing after your input…"})).map_err(io::Error::other)?;
+    let carried = resume_checkpoint(db, &mut next, &source, &Value::Null, true).map_err(|(_, e)| io::Error::other(e))?;
+    let mut notes = format!("The owner resolved these waiting items. For a browser return, inspect the original tab and verify the current field before any input. The tab may still need work. {}", json!(resolved));
+    if let Some(s) = carried.as_ref().and_then(crate::ui_task_plan::resume_summary) { notes.push('\n'); notes.push_str(&s); }
+    next.input["messages"].as_array_mut().ok_or_else(|| io::Error::other("Resumed checkpoint messages are missing"))?.push(json!({"role":"system","content":notes}));
+    let cfg = &mut next.input["configuration"];
+    cfg["input_continuation"] = json!(true);
+    cfg["input_resume_resolutions"] = Value::Object(consumed);
+    if cfg["input_origin_request"].is_null() { cfg["input_origin_request"] = json!(request); }
+    cfg["chat_resume_source"] = json!(source);
+    stage_continuation(db, chat, &source, &next, "Continuing after your input", "Continuing after your input…")?;
+    db.execute("UPDATE ui_runtime_results SET result=json_set(json_remove(result,'$.input_wait_blocker'),'$.continued_turn',?) WHERE turn=?", params![next.turn, source]).map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -951,6 +1049,61 @@ mod tests {
         assert_eq!(next.input["messages"].as_array().unwrap().iter().filter(|message|
             message["content"].as_str().is_some_and(|text| text.contains("The June report"))).count(), 1);
     }
+
+    #[test]
+    fn manual_resume_honors_newly_selected_model_effort_and_harness() {
+        let chat = "manual-resume-model-switch";
+        let fixture = crate::audited_session_tests::Fixture::for_chat(chat);
+        checkpoint(
+            &fixture.db,
+            &fixture.turn,
+            &json!({"kind":"model","messages":[{"role":"user","content":"Apply to roles"}]}),
+        )
+        .unwrap();
+        let connection = fixture.db.lock().unwrap();
+        connection
+            .execute(
+                "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'failed')",
+                params![chat, crate::audited_session_tests::REQUEST, "Apply to roles"],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE ui_runtime_runs SET spec=json_set(spec,
+                    '$.input.configuration.model','cmd-deepseek-v4-flash',
+                    '$.input.configuration.model_chains',json('{\"executor\":[\"cmd-deepseek-v4-flash\"],\"planner\":[],\"reviewer\":[]}'),
+                    '$.input.configuration.reasoning_effort','low',
+                    '$.input.configuration.harness_mode','lean') WHERE id=?",
+                [&fixture.turn],
+            )
+            .unwrap();
+        let spec: String = connection
+            .query_row("SELECT spec FROM ui_runtime_runs WHERE id=?", [&fixture.turn], |row| row.get(0))
+            .unwrap();
+        let mut next: kageha_runtime::lifecycle::RunSpec = serde_json::from_str(&spec).unwrap();
+        next.request = "manual-continue-switched".into();
+        next.turn = webui::turn_id(chat, &next.request);
+        next.id = next.turn.clone();
+        next.input["configuration"]["model"] = json!("cql/digby-dart-1");
+        next.input["configuration"]["model_chains"] =
+            json!({"executor":["cql/digby-dart-1"],"planner":[],"reviewer":[]});
+        next.input["configuration"]["reasoning_effort"] = json!("high");
+        next.input["configuration"]["harness_mode"] = json!("freehand");
+        let payload = json!({
+            "resume_turn_id": fixture.turn,
+            "model": "cql/digby-dart-1",
+            "reasoning_effort": "high",
+            "harness_mode": "freehand",
+        });
+        chat_resume(&connection, &mut next, &fixture.turn, &payload).unwrap();
+        let cfg = &next.input["configuration"];
+        assert_eq!(cfg["model"], "cql/digby-dart-1");
+        assert_eq!(cfg["model_chains"]["executor"], json!(["cql/digby-dart-1"]));
+        assert_eq!(cfg["reasoning_effort"], "high");
+        assert_eq!(cfg["harness_mode"], "freehand");
+        assert_eq!(cfg["resume_checkpoint"], true);
+        assert_eq!(cfg["resumed_from_turn"], fixture.turn);
+    }
 }
 
 pub(crate) fn completed_receipts(messages: &[Value]) -> Vec<Value> {
@@ -1045,5 +1198,49 @@ mod sticky_tests {
             resume_state(&db.lock().unwrap(), "t", "failed").unwrap()["allowed"],
             false
         );
+    }
+
+    #[test]
+    fn interrupted_turn_auto_resumes_from_step_six_and_respects_safety_fences() {
+        let chat = "auto-recover-chat";
+        let fixture = crate::audited_session_tests::Fixture::for_chat(chat);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let steps: Vec<Value> = (1..=7).map(|i| json!({
+            "id": format!("s{i}"),
+            "label": format!("Step {i}"),
+            "status": if i <= 5 { "done" } else { "pending" },
+        })).collect();
+        crate::ui_task_plan::update(&fixture.db, chat, &fixture.turn, &json!({"steps": steps, "focus": "Done 5"}), &cancel).unwrap();
+        checkpoint(&fixture.db, &fixture.turn, &json!({"kind":"model","messages":[{"role":"user","content":"Draw diagram"}]})).unwrap();
+        {
+            let conn = fixture.db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'interrupted')",
+                params![chat, crate::audited_session_tests::REQUEST, "Draw diagram"],
+            ).unwrap();
+            // Non-recoverable failure codes (quota/auth/uncertain) must NOT auto-resume.
+            assert!(!prepare_failure_resume(&conn, chat, &fixture.turn, "failed", &json!({"failure_code":"quota_exhausted"})).unwrap());
+            assert!(!prepare_failure_resume(&conn, chat, &fixture.turn, "failed", &json!({"failure_code":"execution_failed","failure_detail":"401 unauthorized"})).unwrap());
+            assert!(!prepare_failure_resume(&conn, chat, &fixture.turn, "interrupted", &json!({"uncertain":true})).unwrap());
+
+            // Recoverable interruption prepares a single deterministic successor turn starting at step 6.
+            assert!(prepare_failure_resume(&conn, chat, &fixture.turn, "interrupted", &json!({"interrupted":true})).unwrap());
+            assert!(!prepare_failure_resume(&conn, chat, &fixture.turn, "interrupted", &json!({"interrupted":true})).unwrap());
+
+            let next_turn = webui::turn_id(chat, &format!("recover-{}", fixture.turn));
+            let spec: String = conn.query_row("SELECT spec FROM ui_runtime_runs WHERE id=? AND state='prepared'", [&next_turn], |r| r.get(0)).unwrap();
+            let spec: Value = serde_json::from_str(&spec).unwrap();
+            assert_eq!(spec["input"]["configuration"]["auto_recovery_continuation"], true);
+            assert_eq!(spec["input"]["configuration"]["auto_recovery_resumes"], 1);
+            assert_eq!(spec["input"]["configuration"]["resumed_from_turn"], fixture.turn);
+            let msgs = spec["input"]["messages"].to_string();
+            assert!(msgs.contains("5/7 done") && msgs.contains("step 6 (Step 6)"), "{msgs}");
+
+            let carried = crate::ui_task_plan::current(&conn, chat, Some(&next_turn)).unwrap();
+            assert_eq!(carried["done"], 5);
+            assert_eq!(carried["steps"][4]["status"], "done");
+            assert_eq!(carried["steps"][5]["status"], "in_progress");
+            assert_eq!(carried["focus"], "Resuming: Step 6");
+        }
     }
 }

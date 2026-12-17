@@ -128,8 +128,7 @@ POST /api/jobs → enqueue_job() → save JSON
 The Rust host (`kageha-loop serve WORKSPACE STATE_DIR [BIND]`) runs each chat
 request as a long-running autonomous task. The agent works through a small,
 fixed tool set, mainly a sandboxed shell and files in a per-chat workspace, and
-writes code for anything those tools don't cover. Spec:
-`.kiro/specs/autonomous-agent-loop/`. Tool admission rule (a new built-in tool
+writes code for anything those tools don't cover. Tool admission rule (a new built-in tool
 is accepted only if the core tools plus a script can't do the same job):
 [CAPABILITY_DISCOVERY.md](CAPABILITY_DISCOVERY.md).
 
@@ -440,6 +439,12 @@ chain when available. Completion and blocker checks use host evidence directly.
   to the next model and emits `model_fallback {role, from, to, cause}`. A
   chain model that can't be configured is skipped with a `model_fallback`
   event.
+- `ui_settings::fallback_candidates` diversifies automatic fallbacks across
+  distinct `(provider, connection_id)` buckets (ranking known-healthy accounts
+  ahead of degraded ones and preserving distinct credentials on the same base
+  URL) so a single quota-exhausted provider cannot fill every fallback slot.
+- Local Codex turns reuse the active Codex turn across matching tool batches to
+  preserve prompt-cache prefixes and record cached/fresh input coverage.
 ### Approval_Policy
 
 `kageha-policy::classes` maps a Host call to an action class and scope:

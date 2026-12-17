@@ -48,7 +48,7 @@ pub(crate) const BLOCK_TYPES: &[&str] = &[
 // Retained for stored boards and patches from older clients.
 const LEGACY_BLOCK_TYPES: &[&str] = &["list", "steps", "timeline", "kv", "link-card", "svg"];
 
-pub(crate) const DESCRIPTION: &str = "Render typed blocks (incl. html) in right panel or inline (`surface`, layouts: bento/stack/grid/stage).";
+pub(crate) const DESCRIPTION: &str = "Live-generate interactive UI components, sketches/SVG/Canvas diagrams, charts, KPIs, tables, forms, and custom HTML/JS widgets in Kageha's right Canvas panel or inline (`surface`: panel|inline, layouts: bento/stack/grid/stage). Works in both chat and Live sessions.";
 
 type Rejection = (String, String);
 
@@ -60,6 +60,7 @@ pub(crate) fn properties() -> Value {
         "surface":{"type":"string","enum":SURFACES},
         "panel":{"type":"object","additionalProperties":false,"properties":{"open":{"type":"boolean"},"size":{"type":"string","enum":PANEL_SIZES}}},
         "title":{"type":"string","maxLength":120},
+        "branch":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,40}$","description":"Optional parallel branch name (e.g. option-a, option-b) for side-by-side comparison."},
         "layout":{"type":"object","additionalProperties":false,"properties":{
             "mode":{"type":"string","enum":LAYOUT_MODES},"gap":{"type":"string","enum":["sm","md","lg"]},"density":{"type":"string","enum":["comfortable","compact"]}
         }},
@@ -567,7 +568,21 @@ fn validate_panel(raw: &Value) -> Result<Value, String> {
 
 /// Validate one block (without `seq`) and return it normalized.
 fn validate_block(raw: &Value, chat: &str) -> Result<Value, String> {
-    let map = object(raw, BLOCK_KEYS, "block")?;
+    let mut owned = None;
+    if let Some(obj) = raw.as_object().filter(|m| !m.contains_key("data")) {
+        let keys: &[&str] = match obj.get("type").and_then(Value::as_str) {
+            Some("html") if obj.contains_key("html") => &["html", "height", "maxHeight", "autoHeight", "actions", "assets"],
+            Some("markdown" | "callout") if obj.contains_key("text") => &["text"],
+            _ => &[],
+        };
+        if !keys.is_empty() {
+            let mut copy = obj.clone();
+            let data: Map<_, _> = keys.iter().filter_map(|k| copy.remove(*k).map(|v| ((*k).into(), v))).collect();
+            copy.insert("data".into(), Value::Object(data));
+            owned = Some(Value::Object(copy));
+        }
+    }
+    let map = object(owned.as_ref().unwrap_or(raw), BLOCK_KEYS, "block")?;
     let id = map.get("id").and_then(Value::as_str).filter(|id| valid_id(id)).ok_or("id must match [A-Za-z0-9_-]{1,64}")?;
     let kind = map.get("type").and_then(Value::as_str).ok_or("type is required")?;
     if !BLOCK_TYPES.contains(&kind) && !LEGACY_BLOCK_TYPES.contains(&kind) {
@@ -747,11 +762,20 @@ type Transformed = (Value, Vec<String>, Option<String>, Vec<Rejection>, bool);
 /// Apply one `canvas` call to a board value, stamping each written block with `turn` when supplied.
 fn transform_for_turn(current: &Value, args: &Value, chat: &str, turn: Option<&str>) -> io::Result<Transformed> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let top = object(args, &["action", "surface", "panel", "title", "layout", "blocks", "ids"], "arguments").map_err(invalid)?;
+    let top = object(args, &["action", "surface", "panel", "title", "layout", "blocks", "ids", "branch"], "arguments").map_err(invalid)?;
     choice(top, "action", ACTIONS, true).map_err(invalid)?;
     let action = top["action"].as_str().unwrap_or("");
     choice(top, "surface", SURFACES, false).map_err(invalid)?;
     let is_inline = top.get("surface").and_then(Value::as_str) == Some("inline");
+    if let Some(raw_branch) = top.get("branch").filter(|v| !v.is_null()) {
+        if is_inline {
+            return Err(invalid("branch is only supported on the panel canvas".into()));
+        }
+        let b = raw_branch.as_str().map(str::trim).unwrap_or("");
+        if b.is_empty() || b.len() > 40 || !b.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+            return Err(invalid("branch must match [A-Za-z0-9_-]{1,40}".into()));
+        }
+    }
     if let Some(raw_panel) = top.get("panel").filter(|v| !v.is_null()) {
         validate_panel(raw_panel).map_err(invalid)?;
     }
@@ -885,38 +909,80 @@ fn transform_for_turn(current: &Value, args: &Value, chat: &str, turn: Option<&s
 
 /// Run the `canvas` tool: validate, persist, emit `canvas_card` or `inline_widget`, return a receipt.
 pub(crate) fn apply(db: &webui::Database, chat: &str, turn: &str, args: &Value) -> io::Result<Value> {
-    let is_inline = args.get("surface").and_then(Value::as_str) == Some("inline");
+    let is_live = turn.starts_with("live-");
+    let is_inline = !is_live && args.get("surface").and_then(Value::as_str) == Some("inline");
     if is_inline && args["action"] == "focus" {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "focus is only supported on the panel canvas; inline widgets stay in the conversation"));
     }
-    let (board, changed, focus, rejected, mutated) = {
+    let promoted = (is_live && args["surface"] == "inline").then(|| {
+        let mut cloned = args.clone();
+        if let Some(obj) = cloned.as_object_mut() { obj.insert("surface".into(), json!("panel")); }
+        cloned
+    });
+    let args = promoted.as_ref().unwrap_or(args);
+    let requested_branch = (!is_inline)
+        .then(|| args.get("branch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .flatten();
+    let (board, changed, focus, rejected, mutated, target_branch) = {
         let connection = db.lock().map_err(|_| io::Error::other("Canvas state unavailable"))?;
         initialize(&connection).map_err(io::Error::other)?;
-        let current = if is_inline {
-            stored_inline(&connection, chat, turn).map_err(io::Error::other)?
+        if !is_inline {
+            let _ = crate::ui_surfaces::initialize(&connection);
+        }
+        let active_branch = if is_inline {
+            "main".to_owned()
         } else {
-            stored(&connection, chat).map_err(io::Error::other)?
+            crate::ui_surfaces::canvas_active_branch(&connection, chat)
+        };
+        let target_branch = requested_branch.unwrap_or_else(|| active_branch.clone());
+        let (current, parent_rev) = if is_inline {
+            (stored_inline(&connection, chat, turn).map_err(io::Error::other)?, None)
+        } else if target_branch == active_branch {
+            let cur = stored(&connection, chat).map_err(io::Error::other)?;
+            let prev = cur["version"].as_i64().filter(|v| *v > 0);
+            (cur, prev)
+        } else if let Ok(Some((prev, br_board))) = crate::ui_surfaces::canvas_branch_head(&connection, chat, &target_branch) {
+            (br_board, Some(prev))
+        } else {
+            let cur = stored(&connection, chat).map_err(io::Error::other)?;
+            let prev = cur["version"].as_i64().filter(|v| *v > 0);
+            (cur, prev)
         };
         let current = if current.is_object() { current } else { empty_board() };
         // Each written block names the turn that drew it, so a click names it.
-        let result = transform_for_turn(&current, args, chat, Some(turn))?;
+        let mut result = transform_for_turn(&current, args, chat, Some(turn))?;
         if result.4 {
-            let (body, ver, ts) = (result.0.to_string(), result.0["version"].as_i64().unwrap_or(0), webui::now().to_string());
+            let ts = webui::now().to_string();
             if is_inline {
+                let (body, ver) = (result.0.to_string(), result.0["version"].as_i64().unwrap_or(0));
                 connection.execute(
                     "INSERT INTO ui_inline_widgets(chat,turn_id,board,version,updated_at) VALUES (?,?,?,?,?)
                      ON CONFLICT(chat,turn_id) DO UPDATE SET board=excluded.board,version=excluded.version,updated_at=excluded.updated_at",
                     params![chat, turn, body, ver, ts],
                 ).map_err(io::Error::other)?;
             } else {
-                connection.execute(
-                    "INSERT INTO ui_canvas_boards(chat,board,version,updated_at) VALUES (?,?,?,?)
-                     ON CONFLICT(chat) DO UPDATE SET board=excluded.board,version=excluded.version,updated_at=excluded.updated_at",
-                    params![chat, body, ver, ts],
+                let action_name = args["action"].as_str().unwrap_or("update");
+                let ver = crate::ui_surfaces::record_canvas_revision(
+                    &connection,
+                    chat,
+                    &target_branch,
+                    parent_rev,
+                    &mut result.0,
+                    action_name,
+                    &result.1,
+                    Some(turn),
                 ).map_err(io::Error::other)?;
+                if target_branch == active_branch {
+                    let body = result.0.to_string();
+                    connection.execute(
+                        "INSERT INTO ui_canvas_boards(chat,board,version,updated_at) VALUES (?,?,?,?)
+                         ON CONFLICT(chat) DO UPDATE SET board=excluded.board,version=excluded.version,updated_at=excluded.updated_at",
+                        params![chat, body, ver, ts],
+                    ).map_err(io::Error::other)?;
+                }
             }
         }
-        result
+        (result.0, result.1, result.2, result.3, result.4, target_branch)
     };
     let action = args["action"].as_str().unwrap_or("");
     if mutated {
@@ -926,10 +992,13 @@ pub(crate) fn apply(db: &webui::Database, chat: &str, turn: &str, args: &Value) 
         } else {
             // Only the version and ids reach ui_events: the board itself (up to 4MB)
             // lives in ui_canvas_boards and clients fetch it when the version is newer.
-            let mut payload = json!({"op":action,"version":board["version"],"changed":changed,"focus":focus});
-            let panel: Map<String, Value> = args.get("panel").and_then(Value::as_object)
+            let mut payload = json!({"op":action,"version":board["version"],"changed":changed,"focus":focus,"branch":target_branch});
+            let mut panel: Map<String, Value> = args.get("panel").and_then(Value::as_object)
                 .map(|m| m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
+            if is_live && !panel.contains_key("open") {
+                panel.insert("open".into(), json!(true));
+            }
             if !panel.is_empty() {
                 payload["panel"] = Value::Object(panel);
             }
@@ -940,6 +1009,7 @@ pub(crate) fn apply(db: &webui::Database, chat: &str, turn: &str, args: &Value) 
         "ok": rejected.is_empty(),
         "applied": mutated,
         "surface": if is_inline { "inline" } else { "panel" },
+        "branch": target_branch,
         "version": board["version"],
         "blocks": board["blocks"].as_array().map_or(0, Vec::len),
         "changed": changed,
@@ -1050,20 +1120,7 @@ pub(crate) fn queue_action(db: &webui::Database, chat: &str, payload: &Value) ->
     else {
         return Ok(json!({"ok":true,"queued":false,"idle":true,"message":message}));
     };
-    let id = uuid::Uuid::new_v4().to_string();
-    runtime.supervisor.store
-        .steer(&run.spec.id, &kageha_runtime::lifecycle::Steering { id: id.clone(), body: message.as_str().into() })
-        .map_err(|e| (409, e.message))?;
-    let projected = db.lock().map_err(crate::ui_store::db_error).and_then(|db| {
-        db.execute(
-            "INSERT OR IGNORE INTO ui_runtime_steering(run,id,turn,body) VALUES (?,?,?,?)",
-            params![run.spec.id, id, run.spec.turn, message],
-        ).map_err(crate::ui_store::db_error)
-    });
-    if let Err((_, error)) = projected {
-        eprintln!("Unable to project canvas action into chat history: {error}");
-    }
-    Ok(json!({"ok":true,"queued":true,"message_id":id,"turn_id":run.spec.turn}))
+    crate::runtime_host::enqueue_steering(db, &run, uuid::Uuid::new_v4().to_string(), &message, Vec::new())
 }
 
 /// Erase a deleted chat's boards (they may hold page text, html and images).
@@ -1072,6 +1129,12 @@ pub(crate) fn erase_chat(tx: &Connection, chat: &str) -> rusqlite::Result<()> {
         if table_exists(tx, table)? {
             tx.execute(&format!("DELETE FROM {table} WHERE chat=?"), [chat])?;
         }
+    }
+    if table_exists(tx, "ui_surface_revisions")? {
+        tx.execute("DELETE FROM ui_surface_revisions WHERE surface_id=?", [format!("canvas:{chat}")])?;
+    }
+    if table_exists(tx, "ui_surfaces")? {
+        tx.execute("DELETE FROM ui_surfaces WHERE id=?", [format!("canvas-meta:{chat}")])?;
     }
     Ok(())
 }
@@ -1173,6 +1236,18 @@ mod image_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("focus is only supported on the panel"));
         assert!(super::stored_inline(&db.lock().unwrap(), "chat", "turn").unwrap().is_null());
+    }
+
+    #[test]
+    fn live_turns_promote_inline_widgets_to_live_panel_with_open() {
+        let f = crate::audited_session_tests::Fixture::new();
+        let receipt = super::apply(&f.db, crate::audited_session_tests::CHAT, "live-1", &serde_json::json!({
+            "action": "set", "surface": "inline",
+            "blocks": [{"id": "sketch1", "type": "html", "title": "Live Sketch", "html": "<svg></svg>"}]
+        })).unwrap();
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["surface"], "panel");
+        assert_eq!(receipt["blocks"], 1);
     }
 
 }

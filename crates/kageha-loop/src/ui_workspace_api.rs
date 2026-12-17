@@ -28,7 +28,7 @@ const TREE_MAX_FILES: usize = 5000;
 
 /// The operations this module serves under `/api/sessions/<id>/workspace/`.
 pub(crate) fn handles(operation: &str) -> bool {
-    matches!(operation, "tree" | "file" | "plan" | "context")
+    matches!(operation, "tree" | "file" | "plan" | "context" | "lineage")
 }
 
 pub(crate) fn handle(request: Request, db: &Database, chat: &str, operation: &str) -> io::Result<()> {
@@ -48,6 +48,10 @@ pub(crate) fn handle(request: Request, db: &Database, chat: &str, operation: &st
         "tree" => tree(db, chat),
         "plan" => plan(db, chat),
         "context" => context(db, chat),
+        "lineage" => {
+            let url = request.url().to_owned();
+            lineage_route(&url, db, chat)
+        }
         "file" => return file(request, db, chat),
         _ => Err((404, "route_not_found".into())),
     };
@@ -111,6 +115,13 @@ fn plan(db: &Database, chat: &str) -> Reply<Value> {
     let content = ui_workspace::read_plan(db, chat).map_err(failure)?;
     let sha256 = content.as_ref().map(|text| format!("{:x}", Sha256::digest(text.as_bytes())));
     Ok(json!({"path":PLAN_PATH,"exists":content.is_some(),"content":content.unwrap_or_default(),"sha256":sha256}))
+}
+
+fn lineage_route(url: &str, db: &Database, chat: &str) -> Reply<Value> {
+    let rel = crate::webui::form_decode(&crate::webui::query(url, "path"))
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| (400, "path required".into()))?;
+    ui_workspace::lineage(db, chat, &rel).map_err(failure)
 }
 
 const CONTEXT_MAX_ENTRIES: usize = 200;

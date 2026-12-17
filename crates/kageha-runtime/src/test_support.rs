@@ -359,8 +359,13 @@ impl ToolPort for FakeTools {
             .unwrap_or_else(|| ToolReply::failure(format!("no scripted reply for {}", call.name))))
     }
 
-    fn checkpoint(&self) -> io::Result<Vec<String>> {
-        Ok(lock(&self.steering).pop_front().unwrap_or_default())
+    fn checkpoint(&self) -> io::Result<Vec<Value>> {
+        Ok(lock(&self.steering)
+            .pop_front()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|content| json!({"role":"user","content":content,"tool_calls":[]}))
+            .collect())
     }
 }
 
@@ -448,7 +453,7 @@ mod tests {
         assert_eq!(tools.recovery_checkpoint().unwrap()["phase"], "executing");
         assert_eq!(tools.checkpoint_saves(), 1);
         tools.queue_steering(vec!["stop".into()]);
-        assert_eq!(tools.checkpoint().unwrap(), ["stop"]);
+        assert_eq!(tools.checkpoint().unwrap()[0]["content"], "stop");
         assert!(tools.checkpoint().unwrap().is_empty());
     }
 

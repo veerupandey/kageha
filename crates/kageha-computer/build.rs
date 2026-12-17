@@ -1,12 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
-    println!("cargo:rerun-if-changed=native/Platform.swift");
-    println!("cargo:rerun-if-changed=native/InputActivity.swift");
-    println!("cargo:rerun-if-changed=native/WindowMatching.swift");
-    println!("cargo:rerun-if-changed=native/AccessibilityEnhancements.swift");
-    println!("cargo:rerun-if-changed=native/PrivacyRedaction.swift");
-    println!("cargo:rerun-if-changed=native/MediaPipe.swift");
-    println!("cargo:rerun-if-changed=native/VirtualDisplay.swift");
+    println!("cargo:rerun-if-changed=native");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
         || env::var_os("CARGO_FEATURE_NATIVE_MACOS").is_none()
     {
@@ -33,6 +27,7 @@ fn main() {
         "KagehaPlatform",
         "native/Platform.swift",
         "native/InputActivity.swift",
+        "native/AnnotationOverlay.swift",
         "native/WindowMatching.swift",
         "native/AccessibilityEnhancements.swift",
         "native/PrivacyRedaction.swift",
@@ -67,6 +62,7 @@ fn main() {
         "Foundation",
         "ImageIO",
         "UniformTypeIdentifiers",
+        "WebKit",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

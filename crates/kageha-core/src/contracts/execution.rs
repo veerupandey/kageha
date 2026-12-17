@@ -549,6 +549,17 @@ impl CompactionSummary {
 }
 
 pub trait ToolPort {
+    /// Synchronize canonical editable working context (e.g. `.kageha/context.jsonl`)
+    /// directly onto `turn.messages` before compaction, checkpointing, and model calls.
+    /// Returns an optional validation error note to surface transiently to the model.
+    fn sync_context(&self, _messages: &mut Vec<Value>) -> Option<String> {
+        None
+    }
+    /// Roll back editable working context to the last provider-accepted transcript after
+    /// a provider transcript rejection so canonical `turn.messages` stays consistent.
+    fn rollback_context(&self) -> Option<Vec<Value>> {
+        None
+    }
     /// Called once per context compaction, after the compacted ids are saved
     /// with the recovery state. Hosts write [`CompactionSummary::progress_markdown`]
     /// to [`PROGRESS_NOTE_PATH`]. A failure is reported as an event and does not
@@ -725,7 +736,7 @@ pub trait ToolPort {
     fn discover(&self) -> io::Result<Vec<Value>>;
     fn execute(&self, call: &ToolCall, control: &Control<'_>) -> io::Result<ToolReply>;
     /// Consume durable user steering only at an execution checkpoint.
-    fn checkpoint(&self) -> io::Result<Vec<String>> {
+    fn checkpoint(&self) -> io::Result<Vec<Value>> {
         Ok(Vec::new())
     }
     /// Read durable answers or returned controls without consuming them.

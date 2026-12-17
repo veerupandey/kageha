@@ -123,31 +123,17 @@ fn resolve_static_root(db: &Database, chat: &str, rel_dir: &str) -> io::Result<(
     let ws_root = ui_workspace::open_for_chat(db, chat)?.root().canonicalize()?;
     let candidate = ws_root.join(rel_dir);
     let target = if candidate.is_file() {
-        // If the agent passed e.g. outputs/app/dist/index.html, serve its parent folder.
-        candidate
-            .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Preview directory not found"))?
-            .to_path_buf()
-    } else {
-        candidate
-    };
-    let canonical = target.canonicalize().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("Preview directory '{rel_dir}' does not exist in this chat workspace"),
-        )
-    })?;
+        let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !matches!(name.to_ascii_lowercase().as_str(), "index.html" | "index.htm") {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "preview_dir must be a directory (or index.html); to open a single file, GIF, or video use path instead"));
+        }
+        candidate.parent().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Preview directory not found"))?.to_path_buf()
+    } else { candidate };
+    let canonical = target.canonicalize().map_err(|_| io::Error::new(io::ErrorKind::NotFound, format!("Preview directory '{rel_dir}' does not exist in this chat workspace")))?;
     if !canonical.starts_with(&ws_root) || !canonical.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Preview directory must be a directory inside this chat workspace",
-        ));
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Preview directory must be a directory inside this chat workspace"));
     }
-    let rel_clean = canonical
-        .strip_prefix(&ws_root)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .filter(|s| !s.is_empty())
+    let rel_clean = canonical.strip_prefix(&ws_root).ok().map(|p| p.to_string_lossy().replace('\\', "/")).filter(|s| !s.is_empty())
         .unwrap_or_else(|| rel_dir.to_owned());
     Ok((canonical, rel_clean))
 }
@@ -419,7 +405,7 @@ pub(crate) fn handle_request(request: Request) -> io::Result<()> {
     }
 }
 
-fn percent_decode_path(raw: &str) -> String {
+pub(crate) fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

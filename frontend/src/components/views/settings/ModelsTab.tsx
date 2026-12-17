@@ -141,49 +141,75 @@ function ConnectionRow({ connection, codex, busy, onLogin, onRefresh, onDelete }
   </div>;
 }
 
+const EFFORT_TIERS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+
 function ProviderConnectionForm({ providerId, connections, action, refresh }: { providerId?: string; connections: Row[]; action: ReturnType<typeof useAction>; refresh: () => Promise<void> }) {
   const [provider, setProvider] = useState(providerId ?? "");
   const [key, setKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
+  const [displayName, setDisplayName] = useState("");
+  const [contextWindow, setContextWindow] = useState("");
   const [protocol, setProtocol] = useState("openai_compat");
+  const [vision, setVision] = useState(false);
+  const [efforts, setEfforts] = useState<string[]>([]);
+  const [discovered, setDiscovered] = useState<string[]>([]);
   const [connectionForm, setConnectionForm] = useState(false);
+  const listId = `discovered-models-${providerId || "new"}`;
+
+  const toggleEffort = (tier: string) => setEfforts((prev) =>
+    prev.includes(tier) ? prev.filter((t) => t !== tier) : EFFORT_TIERS.filter((t) => t === tier || prev.includes(t)));
+
+  const discover = () => void action.run(async () => {
+    const res = await post("/api/provider-setup/discover", {
+      base_url: baseUrl.trim(), protocol, ...(key.trim() ? { api_key: key.trim() } : {}),
+    });
+    const ids = rows(res.models).map((m) => text(m.id)).filter(Boolean);
+    setDiscovered(ids);
+    if (!model.trim() && ids.length) setModel(ids[0]);
+    if (!ids.length) throw new Error("No models returned by /models.");
+  }, "Models discovered.");
+
   return <form className="space-y-3 pt-3"
     onSubmit={(e) => {
       e.preventDefault();
       void action.run(async () => {
         if (connectionForm) {
+          const ctx = contextWindow.trim() ? Number(contextWindow.trim()) : null;
           await api.saveProviderSetup("/api/provider-setup/connect", "POST", {
-            provider: provider.trim(),
-            base_url: baseUrl.trim(),
-            model: model.trim(),
-            protocol,
+            provider: provider.trim(), base_url: baseUrl.trim(), model: model.trim(), protocol, vision,
+            ...(displayName.trim() ? { display_name: displayName.trim() } : {}),
+            ...(ctx !== null ? { context_window: ctx } : {}),
+            ...(efforts.length ? { reasoning_efforts: efforts } : {}),
             ...(key.trim() ? { api_key: key.trim() } : {}),
           });
         } else {
-          await api.saveProviderSetup("/api/provider-setup/key", "POST", {
-            provider: provider.trim(),
-            api_key: key.trim(),
-          });
+          await api.saveProviderSetup("/api/provider-setup/key", "POST", { provider: provider.trim(), api_key: key.trim() });
         }
         setKey("");
         await refresh();
       }, connectionForm ? "Provider connection saved." : "API key saved.");
     }}>
     {!providerId && <ModelInput label="Provider ID" value={provider} onValue={setProvider} placeholder="e.g. openai" required maxLength={64} pattern="[a-zA-Z0-9_-]+" list="settings-provider-ids" autoComplete="off" disabled={action.busy} />}
-    {!providerId && <datalist id="settings-provider-ids">
-      {connections.map((connection) => (
-        <option key={text(connection.id)} value={text(connection.id)} />
-      ))}
-    </datalist>}
-    <ModelInput label={`API key${connectionForm ? " (optional for local endpoints)" : ""}`} type="password" autoComplete="new-password" value={key} required={!connectionForm} onValue={setKey} disabled={action.busy} maxLength={16384}/>
+    {!providerId && <datalist id="settings-provider-ids">{connections.map((c) => <option key={text(c.id)} value={text(c.id)} />)}</datalist>}
+    <ModelInput label={`API key${connectionForm ? " (optional for local endpoints)" : ""}`} type="password" autoComplete="new-password" value={key} required={!connectionForm} onValue={setKey} disabled={action.busy} maxLength={16384} />
     <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
-      <input type="checkbox" checked={connectionForm} onChange={(e) => setConnectionForm(e.target.checked)} disabled={action.busy} className="accent-[var(--accent)]"/>
+      <input type="checkbox" checked={connectionForm} onChange={(e) => setConnectionForm(e.target.checked)} disabled={action.busy} className="accent-[var(--accent)]" />
       Add a model endpoint
     </label>
     {connectionForm && <div className="grid gap-3 rounded-md bg-[var(--bg-subtle)] p-3">
-      <ModelInput label="Base URL" type="url" value={baseUrl} onValue={setBaseUrl} required placeholder="https://api.example.com/v1" disabled={action.busy} />
-      <ModelInput label="Model ID" value={model} onValue={setModel} required maxLength={255} disabled={action.busy} />
+      <Field label="Base URL">
+        <div className="flex gap-2">
+          <input className={inputClass} type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required placeholder="https://api.example.com/v1" disabled={action.busy} />
+          <Button type="button" disabled={action.busy || !baseUrl.trim()} onClick={discover}>Discover</Button>
+        </div>
+      </Field>
+      <ModelInput label="Model ID" value={model} onValue={setModel} required maxLength={255} list={listId} placeholder="e.g. my-model-1" disabled={action.busy} />
+      <datalist id={listId}>{discovered.map((id) => <option key={id} value={id} />)}</datalist>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <ModelInput label="Display name (optional)" value={displayName} onValue={setDisplayName} maxLength={128} disabled={action.busy} />
+        <ModelInput label="Context window (optional)" type="number" min={1024} max={10000000} value={contextWindow} onValue={setContextWindow} placeholder="e.g. 1048576" disabled={action.busy} />
+      </div>
       <Field label="Protocol">
         <select className={inputClass} value={protocol} onChange={(e) => setProtocol(e.target.value)} disabled={action.busy}>
           <option value="openai_compat">OpenAI compatible</option>
@@ -191,6 +217,21 @@ function ProviderConnectionForm({ providerId, connections, action, refresh }: { 
           <option value="anthropic_compat">Anthropic compatible</option>
         </select>
       </Field>
+      <label className="flex items-center gap-2 text-sm text-[var(--text-secondary)]">
+        <input type="checkbox" checked={vision} onChange={(e) => setVision(e.target.checked)} disabled={action.busy} className="accent-[var(--accent)]" />
+        Supports image input (vision)
+      </label>
+      <div role="group" aria-label="Reasoning effort tiers (optional)" className="grid gap-1.5 text-sm text-[var(--text-secondary)]">
+        <span>Reasoning effort tiers (optional)</span>
+        <div className="flex flex-wrap gap-1.5">
+          {EFFORT_TIERS.map((tier) => (
+            <button key={tier} type="button" aria-pressed={efforts.includes(tier)} disabled={action.busy} onClick={() => toggleEffort(tier)}
+              className={`rounded-md border px-2 py-0.5 text-meta font-medium ${efforts.includes(tier) ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]" : "border-[var(--border)] bg-[var(--surface)] text-[var(--text-secondary)] hover:text-[var(--text)]"}`}>
+              {tier}
+            </button>
+          ))}
+        </div>
+      </div>
     </div>}
     <Button type="submit" disabled={action.busy}>{action.busy ? "Saving…" : connectionForm ? "Save connection" : "Save API key"}</Button>
   </form>;

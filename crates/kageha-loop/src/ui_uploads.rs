@@ -10,7 +10,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use crate::http::{Header, Method, Request, Response};
 
-pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) use kageha_workspace::ATTACHMENT_LIMIT as MAX_BYTES;
+static NEVER_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const NO_CANCEL: Control<'static> = Control { cancelled: &NEVER_CANCEL, deadline: None };
 
 #[cfg(feature = "zvec")]
 mod media_recall;
@@ -158,109 +160,89 @@ pub(crate) fn pinned(db: &Database, chat: &str, path: &str) -> io::Result<(PathB
             .optional()
             .map_err(io::Error::other)
     };
-    let mut resolved_path = path.to_owned();
-    let record = match query_record(path)? {
-        Some(record) => Some(record),
+    let (resolved_path, record) = match query_record(path)? {
+        Some(record) => (path.to_owned(), record),
         None if !path.starts_with(WORKSPACE_PREFIX) && !path.starts_with('/') && !path.contains("..") => {
             let prefixed = format!("{WORKSPACE_PREFIX}{path}");
-            match query_record(&prefixed)? {
-                Some(record) => {
-                    resolved_path = prefixed;
-                    Some(record)
-                }
-                None => None,
-            }
+            let Some(record) = query_record(&prefixed)? else {
+                return crate::ui_legacy::pinned_file(db, chat, path);
+            };
+            (prefixed, record)
         }
-        None => None,
+        None => return crate::ui_legacy::pinned_file(db, chat, path),
     };
-    let Some(record) = record else {
-        return crate::ui_legacy::pinned_file(db, chat, path);
-    };
-    if let Some(relative) = resolved_path.strip_prefix(WORKSPACE_PREFIX) {
-        // A delegated worker's workspace is not under its chat root (`ui_workspace`).
+    let (base, relative, reported, limit) = if let Some(rel) = resolved_path.strip_prefix(WORKSPACE_PREFIX) {
+        // A delegated worker's workspace is not under its chat root (`ui_workspace`),
+        // and workspace artifacts have no upload size cap (Requirement 3.6).
         let root = crate::ui_workspace::existing_root(db, chat)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "upload file is unavailable"))?;
-        return pinned_workspace(&root, relative, &resolved_path, record);
-    }
-    let source = owned.join(path);
+        (root.canonicalize()?, rel, resolved_path.as_str(), None)
+    } else {
+        (owned, path, path, Some(MAX_BYTES as u64))
+    };
+    let source = base.join(relative);
     let info = std::fs::symlink_metadata(&source)?;
-    if !info.is_file() || info.file_type().is_symlink() || info.len() > MAX_BYTES as u64 {
+    if !info.is_file() || info.file_type().is_symlink() {
         return Err(io::Error::other("upload file is unavailable"));
     }
+    if limit.is_some_and(|max| info.len() > max) {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment exceeds 64 MiB"));
+    }
     let canonical = source.canonicalize()?;
-    if !canonical.starts_with(&owned) {
+    if !canonical.starts_with(&base) {
         return Err(io::Error::other("upload is outside this chat"));
     }
-    let snapshot = kageha_workspace::file_snapshot(
-        &canonical,
-        Some(&record.0),
-        &kageha_core::contracts::execution::Control {
-            cancelled: &std::sync::atomic::AtomicBool::new(false),
-            deadline: None,
-        },
-    )
-    .map_err(|_| io::Error::other("upload bytes changed"))?;
-    let bytes = snapshot.bytes;
-    let hash = snapshot.sha256;
+    let size = verify_file_sha256(&canonical, limit, &record.0, &NO_CANCEL)?;
     Ok((
         canonical,
-        json!({"path":path,"sha256":hash,"filename":record.1,"content_type":record.2,"bytes":bytes.len()}),
+        json!({"path":reported,"sha256":record.0,"filename":record.1,"content_type":record.2,"bytes":size}),
     ))
 }
 
 /// Chat-root relative prefix of Task_Workspace artifacts (see `ui_workspace`).
 const WORKSPACE_PREFIX: &str = "workspace/";
 
-/// Verifies a registered Task_Workspace artifact by streaming its bytes through SHA-256.
-/// Workspace artifacts have no size limit (Requirement 3.6), so unlike uploads the file is
-/// never buffered and the 16 MiB upload cap does not apply. `root` is the chat's workspace
-/// root and `relative` the artifact `path` without its `workspace/` prefix.
-fn pinned_workspace(
-    root: &Path,
-    relative: &str,
-    path: &str,
-    (sha256, filename, mime): (String, String, String),
-) -> io::Result<(PathBuf, Value)> {
+/// Streams a regular file through SHA-256 without buffering it in memory, checking
+/// file identity before and after to detect concurrent modification.
+fn verify_file_sha256(
+    canonical: &Path,
+    max_bytes: Option<u64>,
+    expected_sha256: &str,
+    control: &Control<'_>,
+) -> io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
-    let root = root.canonicalize()?;
-    let source = root.join(relative);
-    let info = std::fs::symlink_metadata(&source)?;
-    if !info.is_file() || info.file_type().is_symlink() {
-        return Err(io::Error::other("upload file is unavailable"));
-    }
-    let canonical = source.canonicalize()?;
-    if !canonical.starts_with(&root) {
-        return Err(io::Error::other("upload is outside this chat"));
-    }
+    control.check()?;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&canonical)?;
+        .open(canonical)?;
     let before = file.metadata()?;
     if !before.is_file() {
         return Err(io::Error::other("upload file is unavailable"));
     }
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    let mut size = 0u64;
+    if max_bytes.is_some_and(|max| before.len() > max) {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment exceeds 64 MiB"));
+    }
+    let (mut hasher, mut buffer, mut size) = (Sha256::new(), vec![0; 64 * 1024], 0u64);
     loop {
+        control.check()?;
         let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buffer[..n]);
         size += n as u64;
+        if max_bytes.is_some_and(|max| size > max) {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment exceeds 64 MiB"));
+        }
+        hasher.update(&buffer[..n]);
     }
     let after = file.metadata()?;
-    let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    let hash = format!("{:x}", hasher.finalize());
-    if identity(&before) != identity(&after) || size != after.len() || hash != sha256 {
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if id(&before) != id(&after) || size != after.len() || format!("{:x}", hasher.finalize()) != expected_sha256 {
         return Err(io::Error::other("upload bytes changed"));
     }
-    Ok((
-        canonical,
-        json!({"path":path,"sha256":hash,"filename":filename,"content_type":mime,"bytes":size}),
-    ))
+    control.check()?;
+    Ok(size)
 }
 
 pub(crate) fn read_upload(request: &mut Request) -> io::Result<(String, Vec<u8>)> {
@@ -288,16 +270,12 @@ pub(crate) fn read_upload(request: &mut Request) -> io::Result<(String, Vec<u8>)
         .take((MAX_BYTES + 16385) as u64)
         .read_to_end(&mut body)?;
     if body.len() > MAX_BYTES + 16384 {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "Upload exceeds 16 MiB",
-        ));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Upload exceeds 64 MiB"));
     }
     let (name, file_bytes) = multipart_file(&body, &boundary)?;
     let name = safe_filename(&name);
-    let bytes = file_bytes.as_slice();
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("Upload must contain 1 byte to 16 MiB"));
+    if file_bytes.is_empty() || file_bytes.len() > MAX_BYTES {
+        return Err(io::Error::other("Upload must contain 1 byte to 64 MiB"));
     }
     Ok((name, file_bytes))
 }
@@ -367,23 +345,15 @@ struct Upload<'a> {
 
 fn save_files(db: &Database, chat: &str, files: &[Upload<'_>]) -> io::Result<Vec<Value>> {
     if files.iter().any(|file| file.bytes.is_empty() || file.bytes.len() > MAX_BYTES) {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "Attachment must contain 1 byte to 16 MiB",
-        ));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment must contain 1 byte to 64 MiB"));
     }
     let owned = root(db, chat)?;
     let inputs = owned.join("inputs");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&inputs)
-        .or_else(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(error)
-            }
-        })?;
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&inputs) {
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
+    }
     browser_client::private(&inputs)?;
     let workspace = if files.iter().any(|file| matches!(file.origin, UploadOrigin::Checked(_)))
         && crate::ui_workspace::existing_root(db, chat)?.is_some()
@@ -415,9 +385,7 @@ fn save_files(db: &Database, chat: &str, files: &[Upload<'_>]) -> io::Result<Vec
 fn saved_input_matches(inputs: &Path, path: &str, hash: &str) -> Option<PathBuf> {
     let stored = path.strip_prefix("inputs/").filter(|name| !name.contains('/'))?;
     let file = inputs.join(stored);
-    kageha_workspace::file_snapshot(&file, Some(hash), &Control {
-        cancelled: &std::sync::atomic::AtomicBool::new(false), deadline: None,
-    }).ok().map(|_| file)
+    verify_file_sha256(&file, Some(MAX_BYTES as u64), hash, &NO_CANCEL).ok().map(|_| file)
 }
 
 fn respond_upload(request: Request, result: io::Result<Value>, missing_status: u16) -> io::Result<()> {
@@ -526,14 +494,9 @@ fn upload_result(chat: &str, relative: &str, name: &str, size: usize) -> Value {
 }
 
 fn file_kind(name: &str) -> &'static str {
-    if mime(name).starts_with("image/") {
-        "image"
-    } else if mime(name).starts_with("video/") {
-        "video"
-    } else if mime(name).starts_with("audio/") {
-        "audio"
-    } else {
-        "file"
+    match mime(name).split_once('/').map(|(k, _)| k) {
+        Some(k @ ("image" | "video" | "audio")) => k,
+        _ => "file",
     }
 }
 
@@ -923,8 +886,8 @@ pub(crate) fn current_past_file_receipts<'a>(
             if file.canonicalize().ok().as_ref() != Some(&file) {
                 continue;
             }
-            match kageha_workspace::file_snapshot(&file, Some(version), control) {
-                Ok(snapshot) if snapshot.bytes.len() == size => {}
+            match verify_file_sha256(&file, Some(MAX_BYTES as u64), version, control) {
+                Ok(verified) if verified == size as u64 => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
                 _ => continue,
             }
@@ -1017,7 +980,7 @@ fn with_past_source<'a, T>(
         }
     }
     if too_large {
-        return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("{} exceeds the 16 MiB import limit", file.filename)));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("{} exceeds the 64 MiB import limit", file.filename)));
     }
     Err(io::Error::new(io::ErrorKind::NotFound,
         format!("The selected version of {} is unavailable in this project", file.filename)))
@@ -1038,7 +1001,7 @@ fn checked_source(db: &Database, chat: &str, payload: &Value, agent: bool) -> io
         check_source_scope(&connection, chat, source, agent)?;
     }
     if payload["size"].as_u64().is_some_and(|size| size > MAX_BYTES as u64) {
-        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment exceeds the 16 MiB import limit"));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment exceeds the 64 MiB import limit"));
     }
     let (file, metadata) = pinned(db, source, path).map_err(read_failure)?;
     if payload["sha256"].as_str() != metadata["sha256"].as_str() {
@@ -1047,7 +1010,7 @@ fn checked_source(db: &Database, chat: &str, payload: &Value, agent: bool) -> io
         ));
     }
     if !matches!(metadata["bytes"].as_u64(), Some(size) if (1..=MAX_BYTES as u64).contains(&size)) {
-        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment must contain 1 byte to 16 MiB"));
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Attachment must contain 1 byte to 64 MiB"));
     }
     Ok((file, metadata))
 }
@@ -1056,15 +1019,13 @@ fn source_snapshot(db: &Database, chat: &str, payload: &Value, agent: bool, cont
     -> io::Result<(String, Vec<u8>)>
 {
     let (file, metadata) = checked_source(db, chat, payload, agent)?;
-    let snapshot = kageha_workspace::file_snapshot(&file, metadata["sha256"].as_str(), control)?;
+    let snapshot = kageha_workspace::attachment_snapshot(&file, metadata["sha256"].as_str(), control)?;
     let name = safe_filename(metadata["filename"].as_str().unwrap_or("attachment"));
     Ok((name, snapshot.bytes))
 }
 
 fn reuse(db: &Database, chat: &str, payload: &Value, agent: bool) -> io::Result<Value> {
-    let (name, bytes) = source_snapshot(db, chat, payload, agent, &Control {
-        cancelled: &std::sync::atomic::AtomicBool::new(false), deadline: None,
-    })?;
+    let (name, bytes) = source_snapshot(db, chat, payload, agent, &NO_CANCEL)?;
     save(db, chat, &name, &bytes,
         UploadOrigin::PastFile(payload["chat_id"].as_str().unwrap(), payload["path"].as_str().unwrap(), agent))
 }
@@ -1130,11 +1091,9 @@ pub(crate) fn handle(
         }
         let expected = crate::webui::query(request.url(), "sha256");
         if !expected.is_empty() {
-            let snapshot = (metadata["sha256"].as_str() == Some(expected.as_str())).then(|| {
-                kageha_workspace::file_snapshot(&path, Some(&expected), &Control {
-                    cancelled: &std::sync::atomic::AtomicBool::new(false), deadline: None,
-                })
-            }).and_then(Result::ok);
+            let snapshot = (metadata["sha256"].as_str() == Some(expected.as_str()))
+                .then(|| kageha_workspace::attachment_snapshot(&path, Some(&expected), &NO_CANCEL))
+                .and_then(Result::ok);
             let Some(snapshot) = snapshot else {
                 server::response(request, 409, json!({"error":"This saved file version is unavailable"}));
                 return Ok(());
@@ -1326,6 +1285,7 @@ mod multipart_tests {
             initialize(&connection).unwrap();
             crate::ui_legacy::initialize(&connection).unwrap();
             crate::native_media::initialize(&connection).unwrap();
+            crate::ui_workspace::initialize(&connection).unwrap();
             connection
                 .execute_batch(
                     "CREATE TABLE ui_sessions(id TEXT PRIMARY KEY,title TEXT,created_at REAL,updated_at REAL);
@@ -1672,5 +1632,25 @@ mod multipart_tests {
             ("clip.wav".into(), b"WAV".to_vec())
         );
         assert!(multipart_file(&body[..body.len() - 5], "b").is_err());
+    }
+
+    #[test]
+    fn uploads_between_16_and_64_mib_pin_retry_and_reuse_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = past_file_db(dir.path());
+        let bytes = vec![0x42u8; kageha_workspace::DOCUMENT_LIMIT + 1024 * 1024];
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let saved = save(&db, "source", "Birthday-Garden.mov", &bytes, UploadOrigin::Checked(&digest)).unwrap();
+        assert_eq!(save(&db, "source", "Birthday-Garden.mov", &bytes, UploadOrigin::Checked(&digest)).unwrap()["path"], saved["path"]);
+        let (canonical, meta) = pinned(&db, "source", saved["path"].as_str().unwrap()).unwrap();
+        assert_eq!((meta["bytes"].as_u64(), meta["sha256"].as_str()), (Some(bytes.len() as u64), Some(digest.as_str())));
+        let (_, receipts) = current_past_file_receipts(&db, "source", &json!([{"filename":"Birthday-Garden.mov","version":digest}]), &control()).unwrap();
+        assert_eq!(receipts[0].as_ref().unwrap()["path"], saved["path"]);
+        let copied = attach_past_file(&db, "target", "Birthday-Garden.mov", &digest).unwrap();
+        assert_eq!(pinned(&db, "target", copied["path"].as_str().unwrap()).unwrap().1["bytes"], bytes.len());
+        let mut changed = bytes;
+        changed[0] ^= 1;
+        std::fs::write(&canonical, changed).unwrap();
+        assert!(pinned(&db, "source", saved["path"].as_str().unwrap()).is_err());
     }
 }

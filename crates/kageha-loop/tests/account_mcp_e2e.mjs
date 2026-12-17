@@ -163,7 +163,7 @@ try{
  // The app state, browser state and process logs are all potential durable leak paths.
  function scan(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){const name=path.join(dir,entry.name);if(entry.isDirectory()){if(!['chromium','Default','Cache','Code Cache'].includes(entry.name))scan(name)}else if(entry.isFile()&&fs.statSync(name).size<32*1024*1024){const bytes=fs.readFileSync(name);for(const secret of leaks)assert(!bytes.includes(secret),`secret in ${name}`)}}}
  scan(root+'/state');scan(root+'/workspace');scan(root+'/browser');for(const file of fs.readdirSync(root).filter(x=>x.endsWith('.log'))){const text=fs.readFileSync(path.join(root,file),'utf8');for(const secret of leaks)assert(!text.includes(secret),`secret in ${file}`)}
- passed=true;console.log(JSON.stringify({signup:true,failed_reset_preserved_old:true,reset:true,credential_service:credentialService,verification_codes_protected:true,mailbox:outlook?'outlook-graph-mcp':'configured-mcp',model_calls:modelCalls}));
+ passed=true;console.log(JSON.stringify({signup:true,failed_reset_preserved_old:true,reset:true,verification_codes_protected:true,mailbox:outlook?'outlook-graph-mcp':'configured-mcp',model_calls:modelCalls}));
 }finally{
  if(!passed){console.error(JSON.stringify({modelCalls,attempts,fixture:root}));for(const file of fs.readdirSync(root).filter(name=>name.endsWith('.log')))console.error(file,fs.readFileSync(path.join(root,file),'utf8').slice(-2000))}
  for(const child of children.toReversed())child.kill('SIGTERM');await sleep(200);for(const child of children)if(child.exitCode===null&&child.signalCode===null)child.kill('SIGKILL');

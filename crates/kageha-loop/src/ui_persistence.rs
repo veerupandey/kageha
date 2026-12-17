@@ -107,6 +107,12 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         input_usage_calls INTEGER NOT NULL DEFAULT 0,output_usage_calls INTEGER NOT NULL DEFAULT 0,
         reported_fresh_input_tokens INTEGER NOT NULL DEFAULT 0,fresh_input_usage_calls INTEGER NOT NULL DEFAULT 0,
         last_call_input_tokens INTEGER,last_call_output_tokens INTEGER);
+        CREATE TABLE IF NOT EXISTS ui_cache_window(
+            id INTEGER PRIMARY KEY CHECK(id=1),start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS ui_cache_usage(
+            start_ms INTEGER NOT NULL,budget TEXT NOT NULL,provider TEXT NOT NULL,
+            calls INTEGER NOT NULL,paired INTEGER NOT NULL,input INTEGER NOT NULL,cached INTEGER NOT NULL,
+            PRIMARY KEY(start_ms,budget,provider));
         CREATE TABLE IF NOT EXISTS ui_request_recovery(budget TEXT NOT NULL,agent TEXT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(budget,agent));
         CREATE TABLE IF NOT EXISTS ui_request_activity(budget TEXT NOT NULL,run TEXT NOT NULL,lease TEXT NOT NULL,process TEXT NOT NULL,paused INTEGER NOT NULL,heartbeat_ms INTEGER NOT NULL,PRIMARY KEY(budget,run,lease));")?;
     let columns: Vec<String> = db
@@ -124,6 +130,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     }
     // Upgrade columns independently so an interrupted migration can be resumed.
     for (name, definition) in [
+        ("context_selection_used", "INTEGER NOT NULL DEFAULT 0"),
         ("reported_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("reported_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("input_usage_calls", "INTEGER NOT NULL DEFAULT 0"),
@@ -142,6 +149,14 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     }
     Ok(())
 }
+/// One optional selection across retries, workers and resumes. Leave room for
+/// the real answer. Normal model invocation accounting still charges the call.
+pub(crate) fn claim_selection(db: &Connection, scope: &str) -> rusqlite::Result<bool> {
+    db.execute("UPDATE ui_request_budgets SET context_selection_used=1
+        WHERE id=? AND context_selection_used=0 AND used_model_calls+1<max_model_calls
+        AND active_ms+10000<max_duration_ms", [scope]).map(|rows| rows == 1)
+}
+
 pub(crate) fn settings(db: &Connection) -> io::Result<Policy> {
     ui_store::get(db, "setting", "persistence")
         .map_err(io::Error::other)?
@@ -350,7 +365,38 @@ struct DurableBudget {
     clock: Arc<ActiveClock>,
     lease: Option<(String, String)>,
 }
+// Keep only counts in the opt-in window. Route IDs are resolved locally and
+// never persisted in this table. The budget groups retries and worker calls.
+fn observe_cache(db: &Connection, budget: &str, protocol: &str, source: Option<&str>, usage: Option<&ModelUsage>) -> rusqlite::Result<()> {
+    let Some(start) = db.query_row(
+        "SELECT w.start_ms FROM ui_cache_window w JOIN ui_request_budgets b ON b.id=?1
+         WHERE b.started_at_ms >= w.start_ms AND ?2 >= w.start_ms AND ?2 < w.end_ms",
+        params![budget, now_ms()], |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
+    let row = source.and_then(|id| crate::ui_settings::model_record(db, id).ok().flatten());
+    let provider = match protocol {
+        "codex_app_server" => "openai-codex-app",
+        "gemini_grounded_search" => "gemini",
+        _ => row.as_ref().and_then(|r| r["provider"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)))
+            .unwrap_or("unattributed"),
+    };
+    let pair = usage.and_then(|u| u.input_tokens.zip(u.cached_tokens))
+        .filter(|&(i,c)| c <= i && i <= i64::MAX as u64);
+    let (input, cached) = pair.unwrap_or_default();
+    db.execute("INSERT INTO ui_cache_usage VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(start_ms,budget,provider) DO UPDATE SET
+        calls=calls+excluded.calls,paired=paired+excluded.paired,
+        input=input+excluded.input,cached=cached+excluded.cached",
+        params![start,budget,provider,usage.is_none(),pair.is_some(),input,cached])?;
+    Ok(())
+}
 impl BudgetPort for DurableBudget {
+    fn observe_provider(&self, protocol: &str, source: Option<&str>, usage: Option<&ModelUsage>) {
+        if let Ok(db) = self.clock.db.lock() {
+            let _ = observe_cache(&db, &self.clock.id, protocol, source, usage);
+        }
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.clock.ticks(Instant::now()) >= self.clock.expiry.load(Ordering::Acquire) {
             return Err(io::Error::other(BudgetExceeded::new(
@@ -662,6 +708,27 @@ mod tests {
         clock.update_expiry(&state);
     }
     #[test]
+    fn cache_window_separates_routes_and_rejects_missing_or_invalid_counts() {
+        let (db, _) = active_fixture();
+        let db = db.lock().unwrap();
+        let track = |protocol, usage: Option<ModelUsage>| observe_cache(&db, "root", protocol, None, usage.as_ref()).unwrap();
+        track("codex_app_server", None);
+        db.execute("INSERT INTO ui_cache_window VALUES(1,0,?)", [now_ms()+60000]).unwrap();
+        track("codex_app_server", None);
+        track("gemini_grounded_search", None);
+        track("codex_app_server", Some(ModelUsage{input_tokens:Some(100), cached_tokens:Some(70), output_tokens:None}));
+        track("gemini_grounded_search", Some(ModelUsage{input_tokens:Some(30), cached_tokens:None, output_tokens:None}));
+        track("gemini_grounded_search", None);
+        track("gemini_grounded_search", Some(ModelUsage{input_tokens:Some(30), cached_tokens:Some(50), output_tokens:None}));
+        db.execute("UPDATE ui_cache_window SET end_ms=1", []).unwrap();
+        track("codex_app_server", None);
+        let counts = |provider| db.query_row("SELECT calls,paired,input,cached FROM ui_cache_usage WHERE provider=?", [provider],
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();
+        assert_eq!(counts("openai-codex-app"), (1,1,100,70));
+        assert_eq!(counts("gemini"), (2,0,0,0));
+    }
+
+    #[test]
     fn cost_requires_known_pricing_and_usage_and_discounts_only_reported_cache() {
         let mut usage = ModelUsage { input_tokens: Some(1000), output_tokens: Some(100), cached_tokens: Some(800) };
         let prices = json!({"usd_per_1k_input":0.01,"usd_per_1k_output":0.03,"usd_per_1k_cached_input":0.001});
@@ -785,6 +852,22 @@ mod tests {
             5
         );
     }
+    #[test]
+    fn selection_is_shared_across_reopen_and_reserves_the_last_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selection.sqlite");
+        let db = Connection::open(&path).unwrap();
+        initialize(&db).unwrap();
+        db.execute_batch("INSERT INTO ui_request_budgets(id,started_at_ms,deadline_ms,max_model_calls,max_duration_ms)
+            VALUES ('root',0,60000,2,60000),('last',0,60000,1,60000)").unwrap();
+        assert!(claim_selection(&db, "root").unwrap());
+        drop(db);
+        let db = Connection::open(path).unwrap();
+        assert!(!claim_selection(&db, "root").unwrap());
+        assert!(!claim_selection(&db, "last").unwrap());
+        assert!(!claim_selection(&db, "missing").unwrap());
+    }
+
     #[test]
     fn modes_share_the_full_request_budget_across_pause_and_reopen() {
         const HOUR: u64 = 60 * 60 * 1000;

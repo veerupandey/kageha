@@ -22,7 +22,6 @@ const PROVIDER_LABELS: Record<string, string> = {
   gemini: "Gemini",
   commandcode: "Command Code",
   zai: "Z.ai",
-  antigravity: "Antigravity",
   lmstudio: "LM Studio",
 };
 
@@ -33,7 +32,6 @@ export const PROVIDER_PRIORITY = [
   "gemini",
   "commandcode",
   "zai",
-  "antigravity",
   "lmstudio",
 ];
 

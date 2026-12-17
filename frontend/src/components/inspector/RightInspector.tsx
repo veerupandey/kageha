@@ -90,7 +90,7 @@ export function RightInspector() {
       aria-label="Agent panel"
       className="flex h-full min-w-0 flex-col bg-[var(--bg-subtle)] text-[var(--text)]"
     >
-      {/* Single Antigravity-style 40px dynamic agent tab strip */}
+      {/* Single 40px dynamic agent tab strip */}
       <header className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] bg-[var(--bg)] px-2">
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto no-scrollbar">
           <div

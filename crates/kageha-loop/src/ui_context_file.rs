@@ -21,6 +21,7 @@ const BACKUP_RELATIVE_PATH: &str = ".kageha/context.jsonl.last_good";
 #[derive(Default)]
 struct SyncState {
     last_written_hash: Option<String>,
+    last_written_bytes: Option<Vec<u8>>,
     last_seen_len: usize,
     last_accepted_bytes: Option<Vec<u8>>,
     edited_pending: bool,
@@ -100,14 +101,21 @@ impl ContextFile {
         self.state.lock().ok()?.last_archive_rel.take()
     }
 
-    /// Mark the current `context.jsonl` snapshot as accepted by the model provider.
+    /// Mark the current `context.jsonl` snapshot as accepted by the model provider
+    /// without redundantly re-reading the file from disk when we already hold the synced bytes.
     pub(crate) fn mark_accepted(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.edited_pending = false;
-            if let Ok(bytes) = std::fs::read(&self.path) {
+            if let Some(bytes) = state.last_written_bytes.clone().or_else(|| std::fs::read(&self.path).ok()) {
                 state.last_accepted_bytes = Some(bytes);
             }
         }
+    }
+
+    fn record_written(state: &mut SyncState, hash: String, bytes: Vec<u8>, len: usize) {
+        state.last_written_hash = Some(hash);
+        state.last_written_bytes = Some(bytes);
+        state.last_seen_len = len;
     }
 
     /// If the model edited `context.jsonl` and the provider rejected the transcript,
@@ -123,9 +131,8 @@ impl ContextFile {
             let _ = std::fs::write(&self.invalid_path, bad);
         }
         let restored = parse_and_validate(&prev).ok()?;
-        if let Ok(hash) = self.write_atomic(&restored) {
-            state.last_written_hash = Some(hash);
-            state.last_seen_len = restored.len();
+        if let Ok((hash, bytes)) = self.write_atomic(&restored) {
+            Self::record_written(&mut state, hash, bytes, restored.len());
         }
         Some(restored)
     }
@@ -140,18 +147,16 @@ impl ContextFile {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&self.path) else {
-            return;
-        };
+        let bytes = state.last_written_bytes.clone().or_else(|| std::fs::read(&self.path).ok());
+        let Some(bytes) = bytes else { return };
         let Ok(mut existing) = parse_and_validate(&bytes) else {
             return;
         };
         let reply_msg = serde_json::json!({"role":"assistant","content":text});
         if existing.last() != Some(&reply_msg) {
             existing.push(reply_msg);
-            if let Ok(hash) = self.write_atomic(&existing) {
-                state.last_written_hash = Some(hash);
-                state.last_seen_len = existing.len();
+            if let Ok((hash, written)) = self.write_atomic(&existing) {
+                Self::record_written(&mut state, hash, written, existing.len());
             }
         }
     }
@@ -217,10 +222,7 @@ impl ContextFile {
                 }
             }
             match self.write_atomic(messages) {
-                Ok(hash) => {
-                    state.last_written_hash = Some(hash);
-                    state.last_seen_len = messages.len();
-                }
+                Ok((hash, bytes)) => Self::record_written(state, hash, bytes, messages.len()),
                 Err(error) => return Some(format!("{}context.jsonl snapshot failed: {error}",
                     edit_error.map(|error| format!("{error}; ")).unwrap_or_default())),
             }
@@ -232,9 +234,8 @@ impl ContextFile {
         if !edited {
             // Model did not edit the file; sync any new messages produced since last step.
             if messages.len() != state.last_seen_len {
-                if let Ok(hash) = self.write_atomic(messages) {
-                    state.last_written_hash = Some(hash);
-                    state.last_seen_len = messages.len();
+                if let Ok((hash, bytes)) = self.write_atomic(messages) {
+                    Self::record_written(state, hash, bytes, messages.len());
                 }
             }
             return None;
@@ -264,9 +265,8 @@ impl ContextFile {
                     return Some(error);
                 }
                 *messages = edited_msgs;
-                if let Ok(hash) = self.write_atomic(messages) {
-                    state.last_written_hash = Some(hash);
-                    state.last_seen_len = messages.len();
+                if let Ok((hash, bytes)) = self.write_atomic(messages) {
+                    Self::record_written(state, hash, bytes, messages.len());
                     state.edited_pending = true;
                 }
                 None
@@ -288,12 +288,26 @@ impl ContextFile {
         format!("{RELATIVE_PATH}: {error}. Continuing with the last valid working context. {snapshot}")
     }
 
-    fn write_atomic(&self, messages: &[Value]) -> io::Result<String> {
+    fn write_atomic(&self, messages: &[Value]) -> io::Result<(String, Vec<u8>)> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let has_inline_image = messages.iter().any(|msg| {
+            msg["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| p["type"] == "image_url")
+            })
+        });
+        let persisted_owned;
+        let to_persist: &[Value] = if has_inline_image {
+            let mut snapshot = messages.to_vec();
+            crate::native_chat::prune_old_inline_images_over(&mut snapshot, 0, 0);
+            persisted_owned = snapshot;
+            &persisted_owned
+        } else {
+            messages
+        };
         let mut buf = String::new();
-        for msg in messages {
+        for msg in to_persist {
             if is_meter_message(msg) {
                 continue;
             }
@@ -301,24 +315,24 @@ impl ContextFile {
             buf.push_str(&line);
             buf.push('\n');
         }
-        let bytes = buf.as_bytes();
+        let bytes = buf.into_bytes();
         let tmp = self.path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, bytes)?;
+        std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &self.path)?;
-        let _ = std::fs::write(&self.backup_path, bytes);
-        Ok(sha256_hex(bytes))
+        let _ = std::fs::write(&self.backup_path, &bytes);
+        Ok((sha256_hex(&bytes), bytes))
     }
 
     fn restore_snapshot(&self, state: &mut SyncState, messages: &[Value]) {
         // Keep new tool call/result pairs as well as the last valid history.
-        if let Ok(hash) = self.write_atomic(messages) {
-            state.last_written_hash = Some(hash);
-            state.last_seen_len = messages.len();
+        if let Ok((hash, bytes)) = self.write_atomic(messages) {
+            Self::record_written(state, hash, bytes, messages.len());
             return;
         }
         if let Ok(bytes) = std::fs::read(&self.backup_path) {
             let _ = std::fs::write(&self.path, &bytes);
             state.last_written_hash = Some(sha256_hex(&bytes));
+            state.last_written_bytes = Some(bytes);
         }
     }
 }

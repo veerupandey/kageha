@@ -329,8 +329,7 @@ try {
   const stHandoff = await browserState();
   assert(stHandoff.manualHandoff && stHandoff.manualHandoff.reason === "Enter 2FA code", `Expected manualHandoff state: ${JSON.stringify(stHandoff.manualHandoff)}`);
 
-  // Acknowledge live preview paint and verify handoff take succeeds cleanly.
-  await ok(`/api/sessions/${chat}/browser/paint`, { bindingId: stHandoff.bindingId, displayed: true });
+  // Verify handoff take succeeds cleanly without paint-ack ceremony.
   const takenLease = await ok(`/api/sessions/${chat}/browser/lease`, {
     bindingId: stHandoff.bindingId,
     action: "take",

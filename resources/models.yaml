@@ -70,7 +70,21 @@ models:
     context_window: 1000000
 
   # Promotions and allowances verified against commandcode.ai/docs/resources/pricing-limits
-  # on 2026-10-24. API access requires GOAT or higher, including free models.
+  # (Crux Alpha verified 2026-12-14). API access requires MOAT, GOAT, or higher, including free models.
+  - id: commandcode/stealth-crux-alpha-free
+    provider: commandcode
+    model: stealth/crux-alpha:free
+    display_name: Crux Alpha
+    roles: []
+    usd_per_1k_input: 0.0
+    usd_per_1k_output: 0.0
+    usd_per_1k_cached_input: 0.0
+    capabilities:
+    - tool_calling
+    - vision
+    - reasoning
+    context_window: 1048576
+    pricing_note: Free preview; up to 400 requests/day; not routed under ZDR
   - id: commandcode/stealth-glyph-cluster-free
     provider: commandcode
     model: stealth/glyph-cluster:free

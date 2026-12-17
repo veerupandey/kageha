@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(default_harness(&json!({"id":"gemini-4-carbon"})), "lean");
         assert_eq!(default_harness(&json!({"id":"claude-opus-5.5"})), "lean");
         assert_eq!(default_harness(&json!({"id":"gpt-5.4-mini"})), "guided");
-        assert_eq!(default_harness(&json!({"id":"antigravity/gemini-3.8-flash"})), "guided");
+        assert_eq!(default_harness(&json!({"id":"gemini/gemini-3.8-flash"})), "guided");
         assert_eq!(default_harness(&json!({"id":"claude-haiku-5.5"})), "guided");
         assert_eq!(default_harness(&json!({"id":"z-ai/glm-5.3-flashx"})), "guided");
         assert_eq!(default_harness(&json!({"id":"deepseek/deepseek-v4.1-flash"})), "guided");

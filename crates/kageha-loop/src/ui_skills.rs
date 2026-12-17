@@ -27,13 +27,20 @@ pub(crate) fn handles(path: &str) -> bool {
 /// The Host's skill registry, with legacy skills adopted.
 pub(crate) fn owned(db: &Database) -> ApiResult<Registry> {
     let (path, legacy) = {
-        let db = db.lock().map_err(db_error)?;
+        let db = db.read_lock().map_err(db_error)?;
         let path = Path::new(
             db.path()
                 .ok_or((500, "Persistent skill state required".into()))?,
         )
         .to_owned();
-        let legacy = store::list(&db, "skill").map_err(db_error)?;
+        let has_legacy: bool = db
+            .query_row("SELECT EXISTS(SELECT 1 FROM ui_documents WHERE kind='skill')", [], |r| r.get(0))
+            .unwrap_or(false);
+        let legacy = if has_legacy {
+            store::list(&db, "skill").map_err(db_error)?
+        } else {
+            Vec::new()
+        };
         (path, legacy)
     };
     let mut registry = Registry::open(
@@ -161,15 +168,21 @@ pub(crate) fn model_catalog_for(db: &Database, persona: &Value, shell: bool) -> 
 pub(crate) struct LoadedSkill {
     pub text: String,
     pub dependencies: Vec<String>,
-    /// The registry revision that was read.
-    #[allow(dead_code)]
-    pub revision: u64,
 }
 
 /// The instructions and file list of `name` for `skill_read`. A degraded skill can still
 /// be read by name; its active revision is the restored passing one.
 pub(crate) fn load_for_model(db: &Database, persona: &Value, name: &str, shell: bool) -> std::io::Result<LoadedSkill> {
     let registry = owned(db).map_err(|(_, error)| std::io::Error::other(error))?;
+    load_record_for_model(&registry, persona, name, shell)
+}
+
+fn load_record_for_model(
+    registry: &Registry,
+    persona: &Value,
+    name: &str,
+    shell: bool,
+) -> std::io::Result<LoadedSkill> {
     let record = registry.get(name)?
         .filter(|record| !record.deleted && !record.archived
             && !record.skill.disable_model_invocation && runtimes_available(record, shell)
@@ -188,18 +201,51 @@ pub(crate) fn load_for_model(db: &Database, persona: &Value, name: &str, shell: 
             };
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, message)
         })?;
+    format_loaded_skill(registry, &record)
+}
+
+fn format_loaded_skill(
+    registry: &Registry,
+    record: &kageha_workspace::skills::registry::Record,
+) -> std::io::Result<LoadedSkill> {
     let dependencies = record.skill.metadata["tool_dependencies"].as_array().into_iter().flatten()
         .filter_map(Value::as_str).take(16).map(str::to_owned).collect();
     let mut text = format!("Skill {} (resources: skills/{}/):\n{}",
         record.skill.name, record.skill.name, record.skill.body);
     // Resource files are read with read_file at their skills/<name>/<path> handle.
-    let files: Vec<_> = registry.resource_paths(name)?.into_iter()
+    let files: Vec<_> = registry.resource_paths(&record.skill.name)?.into_iter()
         .filter(|path| path != "SKILL.md")
         .map(|path| format!("skills/{}/{path}", record.skill.name)).collect();
     if !files.is_empty() {
         text.push_str(&format!("\n\nSkill files (read with read_file): {}", files.join(", ")));
     }
-    Ok(LoadedSkill { text, dependencies, revision: record.revision })
+    Ok(LoadedSkill { text, dependencies })
+}
+
+/// Loads all eligible pinned skills for a turn using a single registry handle and
+/// pinned-only SQLite query (no full-catalog deserialization or registry reopens).
+pub(crate) fn load_pinned_for_turn(db: &Database, persona: &Value, shell: bool) -> std::io::Result<Vec<LoadedSkill>> {
+    let registry = owned(db).map_err(|(_, error)| std::io::Error::other(error))?;
+    let persona_pins: Vec<&str> = persona["pinned_skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut loaded = Vec::new();
+    for record in registry.list_pinned(&persona_pins)? {
+        if record.archived
+            || record.skill.disable_model_invocation
+            || !runtimes_available(&record, shell)
+            || !in_scope(persona, &record.skill.name)
+        {
+            continue;
+        }
+        if let Ok(skill) = format_loaded_skill(&registry, &record) {
+            loaded.push(skill);
+        }
+    }
+    Ok(loaded)
 }
 
 /// A skill file for `read_file` at `skills/<name>/<path>`. `shell` is whether the turn
@@ -231,6 +277,239 @@ pub(crate) fn resource(db: &Database, persona: &Value, path: &str, shell: bool) 
         std::io::Error::other("Skill resource is binary; use its typed artifact adapter")
     })
 }
+fn validate_skill_content(db: &Database, content: &str, extra_facts: &[String]) -> ApiResult<()> {
+    validate_skill_procedure_safety(content)?;
+    let mut facts = {
+        let conn = db.lock().map_err(db_error)?;
+        ensure_provenance_table(&conn).map_err(db_error)?;
+        crate::ui_approvals::owner_profile_private_facts(&conn)
+    };
+    facts.extend(extra_facts.iter().cloned());
+    validate_personal_fact_separation(content, &facts)?;
+    if kageha_workspace::secrets::contains_secret(content, &crate::ui_secret_scan::VaultSecrets::new(db)).is_some() {
+        return Err((400, "Skill content contains a secret or vault credential; parameterize it instead".into()));
+    }
+    Ok(())
+}
+
+/// Wave 3: Compiles verified same-chat `ui_operation_receipts` into a reusable parameterized
+/// `kg` skill in Kageha's versioned skill registry (secret-scanned and CAS-protected).
+pub(crate) fn compile_from_receipts(
+    db: &Database,
+    chat: &str,
+    turn: &str,
+    name: &str,
+    title: Option<&str>,
+    filter_turn: Option<&str>,
+    expected_revision: Option<u64>,
+) -> ApiResult<Value> {
+    if !kageha_workspace::skills::valid_name(name) {
+        return Err((400, "Invalid skill name (use lowercase letters, digits, hyphens)".into()));
+    }
+    let (receipts, artifacts): (Vec<(i64, String, String, Option<String>, String)>, Vec<String>) = {
+        let conn = db.lock().map_err(db_error)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, operation, effect, source, summary FROM ui_operation_receipts
+                 WHERE chat_id=?1 AND ok=1 AND (?2='' OR turn_id=?2)
+                 ORDER BY id ASC LIMIT 64",
+            )
+            .map_err(db_error)?;
+        let receipts = stmt
+            .query_map(rusqlite::params![chat, filter_turn.unwrap_or("")], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(db_error)?
+            .filter_map(Result::ok)
+            .collect();
+        let mut astmt = conn
+            .prepare("SELECT DISTINCT path FROM ui_turn_artifacts WHERE chat_id=?1 AND (?2='' OR turn_id=?2) ORDER BY path LIMIT 16")
+            .map_err(db_error)?;
+        let artifacts = astmt
+            .query_map(rusqlite::params![chat, filter_turn.unwrap_or("")], |r| r.get(0))
+            .map_err(db_error)?
+            .filter_map(Result::ok)
+            .collect();
+        (receipts, artifacts)
+    };
+    if receipts.is_empty() {
+        return Err((400, "No verified operation receipts found in this chat to compile into a skill".into()));
+    }
+    let desc = title.map(str::trim).filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Compiled workflow `{name}` ({} verified steps)", receipts.len()));
+    let mut md = format!("---\nname: {name}\ndescription: {desc}\n---\n\n# {desc}\n\n## Steps\n");
+    for (idx, (_, op, effect, source, _)) in receipts.iter().enumerate() {
+        let cmd = match op.as_str() {
+            "artifact.list" => "kg artifact list".into(),
+            "memory.search" => "kg memory search \"<query>\"".into(),
+            "memory.get" => "kg memory get \"<id>\"".into(),
+            "memory.put" => "kg memory put \"<id>\" \"<body>\"".into(),
+            "ui.apply" => "kg ui open \"<output_path>\"".into(),
+            "goal.list" => "kg goal list".into(),
+            "goal.status" => "kg goal status \"<goal_id>\"".into(),
+            "computer.invoke" => "kg computer status".into(),
+            "file.read" => format!("read_file `{}`", source.as_deref().unwrap_or("<input_path>")),
+            other if other.starts_with("connector.") => format!("kg {} status", other.split('.').nth(1).unwrap_or("mail")),
+            other if other.starts_with("browser.") => format!("kg browse {}", other.strip_prefix("browser.").unwrap_or("observe")),
+            other => format!("kg op {other}"),
+        };
+        md.push_str(&format!("{}. `{cmd}` *(op: `{op}`, effect: `{effect}`)*\n", idx + 1));
+    }
+    if !artifacts.is_empty() {
+        md.push_str("\n## Expected Deliverables\n");
+        for path in &artifacts {
+            md.push_str(&format!("- `{path}`\n"));
+        }
+    }
+    validate_skill_content(db, &md, &[])?;
+    let mut registry = owned(db)?;
+    let exists_active = registry.get(name).map_err(db_error)?.is_some_and(|r| !r.deleted);
+    if exists_active && expected_revision.is_none() {
+        return Err((409, format!("Skill '{name}' already exists; pass --rev <current_revision> to update it")));
+    }
+    let saved = if exists_active {
+        registry.edit(name, &md, expected_revision).map_err(|e| (409, e.to_string()))?
+    } else {
+        let package = Package::plain(name, &md).map_err(|e| (400, e.to_string()))?;
+        registry.install(&package, "compiled:receipts", None).map_err(|e| (409, e.to_string()))?
+    };
+    let receipt_ids: Vec<i64> = receipts.iter().map(|(id, ..)| *id).collect();
+    let summary = format!("compiled from {} receipt(s)", receipt_ids.len());
+    record_skill_provenance(db, &mut registry, name, saved.revision, "compiled_receipts", Some(chat), Some(turn), true, &summary)?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "revision": saved.revision,
+        "step_count": receipts.len(),
+        "receipt_ids": receipt_ids,
+        "artifacts": artifacts,
+    }))
+}
+
+fn split_cli_tokens(cmd: &str) -> Vec<String> {
+    let (mut tokens, mut cur, mut quote) = (Vec::new(), String::new(), None::<char>);
+    for ch in cmd.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); },
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() { tokens.push(cur); }
+    tokens
+}
+
+/// Wave 5: Extracts executable `kg` / `kageha` step commands from a compiled skill's markdown,
+/// substituting `{key}` / `<key>` variables from `vars` when provided.
+pub(crate) fn extract_kg_steps(db: &Database, name: &str, vars: Option<&Value>) -> ApiResult<(u64, Vec<Vec<String>>)> {
+    let registry = owned(db)?;
+    let record = registry.get(name).map_err(db_error)?.filter(|r| !r.deleted)
+        .ok_or((404, format!("Skill '{name}' not found")))?;
+    let instructions = registry.instructions(name).map_err(db_error)?;
+    let mut steps = Vec::new();
+    for line in instructions.lines() {
+        let Some(after) = line.trim_start().split_once(". `").map(|(_, rest)| rest) else { continue };
+        let Some((raw_cmd, _)) = after.split_once('`') else { continue };
+        let mut cmd = raw_cmd.trim().to_owned();
+        if let Some(map) = vars.and_then(Value::as_object) {
+            for (k, v) in map {
+                let val = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                cmd = cmd.replace(&format!("<{k}>"), &val).replace(&format!("{{{k}}}"), &val);
+            }
+        }
+        let tokens = split_cli_tokens(&cmd);
+        if matches!(tokens.first().map(String::as_str), Some("kg" | "kageha")) && tokens.len() > 1 {
+            steps.push(tokens[1..].to_vec());
+        }
+    }
+    if steps.is_empty() {
+        return Err((400, format!("Skill '{name}' has no executable kg steps")));
+    }
+    Ok((record.revision, steps))
+}
+
+/// Wave 3: Packages a failing compiled skill into a structured Decompilation Package so a
+/// frontier model can inspect the exact failure, receipts, stale lineage, and authority, then
+/// save a repaired v2 cleanly via CAS. Captures the failing package BEFORE calling `degrade()`.
+pub(crate) fn decompile_for_repair(
+    db: &Database,
+    chat: &str,
+    name: &str,
+    error_msg: &str,
+    step: Option<u64>,
+) -> ApiResult<Value> {
+    let error_msg = error_msg.trim();
+    if error_msg.is_empty() {
+        return Err((400, "decompile requires a non-empty --error description".into()));
+    }
+    let mut registry = owned(db)?;
+    let record = registry
+        .get(name)
+        .map_err(db_error)?
+        .filter(|r| !r.deleted)
+        .ok_or((404, format!("Skill '{name}' not found")))?;
+    let failed_revision = record.revision;
+    let failed_sha256 = record.package_sha256.clone();
+    let instructions = registry.instructions(name).map_err(db_error)?;
+    let sanitized_error = if kageha_workspace::secrets::contains_secret(error_msg, &crate::ui_secret_scan::VaultSecrets::new(db)).is_some() {
+        "[redacted error containing sensitive token]".to_owned()
+    } else {
+        error_msg.chars().take(1000).collect()
+    };
+    let (recent_receipts, artifact_paths, authority) = {
+        let conn = db.lock().map_err(db_error)?;
+        let mut rstmt = conn
+            .prepare("SELECT id, operation, effect, source, ok, summary FROM ui_operation_receipts WHERE chat_id=?1 ORDER BY id DESC LIMIT 20")
+            .map_err(db_error)?;
+        let recent: Vec<Value> = rstmt
+            .query_map([chat], |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "operation": r.get::<_, String>(1)?,
+                    "effect": r.get::<_, String>(2)?,
+                    "source": r.get::<_, Option<String>>(3)?,
+                    "ok": r.get::<_, i64>(4)? != 0,
+                    "summary": r.get::<_, String>(5)?,
+                }))
+            })
+            .map_err(db_error)?
+            .filter_map(Result::ok)
+            .collect();
+        let mut astmt = conn
+            .prepare("SELECT DISTINCT path FROM ui_turn_artifacts WHERE chat_id=?1 ORDER BY path LIMIT 16")
+            .map_err(db_error)?;
+        let paths: Vec<String> = astmt.query_map([chat], |r| r.get(0)).map_err(db_error)?.filter_map(Result::ok).collect();
+        let profile = crate::ui_approvals::effective_profile(&conn, chat)
+            .map(|p| format!("{p:?}").to_ascii_lowercase())
+            .unwrap_or_else(|_| "unknown".into());
+        (recent, paths, profile)
+    };
+    let stale_lineage: Vec<Value> = artifact_paths
+        .iter()
+        .filter_map(|p| crate::ui_workspace::lineage(db, chat, p).ok())
+        .filter(|lin| lin["freshness"] == "stale")
+        .collect();
+    // Capture failing package first, then mark degraded (which may auto-restore an earlier passing rev).
+    let after = registry.degrade(name, Some(failed_revision)).map_err(|e| (409, e.to_string()))?;
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "failed_revision": failed_revision,
+        "failed_package_sha256": failed_sha256,
+        "active_revision": after.revision,
+        "degraded": after.degraded,
+        "step": step,
+        "error": sanitized_error,
+        "authority": authority,
+        "instructions": instructions,
+        "recent_receipts": recent_receipts,
+        "stale_lineage": stale_lineage,
+    }))
+}
+
 pub(crate) fn author_from_agent(
     db: &Database,
     chat: &str,
@@ -271,13 +550,7 @@ pub(crate) fn author_from_agent(
         }
         "save" => {
             let content = store::text(args, "content", 65536)?;
-            validate_skill_procedure_safety(content)?;
-            let owner_facts = {
-                let conn = db.lock().map_err(db_error)?;
-                ensure_provenance_table(&conn).map_err(db_error)?;
-                crate::ui_approvals::owner_profile_private_facts(&conn)
-            };
-            validate_personal_fact_separation(content, &owner_facts)?;
+            validate_skill_content(db, content, &[])?;
             let (fixture_passed, summary) =
                 if let Some(arr) = args["fixtures"].as_array().filter(|a| !a.is_empty()) {
                     let n = validate_skill_fixtures(content, arr)?;
@@ -338,13 +611,7 @@ pub(crate) fn author_from_agent(
                 "---\nname: {}\ndescription: {}\n---\n{}",
                 target.skill.name, target.skill.description, target.skill.body
             );
-            validate_skill_procedure_safety(&restored_text)?;
-            let owner_facts = {
-                let conn = db.lock().map_err(db_error)?;
-                ensure_provenance_table(&conn).map_err(db_error)?;
-                crate::ui_approvals::owner_profile_private_facts(&conn)
-            };
-            validate_personal_fact_separation(&restored_text, &owner_facts)?;
+            validate_skill_content(db, &restored_text, &[])?;
             let saved = registry
                 .edit(name, &restored_text, Some(current.revision))
                 .map_err(|e| (409, e.to_string()))?;
@@ -471,19 +738,14 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()>
                 let source_session = store::text(&payload, "source_session_id", 128)?;
                 let source_turn = store::text(&payload, "source_turn_id", 128)?;
                 let content = store::text(&payload, "content", 65536)?;
-                validate_skill_procedure_safety(content)?;
-
+                let extra_facts: Vec<String> = payload["personal_facts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                validate_skill_content(db, content, &extra_facts)?;
                 let conn = db.lock().map_err(db_error)?;
-                ensure_provenance_table(&conn).map_err(db_error)?;
-                // Mandatory personal-fact separation: scan against BOTH owner profile private facts
-                // AND any caller-supplied personal_facts so separation is never optional.
-                let mut personal_facts = crate::ui_approvals::owner_profile_private_facts(&conn);
-                if let Some(pf) = payload["personal_facts"].as_array() {
-                    for fact in pf.iter().filter_map(Value::as_str) {
-                        personal_facts.push(fact.to_owned());
-                    }
-                }
-                validate_personal_fact_separation(content, &personal_facts)?;
 
                 // Run meaningful, side-effect-free behavioral fixture assertions before activation.
                 let fixtures = payload["fixtures"]
@@ -571,12 +833,9 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()>
                     "---\nname: {}\ndescription: {}\n---\n{}",
                     target.skill.name, target.skill.description, target.skill.body
                 );
-                validate_skill_procedure_safety(&restored_text)?;
+                validate_skill_content(db, &restored_text, &[])?;
                 let (orig_trust, orig_sess, orig_turn, orig_fixture_passed, orig_summary) = {
                     let conn = db.lock().map_err(db_error)?;
-                    ensure_provenance_table(&conn).map_err(db_error)?;
-                    let owner_facts = crate::ui_approvals::owner_profile_private_facts(&conn);
-                    validate_personal_fact_separation(&restored_text, &owner_facts)?;
                     let prov: Option<(String, Option<String>, Option<String>, i64, String)> = conn
                         .query_row(
                             "SELECT trust_origin,source_session_id,source_turn_id,fixture_passed,fixture_summary

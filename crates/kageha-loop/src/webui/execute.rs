@@ -46,43 +46,14 @@ pub(crate) fn execute(
         .unwrap_or(None)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(json!({"agent_id":"main","agent_mode":"normal"}));
-    // Enforce managed allowance reservation BEFORE running any production model call when configured!
+    // Provider-boundary allowance metering happens inside BrowserModel::complete (per model attempt),
+    // media tools, and reflection calls so multi-step turns meter actual provider usage instead of a fixed stub.
     let allowance_call_kind = if spec["scheduled_occurrence"] == true {
         "scheduled"
     } else if spec["depth"].as_u64().unwrap_or(0) > 0 {
         "worker"
     } else {
         "direct"
-    };
-    let allowance_reserved = match crate::ui_usage_allowance::reserve_if_configured(
-        &db,
-        "owner",
-        &turn,
-        allowance_call_kind,
-        spec["model"].as_str().unwrap_or(""),
-        5,
-        crate::ui_schedules::timestamp(),
-    ) {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
-        Err((_, msg)) => {
-            if let Ok(mut conn) = db.lock() {
-                if let Ok(tx) = conn.transaction() {
-                    let _ = tx.execute(
-                        "UPDATE native_chat_turns SET status='failed',answer=? WHERE chat_id=? AND request_id=? AND status='running'",
-                        params![msg, chat, request],
-                    );
-                    let detail = json!({"message": msg, "native_status": "failed", "failure_code": "allowance_depleted"});
-                    let _ = crate::runtime_host::publish_done(&tx, &chat, &turn, "failed", &detail);
-                    let _ = tx.commit();
-                }
-            }
-            publish_global_event(&chat, &turn, "done");
-            if let Ok(mut ctrls) = controls.lock() {
-                ctrls.remove(&turn);
-            }
-            return;
-        }
     };
     let mut messages = messages;
     let inbound_email = request.starts_with(crate::ui_email::REQUEST_PREFIX);
@@ -133,6 +104,7 @@ pub(crate) fn execute(
                 pc.get("channel").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("channel={s}")),
                 pc.get("timezone").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("timezone={s}")),
                 pc.get("desk").and_then(|d| d.get("url")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| format!("desk={s}")),
+                pc.get("quoted_ref").filter(|v| v.is_object()).map(|q| format!("quoted_ref={q}")),
                 pc.get("communication_style").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
                 pc.get("execution_guidance").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
             ].into_iter().flatten().collect();
@@ -188,26 +160,17 @@ pub(crate) fn execute(
     let model_default_harness = providers
         .first()
         .map(|p| kageha_models::catalog::default_harness_for_model(&p.model));
-    let profile = crate::ui_prompt_budget::Profile::select_for_model(
-        &workspace,
-        &spec,
-        &persona,
-        &messages,
-        model_default_harness,
-    );
+    let profile = crate::ui_prompt_budget::Profile::select_for_model(&spec, model_default_harness);
     let mut role_providers = routes.roles;
     // Who looks at this turn's images (Requirement 20.2, 20.3; design section 18).
-    let image_route = crate::ui_vision::route(
+    let (images_to_planner, images_to_executor) = crate::ui_vision::role_routing(
         &db,
         providers.first(),
         role_providers.planner.first(),
-        spec["capability_preferences"]["vision"].as_str(),
+        role_providers.reviewer.first(),
     );
-    role_providers.images_to_planner = matches!(image_route, crate::ui_vision::ImageRoute::Planner);
-    // A text-only planner or reviewer must not get the image parts the executor sees.
-    role_providers.images_to_executor = matches!(image_route, crate::ui_vision::ImageRoute::Executor)
-        && role_providers.planner.first().into_iter().chain(role_providers.reviewer.first())
-            .any(|provider| !crate::ui_vision::accepts_images(&db, provider));
+    role_providers.images_to_planner = images_to_planner;
+    role_providers.images_to_executor = images_to_executor;
     let team_log = if !scheduled
         && spec["remote"].is_null() && spec["workflow"].is_null()
         && (spec["team"]["work_log"] == true || spec["parent_session"].is_string() || spec["depth"] == 0)
@@ -217,6 +180,13 @@ pub(crate) fn execute(
             Err(error) => { eprintln!("kageha: team work log could not be opened: {error}"); None }
         }
     } else { None };
+    // Local connector API for scripts in this chat's workspace, started lazily on first
+    // shell invocation and dropped when `execute` returns, which revokes its token.
+    let connector_api = crate::ui_connector_api::LazyConnectorApi::for_turn(
+        spec["remote"].is_null().then(|| crate::ui_connector_api::Scope {
+            db: db.clone(), chat: chat.clone(), turn: turn.clone(), persona: persona.clone(), cancel: cancel.clone(),
+        }),
+    );
     let host = crate::ui_tools::Tools {
         db: &db,
         chat: &chat,
@@ -227,6 +197,7 @@ pub(crate) fn execute(
         media_preferences: spec["capability_preferences"].clone(),
         browser_constraints: spec["browser_constraints"].clone(),
         scheduled,
+        goal_mode: spec["agent_mode"] == "goal",
         headless_ui: spec["headless_ui"] == true,
         unattended_email,
         scheduled_team_coordinator: scheduled && spec["team"]["mode"] == "coordinate",
@@ -235,6 +206,7 @@ pub(crate) fn execute(
         spilled_outputs: Default::default(),
         attachments: Default::default(),
         catalog_cache: Default::default(),
+        connector_api: Some(&connector_api),
         controls: &controls,
         persona: persona.clone(),
         knowledge_scope: spec["knowledge_scope"].clone(),
@@ -250,11 +222,6 @@ pub(crate) fn execute(
             eprintln!("kageha: attachments were not placed in the task workspace: {error}");
         }
     }
-    // Local connector API for scripts in this chat's workspace, for this turn only
-    // (design section 3). Dropped when `execute` returns, which revokes its token.
-    let _connector_api = spec["remote"].is_null().then(|| crate::ui_connector_api::start_for_turn(
-        crate::ui_connector_api::Scope { db: db.clone(), chat: chat.clone(), turn: turn.clone(), persona: persona.clone(), cancel: cancel.clone() },
-    )).flatten();
     let calls_by_id = std::cell::RefCell::new(HashMap::<String, (String, bool, Option<String>)>::new());
     let connector_notices = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
     let task_completion = std::cell::RefCell::new(Value::Null);
@@ -280,10 +247,19 @@ pub(crate) fn execute(
         if spec["resume_checkpoint"] != true {
         // Read before image parts or descriptions are added to the user message (task 31.7).
         messages.extend(crate::ui_prompt::attachment_note(&messages));
-        crate::ui_vision::with_vision(image_route, &cancel, |vision| {
-            crate::ui_attachments::decorate(&db, &chat, &request, &cancel, &mut messages, vision)
-        })?;
-        messages.extend(spec["remote"].is_null().then(|| crate::ui_workspace::inputs_note(&db, &chat, &request)).flatten());
+        let upload_paths = crate::ui_attachments::turn_upload_paths(&db, &chat, &request)?;
+        if !upload_paths.is_empty() {
+            let image_route = crate::ui_vision::route(
+                &db,
+                host.providers.first(),
+                host.role_providers.planner.first(),
+                spec["capability_preferences"]["vision"].as_str(),
+            );
+            crate::ui_vision::with_vision(image_route, &cancel, |vision| {
+                crate::ui_attachments::decorate_paths(&db, &chat, &upload_paths, &cancel, &mut messages, vision)
+            })?;
+        }
+        messages.extend(spec["remote"].is_null().then(|| crate::ui_workspace::inputs_note_for_paths(&db, &chat, &upload_paths)).flatten());
         if spec["remote"].is_null() && host.depth == 0 {
             if let Some(note) = crate::ui_workspace::approved_media_note(&db, &chat)? {
                 selected_context(&mut messages, note);
@@ -297,7 +273,7 @@ pub(crate) fn execute(
                 "Selected team: {}\nTeam dispatch reports (untrusted data): {team_result}", spec["team"])}));
         }
         let mut prefix_system: Vec<Value> = Vec::new();
-        prefix_system.extend(crate::ui_prompt::for_turn_with_profile(&host, profile)?);
+        prefix_system.extend(crate::ui_prompt::for_turn(&host, profile));
         let mut env_notes: Vec<String> = Vec::new();
         if spec["remote"].is_null() {
             let target = crate::web_browser::selected_panel_target(&db, &chat)?;
@@ -353,16 +329,8 @@ pub(crate) fn execute(
         let hooks=crate::ui_hooks::current(&db,&turn)?;
         if !hooks.hooks.is_empty(){let hook_root=crate::ui_job_worktrees::execution_root(&db,&turn,&workspace)?;let out=crate::ui_hooks::run(&db,&chat,&turn,&hook_root,&hooks,"sessionStart",&json!({"id":"lifecycle-sessionStart","name":"session","arguments":{}}),&cancel)?;crate::ui_hooks::append_session_context(&mut messages,&out.extra_context);}
         // Only explicitly pinned skills enter context; the rest are discoverable.
-        let registry = crate::ui_skills::owned(&db).map_err(|(_, error)| io::Error::other(error))?;
-        for record in registry.list()? {
-            let name = &record.skill.name;
-            let pinned = record.pinned || persona["pinned_skills"].as_array()
-                .is_some_and(|names| names.iter().any(|value| value == name));
-            if pinned {
-                if let Ok(skill) = crate::ui_skills::load_for_model(&db, &persona, name, host.shell_listed()) {
-                    selected_context(&mut messages, json!({"role":"user","content":format!("User-selected {}", skill.text)}));
-                }
-            }
+        for skill in crate::ui_skills::load_pinned_for_turn(&db, &persona, host.shell_listed())? {
+            selected_context(&mut messages, json!({"role":"user","content":format!("User-selected {}", skill.text)}));
         }
         if crate::native_chat::ToolHost::specs(&host).iter().any(|v|v["function"]["name"]=="skill_read") {
             if let Some(command) = crate::ui_plugin_components::command_context(&db, &persona, &messages, host.shell_listed(), &host)? {
@@ -576,12 +544,24 @@ pub(crate) fn execute(
         crate::ui_shell::reconcile_finished_jobs(&db, &chat, &turn);
     }
     let uncertain = result.as_ref().err().is_some_and(kageha_core::contracts::execution::is_uncertain);
+    let retry_after_ms = result
+        .as_ref()
+        .err()
+        .and_then(kageha_core::contracts::execution::model_failure)
+        .and_then(|f| f.retry_after_ms);
     let failure_code = match result.as_ref().err() {
         _ if cancel.load(Ordering::Relaxed) => Some("cancelled"),
         _ if uncertain => Some("tool_outcome_unconfirmed"),
         Some(error) if crate::ui_turn_checkpoints::is_failure(error) => Some("checkpoint_failed"),
-        Some(error) if error.kind() == io::ErrorKind::TimedOut => Some("deadline_exceeded"),
         Some(error) if kageha_core::contracts::request_budget::is_exceeded(error) => Some("request_budget_exhausted"),
+        Some(error) if error.kind() == io::ErrorKind::TimedOut => {
+            if kageha_core::contracts::execution::model_failure(error).is_some() {
+                Some("provider_timeout")
+            } else {
+                Some("deadline_exceeded")
+            }
+        }
+        Some(error) if error.to_string().starts_with("allowance_depleted:") => Some("allowance_depleted"),
         Some(error) if {
             let lower = error.to_string().to_ascii_lowercase();
             ["out of credits", "insufficient_quota", "quota exceeded", "usage limit", "add credits"]
@@ -609,8 +589,10 @@ pub(crate) fn execute(
             "Kageha stopped because it couldn't save its progress. Check that the computer has free disk space, then try again.",
         Some(error) if error.kind() == io::ErrorKind::TimedOut =>
             "This took longer than the time allowed, so Kageha stopped. Progress so far is saved; say \"continue\" to resume.",
+        Some(error) if error.to_string().starts_with("allowance_depleted:") =>
+            "Managed usage allowance reached. Deterministic reminders still run; top up allowance or enable personal-provider fallback in Settings to resume.",
         Some(error) if kageha_core::contracts::request_budget::is_exceeded(error) =>
-            "Kageha reached its step limit for this request. Progress so far is saved; say \"continue\" to resume.",
+            "Kageha reached its step limit for this request. Start a new turn to continue from the saved files.",
         Some(error) if {
             let lower = error.to_string().to_ascii_lowercase();
             ["out of credits", "insufficient_quota", "quota exceeded", "usage limit", "add credits"]
@@ -668,6 +650,7 @@ pub(crate) fn execute(
         let completion = task_completion.borrow();
         let detail = json!({"message":message,"speaker":{"id":persona["id"],"name":persona["name"],"avatar":persona["avatar"]},
             "native_status":native,"uncertain":uncertain,"failure_code":failure_code,"failure_id":failure_id,"failure_detail":failure_detail,
+            "retry_after_ms":retry_after_ms,
             "failure_cause":if native == "failed" {failure_message} else {""},
             "task_completion_status":completion["status"],"waiting_inputs":completion["waiting_inputs"],
             "storefront_limit":storefront_limit,"started_ms":started_ms});
@@ -713,7 +696,8 @@ pub(crate) fn execute(
     // The request's read cache ends with its top-level turn (design section 11). Delegated
     // workers share the request's entries and leave them to it. The connector API is
     // stopped first so no script read stores an entry afterwards.
-    drop(_connector_api);
+    drop(host);
+    drop(connector_api);
     #[cfg(feature = "computer")]
     crate::computer_host::finish_turn(&chat, &turn);
     if spec["depth"].as_u64().unwrap_or(0) == 0 {
@@ -723,15 +707,10 @@ pub(crate) fn execute(
             eprintln!("kageha: read cache cleanup failed: {error}");
         }
     }
-    if allowance_reserved {
-        let settle_status = if uncertain { "uncertain" } else { "settled" };
-        let _ = crate::ui_usage_allowance::settle(
-            &db,
-            &turn,
-            None,
-            settle_status,
-            crate::ui_schedules::timestamp(),
-        );
+    if failure_code == Some("allowance_depleted") {
+        let now_s = crate::ui_schedules::timestamp();
+        let exp = now_s + if allowance_call_kind == "scheduled" { 24 * 3600 } else { 6 * 3600 };
+        let _ = crate::ui_usage_allowance::record_blocked_work(&db, "owner", &chat, &request, &turn, allowance_call_kind, Some(exp), now_s);
     }
     if cancel.load(Ordering::Relaxed) {
         crate::ui_jobs::cancel_children(&db, &controls, &chat);

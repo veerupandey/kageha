@@ -76,52 +76,12 @@ pub(crate) fn read_private(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub fn managed_profile(root: &Path, initial: &str) -> io::Result<String> {
-    match read_private(&root.join("selected-profile"), 16) {
-        Ok(profile) => match profile.as_slice() {
-            b"private" | b"chrome" | b"comet" => Ok(String::from_utf8(profile).unwrap()),
-            _ => Err(invalid("invalid selected browser profile")),
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if initial != "private" {
-                save_managed_profile(root, initial)?;
-            }
-            Ok(initial.into())
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub fn save_managed_profile(root: &Path, profile: &str) -> io::Result<()> {
-    replace_private(root, "selected-profile", profile.as_bytes())
-}
-
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct PersonalTabs {
     pub port: u16,
     pub debugger_path: String,
     pub selected: String,
     pub targets: Vec<String>,
-}
-
-fn tabs_file(profile: &str) -> io::Result<&'static str> {
-    match profile {
-        "chrome" => Ok("chrome-tabs.json"),
-        "comet" => Ok("comet-tabs.json"),
-        _ => Err(invalid("unsupported personal browser profile")),
-    }
-}
-
-pub fn load_personal_tabs(root: &Path, profile: &str) -> io::Result<Option<PersonalTabs>> {
-    match read_private(&root.join(tabs_file(profile)?), 8192) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-pub fn save_personal_tabs(root: &Path, profile: &str, tabs: &PersonalTabs) -> io::Result<()> {
-    replace_private(root, tabs_file(profile)?, &serde_json::to_vec(tabs)?)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -236,10 +196,6 @@ pub fn running_commands() -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub fn forget_personal_tabs(root: &Path, profile: &str) -> io::Result<()> {
-    forget_private_file(root, tabs_file(profile)?)
-}
-
 fn forget_private_file(root: &Path, name: &str) -> io::Result<()> {
     match fs::remove_file(root.join(name)) {
         Ok(()) => File::open(root)?.sync_all(),
@@ -257,27 +213,6 @@ pub(crate) fn replace_private(root: &Path, name: &str, bytes: &[u8]) -> io::Resu
 }
 
 impl State {
-    pub fn claim_action_backend(&self, backend: &str) -> io::Result<()> {
-        let path = self.root.join("action-backend");
-        match read_private(&path, 32) {
-            Ok(current) if current == backend.as_bytes()
-                || matches!(backend, "standalone" | "fixture") && current == format!("{backend}-sqlite-v1").as_bytes() => Ok(()),
-            Ok(_) => Err(invalid("state directory belongs to another action journal")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if backend == "application"
-                    && fs::symlink_metadata(self.root.join("action-receipts.json")).is_ok()
-                {
-                    return Err(invalid(
-                        "application mode requires a separate state directory",
-                    ));
-                }
-                create_file(&path, backend.as_bytes())?;
-                File::open(&self.root)?.sync_all()
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     pub fn open(root: &Path, instance_id: String, application_id: String) -> io::Result<Self> {
         if !root.is_absolute() || root.parent().is_none() {
             return Err(invalid(

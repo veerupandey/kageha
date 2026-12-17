@@ -1,8 +1,8 @@
-import { broadcastLogout } from "./composerDraftStorage";
+import { clearComposerRecovery } from "./composerDraftStorage";
 import type {
-  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, ModelTestResult, ModelsCatalog,
+  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, CanvasHistory, ModelTestResult, ModelsCatalog,
   NotificationItem, PermissionsState, RemoteHost, RemoteState, RemoteTestReport, SessionDetail, SessionEnvironmentState,
-  SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot,
+  SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot, WorkSurface, WorkSurfaceSummary,
 } from "./types";
 
 export class ApiError extends Error {
@@ -15,6 +15,9 @@ export class ApiError extends Error {
   }
 }
 
+const toAttachmentPaths = (attachments?: Attachment[]): string[] =>
+  (attachments ?? []).map((a) => (typeof a === "string" ? a : a.path)).filter((p): p is string => typeof p === "string" && p.length > 0);
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
@@ -22,7 +25,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const res = await fetch(path, { credentials: "same-origin", ...init, headers });
   if (res.status === 401) {
-    broadcastLogout();
+    clearComposerRecovery();
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("kageha-auth-changed"));
       if (!window.location.pathname.startsWith("/login")) {
@@ -116,11 +119,11 @@ export const api = {
   // Chat turn control
   startTurn(payload: {
     session_id: string; message: string; model?: string | null; reasoning_effort?: string | null;
+    harness_mode?: "auto" | "freehand";
     persona_id?: string | null; attachments?: Attachment[]; mode?: string | null; client_request_id?: string;
+    resume_turn_id?: string;
   }) {
-    const attachmentPaths = (payload.attachments ?? [])
-      .map((a) => (typeof a === "string" ? a : a.path))
-      .filter((p): p is string => typeof p === "string" && p.length > 0);
+    const attachmentPaths = toAttachmentPaths(payload.attachments);
     return post<{
       event_stream?: string; session_id?: string; turn_id?: string; after_sequence?: number;
       ok?: boolean; answered_question?: string; resumed_live?: boolean;
@@ -129,8 +132,10 @@ export const api = {
       session_id: payload.session_id,
       client_request_id: payload.client_request_id || makeClientRequestId(),
       message: payload.message,
+      ...(payload.resume_turn_id ? { resume_turn_id: payload.resume_turn_id } : {}),
       model: payload.model || undefined,
       ...(payload.reasoning_effort ? { reasoning_effort: payload.reasoning_effort } : {}),
+      ...(payload.harness_mode && payload.harness_mode !== "auto" ? { harness_mode: payload.harness_mode } : {}),
       persona_id: payload.persona_id || undefined,
       agent_id: payload.persona_id || undefined,
       recipient_id: payload.persona_id || undefined,
@@ -139,10 +144,13 @@ export const api = {
       event_stream: "session",
     });
   },
-  steerTurn: (sessionId: string, message: string, turnId?: string | null, messageId?: string) =>
-    post<{ ok: boolean; message_id?: string }>("/api/chat/steer", {
+  steerTurn: (sessionId: string, message: string, turnId?: string | null, messageId?: string, attachments?: Attachment[]) => {
+    const attachmentPaths = toAttachmentPaths(attachments);
+    return post<{ ok: boolean; message_id?: string }>("/api/chat/steer", {
       session_id: sessionId, message, turn_id: turnId || undefined, message_id: messageId || undefined,
-    }),
+      ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
+    });
+  },
   cancelTurn: (sessionId: string, turnId?: string | null) =>
     post<{ ok: boolean }>("/api/chat/cancel", { session_id: sessionId, turn_id: turnId || undefined }),
   uploadFile(sessionId: string, file: File): Promise<Attachment> {
@@ -324,6 +332,27 @@ export const api = {
       "/api/remote/activate",
       { session_id: sessionId, active, host_id: hostId },
     ),
+
+  // Work Surfaces (Living Desk & actionable boards)
+  getSurfaces: () => request<{ surfaces: WorkSurfaceSummary[] }>("/api/surfaces"),
+  getSurface: (id: string) => request<WorkSurface>(`/api/surfaces/${enc(id)}`),
+  getSurfaceRevisions: (id: string) => request<{ surfaceId: string; revisions: Array<Record<string, unknown>> }>(`/api/surfaces/${enc(id)}/revisions`),
+  postSurfaceAction: (id: string, body: { revision: number; block_id?: string; action_id: string; request_id: string; payload?: unknown }) =>
+    post<{ ok: boolean; idempotent?: boolean; state: string; receipt?: Record<string, unknown>; surface: WorkSurface }>(`/api/surfaces/${enc(id)}/actions`, body),
+  projectSurface: (id: string, body: { window_id?: number } = {}) =>
+    post<{ ok: boolean; projectionId: string; surfaceId: string; revision: number }>(`/api/surfaces/${enc(id)}/project`, body),
+  pinCanvasAsApp: (body: { session_id: string; title?: string; cadence?: string }) =>
+    post<{ ok: boolean; surface: WorkSurface }>("/api/surfaces/pin-canvas", body),
+  archiveSurface: (id: string) =>
+    del<{ ok: boolean; id: string; state: string }>(`/api/surfaces/${enc(id)}`),
+  getCanvasHistory: (sessionId: string) =>
+    request<CanvasHistory>(`/api/sessions/${enc(sessionId)}/canvas/history`),
+  getCanvasRevision: (sessionId: string, revision: number) =>
+    request<{ revision: number; branchId: string; board: CanvasBoard; createdAt: number }>(`/api/sessions/${enc(sessionId)}/canvas/revisions/${revision}`),
+  branchCanvas: (sessionId: string, body: { name: string; from_revision?: number; switch?: boolean }) =>
+    post<{ ok: boolean; branch: string; version: number; board: CanvasBoard }>(`/api/sessions/${enc(sessionId)}/canvas/branch`, body),
+  restoreCanvas: (sessionId: string, body: { revision?: number; branch?: string; promote?: boolean }) =>
+    post<{ ok: boolean; version: number; branch: string; board: CanvasBoard }>(`/api/sessions/${enc(sessionId)}/canvas/restore`, body),
 
   // Generic helper for dynamic sub-endpoints inside lazy views
   json: request,

@@ -4,10 +4,10 @@ import {
   ArrowUp, Brain, Check, ChevronDown, FileText, Loader2,
   Plus, Settings2, Shield, Square, X,
 } from "lucide-react";
-import { api, ApiError, makeClientRequestId } from "../../lib/api";
-import { isComposerAttemptPersisted } from "../../lib/composerDraftStorage";
-import type { SessionFileEntry } from "../../lib/types";
-import { EMPTY_COMPOSER_DRAFT, getAuthGeneration, useAppStore } from "../../store/appStore";
+import { api, makeClientRequestId } from "../../lib/api";
+import type { SessionFileEntry, SessionRun } from "../../lib/types";
+import { EMPTY_COMPOSER_DRAFT, getAuthGeneration, useAppStore, type ComposerDraft } from "../../store/appStore";
+import { LiveFooterControls, LiveStatusStrip, useLiveSession } from "./LiveBar";
 import { ModelPicker } from "../shared/ModelPicker";
 
 const AUTONOMY_MODES = [
@@ -46,7 +46,7 @@ function ComposerPopover({
     <Popover.Root open={open} onOpenChange={onOpenChange}>
       <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content side="top" align={align} sideOffset={8} className={`z-50 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl ${contentClassName}`}>
+        <Popover.Content side="top" align={align} sideOffset={8} className={`z-50 max-h-[min(70vh,var(--radix-popover-content-available-height))] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-2xl ${contentClassName}`}>
           {children}
         </Popover.Content>
       </Popover.Portal>
@@ -54,47 +54,65 @@ function ComposerPopover({
   );
 }
 
+function runApprovalState(run?: SessionRun) {
+  const approvals = run?.pendingApprovals ?? (run?.pendingApproval ? [run.pendingApproval] : []);
+  const pendingBlockingQuestion = approvals.find((a) => a.action === "ask_human" && a.nonblocking !== true) ?? null;
+  const waitingForPermission = approvals.some((a) => a.action !== "ask_human" && a.nonblocking !== true);
+  return {
+    isStreaming: run?.status === "streaming",
+    pendingBlockingQuestion,
+    waitingForPermission,
+    waitingForInput: Boolean(pendingBlockingQuestion) && !waitingForPermission,
+  };
+}
+
+function canSubmitDraft(draft: ComposerDraft, waitingForPermission: boolean): boolean {
+  return !draft.deleting && !draft.submitting && !draft.uploads && !waitingForPermission;
+}
+
+function updateDraftByOwner(
+  authGen: number,
+  owner: string | undefined,
+  update: (cur: ComposerDraft) => ComposerDraft,
+) {
+  if (getAuthGeneration() !== authGen) return;
+  const entry = Object.entries(useAppStore.getState().composerDrafts).find(([, d]) => d.owner === owner);
+  if (entry) useAppStore.getState().updateComposerDraft(entry[0] || null, update);
+}
+
 export function Composer() {
+  const liveEnabled = useAppStore(s => s.meta?.features?.live);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const isStreaming = useAppStore((s) => (s.activeSessionId ? s.runsById[s.activeSessionId]?.status === "streaming" : false));
-  const pendingApproval = useAppStore((s) => (s.activeSessionId ? s.runsById[s.activeSessionId]?.pendingApproval ?? null : null));
-  const pendingApprovals = useAppStore((s) => (s.activeSessionId ? s.runsById[s.activeSessionId]?.pendingApprovals : undefined));
+  const activeRun = useAppStore((s) => (s.activeSessionId ? s.runsById[s.activeSessionId] : undefined));
   const slashCommands = useAppStore((s) => s.slashCatalog.commands ?? []);
   const models = useAppStore((s) => s.models);
   const permissions = useAppStore((s) => s.permissions);
   const agents = useAppStore((s) => s.agents);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const selectedReasoningEffort = useAppStore((s) => s.selectedReasoningEffort);
+  const harnessMode = useAppStore((s) => s.harnessMode);
   const selectedPersonaId = useAppStore((s) => s.selectedPersonaId);
   const draft = useAppStore((s) => s.composerDrafts[s.activeSessionId ?? ""] ?? EMPTY_COMPOSER_DRAFT);
   const updateDraft = useAppStore((s) => s.updateComposerDraft);
-  const draftStorageAvailable = useAppStore((s) => s.draftStorageAvailable);
-  const allowSendWithoutStorage = useAppStore((s) => s.allowSendWithoutStorage);
   const { text, attachments, submitting } = draft;
   const uploading = draft.uploads > 0;
 
   const setText = (value: string | ((prev: string) => string)) =>
-    updateDraft(useAppStore.getState().activeSessionId, (cur) => ({ ...cur, text: typeof value === "string" ? value : value(cur.text), sendError: "", requestId: undefined }));
+    updateDraft(useAppStore.getState().activeSessionId, (cur) => ({ ...cur, text: typeof value === "string" ? value : value(cur.text), sendError: "" }));
 
   const [permOpen, setPermOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
   const [confirmFull, setConfirmFull] = useState(false);
   const [attachOpen, setAttachOpen] = useState(false);
-  const [confirmUnlockFor, setConfirmUnlockFor] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<SessionFileEntry[]>([]);
   const [menuIndex, setMenuIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const live = useLiveSession(activeSessionId, Boolean(liveEnabled));
 
-  const allApprovals = useMemo(
-    () => pendingApprovals ?? (pendingApproval ? [pendingApproval] : []),
-    [pendingApprovals, pendingApproval],
-  );
-  const pendingBlockingQuestion = allApprovals.find((a) => a.action === "ask_human" && a.nonblocking !== true) ?? null;
-  const waitingForPermission = allApprovals.some((a) => a.action !== "ask_human" && a.nonblocking !== true);
-  const waitingForInput = Boolean(pendingBlockingQuestion) && !waitingForPermission;
-  const canSend = !draft.deleting && !draft.attempt && !draft.attachmentsOmitted && !submitting && !uploading && !waitingForPermission && (!isStreaming || waitingForInput || !attachments.length);
+  const { isStreaming, pendingBlockingQuestion, waitingForPermission, waitingForInput } = runApprovalState(activeRun);
+  const canSend = canSubmitDraft(draft, waitingForPermission);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -158,24 +176,22 @@ export function Composer() {
     const authGen = getAuthGeneration();
     const sid0 = useAppStore.getState().activeSessionId;
     const source = useAppStore.getState().composerDrafts[sid0 ?? ""] ?? EMPTY_COMPOSER_DRAFT;
-    if (source.attempt || source.deleting || source.submitting || (!sid0 && source.uploads)) return;
+    if (source.deleting || source.submitting || (!sid0 && source.uploads)) return;
     const list = Array.from(files).slice(0, Math.max(0, 8 - source.attachments.length - source.uploads));
     if (list.length < files.length) useAppStore.getState().pushToast({ title: "A message can have up to eight attachments", tone: "warning" });
     if (!list.length) return;
     updateDraft(sid0, (cur) => ({ ...cur, uploads: cur.uploads + list.length }));
     const draftOwner = useAppStore.getState().composerDrafts[sid0 ?? ""]?.owner;
-    const updateUploadOwner = (update: Parameters<typeof updateDraft>[1]) => {
-      if (getAuthGeneration() !== authGen) return;
-      const entry = Object.entries(useAppStore.getState().composerDrafts).find(([, d]) => d.owner === draftOwner);
-      if (entry) updateDraft(entry[0] || null, update);
-    };
     try {
       const owner = sid0 ?? (await ensureSession());
       if (!owner || getAuthGeneration() !== authGen) return;
       const results = await Promise.allSettled(list.map((file) => api.uploadFile(owner, file)));
       if (getAuthGeneration() !== authGen) return;
       const uploaded = results.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
-      updateUploadOwner((cur) => ({ ...cur, attachments: [...cur.attachments, ...uploaded], requestId: undefined }));
+      updateDraftByOwner(authGen, draftOwner, (cur) => ({
+        ...cur,
+        attachments: [...cur.attachments, ...uploaded],
+      }));
       const failure = results.find((r) => r.status === "rejected");
       if (failure) throw failure.reason;
     } catch (err) {
@@ -183,7 +199,7 @@ export function Composer() {
         useAppStore.getState().pushToast({ title: "Upload failed", body: err instanceof Error ? err.message : "Could not upload file", tone: "error" });
       }
     } finally {
-      updateUploadOwner((cur) => ({ ...cur, uploads: Math.max(0, cur.uploads - list.length) }));
+      updateDraftByOwner(authGen, draftOwner, (cur) => ({ ...cur, uploads: Math.max(0, cur.uploads - list.length) }));
     }
   };
 
@@ -224,19 +240,14 @@ export function Composer() {
     const store = useAppStore.getState();
     const sid0 = store.activeSessionId;
     const original = store.composerDrafts[sid0 ?? ""] ?? EMPTY_COMPOSER_DRAFT;
-    const runNow = sid0 ? store.runsById[sid0] : undefined;
-    const isStreamingNow = runNow?.status === "streaming";
-    const approvalsNow = runNow?.pendingApprovals ?? (runNow?.pendingApproval ? [runNow.pendingApproval] : []);
-    const pendingQuestionNow = approvalsNow.find((a) => a.action === "ask_human" && a.nonblocking !== true) ?? null;
-    const waitingPermissionNow = approvalsNow.some((a) => a.action !== "ask_human" && a.nonblocking !== true);
-    const waitingInputNow = Boolean(pendingQuestionNow) && !waitingPermissionNow;
+    const { isStreaming: isStreamingNow, pendingBlockingQuestion: pendingQuestionNow, waitingForPermission: waitingPermissionNow, waitingForInput: waitingInputNow } = runApprovalState(sid0 ? store.runsById[sid0] : undefined);
     const trimmed = original.text.trim();
-    if (
-      original.deleting || original.attempt || original.attachmentsOmitted || original.submitting || original.uploads
-      || waitingPermissionNow || (isStreamingNow && !waitingInputNow && original.attachments.length > 0)
-      || (!trimmed && !original.attachments.length)
-    ) return;
+    if (!canSubmitDraft(original, waitingPermissionNow) || (!trimmed && !original.attachments.length)) return;
     if (trimmed === "/browser") { store.openStageTab("browser"); setText(""); return; }
+    if (live.canSendText && trimmed && !waitingInputNow && !original.attachments.length) {
+      if (live.sendText(trimmed)) setText("");
+      return;
+    }
     const attachmentNote = original.attachments.map((a) => a.path || a.name || a.filename).filter(Boolean).map((p) => `- \`${p}\``).join("\n");
     const replyText = [trimmed, attachmentNote ? `Attached files:\n${attachmentNote}` : ""].filter(Boolean).join("\n\n");
     // Match Rust str::trim Unicode White_Space bounds for direct question replies.
@@ -246,48 +257,23 @@ export function Composer() {
       return;
     }
     const mode = trimmed.match(/^\/(plan|goal)\b/i)?.[1].toLowerCase() ?? null;
-    const requestId = original.requestId ?? makeClientRequestId();
-    updateDraft(sid0, (cur) => ({ ...cur, submitting: true, operation: requestId, requestId }));
+    const requestId = makeClientRequestId();
+    updateDraft(sid0, (cur) => ({ ...cur, submitting: true, operation: requestId, sendError: "" }));
     const owner = useAppStore.getState().composerDrafts[sid0 ?? ""]?.owner;
-    const updateOwned = (update: Parameters<typeof updateDraft>[1]) => {
-      if (getAuthGeneration() !== authGen) return;
-      const entry = Object.entries(useAppStore.getState().composerDrafts).find(([, d]) => d.owner === owner);
-      if (entry) updateDraft(entry[0] || null, (d) => (d.operation === requestId ? update(d) : d));
-    };
+    const updateOwned = (update: (cur: ComposerDraft) => ComposerDraft) =>
+      updateDraftByOwner(authGen, owner, (d) => (d.operation === requestId ? update(d) : d));
     try {
       const sid = sid0 ?? (await ensureSession());
       if (!sid || getAuthGeneration() !== authGen) return;
+      if (isStreamingNow && !waitingInputNow && useAppStore.getState().activeSessionId !== sid) return;
       let accepted: boolean;
-      if (isStreamingNow && !waitingInputNow && (useAppStore.getState().activeSessionId !== sid || original.attachments.length)) return;
       if (waitingInputNow || isStreamingNow) {
-        const attempt = { id: requestId, textRevision: original.revision, kind: waitingInputNow ? "answer" as const : "steer" as const };
-        updateOwned((d) => ({ ...d, attempt, sendError: "" }));
-        if (!isComposerAttemptPersisted(sid, attempt) && !useAppStore.getState().allowSendWithoutStorage) {
-          updateOwned((d) => (d.attempt === attempt ? { ...d, attempt: undefined } : d));
-          useAppStore.setState({ draftStorageAvailable: false });
-          throw new Error("Draft recovery storage is unavailable. Copy your text and use fallback send if you want to send anyway.");
-        }
-      }
-      if (waitingInputNow && pendingQuestionNow) {
         try {
-          await store.answerQuestion(sid, pendingQuestionNow.approval_id, { custom_answer: replyText });
+          if (waitingInputNow && pendingQuestionNow) await store.answerQuestion(sid, pendingQuestionNow.approval_id, { custom_answer: replyText });
+          else await store.steerMessage(original.text, { attachments: original.attachments, messageId: requestId });
         } catch (err) {
           if (getAuthGeneration() !== authGen) return;
-          if (err instanceof ApiError && (err.status === 400 || err.status === 404)) {
-            updateOwned((d) => ({ ...d, attempt: undefined, requestId: undefined, sendError: err.message }));
-          }
-          throw err;
-        }
-        if (getAuthGeneration() !== authGen) return;
-        accepted = true;
-      } else if (isStreamingNow) {
-        try {
-          await store.steerMessage(original.text);
-        } catch (err) {
-          if (getAuthGeneration() !== authGen) return;
-          if (err instanceof ApiError && (err.status === 400 || err.status === 409)) {
-            updateOwned((d) => ({ ...d, attempt: undefined, requestId: undefined, sendError: err.message }));
-          }
+          updateOwned((d) => ({ ...d, sendError: err instanceof Error ? err.message : "Unknown error" }));
           throw err;
         }
         if (getAuthGeneration() !== authGen) return;
@@ -298,14 +284,11 @@ export function Composer() {
         });
         if (getAuthGeneration() !== authGen) return;
       }
-      if (accepted && (waitingInputNow || isStreamingNow || !useAppStore.getState().composerDrafts[sid]?.attempt)) {
+      if (accepted) {
         updateOwned((cur) => ({
           ...cur,
           text: cur.revision === original.revision ? "" : cur.text,
           attachments: cur.attachments.filter((att) => !original.attachments.includes(att)),
-          requestId: undefined,
-          attempt: undefined,
-          attachmentsOmitted: false,
           sendError: "",
         }));
       }
@@ -314,14 +297,14 @@ export function Composer() {
         store.pushToast({ title: isStreamingNow ? "Could not steer turn" : "Could not send message", body: err instanceof Error ? err.message : "Unknown error", tone: "error" });
       }
     } finally {
-      if (getAuthGeneration() === authGen) {
-        updateOwned((cur) => ({ ...cur, submitting: false, operation: undefined }));
-      }
+      updateOwned((cur) => ({ ...cur, submitting: false, operation: undefined }));
     }
   };
 
   const showStopButton = isStreaming || waitingForPermission || waitingForInput;
   const hasDraft = Boolean(text.trim() || attachments.length);
+  const attachDisabled = draft.deleting || uploading || submitting || attachments.length >= 8;
+  const sendLabel = waitingForInput ? "Send answer" : live.canSendText ? "Send live message" : isStreaming ? "Send steer" : "Send message";
 
   return (
     <div className="relative shrink-0 bg-gradient-to-t from-[var(--bg)] via-[var(--bg)]/95 to-transparent px-4 pt-1 pb-3.5">
@@ -329,8 +312,11 @@ export function Composer() {
         <div
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => { e.preventDefault(); if (e.dataTransfer.files?.length) void uploadFiles(e.dataTransfer.files); }}
-          className="relative rounded-xl border border-[var(--border)] bg-[var(--surface)] transition focus-within:border-[var(--accent-ring)]"
+          className={`relative rounded-[20px] border bg-[var(--surface)] shadow-[var(--shadow-composer)] transition-colors focus-within:border-[var(--accent)]/60 ${
+            live.active ? "kageha-live-frame border-[var(--accent-ring)]" : "border-[var(--border-strong)]"
+          }`}
         >
+          <LiveStatusStrip live={live} />
           {activeMenuLen > 0 && (
             <div className="absolute right-0 bottom-full left-0 mb-2 max-h-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1.5 shadow-2xl">
               {showSlashMenu
@@ -357,9 +343,9 @@ export function Composer() {
                   <span className="max-w-[180px] truncate">{att.filename || att.name || "file"}</span>
                   <button
                     type="button"
-                    disabled={Boolean(draft.attempt) || submitting}
+                    disabled={submitting}
                     aria-label={`Remove ${att.filename || att.name || "attachment"}`}
-                    onClick={() => updateDraft(useAppStore.getState().activeSessionId, (cur) => ({ ...cur, attachments: cur.attachments.filter((_, idx) => idx !== i), requestId: undefined }))}
+                    onClick={() => updateDraft(useAppStore.getState().activeSessionId, (cur) => ({ ...cur, attachments: cur.attachments.filter((_, idx) => idx !== i) }))}
                     className="text-[var(--text-muted)] hover:text-[var(--text)] disabled:opacity-40"
                   >
                     <X className="h-3 w-3" />
@@ -374,63 +360,7 @@ export function Composer() {
             </div>
           )}
 
-          {draft.attempt && (
-            <div role="alert" className="space-y-1.5 px-3.5 pt-2.5 text-xs text-[var(--text-secondary)]">
-              <p>
-                {draft.attempt.kind === "turn"
-                  ? "Submission outcome is uncertain and may have been received. Check the thread before sending again."
-                  : "Answer or steer status is uncertain and may have been received. Check the thread before sending again."}
-              </p>
-              <p className="text-[var(--text-muted)]">
-                Reference: {activeSessionId ? `${activeSessionId}/${draft.attempt.id}` : draft.attempt.id}
-              </p>
-              <div className="flex flex-wrap items-center gap-3">
-                {confirmUnlockFor === draft.attempt.id ? (
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    <span className="text-[var(--warning)]">Only unlock after checking the thread; resending can repeat side effects.</span>
-                    <button
-                      type="button"
-                      className="underline text-[var(--text)]"
-                      onClick={() => {
-                        const sid = useAppStore.getState().activeSessionId;
-                        useAppStore.getState().unlockComposerAttempt(sid ?? "");
-                        setConfirmUnlockFor(null);
-                      }}
-                    >
-                      Confirm unlock
-                    </button>
-                    <button type="button" className="underline" onClick={() => setConfirmUnlockFor(null)}>Cancel</button>
-                  </span>
-                ) : (
-                  <button type="button" className="underline" onClick={() => setConfirmUnlockFor(draft.attempt?.id ?? null)}>
-                    Unlock draft
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-          {draft.textOmitted && (
-            <p role="alert" className="px-3.5 pt-2 text-xs text-[var(--warning)]">
-              Storage limits omitted saved draft text for this submission reference. Keep a separate copy while checking the thread.
-            </p>
-          )}
-          {draft.attachmentsOmitted && (
-            <p role="status" className="px-3.5 pt-2 text-xs text-[var(--text-muted)]">
-              Draft text recovered; previous file attachments were omitted.{" "}
-              <button type="button" className="underline text-[var(--text)]" onClick={() => updateDraft(useAppStore.getState().activeSessionId, (cur) => ({ ...cur, attachmentsOmitted: false }))}>
-                Continue without previous files
-              </button>
-            </p>
-          )}
-          {!draftStorageAvailable && !allowSendWithoutStorage && (
-            <p role="status" className="px-3.5 pt-2 text-xs text-[var(--warning)]">
-              Browser draft storage is unavailable; safe sending is paused.{" "}
-              <button type="button" className="underline text-[var(--text)]" onClick={() => useAppStore.getState().enableSendWithoutStorage()}>
-                Send without reload recovery
-              </button>
-            </p>
-          )}
-          {draft.sendError && !draft.attempt && (
+          {draft.sendError && (
             <p role="status" className="px-3.5 pt-2 text-xs text-[var(--text-secondary)]">{draft.sendError}</p>
           )}
 
@@ -447,6 +377,8 @@ export function Composer() {
             rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onFocus={() => live.setFocused(true)}
+            onBlur={() => live.setFocused(false)}
             onPaste={(e) => { if (e.clipboardData.files?.length) { e.preventDefault(); void uploadFiles(e.clipboardData.files); } }}
             onKeyDown={(e) => {
               if (activeMenuLen > 0) {
@@ -464,20 +396,21 @@ export function Composer() {
             placeholder={
               waitingForPermission ? "Draft your next message…"
                 : waitingForInput ? "Reply to question…"
+                : live.canSendText ? "Speak or type to steer live session…"
                 : isStreaming ? "Steer the agent…"
                 : "Ask anything… (@ files, / commands)"
             }
             className="w-full resize-none bg-transparent px-3.5 pt-3 pb-2 text-sm leading-[1.55] text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none"
           />
 
-          <div className="flex items-center justify-between gap-2 px-2.5 pb-2">
-            <div className="flex min-w-0 items-center gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 pb-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
               <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => { if (e.target.files) void uploadFiles(e.target.files); e.target.value = ""; }} />
               {agents.length > 1 ? (
                 <ComposerPopover open={attachOpen} onOpenChange={setAttachOpen} contentClassName="w-56 p-1.5 text-[13px]"
                   trigger={<button type="button" aria-label="Add files or persona" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"><Plus className="h-4 w-4" /></button>}
                 >
-                  <button type="button" disabled={Boolean(draft.attempt) || draft.deleting || uploading || submitting || attachments.length >= 8} onClick={() => { setAttachOpen(false); fileInputRef.current?.click(); }} className="w-full rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)] disabled:opacity-40">Attach files</button>
+                  <button type="button" disabled={attachDisabled} onClick={() => { setAttachOpen(false); fileInputRef.current?.click(); }} className="w-full rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)] disabled:opacity-40">Attach files</button>
                   <p className="px-2.5 pt-2 pb-1 text-xs text-[var(--text-muted)]">Persona</p>
                   {agents.map((agent) => (
                     <button key={agent.id} type="button" aria-pressed={agent.id === selectedPersonaId} onClick={() => { useAppStore.getState().setSelectedPersona(agent.id); setAttachOpen(false); }} className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left ${menuItemClass(agent.id === selectedPersonaId)}`}>
@@ -487,7 +420,7 @@ export function Composer() {
                   ))}
                 </ComposerPopover>
               ) : (
-                <button type="button" disabled={Boolean(draft.attempt) || draft.deleting || uploading || submitting || attachments.length >= 8} onClick={() => fileInputRef.current?.click()} title="Attach files" aria-label="Attach files" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-40"><Plus className="h-4 w-4" /></button>
+                <button type="button" disabled={attachDisabled} onClick={() => fileInputRef.current?.click()} title="Attach files" aria-label="Attach files" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-40"><Plus className="h-4 w-4" /></button>
               )}
 
               <ModelPicker
@@ -571,7 +504,16 @@ export function Composer() {
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                aria-pressed={harnessMode === "freehand"}
+                title={harnessMode === "freehand" ? "Freehand mode ON (5 compact primitives + kg CLI, lowest token overhead)" : "Auto harness active (Lean for frontier models, Guided for fast/local) — click for Freehand"}
+                onClick={() => useAppStore.getState().setHarnessMode(harnessMode === "freehand" ? "auto" : "freehand")}
+                className={`inline-flex ${PILL_TRIGGER_CLS} ${harnessMode === "freehand" ? "bg-[var(--accent-soft)] text-[var(--accent)]" : ""}`}
+              >
+                <span>Freehand</span>
+              </button>
               <ComposerPopover
                 open={permOpen}
                 onOpenChange={(open) => { setPermOpen(open); if (!open) setConfirmFull(false); }}
@@ -618,9 +560,10 @@ export function Composer() {
                 )}
               </ComposerPopover>
 
-              {(!showStopButton || hasDraft) && (
-                <button type="button" disabled={!canSend || !hasDraft} onClick={() => void submit()} title={waitingForInput ? "Send answer" : isStreaming ? "Send steer" : "Send message"} aria-label={waitingForInput ? "Send answer" : isStreaming ? "Send steer" : "Send message"} className="flex h-7 items-center justify-center gap-1 rounded-md bg-[var(--accent)] px-2 text-[13px] font-medium text-[var(--bg)] transition hover:bg-[var(--accent-strong)] disabled:bg-[var(--surface-active)] disabled:text-[var(--text-muted)]">
-                  {isStreaming && !waitingForInput ? "Send" : <ArrowUp className="h-3.5 w-3.5" />}
+              <LiveFooterControls live={live} />
+              {((!showStopButton && !live.active) || hasDraft) && (
+                <button type="button" disabled={!canSend || !hasDraft} onClick={() => void submit()} title={sendLabel} aria-label={sendLabel} className="flex h-8 min-w-8 items-center justify-center gap-1 rounded-full bg-[var(--accent)] px-2 text-[13px] font-medium text-[var(--bg)] transition hover:bg-[var(--accent-strong)] disabled:bg-[var(--surface-active)] disabled:text-[var(--text-muted)]">
+                  {isStreaming && !waitingForInput && !live.canSendText ? "Send" : <ArrowUp className="size-4" />}
                 </button>
               )}
               {showStopButton && (

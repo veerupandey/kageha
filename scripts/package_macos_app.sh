@@ -169,8 +169,8 @@ for name in "${binaries[@]}"; do
   /usr/bin/codesign "${sign[@]}" --identifier "$identifier.$name" "$macos/$installed"
 done
 rmdir "$stage/native-bin" || fail 'The native release contains unexpected entries in bin/.'
-/usr/bin/xcrun swiftc -O -framework AppKit -target arm64-apple-macos11.0 \
-  "$launcher" -o "$macos/Kageha"
+/usr/bin/xcrun swiftc -O -framework AppKit -framework Carbon -framework AVFoundation \
+  -target arm64-apple-macos11.0 "$launcher" -o "$macos/Kageha"
 favicon="$resources/share/kageha/webui/favicon.svg"
 [[ -f "$favicon" ]] || fail 'The release archive is missing the Kageha favicon.'
 iconset="$stage/Kageha.iconset"
@@ -197,11 +197,22 @@ cat > "$contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSMicrophoneUsageDescription</key><string>Kageha uses your microphone for live voice sessions from the quick bar.</string>
 </dict>
 </plist>
 PLIST
 /usr/bin/plutil -lint "$contents/Info.plist"
-/usr/bin/codesign "${sign[@]}" "$app"
+cat > "$stage/entitlements.plist" <<ENTITLEMENTS
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.audio-input</key><true/>
+</dict>
+</plist>
+ENTITLEMENTS
+/usr/bin/plutil -lint "$stage/entitlements.plist"
+/usr/bin/codesign "${sign[@]}" --entitlements "$stage/entitlements.plist" "$app"
 /usr/bin/codesign --verify --deep --strict "$app"
 ln -s /Applications "$stage/image/Applications"
 /usr/bin/hdiutil create -quiet -srcfolder "$stage/image" -volname "$title" -format UDZO "$stage/$image"

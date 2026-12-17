@@ -246,13 +246,29 @@ if (req.action === 'status' || (req.action === 'tab' && req.tab_op === 'list')) 
     delay(0.5);
     response = tabResponse(found, req.url);
   } else if (req.tab_op === 'select') {
-    const found = requireTab(req.tab, 'target_not_owned');
+    let found = findTab(req.tab);
+    if (req.expected_url && (!found || safeUrl(found.tab) !== req.expected_url)) {
+      const wins = app.windows();
+      let matched = null;
+      for (let w = 0; w < wins.length && !matched; w++) {
+        const win = wins[w], winId = safeWinId(win, w), tabs = win.tabs();
+        for (let t = 0; t < tabs.length; t++) {
+          if (safeUrl(tabs[t]) === req.expected_url) { matched = { win, winId, tab: tabs[t], tabIdx: t }; break; }
+        }
+      }
+      if (matched) found = matched;
+    }
+    if (!found) throw new Error('target_not_owned');
     if (isSafari) {
       found.win.currentTab = found.tab;
     } else {
       found.win.activeTabIndex = found.tabIdx + 1;
     }
-    response = tabResponse(found);
+    if (req.activate) {
+      try { found.win.index = 1; } catch (e) {}
+      try { app.activate(); } catch (e) {}
+    }
+    response = Object.assign(tabResponse(found), { activated: !!req.activate });
   } else if (req.tab_op === 'close') {
     const found = requireTab(req.tab, 'target_not_owned');
     const handle = makeHandle(found.winId, found.tabIdx);
@@ -501,6 +517,8 @@ pub(crate) fn execute(
         "tab_op": args["tab_op"].as_str().unwrap_or("list"),
         "url": args["url"].as_str(),
         "tab": args["tab"].as_str(),
+        "expected_url": args["expected_url"].as_str(),
+        "activate": args["activate"] == true,
         "expression": expression,
     });
 
@@ -597,6 +615,43 @@ pub(crate) fn capture_window(window_id: Option<&str>, dest: &Path) -> io::Result
         )));
     }
     Ok(())
+}
+
+/// Activates a macOS application by bundle/app name.
+#[cfg(target_os = "macos")]
+pub(crate) fn activate_app(app_name: &str) -> bool {
+    Command::new("/usr/bin/open")
+        .args(["-a", app_name])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Shows/activates or hides an exact macOS process by PID without colliding with other app instances.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_pid_visible(pid: u32, visible: bool) -> bool {
+    let script = if visible {
+        format!(
+            "ObjC.import('AppKit'); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); if (!a.isNil()) {{ a.unhide; a.activateWithOptions(3); 'ok'; }} else {{ ''; }}"
+        )
+    } else {
+        format!(
+            "ObjC.import('AppKit'); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); if (!a.isNil()) {{ a.hide; 'ok'; }} else {{ ''; }}"
+        )
+    };
+    Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "ok")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn activate_app(_app_name: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_pid_visible(_pid: u32, _visible: bool) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]

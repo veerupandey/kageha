@@ -1,9 +1,20 @@
 import { useState, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Plus, Tag } from "lucide-react";
 import { api } from "../../../lib/api";
 import type { Row } from "./settingsState";
 import { Button, ConfirmButton, Field, ResourceSection, Toggle } from "./shared";
 import { inputClass, object, post, rows, send, text, useAction, useResource } from "./settingsState";
+
+const MULTI_ACCOUNT_PROVIDERS = new Set(["gmail", "google-calendar", "google-drive", "github"]);
+
+function accountPath(providerId: string, accountId: string) {
+  const p = encodeURIComponent(providerId);
+  return accountId === providerId ? `/api/integrations/${p}` : `/api/integrations/${p}/accounts/${encodeURIComponent(accountId)}`;
+}
+
+function accountEmail(row: Row) {
+  return text(row.email) || text(row.account_email) || text(row.login) || text(row.account_id);
+}
 
 async function startOAuth(path: string, body: Record<string, unknown> = {}) {
   const res = await post(path, body);
@@ -168,6 +179,9 @@ function Integrations() {
   const action = useAction();
   const mutate = makeMutate(action, resource.refresh);
   const [confirmDisconnect, setConfirmDisconnect] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ key: string; value: string } | null>(null);
+  const [addingGithub, setAddingGithub] = useState(false);
+  const [githubToken, setGithubToken] = useState("");
   const [search, setSearch] = useState("");
   const source = resource.data?.integrations ?? resource.data?.providers;
   const integrations: Row[] = Array.isArray(source)
@@ -177,7 +191,7 @@ function Integrations() {
   return (
     <ResourceSection
       title="OAuth integrations"
-      description="Authorize services like Gmail, Google Calendar, Google Drive, and GitHub."
+      description="Authorize services like Gmail, Google Calendar, Google Drive, and GitHub. Connect multiple accounts per provider and label them (e.g. Personal, Work)."
       resource={resource}
       action={action}
       empty={!integrations.length ? "No OAuth integrations reported by this host." : undefined}
@@ -187,31 +201,155 @@ function Integrations() {
         {integrations.filter((row) => matches(row, search)).map((integration, index) => {
           const id = text(integration.id, String(index));
           const label = text(integration.name) || text(integration.label) || id;
-          const connected = integration.connected === true;
-          const pending = integration.pending === true;
+          const multi = MULTI_ACCOUNT_PROVIDERS.has(id);
+          const extras = multi ? rows(integration.accounts) : [];
+          const primaryVisible = integration.connected === true || integration.pending === true || integration.needs_verification === true || Boolean(accountEmail(integration)) || extras.length === 0;
+          const accounts: Row[] = [
+            ...(primaryVisible ? [{ ...integration, id }] : []),
+            ...extras.map((a, i) => ({ ...a, id: text(a.id, `${id}-${i + 1}`) })),
+          ];
+          const connectedList = accounts.filter((a) => a.connected === true);
+          const anyPending = accounts.some((a) => a.pending === true);
+          const summaryStatus = connectedList.length > 1
+            ? `${connectedList.length} accounts connected`
+            : connectedList.length === 1
+              ? "Connected"
+              : anyPending ? "Authorization pending" : "Not connected";
+          const summaryDetail = connectedList
+            .map((a) => {
+              const em = accountEmail(a);
+              const tag = text(a.label);
+              return tag && em ? `${tag} (${em})` : tag || em;
+            })
+            .filter(Boolean)
+            .join(", ");
+
           return (
-            <ConnectionRow key={id} name={label} ready={connected} status={pending ? "Authorization pending" : connected ? "Connected" : "Not connected"} detail={text(integration.account_email)}>
-              {text(integration.error) && <p className="break-words text-control text-[var(--danger)]">{text(integration.error)}</p>}
-              <div className="flex flex-wrap items-center gap-2">
-                {!connected ? (
-                  <Button disabled={action.busy || resource.loading} onClick={() => mutate(() => startOAuth(`/api/integrations/${encodeURIComponent(id)}/connect`), `Opened authorization for ${label}. Refresh once complete.`)}>
-                    {pending ? "Resume sign-in" : "Connect"}
-                  </Button>
-                ) : (
-                  <>
-                    <Button disabled={action.busy || resource.loading} onClick={() => mutate(() => post(`/api/integrations/${encodeURIComponent(id)}/check`), `${label} connection verified.`)}>Verify</Button>
-                    <ConfirmButton
-                      active={confirmDisconnect === id}
-                      disabled={action.busy}
-                      label="Disconnect"
-                      confirmLabel="Confirm disconnect"
-                      onStart={() => setConfirmDisconnect(id)}
-                      onCancel={() => setConfirmDisconnect(null)}
-                      onConfirm={() => mutate(async () => { await send("DELETE", `/api/integrations/${encodeURIComponent(id)}`); setConfirmDisconnect(null); }, `Disconnected ${label}.`)}
-                    />
-                  </>
-                )}
+            <ConnectionRow key={id} name={label} ready={connectedList.length > 0} status={summaryStatus} detail={summaryDetail}>
+              <div className="space-y-2">
+                {accounts.map((acc) => {
+                  const accId = text(acc.id, id);
+                  const base = accountPath(id, accId);
+                  const connected = acc.connected === true;
+                  const pending = acc.pending === true;
+                  const email = accountEmail(acc);
+                  const tag = text(acc.label);
+                  const err = text(acc.authorization_error) || text(acc.error);
+                  const revision = typeof acc.revision === "number" ? acc.revision : undefined;
+                  const confirmKey = `${id}:${accId}`;
+                  const isRenaming = renaming?.key === confirmKey;
+
+                  return (
+                    <div key={accId} className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-2.5">
+                      {(multi || email || tag) && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${connected ? "bg-[var(--success)]" : pending ? "bg-[var(--warning)]" : "bg-[var(--text-muted)]"}`} />
+                          {tag && <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-medium text-[var(--accent)]">{tag}</span>}
+                          <span className="font-medium text-[var(--text)]">{email || (accId === id ? "Primary account" : accId)}</span>
+                          <span className="text-[var(--text-muted)]">· {pending ? "Authorization pending" : connected ? "Connected" : "Not connected"}</span>
+                        </div>
+                      )}
+                      {err && <p className="break-words text-control text-[var(--danger)]">{err}</p>}
+                      {isRenaming ? (
+                        <form
+                          className="flex flex-wrap items-center gap-2"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            mutate(async () => {
+                              await send("PUT", `${base}/label`, { label: renaming.value.trim() });
+                              setRenaming(null);
+                            }, `Saved label for ${email || label}.`);
+                          }}
+                        >
+                          <input
+                            aria-label={`Label for ${email || label}`}
+                            className={`${inputClass} max-w-[200px]`}
+                            value={renaming.value}
+                            onChange={(e) => setRenaming({ key: confirmKey, value: e.target.value })}
+                            placeholder="e.g. Personal, Work"
+                            maxLength={64}
+                            disabled={action.busy}
+                          />
+                          <Button type="submit" disabled={action.busy}>Save label</Button>
+                          <Button type="button" onClick={() => setRenaming(null)} disabled={action.busy}>Cancel</Button>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {!connected ? (
+                            <Button disabled={action.busy || resource.loading} onClick={() => mutate(() => startOAuth(`${base}/connect`), `Opened authorization for ${label}. Refresh once complete.`)}>
+                              {pending ? "Resume sign-in" : "Connect"}
+                            </Button>
+                          ) : (
+                            <>
+                              <Button disabled={action.busy || resource.loading} onClick={() => mutate(() => post(`${base}/check`), `${email || label} connection verified.`)}>Verify</Button>
+                              {multi && (
+                                <Button disabled={action.busy || resource.loading} onClick={() => setRenaming({ key: confirmKey, value: tag })}>
+                                  <Tag size={11} /> {tag ? "Rename" : "Label"}
+                                </Button>
+                              )}
+                              <ConfirmButton
+                                active={confirmDisconnect === confirmKey}
+                                disabled={action.busy}
+                                label="Disconnect"
+                                confirmLabel="Confirm disconnect"
+                                onStart={() => setConfirmDisconnect(confirmKey)}
+                                onCancel={() => setConfirmDisconnect(null)}
+                                onConfirm={() => mutate(async () => {
+                                  await send("DELETE", base, revision !== undefined ? { expected_revision: revision } : {});
+                                  setConfirmDisconnect(null);
+                                }, `Disconnected ${email || label}.`)}
+                              />
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
+
+              {multi && (connectedList.length > 0 || anyPending) && (
+                id === "github" ? (
+                  <div className="space-y-2">
+                    <Button disabled={action.busy || resource.loading} onClick={() => setAddingGithub((v) => !v)}>
+                      <Plus size={12} /> {addingGithub ? "Cancel" : `Add another ${label} account`}
+                    </Button>
+                    {addingGithub && (
+                      <form
+                        className="space-y-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-3"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          mutate(async () => {
+                            await post(`/api/integrations/${encodeURIComponent(id)}/accounts`, { token: githubToken.trim() });
+                            setGithubToken("");
+                            setAddingGithub(false);
+                          }, `Added ${label} account.`);
+                        }}
+                      >
+                        <Field label="Personal access token">
+                          <input type="password" className={inputClass} value={githubToken} onChange={(e) => setGithubToken(e.target.value)} placeholder="ghp_…" required disabled={action.busy} />
+                        </Field>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button type="submit" disabled={action.busy || !githubToken.trim()}>Add token account</Button>
+                          <Button type="button" disabled={action.busy} onClick={() => mutate(async () => {
+                            await startOAuth(`/api/integrations/${encodeURIComponent(id)}/accounts`, { device: true });
+                            setAddingGithub(false);
+                          }, `Started sign-in for another ${label} account.`)}>
+                            Sign in with GitHub
+                          </Button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                ) : (
+                  <Button
+                    disabled={action.busy || resource.loading}
+                    onClick={() => mutate(() => startOAuth(`/api/integrations/${encodeURIComponent(id)}/accounts`), `Opened authorization for another ${label} account. Refresh once complete.`)}
+                  >
+                    <Plus size={12} /> Add another {label} account
+                  </Button>
+                )
+              )}
             </ConnectionRow>
           );
         })}

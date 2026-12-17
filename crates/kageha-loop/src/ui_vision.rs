@@ -42,6 +42,7 @@ pub(crate) struct Describer<'a> {
     pub cancel: &'a AtomicBool,
 }
 /// The rule order of design section 18 ("Vision refinements").
+#[cfg(test)]
 pub(crate) fn choose<T>(executor: bool, planner: bool, describer: impl FnOnce() -> Option<T>) -> Result<bool, Option<T>> {
     if executor {
         return Ok(false);
@@ -51,24 +52,55 @@ pub(crate) fn choose<T>(executor: bool, planner: bool, describer: impl FnOnce() 
     }
     Err(describer())
 }
+pub(crate) fn role_routing(
+    db: &Database,
+    executor: Option<&Provider>,
+    planner: Option<&Provider>,
+    reviewer: Option<&Provider>,
+) -> (bool, bool) {
+    let sees = |provider: Option<&Provider>| provider.is_some_and(|p| accepts_images(db, p));
+    if sees(executor) {
+        let other_blind = planner
+            .into_iter()
+            .chain(reviewer)
+            .any(|provider| !accepts_images(db, provider));
+        (false, other_blind)
+    } else {
+        (sees(planner), false)
+    }
+}
 pub(crate) fn route(db: &Database, executor: Option<&Provider>, planner: Option<&Provider>, preferred: Option<&str>) -> ImageRoute {
     let sees = |provider: Option<&Provider>| provider.is_some_and(|p| accepts_images(db, p));
-    let pinned = executor.is_some_and(crate::ui_settings::uses_named_connection);
-    match choose(sees(executor), sees(planner), || {
-        if pinned { None } else { vision_model(db, preferred) }
-    }) {
-        Ok(false) => ImageRoute::Executor,
-        Ok(true) => ImageRoute::Planner,
-        Err(Some(provider)) => ImageRoute::Describe(provider),
-        Err(None) => ImageRoute::Unavailable,
+    if sees(executor) {
+        return ImageRoute::Executor;
+    }
+    if sees(planner) {
+        return ImageRoute::Planner;
+    }
+    if executor.is_some_and(crate::ui_settings::uses_named_connection) {
+        return ImageRoute::Unavailable;
+    }
+    match vision_model(db, preferred) {
+        Some(provider) => ImageRoute::Describe(provider),
+        None => ImageRoute::Unavailable,
     }
 }
 /// Whether the settings entry of `provider` has the `vision` flag.
 pub(crate) fn accepts_images(db: &Database, provider: &Provider) -> bool {
-    if provider.protocol == "codex_app_server" && crate::ui_settings::uses_named_connection(provider) {
-        return reqwest::Url::parse(&provider.url).ok().and_then(|url| url.to_file_path().ok())
-            .is_some_and(|home| kageha_models::codex::inventory_for(Some(&home), false).models
-                .iter().any(|model| model.id == provider.model && model.vision));
+    if provider.protocol == "codex_app_server" {
+        if let Ok(home) = kageha_models::codex::profile_home(&provider.url) {
+            if let Some(inv) = kageha_models::codex::cached_inventory(home.as_deref()) {
+                if let Some(model) = inv.models.iter().find(|model| model.id == provider.model) {
+                    return model.vision;
+                }
+            }
+            if let Some(home) = home {
+                return kageha_models::codex::inventory_for(Some(&home), false)
+                    .models
+                    .iter()
+                    .any(|model| model.id == provider.model && model.vision);
+            }
+        }
     }
     let Ok(connection) = db.lock() else { return false };
     if let Some(source) = provider.source.as_ref() {
@@ -88,7 +120,7 @@ pub(crate) fn accepts_images(db: &Database, provider: &Provider) -> bool {
 /// The configured vision model: the chat's `vision` preference when it names a
 /// vision-capable model, else the first ready vision-capable model.
 fn vision_model(db: &Database, preferred: Option<&str>) -> Option<Provider> {
-    let rows = crate::ui_settings::models(db).ok()?;
+    let rows = crate::ui_settings::models_nonblocking(db).ok()?;
     let usable = |row: &&Value| row["ready"] == true && kageha_models::catalog::vision(row);
     let chosen = preferred
         .filter(|id| !matches!(*id, "" | "auto"))
@@ -285,7 +317,10 @@ fn video_preview(
     if !matches!(mime, "video/quicktime" | "video/mp4" | "video/webm") {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Select a saved .mov, .mp4, .m4v, or .webm file in this chat."));
     }
-    let snapshot = kageha_workspace::file_snapshot(&file, metadata["sha256"].as_str(), control)
+    if metadata["bytes"].as_u64().is_none_or(|n| n > crate::ui_uploads::MAX_BYTES as u64) {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Video preview supports files up to 64 MiB"));
+    }
+    let snapshot = kageha_workspace::attachment_snapshot(&file, metadata["sha256"].as_str(), control)
         .map_err(io::Error::other)?;
     let preview = crate::ui_media_input::video_frames(&snapshot.bytes, mime, control.cancelled)?;
     control.check()?;

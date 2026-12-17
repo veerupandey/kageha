@@ -99,7 +99,7 @@ pub(crate) fn publish_done(
         params![chat, turn], |row| row.get(0),
     )?;
     if exists { return Ok(()) }
-    let waiting = detail["task_completion_status"] == "waiting_input";
+    let waiting = native == "unverified" && detail["task_completion_status"] == "waiting_input";
     let status = if waiting { "waiting_input" } else {
         match native {
             "completed" => "success",
@@ -117,14 +117,14 @@ pub(crate) fn publish_done(
     let failure_cause = if native == "completed" || waiting { "" } else {
         detail["failure_cause"].as_str().unwrap_or(message)
     };
-    let artifacts = crate::native_media::curated_chat_artifacts(db, chat, turn)?;
-    let turn_artifacts = crate::native_media::turn_artifacts(db, chat, turn)?;
+    let turn_paths = crate::native_media::turn_artifact_paths(db, chat, turn)?;
+    let artifacts = crate::native_media::curate_chat_artifacts(chat, &turn_paths, message, native == "completed");
     webui::insert_event(db, chat, turn, "done", json!({
         "run_id":chat,"status":status,"message":message,"speaker":detail["speaker"],
         "failure_cause":failure_cause,"failure_code":failure_code,
         "failure_id":detail["failure_id"],"failure_detail":detail["failure_detail"],
         "storefront_limit":detail["storefront_limit"],"task_completion_status":detail["task_completion_status"],
-        "artifacts":artifacts,"turn_artifacts":turn_artifacts,"sources":[],
+        "artifacts":artifacts,"turn_artifacts":turn_paths,"sources":[],
     }))?;
     Ok(())
 }
@@ -163,14 +163,18 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS ui_turn_restarts(turn_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,
              state TEXT NOT NULL,created REAL NOT NULL);",
     )?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_runtime_runs(id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,projected_revision INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state); CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn')); CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session')); CREATE TABLE IF NOT EXISTS ui_runtime_results(turn TEXT PRIMARY KEY,status TEXT NOT NULL,result TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ui_runtime_steering(run TEXT,id TEXT,turn TEXT,body TEXT,PRIMARY KEY(run,id));")?;
-    for (column, definition) in [("bridge_id", "TEXT"), ("bridge_fencing", "INTEGER NOT NULL DEFAULT 0")] {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_runtime_runs(id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,projected_revision INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state); CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn')); CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session')); CREATE TABLE IF NOT EXISTS ui_runtime_results(turn TEXT PRIMARY KEY,status TEXT NOT NULL,result TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ui_runtime_steering(run TEXT,id TEXT,turn TEXT,body TEXT,attachments TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(run,id));")?;
+    for (table, column, definition) in [
+        ("ui_runtime_runs", "bridge_id", "TEXT"),
+        ("ui_runtime_runs", "bridge_fencing", "INTEGER NOT NULL DEFAULT 0"),
+        ("ui_runtime_steering", "attachments", "TEXT NOT NULL DEFAULT '[]'"),
+    ] {
         let exists: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ui_runtime_runs') WHERE name=?)",
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?)"),
             [column], |row| row.get(0),
         )?;
         if !exists {
-            db.execute(&format!("ALTER TABLE ui_runtime_runs ADD COLUMN {column} {definition}"), [])?;
+            db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
         }
     }
     Ok(())
@@ -411,16 +415,20 @@ impl Host {
                  ((json_extract(r.spec,'$.input.configuration.input_continuation')=1
                          AND json_extract(r.spec,'$.request') LIKE 'input-%')
                      OR json_extract(r.spec,'$.input.configuration.scheduled_occurrence')=1
-                     OR (json_extract(r.spec,'$.input.configuration.throttle_continuation')=1
-                         AND json_extract(r.spec,'$.input.configuration.resume_not_before')<=?1))
+                     OR ((json_extract(r.spec,'$.input.configuration.throttle_continuation')=1
+                             OR json_extract(r.spec,'$.input.configuration.auto_recovery_continuation')=1)
+                         AND COALESCE(json_extract(r.spec,'$.input.configuration.resume_not_before'),0)<=?1))
                  ORDER BY r.rowid LIMIT 16",
             ).map_err(db_error)?;
             let rows = query.query_map([crate::ui_store::now()], |row| row.get::<_, String>(0)).map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>().map_err(db_error)?;
             rows
         };
-        for id in ids {
-            self.submit(&id)?;
+        if !ids.is_empty() {
+            for id in ids {
+                self.submit(&id)?;
+            }
+            let _ = self.start();
         }
         Ok(())
     }
@@ -587,9 +595,10 @@ impl RunExecutor for Executor {
         let mut db = self.db.lock().map_err(runtime_error)?;
         let tx = db.transaction().map_err(runtime_error)?;
         for message in steering {
+            let attachments = serde_json::to_string(&message.attachments).map_err(runtime_error)?;
             tx.execute(
-                "INSERT OR IGNORE INTO ui_runtime_steering VALUES (?,?,?,?)",
-                params![run.spec.id, message.id, run.spec.turn, message.body],
+                "INSERT OR IGNORE INTO ui_runtime_steering(run,id,turn,body,attachments) VALUES (?,?,?,?,?)",
+                params![run.spec.id, message.id, run.spec.turn, message.body, attachments],
             )
             .map_err(runtime_error)?;
         }
@@ -681,9 +690,19 @@ impl RunExecutor for Executor {
                 .map_err(runtime_error)?;
             Some((native, deferred_handoffs))
         } else { None };
-        if run.state.terminal() && exists_session {
-            if !run.cancel_requested && result.as_ref().is_some_and(|result| result["task_completion_status"] == "waiting_input") {
+        if run.state.terminal() && exists_session && !run.cancel_requested {
+            if result.as_ref().is_some_and(|result| result["task_completion_status"] == "waiting_input") {
                 crate::ui_job_controls::prepare_input_resume(&tx, &run.spec.session).map_err(runtime_error)?;
+            } else if let Some((native_status, _)) = &native {
+                let detail = result.clone().unwrap_or_else(|| json!({}));
+                let _ = crate::ui_job_controls::prepare_failure_resume(
+                    &tx,
+                    &run.spec.session,
+                    &run.spec.turn,
+                    native_status,
+                    &detail,
+                )
+                .map_err(runtime_error)?;
             }
         }
         tx.execute(
@@ -708,26 +727,63 @@ impl RunExecutor for Executor {
     }
 }
 
-/// Consume only the current turn's durable steering at a model checkpoint.
-pub(crate) fn steering(db: &Database, session: &str, turn: &str) -> ApiResult<Vec<String>> {
-    let store = store(db)?;
-    let Some(run) = store.find_turn(turn).map_err(api)? else {
-        return Ok(Vec::new());
-    };
-    if run.spec.session != session {
-        return Err((409, "Steering session mismatch".into()));
+pub(crate) fn format_attachments(body: &str, attachments: &[String]) -> String {
+    let mut out = body.to_owned();
+    if !attachments.is_empty() {
+        out.push_str("\n\nAttached files:\n");
+        for path in attachments { out.push_str(&format!("- `{path}`\n")); }
     }
-    let messages = store.steering(&run.spec.id).map_err(api)?;
-    for message in &messages {
-        webui::emit(db, session, turn, "event", json!({"kind":"user_inject","payload":{"source_kind":"user_inject","message":message.body,"message_id":message.id}})).map_err(db_error)?;
+    out
+}
+
+pub(crate) fn enqueue_steering(db: &Database, run: &RunRecord, id: String, body: &str, attachments: Vec<String>) -> ApiResult<Value> {
+    let runtime = get(db)?;
+    let encoded = serde_json::to_string(&attachments).map_err(|e| (500, e.to_string()))?;
+    runtime.supervisor.store
+        .steer(&run.spec.id, &kageha_runtime::lifecycle::Steering { id: id.clone(), body: body.into(), attachments })
+        .map_err(|e| (409, e.message))?;
+    // The runtime has durably accepted this ID. Its next publication reconciles UI history if projection fails.
+    let projected = db.lock().map_err(db_error).and_then(|db| {
+        db.execute(
+            "INSERT OR IGNORE INTO ui_runtime_steering(run,id,turn,body,attachments) VALUES (?,?,?,?,?)",
+            params![run.spec.id, id, run.spec.turn, body, encoded],
+        ).map_err(db_error)
+    });
+    if let Err((_, error)) = projected { eprintln!("Unable to project accepted steering into chat history: {error}"); }
+    Ok(json!({"ok":true,"queued":true,"message_id":id,"turn_id":run.spec.turn}))
+}
+
+/// Prepare and acknowledge the current turn's pending steering at an execution checkpoint.
+pub(crate) fn steering(
+    db: &Database,
+    session: &str,
+    turn: &str,
+    prepare: impl FnOnce(&[kageha_runtime::lifecycle::Steering]) -> std::io::Result<Vec<Value>>,
+) -> std::io::Result<Vec<Value>> {
+    let store = store(db).map_err(|(_, e)| std::io::Error::other(e))?;
+    let Some(run) = store.find_turn(turn).map_err(std::io::Error::other)? else { return Ok(Vec::new()); };
+    if run.spec.session != session { return Err(std::io::Error::other("Steering session mismatch")); }
+    let pending = store.pending_steering(&run.spec.id).map_err(std::io::Error::other)?;
+    if pending.is_empty() { return Ok(Vec::new()); }
+    let prepared = prepare(&pending)?;
+    let ids: Vec<String> = pending.iter().map(|m| m.id.clone()).collect();
+    store.acknowledge_steering(&run.spec.id, &ids).map_err(std::io::Error::other)?;
+    for m in &pending {
+        let mut payload = json!({"source_kind":"user_inject","message":m.body,"message_id":m.id});
+        if !m.attachments.is_empty() { payload["attachments"] = json!(m.attachments); }
+        webui::emit(db, session, turn, "event", json!({"kind":"user_inject","payload":payload})).map_err(std::io::Error::other)?;
     }
-    Ok(messages.into_iter().map(|m| m.body).collect())
+    Ok(prepared)
 }
 
 pub(crate) fn steering_projection(db: &Connection, turn: &str) -> rusqlite::Result<Vec<String>> {
-    let mut q = db.prepare("SELECT body FROM ui_runtime_steering WHERE turn=? ORDER BY rowid")?;
-    let rows = q.query_map([turn], |r| r.get(0))?.collect();
-    rows
+    let mut q = db.prepare("SELECT body,attachments FROM ui_runtime_steering WHERE turn=? ORDER BY rowid")?;
+    let rows = q.query_map([turn], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().map(|(body, raw)| {
+        let paths: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        format_attachments(&body, &paths)
+    }).collect())
 }
 
 #[cfg(test)]

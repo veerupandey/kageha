@@ -534,7 +534,7 @@ pub(crate) fn handle(
   if parts.get(4)==Some(&"message") {
    if !matches!(row["state"].as_str(),Some("running"|"queued"|"waiting_input")){return Err((409,"Worker is no longer running".into()))}
    let body=store::text(&payload,"message",16384)?;let idempotency=payload["message_id"].as_str().filter(|s|server::identifier(s)).map(str::to_owned).unwrap_or_else(crate::browser_client::unique_id);
-   crate::runtime_host::get(db)?.supervisor.store.steer(row["run_id"].as_str().unwrap_or(id),&kageha_runtime::lifecycle::Steering{id:idempotency.clone(),body:body.into()}).map_err(|e|(409,e.message))?;
+   crate::runtime_host::get(db)?.supervisor.store.steer(row["run_id"].as_str().unwrap_or(id),&kageha_runtime::lifecycle::Steering{id:idempotency.clone(),body:body.into(),attachments:Vec::new()}).map_err(|e|(409,e.message))?;
    return Ok(json!({"ok":true,"message_id":idempotency,"queued":true}));
   }
   Ok(json!({"job":row}))

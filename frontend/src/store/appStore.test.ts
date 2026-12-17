@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { cleanup, render } from "@testing-library/react";
 import { MeterChip } from "../components/chat/MeterChip";
 import { useAppStore } from "./appStore";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import type { SessionDetail } from "../lib/types";
 
 const detail = (session_id: string, model_override: string | null = null, turn?: string): SessionDetail => ({
@@ -398,6 +398,18 @@ describe("appStore", () => {
     ]);
   });
 
+  it("uses the whole turn budget across history pages instead of the checklist tool interval", async () => {
+    vi.mocked(api.getSessionEvents).mockResolvedValueOnce({ events: [
+      { sequence: 1, kind: "request_budget", turn_id: "t", payload: { active_duration_ms: 2716 } },
+      { sequence: 2, kind: "tool_card", turn_id: "t", payload: { id: "plan", name: "task_plan", status: "done", started_at: 10, finished_at: 15 } },
+    ], has_more: true, next_after: 2 }).mockResolvedValueOnce({ events: [
+      { sequence: 3, kind: "request_budget", turn_id: "t", payload: { active_duration_ms: 21693 } },
+      { sequence: 4, kind: "request_budget", turn_id: "other", payload: { active_duration_ms: 700 } },
+    ] });
+    await useAppStore.getState().loadSessionTraces("timer");
+    expect(useAppStore.getState().tracesBySession.timer.t.durationSec).toBe(21.693);
+  });
+
   it("records AnsweredQuestionGroup without injecting synthetic chat bubbles", async () => {
     const summary = { id: "q1", turn_id: "t-q", items: [{ question: "Release?", answer: "After checks", write_in: false }] };
     const emit = await openStream({ ...detail("q-sess", null, "t-q"), messages: [{ role: "user", text: "Release", turn_id: "t-q" }] });
@@ -453,5 +465,42 @@ describe("appStore", () => {
     resolveStaleEnv({ open_handoffs: [{ id: "h-old", turn_id: "t-old", state: "waiting", reason: "Sign in to Netlify" }] });
     await staleSync;
     expect(useAppStore.getState().runsById["handoff-s"]?.browserHandoff).toBeNull();
+  });
+
+  it("clears stale nonblocking questions on done, new turn, authoritative detail, and 409/404 responses", async () => {
+    const emit = await openStream(detail("q-stale", null, "t1"));
+    const staleQ = { approval_id: "q-nb", action: "ask_human", detail: "Signed in?", nonblocking: true };
+    await emit([{ sequence: 5, kind: "approval_required", turn_id: "t1", payload: staleQ }]);
+    vi.mocked(api.getSession).mockResolvedValueOnce({ ...detail("q-stale"), pending_approval: null });
+    await emit([{ sequence: 6, kind: "done", turn_id: "t1", payload: { status: "success", message: "Done." } }]);
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApprovals).toEqual([]);
+
+    const parked = { approval_id: "q-park", action: "ask_human", detail: "Pick one", nonblocking: false, turn_id: "t1" };
+    await emit([{ sequence: 7, kind: "approval_required", turn_id: "t1", payload: parked }]);
+    useAppStore.setState((s) => ({ runsById: { ...s.runsById, "q-stale": { ...s.runsById["q-stale"], turnId: "t1" } } }));
+    vi.mocked(api.getSession).mockResolvedValueOnce({ ...detail("q-stale"), pending_approval: parked });
+    await emit([{ sequence: 8, kind: "done", turn_id: "t1", payload: { status: "waiting_input", message: "Waiting." } }]);
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApproval?.approval_id).toBe("q-park");
+
+    await emit([{ sequence: 9, kind: "approval_required", turn_id: "t1", payload: { approval_id: "q-409-skip", action: "ask_human", detail: "Expired?", nonblocking: true } }]);
+    vi.spyOn(api, "answerQuestion").mockRejectedValueOnce(new ApiError(409, "This question is no longer waiting for a response"));
+    await expect(useAppStore.getState().answerQuestion("q-stale", "q-409-skip", { skip: true })).resolves.toBeUndefined();
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApprovals?.some((a) => a.approval_id === "q-409-skip")).toBe(false);
+
+    await emit([{ sequence: 10, kind: "approval_required", turn_id: "t1", payload: { approval_id: "q-409-ans", action: "ask_human", detail: "Expired?", nonblocking: true } }]);
+    vi.spyOn(api, "answerQuestion").mockRejectedValueOnce(new ApiError(409, "This question is no longer waiting for a response"));
+    await expect(useAppStore.getState().answerQuestion("q-stale", "q-409-ans", { answer: "Yes" })).rejects.toThrow("no longer waiting");
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApprovals?.some((a) => a.approval_id === "q-409-ans")).toBe(false);
+
+    useAppStore.setState({ activeSessionId: "q-stale" });
+    await emit([{ sequence: 11, kind: "approval_required", turn_id: "t1", payload: { approval_id: "ap-409", action: "shell", detail: "Run" } }]);
+    vi.spyOn(api, "decideApproval").mockRejectedValueOnce(new ApiError(409, "Approval already resolved"));
+    await expect(useAppStore.getState().decideApproval("ap-409", true)).resolves.toBeUndefined();
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApprovals?.some((a) => a.approval_id === "ap-409")).toBe(false);
+
+    useAppStore.setState((s) => ({ runsById: { ...s.runsById, "q-stale": { ...s.runsById["q-stale"], status: "idle", pendingApproval: staleQ, pendingApprovals: [staleQ] } } }));
+    vi.spyOn(api, "startTurn").mockResolvedValueOnce({ ok: true, session_id: "q-stale", turn_id: "t2", after_sequence: 11 });
+    expect(await useAppStore.getState().sendMessage("Actually skip that", { sessionId: "q-stale" })).toBe(true);
+    expect(useAppStore.getState().runsById["q-stale"]?.pendingApprovals).toEqual([]);
   });
 });

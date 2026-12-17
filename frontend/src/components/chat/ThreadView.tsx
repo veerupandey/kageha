@@ -1,16 +1,23 @@
 import { useState } from "react";
-import { PanelLeftOpen, PanelRight, Pencil } from "lucide-react";
+import { Compass, FileText, FolderSearch, PanelLeftOpen, PanelRight, Pencil, Sparkles, Zap } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { MessageList } from "./MessageList";
 import { Composer } from "./Composer";
 import { MeterChip } from "./MeterChip";
 import { RemoteTargetChip } from "./RemoteTargetChip";
+import { LivingDesk } from "../desk/LivingDesk";
 
 const STARTER_PROMPTS = [
-  ["Summarize my work", "Summarize my recent work and open items"],
-  ["Inspect workspace", "Inspect the current workspace and suggest improvements"],
-  ["Research a topic", "Help me research a topic"],
-];
+  { label: "Summarize my work", hint: "Recent progress & open items", prompt: "Summarize my recent work and open items", Icon: FileText },
+  { label: "Inspect workspace", hint: "Audit code & suggest improvements", prompt: "Inspect the current workspace and suggest improvements", Icon: FolderSearch },
+  { label: "Research a topic", hint: "Gather sources & synthesize notes", prompt: "Help me research a topic", Icon: Compass },
+  { label: "Automate a task", hint: "Plan & run a multi-step workflow", prompt: "Help me plan and automate a recurring task", Icon: Zap },
+] as const;
+
+function greetingText() {
+  const h = new Date().getHours();
+  return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
+}
 
 const EMPTY_MESSAGES: NonNullable<ReturnType<typeof useAppStore.getState>["detailsById"][string]>["messages"] = [];
 
@@ -19,21 +26,6 @@ export function ThreadView() {
   const loadingSessionId = useAppStore((s) => s.loadingSessionId);
   const detail = useAppStore((s) => (s.activeSessionId ? s.detailsById[s.activeSessionId] : undefined));
   const summary = useAppStore((s) => (s.activeSessionId ? s.sessionsById[s.activeSessionId] : undefined));
-  const hasLiveRun = useAppStore((s) => {
-    const r = s.activeSessionId ? s.runsById[s.activeSessionId] : undefined;
-    return Boolean(
-      r && (
-        r.liveText
-        || r.liveThinking
-        || r.error
-        || r.toolOrder.length
-        || r.taskPlan
-        || r.pendingApproval
-        || r.browserHandoff
-        || r.status === "streaming"
-      ),
-    );
-  });
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
@@ -47,7 +39,12 @@ export function ThreadView() {
   const messages = detail?.messages ?? EMPTY_MESSAGES;
   const title = detail?.title || summary?.title || "New thread";
   const isLoadingThread = Boolean(activeSessionId && loadingSessionId === activeSessionId && !detail);
-  const isEmpty = !isLoadingThread && messages.length === 0 && !hasLiveRun;
+  const isEmpty = useAppStore((s) => {
+    if (isLoadingThread || messages.length) return false;
+    const run = activeSessionId ? s.runsById[activeSessionId] : undefined;
+    return !run || !(run.liveText || run.liveThinking || run.error || run.toolOrder.length
+      || run.taskPlan || run.pendingApproval || run.browserHandoff || run.status === "streaming");
+  });
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -58,8 +55,8 @@ export function ThreadView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--bg)]">
-      <header className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border)] px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {!sidebarOpen && (
             <button type="button" onClick={() => setSidebarOpen(true)} title="Open sidebar (⌘B)" aria-label="Open sidebar"
               className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] md:hidden">
@@ -69,7 +66,7 @@ export function ThreadView() {
           {editingTitle ? (
             <input autoFocus value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} onBlur={commitTitle}
               onKeyDown={(e) => { if (e.key === "Enter") commitTitle(); else if (e.key === "Escape") setEditingTitle(false); }}
-              className="w-64 max-w-[45vw] rounded-md border border-[var(--accent)]/50 bg-[var(--surface)] px-2 py-0.5 text-[14px] font-medium text-[var(--text)] focus:outline-none" />
+              className="min-w-0 flex-1 max-w-sm rounded-md border border-[var(--accent)]/50 bg-[var(--surface)] px-2 py-0.5 text-[14px] font-medium text-[var(--text)] focus:outline-none" />
           ) : activeSessionId ? (
             <button type="button" onClick={() => { setTitleDraft(title); setEditingTitle(true); }} title="Click to rename thread"
               className="group flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition hover:bg-[var(--surface-hover)]">
@@ -98,20 +95,45 @@ export function ThreadView() {
           Loading thread…
         </div>
       ) : isEmpty ? (
-        <div className="flex min-h-0 flex-1 flex-col justify-center">
-          <p className="mx-auto mb-6 w-full max-w-[740px] px-4 text-[14px] text-[var(--text-secondary)]">What should we work on?</p>
-          <Composer />
-          <div className="mx-auto mt-3 flex w-full max-w-[740px] flex-wrap gap-2 px-4">
-            {STARTER_PROMPTS.map(([label, prompt]) => (
-              <button key={label} type="button" onClick={() => void sendMessage(prompt)} className="rounded-md px-2 py-1 text-[13px] text-[var(--text-muted)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)]">{label}</button>
-            ))}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <div className="my-auto w-full py-4">
+            <div className="kageha-fade-in relative mx-auto mb-5 flex w-full max-w-[740px] flex-col items-center px-4 text-center">
+              <div aria-hidden="true" className="pointer-events-none absolute -top-12 h-32 w-72 rounded-full bg-[var(--accent)]/12 blur-3xl" />
+              <div className="relative mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--accent-ring)] bg-[var(--accent-soft)] text-[var(--accent)] shadow-sm">
+                <Sparkles className="h-5 w-5" />
+              </div>
+              <h2 className="relative text-xl font-semibold tracking-tight text-[var(--text)]">
+                {greetingText()}
+              </h2>
+              <p className="relative mt-1 text-[13px] text-[var(--text-muted)]">
+                What should we build, research, or automate?
+              </p>
+            </div>
+            <LivingDesk />
+            <div className="kageha-fade-in mx-auto mt-3 grid w-full max-w-[740px] grid-cols-1 gap-2 px-4 sm:grid-cols-2">
+              {STARTER_PROMPTS.map(({ label, hint, prompt, Icon }) => (
+                <button
+                  key={label}
+                  type="button"
+                  onClick={() => void sendMessage(prompt)}
+                  className="group flex items-start gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)]/70 px-3.5 py-2.5 text-left transition hover:-translate-y-px hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
+                >
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-subtle)] text-[var(--text-muted)] transition group-hover:bg-[var(--accent-soft)] group-hover:text-[var(--accent)]">
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-[13px] font-medium text-[var(--text)]">{label}</span>
+                    <span className="block truncate text-xs text-[var(--text-muted)]">{hint}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       ) : (
         <MessageList sessionId={activeSessionId} messages={messages} />
       )}
-
-      {!isEmpty && <Composer />}
+      <Composer />
     </div>
   );
 }

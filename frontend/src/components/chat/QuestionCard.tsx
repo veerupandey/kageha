@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { Loader2, Send } from "lucide-react";
+import { ApiError } from "../../lib/api";
 import type { AnsweredQuestionGroup, ApprovalRequest, QuestionField } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 
@@ -96,11 +97,7 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
   const otherText = draft.other ?? {};
   const patchDraft = (patch: Partial<QuestionDraft>) => {
     setError(null);
-    setDraft((prev) => {
-      const next = { ...prev, ...patch };
-      drafts?.set(draftKey, next);
-      return next;
-    });
+    setDraft((prev) => { const next = { ...prev, ...patch }; drafts?.set(draftKey, next); return next; });
   };
   const setField = (id: string, val: string | string[] | boolean) => patchDraft({ answers: { ...values, [id]: val } });
   const toggleCheckbox = (id: string, opt: string) => {
@@ -109,16 +106,18 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
   };
 
   const sendAnswer = async (payload: { answer?: string; custom_answer?: string; answers?: Answers; skip?: boolean }, fallbackError: string) => {
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
       await answerQuestion(sessionId, question.approval_id, payload);
       drafts?.delete(draftKey);
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+        drafts?.delete(draftKey);
+        if (!payload.skip) useAppStore.getState().pushToast({ title: err.message || "This question is no longer waiting for a response", tone: "info", sessionId });
+        return;
+      }
       setError(err instanceof Error ? err.message : fallbackError);
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
 
   const submitStructured = async (e: React.FormEvent) => {

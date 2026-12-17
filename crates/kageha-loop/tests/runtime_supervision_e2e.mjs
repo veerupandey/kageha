@@ -73,8 +73,11 @@ const fixture = http.createServer(async (req, res) => {
     };
     return;
   }
+  const intentText = Array.isArray(intent)
+    ? intent.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+    : String(intent ?? "");
   reply(
-    intent === "Use revised criteria" ? "Revised result" : "Continued result",
+    intentText.includes("Use revised criteria") ? "Revised result" : "Continued result",
   );
 });
 await new Promise((r) => fixture.listen(0, "127.0.0.1", r));
@@ -256,11 +259,18 @@ try {
   let response = send("steer", "hold for steering");
   await until(() => release);
   const active = await api(`/api/sessions/${session}`);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=", "base64");
+  const form = new FormData();
+  form.append("file", new Blob([png], { type: "image/png" }), "steer.png");
+  const upRes = await fetch(`${base}/api/sessions/${session}/upload`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form });
+  assert.equal(upRes.status, 200);
+  const uploaded = await upRes.json();
   const steering = {
     session_id: session,
     turn_id: active.active_turn.turn_id,
     message_id: "direction-one",
     message: "Use revised criteria",
+    attachments: [uploaded.path],
   };
   await api("/api/chat/steer", steering);
   await api("/api/chat/steer", steering); // same key must not apply twice
@@ -271,16 +281,17 @@ try {
   assert.equal(steered.status, "success", JSON.stringify(steered));
   let stored = await api(`/api/sessions/${session}`);
   assert.equal(stored.messages.at(-1).text, "Revised result");
+  const steeredHistory = stored.messages.filter((m) => m.steering && m.text === "Use revised criteria");
+  assert.equal(steeredHistory.length, 1);
+  assert.deepEqual(steeredHistory[0].attachments, [uploaded.path]);
+  assert(!JSON.stringify(stored.messages).includes("data:image/"), "UI history must not inline base64 images");
   assert.equal(
-    stored.messages.filter(
-      (m) => m.steering && m.text === "Use revised criteria",
-    ).length,
+    requests.at(-1).messages.filter((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).includes("Use revised criteria")).length,
     1,
   );
-  assert.equal(
-    requests.at(-1).messages.filter((m) => m.content === "Use revised criteria")
-      .length,
-    1,
+  assert(
+    JSON.stringify(requests.at(-1).messages).includes(uploaded.path),
+    "Steered attachment must reach provider request",
   );
   assert(
     !requests.some((r) => r.messages.some((m) => m.role === "tool")),
@@ -288,8 +299,8 @@ try {
   );
   await send("followup", "Continue with that direction");
   assert(
-    requests.at(-1).messages.some((m) => m.content === "Use revised criteria"),
-    "Steering survives the turn boundary",
+    requests.at(-1).messages.some((m) => typeof m.content === "string" && m.content.includes("Use revised criteria") && m.content.includes(uploaded.path)),
+    "Steering and attachment reference survive the turn boundary",
   );
   response = send("cancel", "hold for cancel");
   await until(() => release);

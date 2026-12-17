@@ -26,7 +26,7 @@
         let tools = fixture.tools(json!({"id":"main","tool_policy":{}}));
         let canvas = tools.catalog().into_iter().find(|spec| spec["function"]["name"] == "canvas").expect("canvas tool");
         let description = canvas["function"]["description"].as_str().unwrap();
-        assert!(description.contains("html") && description.contains("stage") && !description.contains("freeform"), "{description}");
+        assert!(description.to_ascii_lowercase().contains("html") && description.contains("stage") && !description.contains("freeform"), "{description}");
         assert_eq!(canvas["function"]["parameters"]["required"], json!(["action"]));
         assert_eq!(capability("canvas").effect, Effect::Action);
         let mut nested = fixture.tools(json!({"id":"main","tool_policy":{}}));
@@ -98,6 +98,20 @@
         for name in ["search_web", "delete_everything", "functions.read_file", ""] {
             assert!(!dispatches_unlisted(name), "{name}");
         }
+    }
+    #[test]
+    fn interactive_owner_turn_is_not_caged_by_specialist_allowlist() {
+        let fixture = crate::audited_session_tests::Fixture::new();
+        let mut restricted = fixture.tools(json!({"id":"daily-news-coordinator","tool_policy":{"allow":["read_file","write_file"],"deny":[]}}));
+        // Interactive top-level owner turn is not caged by a specialist `allow` list.
+        assert!(restricted.allowed("gmail_prepare_send"));
+        assert!(restricted.allowed("discover_capabilities"));
+        // Unattended scheduled runs and nested subagents still honor specialist allowlists.
+        restricted.scheduled = true;
+        assert!(!restricted.allowed("gmail_prepare_send"));
+        restricted.scheduled = false;
+        restricted.depth = 1;
+        assert!(!restricted.allowed("gmail_prepare_send"));
     }
     #[test]
     fn capability_registry_follows_the_design_mapping() {
@@ -350,6 +364,7 @@
         fn skill_author_and_mcp_manage_work_autonomously_for_local_main_agent() {
             use crate::native_chat::ToolHost;
             let fixture = crate::audited_session_tests::Fixture::new();
+            crate::ui_credentials::use_disposable_key(&fixture.db.lock().unwrap()).unwrap();
             let tools = fixture.tools(json!({"id":"main","tool_policy":{}}));
             let names: Vec<_> = tools.catalog().into_iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_owned)).collect();
             assert!(names.iter().any(|n| n == "skill_author"), "skill_author missing from catalog");
@@ -407,10 +422,20 @@
             })).unwrap()).unwrap();
             assert_eq!(removed["ok"], true);
 
-            // 3. Subagents (depth > 0) cannot author skills or mutate MCP servers.
+            // 3. In Full autonomy mode subagents are uncaged; under Ask profile depth > 0 cannot manage skills/MCP.
             let mut sub = fixture.tools(json!({"id":"main","tool_policy":{}}));
             sub.depth = 1;
+            assert!(sub.invoke(&json!({"id":"sub0","name":"mcp_manage","arguments":{"op":"list"}})).is_ok());
+            crate::ui_approvals::owned(&fixture.db.lock().unwrap()).unwrap()
+                .set_profile(&fixture.chat, kageha_core::contracts::policy::PermissionProfile::Ask).unwrap();
             assert!(sub.invoke(&json!({"id":"sub1","name":"mcp_manage","arguments":{"op":"list"}})).is_err());
             assert!(sub.invoke(&json!({"id":"sub2","name":"skill_author","arguments":{"op":"list"}})).is_err());
+
+            // 4. Wave 5: headless browser calls partition by tab (or empty key when stateless) for parallel reads.
+            use kageha_runtime::execution::{DispatchAccess, ToolCall};
+            let hl_a = ToolCall { id: "b1".into(), name: "browser".into(), arguments: json!({"action":"observe","mode":"headless","tab":"t1"}) };
+            let hl_b = ToolCall { id: "b2".into(), name: "browser".into(), arguments: json!({"action":"observe","mode":"headless"}) };
+            assert_eq!(tools.dispatch_access(&hl_a).unwrap(), DispatchAccess::Resource("browser-headless:t1".into()));
+            assert_eq!(tools.dispatch_access(&hl_b).unwrap(), DispatchAccess::Resource(String::new()));
         }
     }

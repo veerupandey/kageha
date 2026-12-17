@@ -117,6 +117,9 @@ fn load_bounded_file(db: &Database, path: &Path, max_bytes: usize) -> String {
     let Ok(raw) = fs::read_to_string(path) else {
         return String::new();
     };
+    if raw.trim().is_empty() {
+        return String::new();
+    }
     let redacted = redact_with_vault(db, &raw);
     bound_memory(&redacted, max_bytes)
 }

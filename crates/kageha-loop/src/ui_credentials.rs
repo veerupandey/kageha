@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Engine {
+pub(crate) struct Engine {
     vault: Arc<dyn CredentialStore>,
     owner: String,
     artifacts: PathBuf,
@@ -481,6 +481,100 @@ pub(crate) fn secret(db: &Connection, name: &str) -> ApiResult<String> {
         .to_owned();
     Ok(value)
 }
+/// Pure read-only credential generation hash suitable for `query_only=ON` WAL readers.
+/// Returns `Ok(None)` if `ui_credential_refs` has not been created yet.
+pub(crate) fn vault_generation_readonly(db: &Connection) -> ApiResult<Option<u64>> {
+    use std::hash::{Hash, Hasher};
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ui_credential_refs')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if !exists {
+        return Ok(None);
+    }
+    let mut query = db
+        .prepare("SELECT name,revision,revoked FROM ui_credential_refs ORDER BY name")
+        .map_err(db_error)?;
+    let rows = query
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)))
+        .map_err(db_error)?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for row in rows {
+        row.map_err(db_error)?.hash(&mut hash);
+    }
+    Ok(Some(hash.finish()))
+}
+
+/// Returns the already-initialized vault engine from the in-memory cache without
+/// performing any vault I/O or SQLite writes.
+pub(crate) fn cached_engine(db: &Connection) -> Option<Arc<Engine>> {
+    let owner: String = db
+        .query_row("SELECT owner FROM ui_credential_owner WHERE singleton=1", [], |r| r.get(0))
+        .ok()?;
+    let file = db.path().unwrap_or("").to_owned();
+    let cache_key = engine_cache_key(&owner, &file);
+    ENGINES.get()?.lock().ok()?.get(&cache_key).cloned()
+}
+
+/// Returns the cached vault engine if available, or opens it if the vault has been
+/// configured for this database. Never touches the vault when unconfigured.
+pub(crate) fn probe_engine(db: &Connection) -> Option<Arc<Engine>> {
+    if let Some(eng) = cached_engine(db) {
+        return Some(eng);
+    }
+    if engine_exists(db) {
+        engine(db).ok()
+    } else {
+        None
+    }
+}
+
+/// Resolves an integration's OAuth readiness and optional Gmail account email without holding
+/// any SQLite connection lock during vault socket IPC.
+pub(crate) fn oauth_catalog_probe_unlocked(
+    engine: &Engine,
+    id: &str,
+    account_ref: Option<&str>,
+) -> ApiResult<(Option<String>, bool, Option<String>)> {
+    let name = grant_name(id);
+    let flag = AtomicBool::new(false);
+    let ctrl = control(&flag);
+    let reference = reference(engine, &name);
+    let acc = access(&name);
+    let lease = match run(engine.vault.resolve(&acc, &reference, &ctrl)) {
+        Ok(lease) => lease,
+        Err((403 | 404, _)) => return Ok((None, false, None)),
+        Err(error) => return Err(error),
+    };
+    if lease.metadata.reference != reference || lease.metadata.state != CredentialState::Active {
+        return Ok((None, false, None));
+    }
+    let grant = SecretJson::parse(lease.secret.expose())?;
+    let ready = grant["access_token"].as_str().is_some_and(|token| !token.is_empty());
+    let authority = Some(oauth_identity(engine, id, &grant));
+    let mut email = None;
+    if ready {
+        if let Some(acct_name) = account_ref.filter(|r| r.starts_with(&format!("oauth:{id}:account:"))) {
+            let acct_ref = super_reference(engine, acct_name);
+            if let Ok(acct_lease) = run(engine.vault.resolve(&access(acct_name), &acct_ref, &ctrl)) {
+                if acct_lease.metadata.state == CredentialState::Active {
+                    if let Ok(profile) = SecretJson::parse(acct_lease.secret.expose()) {
+                        email = profile["email"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+                    }
+                }
+            }
+        }
+    }
+    Ok((authority, ready, email))
+}
+
+fn super_reference(engine: &Engine, name: &str) -> CredentialRef {
+    reference(engine, name)
+}
+
 /// A number that changes whenever a published credential is added, changed, revoked or
 /// removed, for caching [`vault_values`]. Reads only the references, never a value.
 pub(crate) fn vault_generation(db: &Connection) -> ApiResult<u64> {
@@ -504,7 +598,46 @@ pub(crate) fn vault_generation(db: &Connection) -> ApiResult<u64> {
 /// grants, private settings, account details). Values of fewer than
 /// `kageha_workspace::learning::secrets::MIN_VAULT_VALUE_CHARS` characters are left out. The values
 /// stay in memory and are zeroized when dropped; errors never hold a value.
-pub(crate) fn vault_values(db: &Connection) -> ApiResult<Vec<zeroize::Zeroizing<String>>> {
+pub(crate) struct VaultSnapshot {
+    pub(crate) generation: u64,
+    engine: Option<Arc<Engine>>,
+    references: Vec<(String, CredentialRef)>,
+}
+
+/// Reads the credential reference table under the DB lock without performing vault IPC.
+pub(crate) fn vault_snapshot(db: &Connection) -> ApiResult<VaultSnapshot> {
+    use std::hash::{Hash, Hasher};
+    initialize(db)?;
+    let mut query = db
+        .prepare("SELECT name,revision,revoked,namespace,credential_id FROM ui_credential_refs ORDER BY name")
+        .map_err(db_error)?;
+    let rows = query
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    let mut references = Vec::new();
+    for row in rows {
+        let (name, revision, revoked, namespace, id) = row.map_err(db_error)?;
+        (&name, revision, revoked).hash(&mut hash);
+        if !revoked {
+            references.push((name, CredentialRef { namespace, id }));
+        }
+    }
+    let engine = if references.is_empty() { None } else { Some(engine(db)?) };
+    Ok(VaultSnapshot { generation: hash.finish(), engine, references })
+}
+
+/// Resolves active, unexpired credential values using a previously captured [`VaultSnapshot`]
+/// without holding any SQLite connection lock during vault socket IPC.
+pub(crate) fn resolve_vault_values(snapshot: &VaultSnapshot) -> ApiResult<Vec<zeroize::Zeroizing<String>>> {
     use zeroize::Zeroizing;
     fn collect(value: &serde_json::Value, out: &mut Vec<Zeroizing<String>>) {
         match value {
@@ -514,37 +647,33 @@ pub(crate) fn vault_values(db: &Connection) -> ApiResult<Vec<zeroize::Zeroizing<
             _ => {}
         }
     }
-    initialize(db)?;
-    let references: Vec<(String, CredentialRef)> = {
-        let mut query = db
-            .prepare("SELECT name,namespace,credential_id FROM ui_credential_refs WHERE revoked=0 ORDER BY name")
-            .map_err(db_error)?;
-        let rows = query
-            .query_map([], |r| {
-                Ok((r.get(0)?, CredentialRef { namespace: r.get(1)?, id: r.get(2)? }))
-            })
-            .map_err(db_error)?;
-        rows.collect::<Result<_, _>>().map_err(db_error)?
-    };
-    if references.is_empty() {
+    let Some(engine) = &snapshot.engine else {
         return Ok(Vec::new());
-    }
-    let engine = engine(db)?;
+    };
     let mut values = Vec::new();
-    for (name, reference) in references {
+    let now_ms = kageha_credentials::crypto::now_ms();
+    for (name, reference) in &snapshot.references {
         let flag = AtomicBool::new(false);
         let c = control(&flag);
-        let meta = match run(engine.vault.metadata(&access(&name), &reference, &c)) {
-            Ok(meta) => meta,
-            Err((404, _)) => continue,
+        let acc = access(name);
+        let lease = match run(engine.vault.resolve(&acc, reference, &c)) {
+            Ok(lease) => lease,
+            Err(resolve_err @ (403 | 404, _)) => {
+                match run(engine.vault.metadata(&acc, reference, &c)) {
+                    Ok(meta) if meta.state != CredentialState::Active
+                        || meta.expires_at_ms.is_some_and(|v| v <= now_ms) => continue,
+                    Err((404, _)) => continue,
+                    Ok(_) => return Err(resolve_err),
+                    Err(error) => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         };
-        if meta.state != CredentialState::Active
-            || meta.expires_at_ms.is_some_and(|v| v <= kageha_credentials::crypto::now_ms())
+        if lease.metadata.state != CredentialState::Active
+            || lease.metadata.expires_at_ms.is_some_and(|v| v <= now_ms)
         {
             continue;
         }
-        let lease = run(engine.vault.resolve(&access(&name), &reference, &c))?;
         let bytes = lease.secret.expose();
         if matches!(bytes.iter().find(|b| !b.is_ascii_whitespace()), Some(b'{' | b'[')) {
             if let Ok(json) = SecretJson::parse(bytes) {
@@ -558,6 +687,12 @@ pub(crate) fn vault_values(db: &Connection) -> ApiResult<Vec<zeroize::Zeroizing<
     }
     values.retain(|value| value.chars().count() >= kageha_workspace::secrets::MIN_VAULT_VALUE_CHARS);
     Ok(values)
+}
+
+#[cfg(test)]
+pub(crate) fn vault_values(db: &Connection) -> ApiResult<Vec<zeroize::Zeroizing<String>>> {
+    let snapshot = vault_snapshot(db)?;
+    resolve_vault_values(&snapshot)
 }
 pub(crate) fn save(db: &Connection, name: &str, value: &str) -> ApiResult<()> {
     clear_locked_cache();
@@ -1030,6 +1165,16 @@ impl ModelSource {
             },
         }
     }
+    fn is_personal_vault_row(&self, conn: &rusqlite::Connection, row: &serde_json::Value) -> ApiResult<bool> {
+        Ok(row["oauth_id"].as_str().is_some()
+            || row["connection_id"].as_str().is_some_and(|c| managed(conn, &format!("connection:{c}")).unwrap_or(false))
+            || binding(conn, &self.provider)?.is_some_and(|b| !b.revoked && managed(conn, &b.reference.id).unwrap_or(false)))
+    }
+    pub(crate) fn is_personal_vault_backed(&self) -> ApiResult<bool> {
+        let conn = self.db.lock().map_err(db_error)?;
+        let Some(row) = crate::ui_settings::model_record(&conn, &self.id)? else { return Ok(false); };
+        self.is_personal_vault_row(&conn, &row)
+    }
     fn resolve(&self) -> ApiResult<SecretLease> {
         use hmac::{Hmac, Mac};
         let (model, key, revision) = {
@@ -1051,6 +1196,13 @@ impl ModelSource {
                     409,
                     "Model configuration changed before credential dispatch".into(),
                 ));
+            }
+            if !self.is_personal_vault_row(&connection, &row)? && crate::ui_usage_allowance::is_managed_mode() {
+                let ok: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM ui_managed_allowance WHERE owner='owner' AND (settled_cents < limit_cents OR reserved_cents > 0))",
+                    [], |r| r.get(0),
+                ).map_err(db_error)?;
+                if !ok { return Err((402, "Managed allowance is exhausted; refusing to dispatch managed-pool credentials".into())); }
             }
             let key = if row["oauth_id"].as_str().is_some() {
                 None
@@ -1887,4 +2039,114 @@ pub(crate) fn authorize_keychain(db: &crate::webui::Database) -> ApiResult<()> {
         engine_with_key(&connection,Some(key))?;
         Ok(())
     }
+}
+
+fn valid_secret_handoff_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 96 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn valid_secret_slot(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.starts_with("voice:")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn handle_secret_handoffs(mut request: crate::http::Request, db: &crate::webui::Database, path: &str) -> std::io::Result<()> {
+    use crate::http::Method;
+    use serde_json::{json, Value};
+    let result: ApiResult<Value> = match (request.method(), path) {
+        (Method::Post, "/api/secret-handoffs") => (|| {
+            let body = crate::webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
+            let id = match body["challenge_id"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(v) if valid_secret_handoff_id(v) => v.to_string(),
+                Some(_) => return Err((400, "Invalid challenge_id".into())),
+                None => format!("sec_{}", uuid::Uuid::new_v4().simple()),
+            };
+            let slot = match body["slot"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(v) if valid_secret_slot(v) => v.to_string(),
+                Some(_) => return Err((400, "Invalid credential slot".into())),
+                None => format!("handoff:{id}"),
+            };
+            let label = body["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Secure handoff").to_string();
+            let purpose = body["purpose"].as_str().map(str::trim).unwrap_or("").to_string();
+            let session_id = body["session_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let ttl_secs = body["ttl_secs"].as_i64().unwrap_or(900).clamp(60, 3600);
+            let now = kageha_credentials::crypto::now_ms() as i64;
+            let expires_at = now + ttl_secs * 1000;
+            let mut rec = json!({
+                "challenge_id": id, "label": label, "purpose": purpose, "slot": slot,
+                "status": "pending", "consumed": false, "expires_at": expires_at,
+            });
+            if let Some(sid) = &session_id { rec["session_id"] = json!(sid); }
+            let conn = db.lock().map_err(db_error)?;
+            conn.execute(
+                "INSERT INTO ui_documents(kind,id,body,revision,updated) VALUES ('secret-handoff',?,?,1,?)
+                 ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body,revision=ui_documents.revision+1,updated=excluded.updated",
+                params![id, rec.to_string(), now],
+            ).map_err(db_error)?;
+            let mut resp = json!({
+                "ok": true, "challenge_id": id, "label": label, "purpose": purpose,
+                "status": "pending", "consumed": false, "expires_at": expires_at,
+            });
+            if let Some(sid) = &session_id { resp["session_id"] = json!(sid); }
+            Ok(resp)
+        })(),
+        (Method::Get, p) if p.starts_with("/api/secret-handoffs/") => (|| {
+            let id = &p["/api/secret-handoffs/".len()..];
+            if !valid_secret_handoff_id(id) { return Err((400, "Invalid challenge_id".into())); }
+            let conn = db.lock().map_err(db_error)?;
+            let raw: Option<String> = conn.query_row(
+                "SELECT body FROM ui_documents WHERE kind='secret-handoff' AND id=?", [id], |r| r.get(0),
+            ).optional().map_err(db_error)?;
+            let Some(raw) = raw else { return Err((404, "Secret handoff not found".into())); };
+            let rec: Value = serde_json::from_str(&raw).map_err(|_| (500, "Corrupt handoff record".into()))?;
+            let now = kageha_credentials::crypto::now_ms() as i64;
+            let consumed = rec["consumed"].as_bool().unwrap_or(false) || rec["status"].as_str() == Some("consumed");
+            let expired = rec["expires_at"].as_i64().is_some_and(|e| e <= now);
+            let status = if consumed { "consumed" } else if expired { "expired" } else { "pending" };
+            let mut resp = json!({
+                "ok": true, "challenge_id": id,
+                "label": rec["label"].as_str().unwrap_or("Secure handoff"),
+                "purpose": rec["purpose"].as_str().unwrap_or(""),
+                "status": status, "consumed": consumed, "expires_at": rec["expires_at"],
+            });
+            if let Some(sid) = rec["session_id"].as_str() { resp["session_id"] = json!(sid); }
+            Ok(resp)
+        })(),
+        (Method::Post, p) if p.starts_with("/api/secret-handoffs/") && p.ends_with("/redeem") => (|| {
+            let id = &p["/api/secret-handoffs/".len()..p.len() - "/redeem".len()];
+            if !valid_secret_handoff_id(id) { return Err((400, "Invalid challenge_id".into())); }
+            let body = crate::webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
+            let secret = body["secret"].as_str().unwrap_or("");
+            if secret.is_empty() { return Err((400, "secret is required".into())); }
+            let conn = db.lock().map_err(db_error)?;
+            let raw: Option<String> = conn.query_row(
+                "SELECT body FROM ui_documents WHERE kind='secret-handoff' AND id=?", [id], |r| r.get(0),
+            ).optional().map_err(db_error)?;
+            let Some(raw) = raw else { return Err((404, "Secret handoff not found".into())); };
+            let mut rec: Value = serde_json::from_str(&raw).map_err(|_| (500, "Corrupt handoff record".into()))?;
+            let now = kageha_credentials::crypto::now_ms() as i64;
+            if rec["consumed"].as_bool().unwrap_or(false) || rec["status"].as_str() == Some("consumed") {
+                return Err((410, "Secret handoff already consumed".into()));
+            }
+            if rec["expires_at"].as_i64().is_some_and(|e| e <= now) {
+                return Err((410, "Secret handoff expired".into()));
+            }
+            let slot = rec["slot"].as_str().filter(|s| valid_secret_slot(s))
+                .map(str::to_string).unwrap_or_else(|| format!("handoff:{id}"));
+            save(&conn, &slot, secret)?;
+            let receipt_id = format!("rcpt_{}", uuid::Uuid::new_v4().simple());
+            rec["status"] = json!("consumed");
+            rec["consumed"] = json!(true);
+            rec["receipt_id"] = json!(receipt_id);
+            rec["consumed_at"] = json!(now);
+            conn.execute(
+                "UPDATE ui_documents SET body=?, revision=revision+1, updated=? WHERE kind='secret-handoff' AND id=?",
+                params![rec.to_string(), now, id],
+            ).map_err(db_error)?;
+            let mut resp = json!({"ok": true, "consumed": true, "challenge_id": id, "receipt_id": receipt_id});
+            if let Some(sid) = rec["session_id"].as_str() { resp["session_id"] = json!(sid); }
+            Ok(resp)
+        })(),
+        _ => Err((404, "Not found".into())),
+    };
+    crate::ui_channel_handoff::respond(request, result)
 }

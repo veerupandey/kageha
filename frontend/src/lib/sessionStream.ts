@@ -1,3 +1,4 @@
+import { watchStreamRecovery } from "./streamRecovery";
 import type { AnsweredQuestionGroup, ApprovalRequest, SessionDetail, TaskPlan, ToolCall, UiCommand, WorkerJob } from "./types";
 
 interface SessionStreamCallbacks {
@@ -26,7 +27,7 @@ interface SessionStreamCallbacks {
   onUiCommandCursor?: (seq: number) => void;
   onBudget?: (payload: Record<string, unknown>, turnId: string | undefined, seq: number) => void;
   onWarning?: (kind: string, payload: Record<string, unknown>, turnId?: string) => void;
-  onUserInject?: (message: string, messageId?: string, turnId?: string) => void;
+  onUserInject?: (message: string, messageId?: string, turnId?: string, attachments?: string[]) => void;
   onSessionCloseFinished?: () => void;
   onDone?: (payload: Record<string, unknown>, turnId?: string) => void;
   onCursor?: (seq: number) => void;
@@ -91,6 +92,7 @@ export class SessionStream {
   private callbacks: SessionStreamCallbacks;
   private controller: AbortController | null = null;
   private stopped = false;
+  private lastByteAt = 0;
   private uiCommandCursor: number;
   private renderedTurns: Set<string>;
   private warnings = new Set<string>();
@@ -99,6 +101,7 @@ export class SessionStream {
   private snapshotLive: SessionDetail | undefined;
   private replayedApprovals = new Map<string, ApprovalRequest | null>();
   private retryDelayMs = 800;
+  private unwatch?: () => void;
   private retryTimer: number | null = null;
 
   // rAF delta coalescing buffers
@@ -119,13 +122,29 @@ export class SessionStream {
     this.renderedTurns = new Set(renderedTurns);
   }
 
-  start(includeLive = true) {
+  start(includeLive = true, fromSnapshot = false) {
     this.stopped = false;
-    void this.connect(includeLive);
+    this.unwatch ??= watchStreamRecovery((reason) => {
+      // Idle sessions send heartbeat comments every second. Check bytes,
+      // including comments, so quiet conversations stay connected.
+      if (this.retryTimer !== null) {
+        if (reason === "tick") return;
+        window.clearTimeout(this.retryTimer);
+      } else if (reason !== "resume" && Date.now() - this.lastByteAt < 15_000) {
+        return;
+      }
+      this.retryTimer = null;
+      this.retryDelayMs = 800;
+      this.flushDeltas();
+      void this.connect(true);
+    });
+    void this.connect(includeLive, fromSnapshot);
   }
 
   stop() {
     this.stopped = true;
+    this.unwatch?.();
+    this.unwatch = undefined;
     if (this.retryTimer !== null) {
       window.clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -191,15 +210,17 @@ export class SessionStream {
     }
   }
 
-  private async connect(includeLive: boolean) {
+  private async connect(includeLive: boolean, fromSnapshot = false) {
     if (this.stopped) return;
     this.controller?.abort();
     const ctrl = new AbortController();
     this.controller = ctrl;
+    this.lastByteAt = Date.now();
 
     const qs = new URLSearchParams();
     qs.set("after_sequence", String(this.cursor));
     qs.set("include_live", includeLive ? "1" : "0");
+    if (fromSnapshot && this.cursor === 0) qs.set("from_snapshot", "1");
 
     try {
       const res = await fetch(
@@ -237,6 +258,7 @@ export class SessionStream {
       while (!this.stopped) {
         const { done, value } = await reader.read();
         if (done || ctrl.signal.aborted) break;
+        this.lastByteAt = Date.now();
         buffer += decoder.decode(value, { stream: true });
         let start = 0;
         let newlineIdx = buffer.indexOf("\n", start);
@@ -438,8 +460,8 @@ export class SessionStream {
         this.flushDeltas();
         if (typeof inner.approval_id === "string") {
           const approval = { ...inner, turn_id: turnId } as unknown as ApprovalRequest;
-          if (live) this.replayedApprovals.set(approval.approval_id, approval);
-          else this.callbacks.onApproval?.(approval);
+          if (!live) this.callbacks.onApproval?.(approval);
+          else if (activeTurn && !historicalTurn && live.pending_approval) this.replayedApprovals.set(approval.approval_id, approval);
         }
         break;
       }
@@ -495,7 +517,8 @@ export class SessionStream {
       case "user_inject": {
         const text = typeof inner.message === "string" ? inner.message : "";
         const msgId = typeof inner.message_id === "string" ? inner.message_id : undefined;
-        if (text) this.callbacks.onUserInject?.(text, msgId, turnId);
+        const atts = Array.isArray(inner.attachments) ? inner.attachments.filter((p): p is string => typeof p === "string" && p.length > 0) : undefined;
+        if (text || atts?.length) this.callbacks.onUserInject?.(text, msgId, turnId, atts?.length ? atts : undefined);
         break;
       }
       case "request_budget":

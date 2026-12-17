@@ -588,7 +588,7 @@ impl HeadlessPool {
                 }
                 let has_exec = has_execution(params);
                 let mut result = if has_exec {
-                    direct_run(cdp, &session, &target_id, params, None).await?
+                    direct_run(cdp, &session, &target_id, params, None, true).await?
                 } else if params.get("viewport").is_some() || params.get("download_dir").is_some() {
                     json!({"tab_handle": target_id, "ok": true})
                 } else {
@@ -1344,6 +1344,7 @@ pub(crate) async fn direct_run(
     target_id: &str,
     params: &Value,
     cursor: Option<CursorContext<'_>>,
+    bring_to_front: bool,
 ) -> Result<Value> {
     let frame_id = params["frame"].as_str().filter(|f| !f.is_empty());
 
@@ -1478,7 +1479,7 @@ pub(crate) async fn direct_run(
         }
         let (eval_session, ctx_id, detach_after) =
             resolve_frame_eval_target(cdp, session, frame_id).await?;
-        let res = dispatch_direct_input(cdp, &eval_session, ctx_id, target_id, input, cursor).await;
+        let res = dispatch_direct_input(cdp, &eval_session, ctx_id, target_id, input, cursor, bring_to_front).await;
         if detach_after {
             let _ = cdp.detach(&eval_session).await;
         }
@@ -1647,6 +1648,73 @@ async fn locate_target_point(
     })
 }
 
+fn extract_target_selector(spec: &Value) -> Option<&str> {
+    spec.as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| spec.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()))
+}
+
+fn click_probe_arm_js(target: &str) -> String {
+    format!(
+        r#"(() => {{
+  try {{ window.__kagehaClickProbe?.cleanup?.(); }} catch (_) {{}}
+  const el = {resolver};
+  if (!el) return false;
+  const win = el.ownerDocument?.defaultView || window;
+  const state = {{ el, win, seen: false, cleanup: () => {{}} }};
+  const onEvent = (ev) => {{
+    if (state.seen) return;
+    const t = ev.target;
+    if (t === el) {{ state.seen = true; return; }}
+    try {{
+      if (t && typeof el.contains === 'function' && el.contains(t)) {{ state.seen = true; return; }}
+      if (t && typeof t.contains === 'function' && t.contains(el)) {{ state.seen = true; return; }}
+      if (typeof ev.composedPath === 'function' && ev.composedPath().includes(el)) {{ state.seen = true; return; }}
+    }} catch (_) {{}}
+  }};
+  for (const kind of ['pointerdown', 'mousedown', 'click']) {{
+    win.addEventListener(kind, onEvent, true);
+  }}
+  state.cleanup = () => {{
+    for (const kind of ['pointerdown', 'mousedown', 'click']) {{
+      try {{ win.removeEventListener(kind, onEvent, true); }} catch (_) {{}}
+    }}
+    if (window.__kagehaClickProbe === state) delete window.__kagehaClickProbe;
+  }};
+  window.__kagehaClickProbe = state;
+  return true;
+}})()"#,
+        resolver = resolve_target_js(target)
+    )
+}
+
+fn click_probe_finish_js(allow_fallback: bool) -> &'static str {
+    if allow_fallback {
+        r#"(() => {
+  const state = window.__kagehaClickProbe;
+  if (!state) return false;
+  try {
+    state.cleanup();
+    if (state.seen || !state.el || !state.el.isConnected) return false;
+    try { state.el.focus?.({ preventScroll: true }); } catch (_) {}
+    if (typeof state.el.click === 'function') {
+      state.el.click();
+    } else {
+      state.el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: state.win || window }));
+    }
+    return true;
+  } finally {
+    try { state.cleanup(); } catch (_) {}
+  }
+})()"#
+    } else {
+        r#"(() => {
+  try { window.__kagehaClickProbe?.cleanup?.(); } catch (_) {}
+  return false;
+})()"#
+    }
+}
+
 async fn resolve_target_or_xy(
     cdp: &mut Cdp,
     session: &str,
@@ -1654,15 +1722,11 @@ async fn resolve_target_or_xy(
     spec: &Value,
     default_vp: (u64, u64),
 ) -> Result<(LocatedPoint, String)> {
-    if let Some(target) = spec.as_str().filter(|s| !s.is_empty()) {
+    if let Some(target) = extract_target_selector(spec) {
         let pt = locate_target_point(cdp, session, ctx_id, target).await?;
         return Ok((pt, target.to_owned()));
     }
     let obj = spec.as_object().ok_or("invalid_params")?;
-    if let Some(target) = obj.get("target").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        let pt = locate_target_point(cdp, session, ctx_id, target).await?;
-        return Ok((pt, target.to_owned()));
-    }
     let x = obj.get("x").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("invalid_params")?;
     let y = obj.get("y").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or("invalid_params")?;
     Ok((
@@ -1737,8 +1801,11 @@ async fn perform_click(
     intent: &str,
     label_prefix: &str,
     cursor: Option<CursorContext<'_>>,
+    bring_to_front: bool,
 ) -> Result<Value> {
-    let _ = cdp.command(Some(session), "Page.bringToFront").await;
+    if bring_to_front {
+        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+    }
     let before_loader = loader_id(cdp, session).await;
     let (button_name, button_mask) =
         parse_mouse_button(spec.get("button").and_then(Value::as_str).or(Some(default_button)))?;
@@ -1749,11 +1816,42 @@ async fn perform_click(
         .clamp(1, 3);
     let default_vp = cursor.map_or((1280, 800), |c| c.default_viewport);
     let (pt, desc) = resolve_target_or_xy(cdp, session, ctx_id, spec, default_vp).await?;
+    let target_selector = extract_target_selector(spec);
+    // Background/unfocused headed-private Chrome windows (`!bring_to_front`) can silently swallow
+    // raw CDP mouse events without dispatching pointer/click events. Arm a target-scoped probe on
+    // the element's owner window (supporting same-origin iframes) only when a known document is loaded.
+    let armed = if !bring_to_front && button_name == "left" && click_count == 1 && before_loader.is_some() {
+        if let Some(target) = target_selector {
+            eval_in(cdp, session, ctx_id, click_probe_arm_js(target))
+                .await
+                .ok()
+                .is_some_and(|v| v["result"]["value"] == true)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if let Some(ctx) = cursor {
         let lbl = short_action_label(label_prefix, &pt.label);
         ctx.emit(pt.x, pt.y, pt.vw, pt.vh, "clicking", true, intent, &lbl);
     }
-    dispatch_mouse_click(cdp, session, pt.x, pt.y, button_name, button_mask, click_count).await?;
+    let dispatch_res = dispatch_mouse_click(cdp, session, pt.x, pt.y, button_name, button_mask, click_count).await;
+    if armed {
+        if let Err(err) = dispatch_res {
+            let _ = eval_in(cdp, session, ctx_id, click_probe_finish_js(false).into()).await;
+            return Err(err);
+        }
+        let after_loader = loader_id(cdp, session).await;
+        let same_doc = before_loader.is_some() && after_loader == before_loader;
+        if same_doc {
+            eval_in(cdp, session, ctx_id, click_probe_finish_js(true).into()).await?;
+        } else {
+            let _ = eval_in(cdp, session, ctx_id, click_probe_finish_js(false).into()).await;
+        }
+    } else {
+        dispatch_res?;
+    }
     settle_after_interaction(cdp, session, before_loader.as_deref()).await;
     let state = page_meta(cdp, session).await;
     Ok(json!({
@@ -1776,6 +1874,7 @@ async fn dispatch_direct_input(
     target_id: &str,
     input: &Value,
     cursor: Option<CursorContext<'_>>,
+    bring_to_front: bool,
 ) -> Result<Value> {
     for (key, button, count, label) in [
         ("click", "left", 1, "Clicking"),
@@ -1783,12 +1882,14 @@ async fn dispatch_direct_input(
         ("right_click", "right", 1, "Right-clicking"),
     ] {
         if let Some(spec) = input.get(key).filter(|v| v.is_string() || v.is_object()) {
-            return perform_click(cdp, session, ctx_id, target_id, spec, button, count, key, label, cursor).await;
+            return perform_click(cdp, session, ctx_id, target_id, spec, button, count, key, label, cursor, bring_to_front).await;
         }
     }
 
     if let Some(hover) = input.get("hover").filter(|v| v.is_string() || v.is_object()) {
-        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        if bring_to_front {
+            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        }
         let default_vp = cursor.map_or((1280, 800), |c| c.default_viewport);
         let (pt, desc) = resolve_target_or_xy(cdp, session, ctx_id, hover, default_vp).await?;
         if let Some(ctx) = cursor {
@@ -1814,7 +1915,9 @@ async fn dispatch_direct_input(
         let from_spec = drag.get("from").filter(|v| v.is_string() || v.is_object()).ok_or("invalid_params")?;
         let to_spec = drag.get("to").filter(|v| v.is_string() || v.is_object()).ok_or("invalid_params")?;
         let steps = drag["steps"].as_u64().unwrap_or(8).clamp(2, 40) as u32;
-        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        if bring_to_front {
+            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        }
         let default_vp = cursor.map_or((1280, 800), |c| c.default_viewport);
         let (from_pt, _) = resolve_target_or_xy(cdp, session, ctx_id, from_spec, default_vp).await?;
         let (to_pt, _) = resolve_target_or_xy(cdp, session, ctx_id, to_spec, default_vp).await?;
@@ -1922,7 +2025,9 @@ async fn dispatch_direct_input(
         let target = ty["target"].as_str().filter(|s| !s.is_empty());
         let clear = ty["clear"].as_bool().unwrap_or(false);
         let submit = ty["submit"].as_bool().unwrap_or(false);
-        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        if bring_to_front {
+            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        }
         let before_loader = if submit {
             loader_id(cdp, session).await
         } else {
@@ -2039,7 +2144,9 @@ async fn dispatch_direct_input(
         }
         if info["invalid"] == true {
             // Custom ARIA / React / Workday / Greenhouse dropdown fallback: open popup & click option.
-            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+            if bring_to_front {
+                let _ = cdp.command(Some(session), "Page.bringToFront").await;
+            }
             if let Ok(pt) = locate_target_point(cdp, session, ctx_id, target).await {
                 let _ = dispatch_mouse_click(cdp, session, pt.x, pt.y, "left", 1, 1).await;
             }
@@ -2106,7 +2213,9 @@ async fn dispatch_direct_input(
     }
 
     if let Some(key) = input["press"].as_str() {
-        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        if bring_to_front {
+            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        }
         let before_loader = loader_id(cdp, session).await;
         tap_key(cdp, session, key).await?;
         if matches!(key, "Enter" | "Return") {
@@ -2116,7 +2225,9 @@ async fn dispatch_direct_input(
     }
 
     if let Some(scroll) = input.get("scroll").filter(|v| v.is_object()) {
-        let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        if bring_to_front {
+            let _ = cdp.command(Some(session), "Page.bringToFront").await;
+        }
         let default_vp = cursor.map_or((1280, 800), |c| c.default_viewport);
         let (x, y, vw, vh) = if let Some(target_sel) = scroll["target"].as_str().filter(|s| !s.is_empty()) {
             let pt = locate_target_point(cdp, session, ctx_id, target_sel).await?;
@@ -2579,6 +2690,29 @@ mod tests {
         assert!(!redacted_text.contains("my.jwt.token"));
         assert!(!redacted_text.contains("sid123"));
         assert!(redacted_text.contains("ok=1"));
+    }
+
+    #[test]
+    fn click_probe_retains_original_element_on_owner_window_and_cleans_up() {
+        assert_eq!(extract_target_selector(&json!("#btn")), Some("#btn"));
+        assert_eq!(extract_target_selector(&json!({"target": "#btn"})), Some("#btn"));
+        assert_eq!(extract_target_selector(&json!({"x": 10, "y": 20})), None);
+        assert_eq!(extract_target_selector(&json!("")), None);
+
+        let arm = click_probe_arm_js("#btn");
+        assert!(arm.contains("el.ownerDocument?.defaultView || window"));
+        assert!(arm.contains("['pointerdown', 'mousedown', 'click']"));
+        assert!(arm.contains("composedPath"));
+
+        let finish_fallback = click_probe_finish_js(true);
+        assert!(finish_fallback.contains("state.el.isConnected"));
+        assert!(finish_fallback.contains("state.el.click()"));
+        assert!(finish_fallback.contains("finally"));
+        assert!(!finish_fallback.contains("querySelector"));
+
+        let finish_cleanup = click_probe_finish_js(false);
+        assert!(!finish_cleanup.contains(".click("));
+        assert!(finish_cleanup.contains("cleanup"));
     }
 
     #[test]

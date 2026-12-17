@@ -23,16 +23,16 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
 
 /// Accommodates 64 MiB upload payloads plus multipart framing (`ui_uploads::MAX_BYTES`).
 const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024 + 32 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 32;
-const WS_CHANNEL_CAPACITY: usize = 64;
+const WS_CHANNEL_CAPACITY: usize = 512;
 
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -120,18 +120,9 @@ impl HeaderField {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct HeaderValueStr(String);
-
-impl HeaderValueStr {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct Header {
     pub(crate) field: HeaderField,
-    pub(crate) value: HeaderValueStr,
+    pub(crate) value: String,
 }
 
 impl Header {
@@ -145,7 +136,7 @@ impl Header {
         HeaderValue::from_str(value).map_err(|_| ())?;
         Ok(Self {
             field: HeaderField(name.to_owned()),
-            value: HeaderValueStr(value.to_owned()),
+            value: value.to_owned(),
         })
     }
 }
@@ -153,6 +144,7 @@ impl Header {
 enum ResponseBody {
     Bytes(Vec<u8>),
     File(std::fs::File),
+    Stream(mpsc::Receiver<Bytes>),
 }
 
 pub(crate) struct Response {
@@ -163,11 +155,7 @@ pub(crate) struct Response {
 
 impl Response {
     pub(crate) fn empty(status: u16) -> Self {
-        Self {
-            status,
-            headers: Vec::new(),
-            body: ResponseBody::Bytes(Vec::new()),
-        }
+        Self::from_data(Vec::new()).with_status_code(status)
     }
 
     pub(crate) fn from_string(text: impl Into<String>) -> Self {
@@ -210,13 +198,14 @@ impl Response {
         for header in self.headers {
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(header.field.0.as_bytes()),
-                HeaderValue::from_str(&header.value.0),
+                HeaderValue::from_str(&header.value),
             ) {
                 header_map.append(name, val);
             }
         }
         let body = match self.body {
             ResponseBody::Bytes(bytes) => Body::from(bytes),
+            ResponseBody::Stream(rx) => Body::new(ChannelBody(rx)),
             ResponseBody::File(mut file) => {
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
                 if len <= 2 * 1024 * 1024 {
@@ -258,11 +247,7 @@ impl http_body::Body for ChannelBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match self.0.poll_recv(cx) {
-            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.0.poll_recv(cx).map(|chunk| chunk.map(|bytes| Ok(Frame::data(bytes))))
     }
 }
 
@@ -289,23 +274,14 @@ impl Write for StreamWriter {
     }
 }
 
-type WsChannels = (
-    mpsc::Receiver<io::Result<(u8, Vec<u8>)>>,
-    mpsc::Sender<(u8, Vec<u8>)>,
-);
-
 pub(crate) struct WsConnection {
-    in_rx: mpsc::Receiver<io::Result<(u8, Vec<u8>)>>,
-    out_tx: mpsc::Sender<(u8, Vec<u8>)>,
+    pub(crate) in_rx: mpsc::Receiver<io::Result<(u8, Vec<u8>)>>,
+    pub(crate) out_tx: mpsc::Sender<(u8, Vec<u8>)>,
 }
 
 impl WsConnection {
     pub(crate) fn recv(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
-        match self.in_rx.blocking_recv() {
-            Some(Ok(frame)) => Ok(Some(frame)),
-            Some(Err(err)) => Err(err),
-            None => Ok(None),
-        }
+        self.in_rx.blocking_recv().transpose()
     }
 
     pub(crate) fn send(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
@@ -317,12 +293,7 @@ impl WsConnection {
 
 enum ReplyKind {
     Response(Response),
-    Stream {
-        status: u16,
-        headers: Vec<(String, String)>,
-        rx: mpsc::Receiver<Bytes>,
-    },
-    WebSocket(oneshot::Sender<WsChannels>),
+    WebSocket(oneshot::Sender<WsConnection>),
 }
 
 pub(crate) struct Request {
@@ -330,7 +301,7 @@ pub(crate) struct Request {
     url: String,
     headers: Vec<Header>,
     body: io::Cursor<Vec<u8>>,
-    reply: Option<oneshot::Sender<ReplyKind>>,
+    reply: oneshot::Sender<ReplyKind>,
     ws_available: bool,
 }
 
@@ -355,30 +326,19 @@ impl Request {
         Some(self.body.get_ref().len())
     }
 
-    pub(crate) fn respond(mut self, response: Response) -> io::Result<()> {
-        if let Some(tx) = self.reply.take() {
-            let _ = tx.send(ReplyKind::Response(response));
-        }
+    pub(crate) fn respond(self, response: Response) -> io::Result<()> {
+        let _ = self.reply.send(ReplyKind::Response(response));
         Ok(())
     }
 
-    pub(crate) fn into_stream_writer(
-        mut self,
-        status: u16,
-        headers: &[(&str, &str)],
-    ) -> StreamWriter {
+    pub(crate) fn into_stream_writer(self, status: u16, headers: &[(&str, &str)]) -> StreamWriter {
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        if let Some(reply_tx) = self.reply.take() {
-            let headers = headers
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect();
-            let _ = reply_tx.send(ReplyKind::Stream { status, headers, rx });
-        }
+        let headers = headers.iter().filter_map(|&(k, v)| Header::from_bytes(k, v).ok()).collect();
+        let _ = self.respond(Response { status, headers, body: ResponseBody::Stream(rx) });
         StreamWriter { tx }
     }
 
-    pub(crate) fn upgrade_ws(mut self) -> io::Result<Option<WsConnection>> {
+    pub(crate) fn upgrade_ws(self) -> io::Result<Option<WsConnection>> {
         if !self.ws_available {
             self.respond(
                 Response::from_string(json!({"error":"Missing Sec-WebSocket-Key"}).to_string())
@@ -388,70 +348,54 @@ impl Request {
             return Ok(None);
         }
         let (bridge_tx, bridge_rx) = oneshot::channel();
-        if let Some(reply_tx) = self.reply.take() {
-            let _ = reply_tx.send(ReplyKind::WebSocket(bridge_tx));
-        }
-        match bridge_rx.blocking_recv() {
-            Ok((in_rx, out_tx)) => Ok(Some(WsConnection { in_rx, out_tx })),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "WebSocket upgrade closed before handshake completed",
-            )),
-        }
+        let _ = self.reply.send(ReplyKind::WebSocket(bridge_tx));
+        bridge_rx.blocking_recv().map(Some).map_err(|_| io::Error::new(
+            io::ErrorKind::BrokenPipe, "WebSocket upgrade closed before handshake completed",
+        ))
     }
 }
 
-async fn bridge_ws(mut ws: WebSocket, tx: oneshot::Sender<WsChannels>) {
+async fn bridge_ws(mut ws: WebSocket, tx: oneshot::Sender<WsConnection>) {
     let (in_tx, in_rx) = mpsc::channel(WS_CHANNEL_CAPACITY);
     let (out_tx, mut out_rx) = mpsc::channel::<(u8, Vec<u8>)>(WS_CHANNEL_CAPACITY);
-    if tx.send((in_rx, out_tx)).is_err() {
+    if tx.send(WsConnection { in_rx, out_tx }).is_err() {
         return;
     }
-    loop {
+    let error = loop {
         tokio::select! {
             incoming = ws.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if in_tx.send(Ok((0x1, text.as_bytes().to_vec()))).await.is_err() { break; }
-                    }
-                    Some(Ok(Message::Binary(bin))) => {
-                        if in_tx.send(Ok((0x2, bin.to_vec()))).await.is_err() { break; }
-                    }
-                    Some(Ok(Message::Ping(_))) => {}
-                    Some(Ok(Message::Pong(p))) => {
-                        if in_tx.send(Ok((0xA, p.to_vec()))).await.is_err() { break; }
-                    }
-                    Some(Ok(Message::Close(_))) | None => {
-                        let _ = in_tx.send(Ok((0x8, Vec::new()))).await;
-                        break;
-                    }
-                    Some(Err(err)) => {
-                        let _ = in_tx.send(Err(io::Error::other(err.to_string()))).await;
-                        break;
-                    }
-                }
+                let frame = match incoming {
+                    Some(Ok(Message::Text(text))) => (0x1, text.as_bytes().to_vec()),
+                    Some(Ok(Message::Binary(bin))) => (0x2, bin.to_vec()),
+                    Some(Ok(Message::Ping(_))) => continue,
+                    Some(Ok(Message::Pong(p))) => (0xA, p.to_vec()),
+                    Some(Ok(Message::Close(frame))) => (0x8, frame.map(|f| format!("{} {}", f.code, f.reason).into_bytes()).unwrap_or_default()),
+                    Some(Err(err)) => break err,
+                    None => return,
+                };
+                let closing = frame.0 == 0x8;
+                if in_tx.send(Ok(frame)).await.is_err() || closing { return; }
             }
             outgoing = out_rx.recv() => {
-                let Some((opcode, data)) = outgoing else { break };
-                let msg = match opcode {
-                    0x1 => match Utf8Bytes::try_from(data) {
-                        Ok(text) => Message::Text(text),
-                        Err(_) => continue,
+                let msg = match outgoing {
+                    Some((0x1, data)) => {
+                        let Ok(text) = Utf8Bytes::try_from(data) else { continue };
+                        Message::Text(text)
                     },
-                    0x2 => Message::Binary(Bytes::from(data)),
-                    0x9 => Message::Ping(Bytes::from(data)),
-                    0x8 => {
+                    Some((0x2, data)) => Message::Binary(Bytes::from(data)),
+                    Some((0x9, data)) => Message::Ping(Bytes::from(data)),
+                    Some((0x8, _)) | None => {
                         let _ = ws.send(Message::Close(None)).await;
-                        break;
+                        return;
                     }
                     _ => continue,
                 };
-                if ws.send(msg).await.is_err() {
-                    break;
-                }
+                if let Err(err) = ws.send(msg).await { break err; }
             }
         }
-    }
+    };
+    drop(out_rx);
+    let _ = in_tx.send(Err(io::Error::other(format!("Browser WebSocket: {error}")))).await;
 }
 
 enum Dispatch {
@@ -463,12 +407,8 @@ enum Dispatch {
     },
 }
 
-struct ServerInner {
-    dispatch: Dispatch,
-}
-
 async fn handle_axum(
-    State(inner): State<Arc<ServerInner>>,
+    State(inner): State<Arc<Dispatch>>,
     req: axum::extract::Request,
 ) -> axum::response::Response {
     let (mut parts, body) = req.into_parts();
@@ -505,10 +445,10 @@ async fn handle_axum(
         url,
         headers,
         body: io::Cursor::new(body_bytes),
-        reply: Some(reply_tx),
+        reply: reply_tx,
         ws_available: ws.is_some(),
     };
-    match &inner.dispatch {
+    match inner.as_ref() {
         Dispatch::Handler(handler) => {
             let handler = Arc::clone(handler);
             runtime().spawn_blocking(move || handler(request));
@@ -522,19 +462,6 @@ async fn handle_axum(
     }
     match reply_rx.await {
         Ok(ReplyKind::Response(response)) => response.into_axum(),
-        Ok(ReplyKind::Stream { status, headers, rx }) => {
-            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
-            let mut map = HeaderMap::new();
-            for (k, v) in headers {
-                if let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                ) {
-                    map.append(name, val);
-                }
-            }
-            (status, map, Body::new(ChannelBody(rx))).into_response()
-        }
         Ok(ReplyKind::WebSocket(bridge_tx)) => match ws {
             Some(upgrade) => upgrade.on_upgrade(move |socket| bridge_ws(socket, bridge_tx)),
             None => StatusCode::BAD_REQUEST.into_response(),
@@ -545,80 +472,23 @@ async fn handle_axum(
 
 pub(crate) struct Server {
     addr: SocketAddr,
-    inner: Arc<ServerInner>,
-    shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    inner: Arc<Dispatch>,
+    // Dropping the last server closes the channel and wakes graceful shutdown.
+    _shutdown: oneshot::Sender<()>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         self.unblock();
-        if let Ok(mut guard) = self.shutdown.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
-        }
     }
 }
 
 impl Server {
-    fn start_listener(std_listener: TcpListener, dispatch: Dispatch) -> io::Result<Self> {
+    fn start_listener(std_listener: TcpListener, dispatch: Dispatch) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)> {
         std_listener.set_nonblocking(true)?;
         let addr = std_listener.local_addr()?;
-        let inner = Arc::new(ServerInner { dispatch });
+        let inner = Arc::new(dispatch);
         let router = Router::new().fallback(any(handle_axum)).with_state(Arc::clone(&inner));
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let rt = runtime();
-        let _guard = rt.enter();
-        let listener = tokio::net::TcpListener::from_std(std_listener)?;
-        rt.spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-        });
-        Ok(Self {
-            addr,
-            inner,
-            shutdown: Mutex::new(Some(shutdown_tx)),
-        })
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn http(bind: impl ToSocketAddrs) -> io::Result<Self> {
-        let std_listener = TcpListener::bind(bind)?;
-        Self::from_listener(std_listener, None)
-    }
-
-    pub(crate) fn from_listener(listener: TcpListener, _config: Option<()>) -> io::Result<Self> {
-        Self::start_listener(
-            listener,
-            Dispatch::Queue {
-                items: Mutex::new(VecDeque::new()),
-                ready: Condvar::new(),
-                closed: AtomicBool::new(false),
-            },
-        )
-    }
-
-    /// Runs `handler` per incoming HTTP/SSE/WebSocket request on Tokio's blocking pool while
-    /// keeping idle HTTP/1.1 keep-alive connections asynchronous with zero blocked threads.
-    pub(crate) fn serve_with<F>(
-        bind: impl ToSocketAddrs,
-        handler: F,
-    ) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)>
-    where
-        F: Fn(Request) + Send + Sync + 'static,
-    {
-        let std_listener = TcpListener::bind(bind)?;
-        std_listener.set_nonblocking(true)?;
-        let addr = std_listener.local_addr()?;
-        let inner = Arc::new(ServerInner {
-            dispatch: Dispatch::Handler(Arc::new(handler)),
-        });
-        let router = Router::new()
-            .fallback(any(handle_axum))
-            .with_state(Arc::clone(&inner));
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let rt = runtime();
@@ -632,14 +502,36 @@ impl Server {
                 .await;
             let _ = done_tx.send(());
         });
-        Ok((
-            Self {
-                addr,
-                inner,
-                shutdown: Mutex::new(Some(shutdown_tx)),
+        Ok((Self { addr, inner, _shutdown: shutdown_tx }, done_rx))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn http(bind: impl ToSocketAddrs) -> io::Result<Self> {
+        let std_listener = TcpListener::bind(bind)?;
+        Self::from_listener(std_listener, None)
+    }
+
+    pub(crate) fn from_listener(listener: TcpListener, _config: Option<()>) -> io::Result<Self> {
+        Self::start_listener(
+            listener,
+            Dispatch::Queue {
+                items: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+                closed: AtomicBool::new(false),
             },
-            done_rx,
-        ))
+        ).map(|(server, _)| server)
+    }
+
+    /// Runs `handler` per incoming HTTP/SSE/WebSocket request on Tokio's blocking pool while
+    /// keeping idle HTTP/1.1 keep-alive connections asynchronous with zero blocked threads.
+    pub(crate) fn serve_with<F>(
+        bind: impl ToSocketAddrs,
+        handler: F,
+    ) -> io::Result<(Self, std::sync::mpsc::Receiver<()>)>
+    where
+        F: Fn(Request) + Send + Sync + 'static,
+    {
+        Self::start_listener(TcpListener::bind(bind)?, Dispatch::Handler(Arc::new(handler)))
     }
 
     pub(crate) fn server_addr(&self) -> ListenAddr {
@@ -647,7 +539,7 @@ impl Server {
     }
 
     pub(crate) fn unblock(&self) {
-        if let Dispatch::Queue { items, ready, closed } = &self.inner.dispatch {
+        if let Dispatch::Queue { items, ready, closed } = self.inner.as_ref() {
             closed.store(true, Ordering::SeqCst);
             if let Ok(_guard) = items.lock() {
                 ready.notify_all();
@@ -655,61 +547,37 @@ impl Server {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn incoming_requests(&self) -> impl Iterator<Item = Request> + '_ {
         std::iter::from_fn(move || self.recv().ok())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn try_recv(&self) -> io::Result<Option<Request>> {
         self.recv_timeout(Duration::ZERO)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn recv(&self) -> io::Result<Request> {
-        let Dispatch::Queue { items, ready, closed } = &self.inner.dispatch else {
-            return Err(io::Error::other("Server is in callback mode"));
-        };
-        let mut guard = items.lock().map_err(|_| io::Error::other("Server queue poisoned"))?;
-        loop {
-            if let Some(req) = guard.pop_front() {
-                return Ok(req);
-            }
-            if closed.load(Ordering::SeqCst) {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "server unblocked"));
-            }
-            guard = ready.wait(guard).map_err(|_| io::Error::other("Server queue poisoned"))?;
-        }
+        self.receive(None)?.ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "server unblocked"))
     }
 
     pub(crate) fn recv_timeout(&self, timeout: Duration) -> io::Result<Option<Request>> {
-        let Dispatch::Queue { items, ready, closed } = &self.inner.dispatch else {
+        self.receive(Some(timeout))
+    }
+
+    fn receive(&self, timeout: Option<Duration>) -> io::Result<Option<Request>> {
+        let Dispatch::Queue { items, ready, closed } = self.inner.as_ref() else {
             return Err(io::Error::other("Server is in callback mode"));
         };
-        let deadline = Instant::now() + timeout;
-        let mut guard = items.lock().map_err(|_| io::Error::other("Server queue poisoned"))?;
-        loop {
-            if let Some(req) = guard.pop_front() {
-                return Ok(Some(req));
-            }
-            if closed.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            let (next, result) = ready
-                .wait_timeout(guard, remaining)
-                .map_err(|_| io::Error::other("Server queue poisoned"))?;
-            guard = next;
-            if let Some(req) = guard.pop_front() {
-                return Ok(Some(req));
-            }
-            if result.timed_out() {
-                return Ok(None);
-            }
-        }
+        let poisoned = || io::Error::other("Server queue poisoned");
+        let guard = items.lock().map_err(|_| poisoned())?;
+        let waiting = |queue: &mut VecDeque<Request>| queue.is_empty() && !closed.load(Ordering::SeqCst);
+        let mut queue = match timeout {
+            Some(limit) => ready.wait_timeout_while(guard, limit, waiting).map_err(|_| poisoned())?.0,
+            None => ready.wait_while(guard, waiting).map_err(|_| poisoned())?,
+        };
+        Ok(queue.pop_front())
     }
 }
 
@@ -777,6 +645,8 @@ mod tests {
         std::thread::spawn(move || {
             let req = srv.recv().unwrap();
             let mut ws = req.upgrade_ws().unwrap().expect("websocket upgrade");
+            ws.send(0x9, &[]).unwrap();
+            assert_eq!(ws.recv().unwrap(), Some((0xA, vec![])));
             while let Some((opcode, data)) = ws.recv().unwrap() {
                 if opcode == 0x8 {
                     break;
@@ -803,6 +673,10 @@ mod tests {
         let handshake = String::from_utf8_lossy(&head);
         assert!(handshake.starts_with("HTTP/1.1 101"), "{handshake}");
         assert!(handshake.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        let mut ping = [0; 2];
+        stream.read_exact(&mut ping).unwrap();
+        assert_eq!(ping, [0x89, 0]);
+        stream.write_all(&[0x8A, 0x80, 1, 2, 3, 4]).unwrap();
 
         // Send masked text frame "hi" and binary frame [1,2,3] and verify unmasked server echoes.
         for (opcode, payload) in [(0x81u8, b"hi".as_slice()), (0x82u8, b"\x01\x02\x03".as_slice())] {

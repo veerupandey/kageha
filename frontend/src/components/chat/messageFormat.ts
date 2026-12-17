@@ -180,6 +180,8 @@ export function classifySystemNotice(message: ChatMessage): ClassifiedNotice | n
   return null;
 }
 
+export const INTERRUPTED_TURN = "Interrupted before finishing.";
+
 /** Keep historical recovery instructions out of the answer. */
 export function formatTurnError(raw: string, context: {
   failure_code?: string | null; failure_detail?: string | null; result_status?: string;
@@ -190,7 +192,7 @@ export function formatTurnError(raw: string, context: {
   const evidence = [context.failure_code, context.failure_detail, context.result_status, raw, tool?.error_preview];
   const categories: [RegExp, string][] = [
     [/cancelled|canceled|aborted by (?:the )?user/i, "Cancelled"],
-    [/interrupted|waiting_input/i, "Interrupted before finishing."],
+    [/runtime_disconnected|interrupted|waiting_input/i, INTERRUPTED_TURN],
     [/input.limit|context.limit|token.limit|exceeds.*limit/i, "Context · Input limit reached"],
     [/budget|step.limit|deadline|time.?out|time allowed/i, "Budget · Request limit reached"],
     [/auth|credential|api.key|\b40[13]\b|lost access/i, "Provider/auth · Access unavailable"],
