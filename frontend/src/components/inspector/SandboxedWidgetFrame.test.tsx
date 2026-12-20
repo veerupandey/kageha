@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { api } from "../../lib/api";
 import { useAppStore } from "../../store/appStore";
 import { SandboxedWidgetFrame, localMediaRefs } from "./SandboxedWidgetFrame";
@@ -225,27 +225,6 @@ describe("SandboxedWidgetFrame & A2UI layouts", () => {
     expect(monthly.derivedStartDate).toMatch(/^\d{4}-\d{2}-15$/);
   });
 
-  it("surfaces widget script errors from iframe bridge cleanly", () => {
-    useAppStore.setState({ activeSessionId: "s1", theme: "dark" });
-    render(
-      <SandboxedWidgetFrame
-        block={{ id: "err-w", type: "html", title: "BrokenWidget", data: { html: "<div/>" } }}
-        html="<div/>"
-        sessionId="s1"
-        version={1}
-      />,
-    );
-    const frame = screen.getByTitle("BrokenWidget") as HTMLIFrameElement;
-    const source = {} as MessageEventSource;
-    Object.defineProperty(frame, "contentWindow", { value: source, configurable: true });
-    act(() => {
-      window.dispatchEvent(
-        new MessageEvent("message", { source, data: { type: "kageha:error", message: "ReferenceError: foo is not defined" } }),
-      );
-    });
-    expect(screen.getByRole("alert").textContent).toContain("ReferenceError: foo is not defined");
-  });
-
   it("resolves workspace-prefixed artifacts and relative Markdown images in FilesInspector", async () => {
     vi.spyOn(api, "listSessionFiles").mockResolvedValue({
       files: [{ path: "workspace/outputs/report.md", name: "report.md", mime: "text/markdown" }],
@@ -253,18 +232,69 @@ describe("SandboxedWidgetFrame & A2UI layouts", () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response("![Chart](chart.png)", { headers: { "Content-Type": "text/markdown" } }),
     );
-    useAppStore.setState({
-      activeSessionId: "s1",
-      selectedFilePath: "outputs/report.md",
-      selectedFileLine: null,
-      artifactVersion: 1,
-    });
+    useAppStore.setState({ activeSessionId: "s1", selectedFilePath: "outputs/report.md", selectedFileLine: null, artifactVersion: 1 });
     render(<FilesInspector />);
     const img = await screen.findByRole("img", { name: "Chart" }) as HTMLImageElement;
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/sessions/s1/files/workspace/outputs/report.md",
-      expect.anything(),
-    );
+    expect(fetchMock).toHaveBeenCalledWith("/api/sessions/s1/files/workspace/outputs/report.md", expect.anything());
     expect(img.getAttribute("src")).toBe("/api/sessions/s1/files/workspace/outputs/chart.png");
+  });
+
+  it("enforces strict CSP on bound widgets, surfaces script errors, flushes saveState on unmount, routes LivingDesk state, and blocks readOnly writes", async () => {
+    const attachBridge = (frame: HTMLIFrameElement) => {
+      const postMessage = vi.fn();
+      const source = { postMessage } as unknown as MessageEventSource;
+      Object.defineProperty(frame, "contentWindow", { value: source, configurable: true });
+      return { postMessage, emit: (data: unknown) => act(() => { window.dispatchEvent(new MessageEvent("message", { source, data })); }) };
+    };
+    const saveState = vi.spyOn(api, "saveCanvasState").mockResolvedValue({ ok: true, blockId: "calc" });
+    const saveSurface = vi.spyOn(api, "saveSurfaceState").mockResolvedValue({ ok: true, blockId: "calc" });
+    const getBindings = vi.spyOn(api, "getCanvasBindings").mockResolvedValue({ ok: true, data: { metrics: { revenue: 42000 } } });
+    const sendMessage = vi.fn().mockResolvedValue(true);
+    useAppStore.setState({ activeSessionId: "s1", theme: "dark", sendMessage });
+
+    const { unmount } = render(
+      <SandboxedWidgetFrame
+        block={{ id: "calc", type: "html", title: "Revenue Calc", data: { html: "<p>Calc</p>", bindings: [{ key: "metrics", kind: "file", path: "outputs/metrics.json" }] } }}
+        html="<p>Calc</p>" sessionId="s1" version={1}
+      />,
+    );
+    const frame = screen.getByTitle("Revenue Calc") as HTMLIFrameElement;
+    expect(frame.srcdoc).toContain("kageha:save-state");
+    expect(frame.srcdoc).toContain("kageha:data");
+    expect(frame.srcdoc).not.toContain("img-src data: blob: https:");
+    const bridge = attachBridge(frame);
+
+    fireEvent.load(frame);
+    await waitFor(() => expect(getBindings).toHaveBeenCalledWith("s1", "calc", undefined, expect.any(AbortSignal)));
+    await waitFor(() => expect(bridge.postMessage).toHaveBeenCalledWith({ type: "kageha:data", data: { metrics: { revenue: 42000 } } }, "*"));
+
+    bridge.emit({ type: "kageha:error", message: "ReferenceError: foo is not defined", line: 12, col: 4 });
+    expect(screen.getByRole("alert").textContent).toContain("ReferenceError: foo is not defined");
+    fireEvent.click(await screen.findByRole("button", { name: /Fix with Kageha/i }));
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledWith(expect.stringContaining('canvas(action:"inspect")'), { sessionId: "s1" }));
+    await screen.findByRole("button", { name: /Repair requested/i });
+
+    bridge.emit({ type: "kageha:save-state", state: { rate: 5.5 } });
+    unmount();
+    expect(saveState).toHaveBeenCalledWith("s1", { blockId: "calc", state: { rate: 5.5 }, expectedVersion: 1 });
+
+    const surfaceView = render(
+      <SandboxedWidgetFrame block={{ id: "calc", type: "html", title: "Pinned Calc", data: { html: "<p>P</p>" } }} html="<p>P</p>" sessionId="s1" surfaceId="app-123" version={2} />,
+    );
+    attachBridge(screen.getByTitle("Pinned Calc") as HTMLIFrameElement).emit({ type: "kageha:save-state", state: { tab: "annual" } });
+    surfaceView.unmount();
+    expect(saveSurface).toHaveBeenCalledWith("app-123", { blockId: "calc", state: { tab: "annual" }, expectedVersion: 2 });
+
+    saveState.mockClear(); getBindings.mockClear();
+    const roView = render(
+      <SandboxedWidgetFrame block={{ id: "calc", type: "html", title: "Old Rev", data: { html: "<p>Old</p>", bindings: [{ key: "m", kind: "file", path: "a.json" }] } }} html="<p>Old</p>" sessionId="s1" version={1} readOnly />,
+    );
+    const roFrame = screen.getByTitle("Old Rev") as HTMLIFrameElement;
+    const roBridge = attachBridge(roFrame);
+    fireEvent.load(roFrame);
+    roBridge.emit({ type: "kageha:save-state", state: { hacked: true } });
+    roView.unmount();
+    expect(saveState).not.toHaveBeenCalled();
+    expect(getBindings).not.toHaveBeenCalled();
   });
 });

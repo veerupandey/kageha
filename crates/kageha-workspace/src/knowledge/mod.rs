@@ -2,6 +2,7 @@
 //! portable types; this library has no WebUI, database or vendor dependency.
 pub mod scope;
 pub mod store;
+pub mod sync;
 use kageha_core::contracts::execution::Control;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +17,8 @@ pub struct Chunk {
     pub heading: String,
     #[serde(default)]
     pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
@@ -27,7 +30,7 @@ pub struct Document {
     #[serde(default)]
     pub tombstone: bool,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hit {
     pub document_id: String,
     pub chunk_id: String,
@@ -35,6 +38,8 @@ pub struct Hit {
     pub sha256: String,
     pub text: String,
     pub heading: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     pub score: f64,
 }
 pub trait Retriever {
@@ -49,7 +54,20 @@ pub trait Retriever {
 }
 pub struct Lexical;
 pub fn capabilities() -> serde_json::Value {
-    serde_json::json!({"engine":"rust-lexical","lexical_search":true,"semantic_search":false,"citations":true,"vendor_indexes_imported":false})
+    let semantic_ready = crate::embedder::EmbeddingConfig::from_env_or_models_yaml()
+        .ok()
+        .flatten()
+        .is_some();
+    serde_json::json!({
+        "engine": if semantic_ready { "rust-hybrid" } else { "rust-lexical" },
+        "lexical_search": true,
+        "semantic_search": semantic_ready,
+        "hybrid_rrf": semantic_ready,
+        "citations": true,
+        "binary_extraction": true,
+        "supported_extensions": crate::documents::supported_extensions(),
+        "vendor_indexes_imported": false
+    })
 }
 fn tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
@@ -150,6 +168,7 @@ impl Retriever for Lexical {
                     sha256: doc.sha256.clone(),
                     text: chunk.text.chars().take(4000).collect(),
                     heading: chunk.heading.clone(),
+                    location: chunk.location.clone(),
                     score,
                 });
             }
@@ -180,6 +199,7 @@ mod tests {
                 text: text.into(),
                 heading: "Runbook".into(),
                 parent_id: None,
+                location: None,
             }],
             tombstone: false,
         }
@@ -277,6 +297,7 @@ pub fn chunks_from_text(sha256: &str, text: &str) -> io::Result<Vec<Chunk>> {
             text,
             heading: String::new(),
             parent_id: None,
+            location: None,
         });
     }
     Ok(chunks)
@@ -341,6 +362,50 @@ pub fn chunk_document(sha256: &str, text: &str, mode: &str) -> io::Result<Vec<Ch
         }
     }
     Ok(chunks)
+}
+
+pub fn prepare_source(name: &str, bytes: &[u8], mime: &str, chunking: &str) -> io::Result<store::PreparedSource> {
+    use sha2::{Digest, Sha256};
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    let suffix = std::path::Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let failed = |ver: &str, err: io::Error| {
+        let msg = err.to_string();
+        let status = if msg.contains("image-only PDF") || msg.contains("no extractable text") { "unextractable" } else { "failed" };
+        store::PreparedSource { sha256: sha256.clone(), mime: mime.into(), extractor_version: ver.into(), index_status: status.into(), extraction_error: Some(msg), chunks: Vec::new() }
+    };
+    if crate::documents::is_plain_text(name) {
+        let text = std::str::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Text knowledge must be UTF-8"))?;
+        return Ok(store::PreparedSource { sha256: sha256.clone(), mime: mime.into(), extractor_version: "text-v2".into(), index_status: "indexed".into(), extraction_error: None, chunks: chunk_document(&sha256, text, chunking)? });
+    }
+    if crate::documents::is_markup_source(name) {
+        let _ = std::str::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Markup knowledge must be UTF-8"))?;
+        return Ok(match crate::documents::extract_bytes(bytes, &suffix) {
+            Ok(extracted) => store::PreparedSource { sha256: sha256.clone(), mime: mime.into(), extractor_version: "markup-v2".into(), index_status: "indexed".into(), extraction_error: None, chunks: chunk_document(&sha256, &extracted, chunking)? },
+            Err(err) => failed("markup-v2", err),
+        });
+    }
+    if crate::documents::is_binary_source(name) {
+        return Ok(match crate::documents::extract_sections_bytes(bytes, &suffix) {
+            Ok(sections) => {
+                let mut chunks = Vec::new();
+                for (si, sec) in sections.into_iter().enumerate() {
+                    let parent = format!("{sha256}:sec:{si}");
+                    for (pi, ch) in chunk_document(&sha256, &sec.text, chunking)?.into_iter().enumerate() {
+                        let heading = match (sec.heading.is_empty(), ch.heading.is_empty()) {
+                            (true, _) => ch.heading, (false, true) => sec.heading.clone(),
+                            (false, false) => format!("{} / {}", sec.heading, ch.heading),
+                        };
+                        chunks.push(Chunk { id: format!("{parent}:{pi}"), text: ch.text, heading, parent_id: Some(parent.clone()), location: sec.location.clone() });
+                        if chunks.len() > 512 { return Err(io::Error::other("Extracted document requires too many chunks")); }
+                    }
+                }
+                let ok = !chunks.is_empty();
+                store::PreparedSource { sha256, mime: mime.into(), extractor_version: crate::documents::EXTRACTOR_VERSION.into(), index_status: if ok { "indexed" } else { "failed" }.into(), extraction_error: (!ok).then(|| "Document produced no searchable chunks".into()), chunks }
+            }
+            Err(err) => failed(crate::documents::EXTRACTOR_VERSION, err),
+        });
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "Unsupported knowledge document format"))
 }
 #[cfg(test)]
 mod hierarchy_tests {

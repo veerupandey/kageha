@@ -130,7 +130,7 @@ For a public disk image, check out the release tag on the signing Mac. Put the A
 scripts/package_macos_app.sh \
   --archive dist/kageha-macos-arm64.tar.gz \
   --output dist/macos-distribution \
-  --version 0.2.1 \
+  --version 0.3.0 \
   --notarize \
   --qualified-sha256 "$(node -p 'require("./dist/browser-qualification.json").archiveSha256')"
 ```

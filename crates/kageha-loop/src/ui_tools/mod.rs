@@ -59,8 +59,8 @@ pub(crate) fn model_status_detail(fallback: bool, backoff_seconds: Option<u64>) 
 
 fn scheduled_tool(name: &str) -> bool {
     // Scheduled jobs run autonomously with shell, browser, computer, MCP, files, and subagents;
-    // only interactive-only UI canvas/workspace mutations are excluded.
-    !matches!(name, "canvas" | "ui")
+    // exclude interactive UI changes and creation of further event triggers.
+    !matches!(name, "canvas" | "ui" | "event_trigger")
 }
 
 /// Largest full result kept for a tool card; the runtime's transport allowance.
@@ -159,6 +159,8 @@ pub(crate) const CAPABILITIES: &[CapabilitySpec] = &[
     effect("skill_author", Effect::Action),
     effect("mcp_manage", Effect::Action),
     effect("scheduled_jobs", Effect::Action),
+    effect("event_trigger", Effect::Action),
+    live_read("workspace_recall"),
     // Preview stages pinned package bytes; installation mutates the host registry.
     // Neither action is replayed automatically.
     effect("plugin_preview", Effect::Action),
@@ -271,6 +273,13 @@ impl native_chat::ToolHost for Tools<'_> {
         crate::ui_persistence::snapshot(&db, &scope).ok()
     }
     fn reserve_model_attempt(&self, model_hint: &str, est_tokens: u64) -> io::Result<Option<(String, Option<(f64, u32)>)>> {
+        crate::ui_pause::wait(self.db,self.cancel)?;
+        if let Ok(db)=self.db.lock() {
+            if crate::ui_execution_policy::attempts(&db,self.turn)>=4 {
+                return Err(io::Error::other(kageha_core::contracts::request_budget::BudgetExceeded::new(
+                    "The same operation failed four times without a changed result. Progress has been saved.")));
+            }
+        }
         let kind = if self.scheduled { "scheduled" } else if self.depth > 0 { "worker" } else { "direct" };
         let model = if model_hint.is_empty() { self.providers.first().map(|p| p.model.as_str()).unwrap_or("") } else { model_hint };
         let key = crate::ui_usage_allowance::next_attempt_key(self.turn);
@@ -308,6 +317,9 @@ impl native_chat::ToolHost for Tools<'_> {
     fn meter_context(&self) -> Option<String> {
         let mut parts = Vec::new();
         if let Ok(connection) = self.db.lock() {
+            if crate::ui_execution_policy::attempts(&connection,self.turn)>=2 {
+                parts.push("Repeated failure. Check the evidence and change method or report the blocker. Do not repeat an uncertain action.".to_owned());
+            }
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -471,6 +483,7 @@ impl native_chat::ToolHost for Tools<'_> {
         }
     }
     fn before_tool(&self, call:&kageha_runtime::execution::ToolCall, control:&kageha_runtime::execution::Control<'_>)->io::Result<()> {
+        crate::ui_pause::wait(self.db,control.cancelled)?;
         control.check()?;
         if call.name == "agent_handoff_apply" {
             crate::ui_handoff::require_applicable(self.db,self.chat,call.arguments["preview_id"].as_str().unwrap_or(""))?;
@@ -482,7 +495,13 @@ impl native_chat::ToolHost for Tools<'_> {
     fn read_cache_for_search(&self, call: &kageha_runtime::execution::ToolCall, route: &str) -> crate::ui_read_cache::Plan {
         self.read_cache_plan_with_route(call, route)
     }
-    fn tool_outcome(&self,call:&kageha_runtime::execution::ToolCall,result:&io::Result<String>)->Option<kageha_core::contracts::execution::ToolOutcome> {crate::ui_tool_outcomes::classify(self,call,result)}
+    fn tool_outcome(&self,call:&kageha_runtime::execution::ToolCall,result:&io::Result<String>)->Option<kageha_core::contracts::execution::ToolOutcome> {
+        let outcome=crate::ui_tool_outcomes::classify(self,call,result)?;
+        if let Ok(db)=self.db.lock() {
+            let _=crate::ui_execution_policy::observe(&db,self.turn,call,&outcome);
+        }
+        Some(outcome)
+    }
     fn spill_output(&self,call:&kageha_runtime::execution::ToolCall,content:&str)->Option<String> {
         // A spill failure (for example a full disk) leaves the result to the runtime's cap.
         let workspace=ui_workspace::open_for_chat(self.db,self.chat).ok()?;
@@ -500,7 +519,7 @@ impl native_chat::ToolHost for Tools<'_> {
     /// routes it by prefix, such as a direct MCP tool id from an old transcript. Any
     /// other name is unknown, so the runtime returns `invalid_tool_call` (Requirement 10.4).
     fn accepts_unlisted(&self,name:&str)->Option<bool> {
-        Some(dispatches_unlisted(name) && (!matches!(name, "canvas" | "ui") || self.canvas_allowed()) && self.scheduled_tool_allowed(name))
+        Some(dispatches_unlisted(name) && (!matches!(name, "canvas" | "ui" | "event_trigger") || self.canvas_allowed()) && self.scheduled_tool_allowed(name))
     }
 
     fn dispatch_access(

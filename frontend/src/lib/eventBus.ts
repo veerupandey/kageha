@@ -96,6 +96,7 @@ class GlobalEventBus {
       "job_changed",
       "notification",
       "config_changed",
+      "overlay_update",
     ];
     for (const kind of kinds) {
       es.addEventListener(kind, handleEvent as EventListener);

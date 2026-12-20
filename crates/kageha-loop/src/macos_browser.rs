@@ -5,10 +5,14 @@
 //! select/close tabs, take snapshots and window screenshots, and run JS/DOM input in
 //! Safari, Chrome, Comet, Brave, Arc, Edge, Vivaldi, or Opera without needing a debug port.
 use kageha_execution::browser_client::profiles::AppleScriptDialect;
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(any(target_os = "macos", test))]
+use serde_json::json;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
 
 #[cfg(target_os = "macos")]
 use std::{
@@ -307,12 +311,14 @@ if (req.action === 'status' || (req.action === 'tab' && req.tab_op === 'list')) 
 JSON.stringify(Object.assign({ mode: req.browser_id, transport: 'applescript' }, response));
 "#;
 
+#[cfg(any(target_os = "macos", test))]
 fn input_field<'a>(value: &'a Value, operation: &str, key: &str) -> io::Result<&'a str> {
     value[key].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
         format!("{operation} requires {key}")))
 }
 
-pub(crate) fn build_input_expression(input: &Value) -> io::Result<String> {
+#[cfg(any(target_os = "macos", test))]
+fn build_input_expression(input: &Value) -> io::Result<String> {
     let resolver = |target: &str| -> String {
         let encoded = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
         format!(

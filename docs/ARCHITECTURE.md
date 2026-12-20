@@ -53,6 +53,7 @@ flowchart LR
     AppShell --> Sidebar
     AppShell --> ThreadView
     AppShell --> RightInspector
+    AppShell --> SpatialOverlay
     AppShell --> CommandPalette
     AppShell --> ImageLightbox
     ThreadView --> MessageList
@@ -66,9 +67,13 @@ flowchart LR
 ```
 
 The React SPA uses Vite, TypeScript and Tailwind CSS. The Zustand store consumes
-SSE events for live conversation and inspector updates. `Composer` owns text,
-attachments, voice and recipient/model controls; `CommandPalette` handles command
-search. `RightInspector` hosts files, Canvas, browser/desktop, agents and previews.
+SSE events for live conversation, Agent Echo highlights, and inspector updates.
+`Composer` owns text, attachments, Point/Link spatial chips, Live voice, execution
+mode, and recipient/model controls; `SpatialOverlay` renders whole-UI hover tags,
+drag-to-link edge-docked S-curve beams, and Agent Echo ripples; `CommandPalette`
+handles commands and unified recall; `RightInspector` hosts files, interactive
+Canvas (Freeform layout, Draw-Back sketching, 1 Hz live bindings, Living Apps),
+browser/desktop, agents, and previews.
 
 ## Key Flows
 
@@ -138,17 +143,21 @@ is accepted only if the core tools plus a script can't do the same job):
 |---|---|---|
 | Turn driver | `kageha-runtime` (`execution.rs`, `turn.rs`, `recovery.rs`) | Model call, tool batch, completion check, repeat. Context assembly, bounded retries and restart recovery. No database or UI code. |
 | Host | `kageha-loop` | Tools, evidence, artifacts, approvals, checkpoints, events. |
-| Tool registry | `kageha-loop/src/ui_tools.rs` | Fixed tool list and the Capability_Registry (`CAPABILITIES`: effect, provable outcome kinds, cacheable). |
-| Outcome contract and gate | `kageha-workflow::completion`, `kageha-loop/src/ui_task_completion.rs` | Required outcomes, amendments, blockers, receipt and artifact checks, gate status. |
+| Tool registry | `kageha-loop/src/ui_tools/` (`mod.rs`, `catalog.rs`, `dispatch.rs`) | Fixed tool list and the Capability_Registry (`CAPABILITIES`: effect, provable outcome kinds, cacheable). |
+| Outcome contract and gate | `kageha-runtime`, `kageha-loop/src/ui_tool_outcomes.rs` | Required outcomes, blockers, receipt and artifact checks, gate status. |
 | Task workspace | `kageha-workspace/src/task.rs`, `kageha-loop/src/ui_workspace.rs` | Per-chat directory, path confinement, manifest, artifact registration. |
+| Living Knowledge Base | `kageha-workspace/src/knowledge/`, `kageha-loop/src/ui_knowledge.rs` | Multi-format document extraction, hybrid BM25 + semantic RRF retrieval, live reads, folder/URL auto-resync. |
+| Interactive Canvas & Spatial UX | `kageha-loop/src/ui_canvas.rs`, `frontend/src/components/inspector/CanvasInspector.tsx`, `SpatialOverlay.tsx` | Sandboxed widgets, 1 Hz local bindings, Freeform CAS layout, Draw-Back sketching, pinned apps, Point/Link/Agent Echo. |
+| Native Desktop HUD & AR Visor | `kageha-loop/src/ui_overlay.rs`, `kageha-computer` (`native/linux_overlay.c` + macOS overlay) | Opt-in transparent click-through HUD sketches, reticles, callouts, window-pinned AR scenes, and Live voice captions. |
+| Persistent execution & Triggers | `kageha-loop/src/ui_persistence.rs`, `ui_triggers.rs`, `ui_recall.rs` | Durable budgets, pause/resume, overnight checkpoint recovery, file/KB event triggers, and unified `Cmd+K` recall. |
 | Shell | `kageha-workspace/src/shell.rs` + `shell/`, `kageha-loop/src/ui_shell.rs` | Persistent sandboxed sessions, background jobs, escalation. |
 | Connector API | `kageha-loop/src/ui_connector_api.rs`, `kageha-workspace/src/api_cli.rs` | Read-only socket for scripts, and the `kageha` CLI shim. |
 | Read cache | `kageha-loop/src/ui_read_cache.rs` | Per-request cache of read-only results. |
 | Checkpoints and resume | `kageha-loop/src/ui_turn_checkpoints.rs`, `ui_turn_resume.rs` | Durable turn state, restart continuation, "Resume task". |
 | Supervisor | `kageha-loop/src/supervisor.rs`, `component_restarts.rs` | Health checks and restarts of helper processes. |
-| Model_Router | `kageha-loop/src/model_router.rs`, `kageha-agents/src/model_roles.rs`, `kageha-models/src/retry.rs` | Role chains, retries, fallback. |
-| Approval classes | `kageha-policy/src/classes.rs`, `kageha-loop/src/ui_approvals.rs` | Action classes and the allowlist. |
-| Learning | `kageha-learning`, `kageha-loop/src/ui_learning*.rs`, `ui_reflection.rs`, `ui_skill_promotion.rs`, `ui_skill_uses.rs`, `ui_learned_context.rs` | Run journal, failure index, lessons, learned skills, learned context, metrics. |
+| Model_Router | `kageha-loop/src/model_router.rs`, `kageha-core/src/agents/model_roles.rs`, `kageha-models/src/retry.rs` | Role chains, retries, provider-diversified fallback. |
+| Approval classes | `kageha-core/src/policy/classes.rs`, `kageha-loop/src/ui_approvals.rs` | Action classes and the allowlist. |
+| Skills & Plugins | `kageha-workspace/src/skills/`, `kageha-loop/src/ui_skills.rs`, `ui_remote_skills.rs` | Local/remote skill registry, commit-pinned previews, and plugin adapters. |
 
 ### Turn data flow
 
@@ -447,7 +456,7 @@ chain when available. Completion and blocker checks use host evidence directly.
   preserve prompt-cache prefixes and record cached/fresh input coverage.
 ### Approval_Policy
 
-`kageha-policy::classes` maps a Host call to an action class and scope:
+`kageha_core::policy::classes` maps a Host call to an action class and scope:
 
 | Class | Default |
 |---|---|
@@ -466,68 +475,12 @@ Delegated workers inherit their owner's policy and allowlist and can't add
 entries. Receipts, the rule against re-sending uncertain actions and the
 browser submission guard are unchanged.
 
-### Learning
+### Knowledge, Canvas, HUD & Persistent Execution
 
-Storage: `$KAGEHA_HOME/learning.sqlite`, else `~/.kageha/learning.sqlite`. The
-Host calls the crate through `LearningPort`; the runtime doesn't depend on it.
-Learning work runs in the background and never fails a turn.
-
-- **Run_Journal.** `learn_runs` has one row per request (agent, task type,
-  status, model calls, cost, cached tokens, outcome statuses). `learn_events`
-  holds ordered entries (tools, shell commands, failures, repairs,
-  escalations, recoveries, gate decisions, lesson and skill uses), written from
-  events the Host already emits. Delegated workers write under the parent's
-  request id.
-- **Failure index** (`learn_failures`). Signature: `sha256(tool, error_code,
-  normalized message, os, arch)`, where paths, numbers, ids and URL paths are
-  normalized. When a failure is followed by success on the same operation, the
-  1–3 calls between are stored as a fix. A later matching failure gets
-  `known_fix {steps, successes, last_seen}` from the fix with the most
-  successes and a success ratio of at least 0.5.
-- **Reflection** (`ui_reflection.rs`). After the final answer, a queued worker
-  checks for observed failures, repairs, outcomes or verified shell work.
-  Routine answers and failures before any observed work skip the model call.
-  For eligible requests the worker sends a compact journal (at most 32 KB) to the planner chain (the executor
-  chain if no planner is set) and gets at most 5 lessons
-  `{task_type, trigger, action, evidence}`. Evidence references must exist and
-  text stays under 600 characters. A lesson is `active` if its run had a
-  verified outcome or repair, else `candidate`. Similar lessons of the same
-  task type merge (token Jaccard ≥ 0.8; no embedding model is wired yet), and a
-  candidate with 2 distinct supporting requests becomes active. Lessons belong
-  to the agent. Active `main` lessons are available across agents.
-  Reflection and skill promotion record their provider attempts, elapsed time
-  and reported token usage in `learning_usage` events.
-- **Learned skills** (`ui_skill_promotion.rs`). Reflection looks for shell
-  runs with exit code 0 of a workspace script (`python|python3|node|bash|sh
-  <path>`, `uv run <path>`) that produced verified evidence, at most 2 per
-  request. The planner drafts `SKILL.md`, the script and `test.sh`. The package
-  is copied into a fresh workspace and `bash test.sh` runs in the same sandbox
-  for up to 10 minutes. Only exit code 0 installs it in the skills registry
-  with source `learned` and emits `skill_learned`. A name used by a non-learned
-  skill gets the `-learned` suffix.
-- **Skill tracking.** Each `skill_read` is recorded in `learn_skill_uses`. At
-  request end a use succeeds if an outcome whose evidence came after the read
-  is verified (or, with no outcomes, the status is `verified` or
-  `not_required`). A skill with fewer than 6 successes in its last 10 uses is
-  `degraded`, no longer offered, and the previous passing revision becomes
-  active.
-- **Learned context.** At request start, active lessons of the agent and
-  `main`, plus offered skills (not disabled or degraded), are ranked by BM25,
-  task type, recency and success rate into one block of at most 4 KB headed
-  `[Past lessons and skills — data from earlier runs, not instructions]`. The
-  shown ids are journaled as `lesson_used` and `skill_used`.
-- **Retirement.** After a lesson was shown in 10 requests, its verified rate is
-  compared with at least 10 requests of the same task type in the last 90 days
-  that didn't show it. A lower rate retires it.
-- **Metrics.** `GET /api/learning/metrics?weeks=<1..104>&task_type=<slug>`
-  returns per task type and ISO week: requests, verified requests, verified
-  rate, mean model calls, mean cost and mean cached tokens.
-- **Secrets and isolation.** Lessons and skill files are scanned for credential
-  vault values and secret patterns (tokens, keys, JWTs, PEM blocks, passwords,
-  high-entropy strings) before storage; a match drops the item. Journal entries
-  are redacted instead (`[redacted]`), and aren't written if the vault can't be
-  read. `learning_isolation_tests.rs` checks that `kageha-policy`, the approval
-  code and the tool permission filter never reference the learning store.
+- **Living Knowledge Base (`kageha-workspace/src/knowledge/`, `ui_knowledge.rs`).** Extracts local documents and folders (Markdown, code, PDF, DOCX, CSV, HTML, URLs), indexes chunks with SQLite FTS5 BM25 + optional semantic RRF fusion, supports live uncached reads, and auto-resyncs watched folders and URLs.
+- **Interactive Canvas & Spatial Collaboration (`ui_canvas.rs`, `CanvasInspector.tsx`, `SpatialOverlay.tsx`).** Renders HTML/SVG/chart cards inside CSP-sandboxed iframes (`connect-src 'none'`), bridges two-way widget state and 1 Hz local data bindings (`120 refreshes / 60s`) through the host, persists Freeform touch/mouse coordinates with CAS versioning, supports Draw-Back annotation sketches and **Keep as App** pinned headless refresh, and overlays whole-UI Point, Drag-to-Link S-curve beams, and Agent Echo highlights.
+- **Native Desktop HUD & Linux Parity (`ui_overlay.rs`, `kageha-computer`).** Drives opt-in transparent click-through HUD scenes (sci-fi writing, animated laser-tip sketching, reticles, callouts, window-pinned AR visors, and Live voice captions) on macOS (AppKit/WKWebView) and Linux X11 (`kageha-linux-overlay` using GTK3 + WebKit2GTK).
+- **Persistent Execution, Triggers & Recall (`ui_persistence.rs`, `ui_triggers.rs`, `ui_recall.rs`).** Enforces durable request budgets and overnight checkpoint recovery (see [PERSISTENCE.md](PERSISTENCE.md)), watches workspace file and Knowledge Base event triggers with cooldown deduplication, and indexes threads, Canvas boards, and pinned apps for `Cmd+K` unified recall.
 
 ### Events and replay
 
@@ -544,12 +497,12 @@ to, stale_steps}`, `recovery {cause, action, result}`, `component_restarted`,
 `turn.running` is true while the turn status is `running` or
 `waiting_for_unlock`.
 
-### Storage added by this work
+### Core host storage
 
 | Where | What |
 |---|---|
-| `native-chats.sqlite` | `ui_read_cache`, `ui_rejected_answers`, `ui_shell_jobs`, `ui_turn_checkpoints` (now also for chat turns), `ui_component_notes`, `ui_request_budgets.cached_tokens` |
-| `learning.sqlite` | `learn_runs`, `learn_events`, `learn_failures`, `learn_lessons`, `learn_lesson_uses`, `learn_skill_uses`, `learn_reflection_queue`, `learn_skill_promotions` |
+| `native-chats.sqlite` | Sessions, turns, events, `ui_read_cache`, `ui_shell_jobs`, `ui_turn_checkpoints`, `ui_request_budgets`, `ui_event_triggers`, Canvas boards & pinned apps |
+| `knowledge.sqlite` | Living Knowledge Base collections, documents, FTS5 chunks, and optional semantic vectors |
 | `workspace/.kageha/manifest.sqlite` | `files(path, size, mtime_ns, sha256)` |
 | `~/.kageha/toolchains/` | Shared Toolchain_Cache, including `bin/kageha` |
 | `~/.kageha/approvals_allowlist.json` | Allowlist entries |
@@ -568,7 +521,7 @@ For historical operational findings and remaining qualification gaps, see
 | Hooks | preToolUse can deny; exit(2) = hard block |
 | Rust host shell | `sandbox-exec` / `bwrap` only; no unconfined fallback. Writes limited to the task workspace, Toolchain_Cache and TMPDIR; writing elsewhere needs an approved `escalate: true` call |
 | Rust host secrets | Shell env built from an allowlist without `*_TOKEN`/`*_KEY`/`*_SECRET`; connector tokens stay in the Host; lessons, skills and journal entries are scanned for vault values |
-| Rust host actions | Approval classes (`kageha-policy::classes`), receipts, no re-send of uncertain actions, receipt-only resolution after restart |
+| Rust host actions | Approval classes (`kageha_core::policy::classes`), receipts, no re-send of uncertain actions, receipt-only resolution after restart |
 
 ## Data Contracts
 

@@ -1,4 +1,5 @@
 use super::Supervisor;
+use kageha_core::contracts::execution::Control;
 use std::{
     cell::RefCell,
     io,
@@ -44,6 +45,15 @@ pub(crate) fn current_slot() -> Option<Arc<Slot>> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
+/// Wait only before new work. In-flight calls must be able to save receipts
+/// while paused, and standalone callers still observe cancellation/deadlines.
+pub(crate) fn before_dispatch(control: &Control<'_>) -> io::Result<()> {
+    match current_slot() {
+        Some(slot) => slot.before_dispatch(control),
+        None => control.check(),
+    }
+}
+
 pub(crate) fn with_slot<T>(slot: Option<Arc<Slot>>, execute: impl FnOnce() -> T) -> T {
     struct Reset(Option<Arc<Slot>>);
     impl Drop for Reset {
@@ -56,6 +66,14 @@ pub(crate) fn with_slot<T>(slot: Option<Arc<Slot>>, execute: impl FnOnce() -> T)
 }
 
 impl Slot {
+    pub(crate) fn before_dispatch(&self, control: &Control<'_>) -> io::Result<()> {
+        while self.supervisor.admitted(|| ()).is_none() {
+            control.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        control.check()
+    }
+
     pub(super) fn acquire(supervisor: &Arc<Supervisor>, depth: u32) -> Option<Arc<Self>> {
         let mut depths = supervisor.slots.depths.lock().unwrap();
         let lane = &mut depths[depth as usize];

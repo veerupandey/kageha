@@ -10,8 +10,6 @@ import { CanvasChart } from "./CanvasChart";
 import { ACTION_BUTTON_STYLES, ASPECTS, CopyButton, OVERLAY_BTN_CLS, useCanvasAction, useCopyState, type SurfaceActionHandler } from "./canvasShared";
 import { SandboxedWidgetFrame } from "./SandboxedWidgetFrame";
 
-export { BlockIcon } from "./canvasShared";
-
 const asString = (v: unknown) => (typeof v === "string" ? v : "");
 const asText = (v: unknown) => (typeof v === "number" || typeof v === "boolean" ? String(v) : asString(v));
 const asRecords = (v: unknown): Record<string, unknown>[] =>
@@ -73,7 +71,10 @@ function FieldShell({ label, trailing, children }: { label: string; trailing?: R
   );
 }
 
-type BlockActionProps = { block: CanvasCard; sessionId: string; version: number; turnId?: string; onSurfaceAction?: SurfaceActionHandler };
+type BlockActionProps = {
+  block: CanvasCard; sessionId: string; version: number; turnId?: string;
+  onSurfaceAction?: SurfaceActionHandler; readOnly?: boolean; surfaceId?: string;
+};
 
 function ActionsBlock({ block, sessionId, version, turnId, onSurfaceAction }: BlockActionProps) {
   const buttons = asRecords(block.data?.buttons).filter((i) => /^[\w-]{1,64}$/.test(asString(i.id)) && asString(i.label));
@@ -302,7 +303,7 @@ function CodeBlockCard({ content, language }: { content: string; language?: stri
 }
 
 export function CanvasBlockContent({
-  block, sessionId, version, turnId, onSurfaceAction, fullBleed = false, inline = false,
+  block, sessionId, version, turnId, onSurfaceAction, readOnly = false, surfaceId, fullBleed = false, inline = false,
 }: BlockActionProps & { fullBleed?: boolean; inline?: boolean }) {
   const openFileInInspector = useAppStore((state) => state.openFileInInspector);
   const data = block.data ?? {};
@@ -390,7 +391,7 @@ export function CanvasBlockContent({
     case "controls":
       return <ControlsBlock block={block} sessionId={sessionId} version={version} turnId={turnId} onSurfaceAction={onSurfaceAction} />;
     case "html":
-      return <SandboxedWidgetFrame key={block.id} block={block} html={block.html ?? asString(data.html)} sessionId={sessionId} version={version} turnId={turnId} fullBleed={fullBleed} inline={inline} />;
+      return <SandboxedWidgetFrame key={`${surfaceId ?? sessionId}:${turnId ?? "panel"}:${block.id}`} block={block} html={block.html ?? asString(data.html)} sessionId={sessionId} version={version} turnId={turnId} onSurfaceAction={onSurfaceAction} readOnly={readOnly} surfaceId={surfaceId} fullBleed={fullBleed} inline={inline} />;
     default:
       return <p className="text-xs text-[var(--text-muted)]">Unsupported Canvas block.</p>;
   }

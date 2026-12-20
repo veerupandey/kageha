@@ -50,6 +50,8 @@ pub(crate) fn handle(
     Ok(())
 }
 pub(crate) fn captures_dir() -> Option<std::path::PathBuf> { None }
+pub(crate) fn window_bounds(_window_id: u64) -> Option<Value> { None }
+pub(crate) fn display_dimensions() -> Option<(u32, u32)> { None }
 pub(crate) fn project_surface_overlay(_payload: Value) -> io::Result<Value> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Desktop overlay is not available in this host build"))
 }

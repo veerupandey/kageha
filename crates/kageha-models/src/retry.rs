@@ -101,6 +101,13 @@ pub(crate) fn classify(error: &io::Error) -> (Next, &'static str) {
     }
 }
 
+/// Only a typed provider failure that passed all the per-call replay fences
+/// can extend recovery beyond the ordinary short retry window.
+pub fn retryable_provider_failure(error: &io::Error) -> Option<bool> {
+    model_failure(error)?;
+    Some(classify(error).0 == Next::Retry)
+}
+
 /// True when a failed route stays unavailable for this model port's lifetime.
 pub(crate) fn permanent(cause: &str) -> bool {
     matches!(cause, "auth" | "unavailable")
@@ -155,6 +162,9 @@ mod tests {
 
     #[test]
     fn transient_failures_retry_and_others_fall_back_or_surface() {
+        assert_eq!(retryable_provider_failure(&status(503)), Some(true));
+        assert_eq!(retryable_provider_failure(&status(401)), Some(false));
+        assert_eq!(retryable_provider_failure(&io::Error::other("tool error")), None);
         assert_eq!(classify(&status(429)), (Next::Retry, "rate_limited"));
         assert_eq!(classify(&status(503)), (Next::Retry, "server_error"));
         assert_eq!(classify(&io::Error::other(ModelFailure::new(ModelFailureKind::Transport, "x"))), (Next::Retry, "connection"));

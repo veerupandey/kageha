@@ -1,8 +1,8 @@
 import { clearComposerRecovery } from "./composerDraftStorage";
 import type {
-  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, CanvasHistory, ModelTestResult, ModelsCatalog,
+  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, CanvasHistory, CanvasPlacement, ModelTestResult, ModelsCatalog,
   NotificationItem, PermissionsState, RemoteHost, RemoteState, RemoteTestReport, SessionDetail, SessionEnvironmentState,
-  SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot, WorkSurface, WorkSurfaceSummary,
+  SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot, WorkSurface,
 } from "./types";
 
 export class ApiError extends Error {
@@ -77,11 +77,11 @@ const INTEGRATION_PROVIDERS = [
   { id: "github", name: "GitHub" },
 ] as const;
 
-export function makeClientRequestId(): string {
+export function makeClientRequestId(prefix = "req"): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `req_${crypto.randomUUID().replace(/-/g, "")}`;
+    return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
   }
-  return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export const api = {
@@ -119,6 +119,7 @@ export const api = {
   // Chat turn control
   startTurn(payload: {
     session_id: string; message: string; model?: string | null; reasoning_effort?: string | null;
+    execution_mode?: "auto" | "standard" | "persistent"; stop_at_ms?: number;
     harness_mode?: "auto" | "freehand";
     persona_id?: string | null; attachments?: Attachment[]; mode?: string | null; client_request_id?: string;
     resume_turn_id?: string;
@@ -139,6 +140,8 @@ export const api = {
       persona_id: payload.persona_id || undefined,
       agent_id: payload.persona_id || undefined,
       recipient_id: payload.persona_id || undefined,
+      ...(payload.execution_mode ? {execution_mode:payload.execution_mode} : {}),
+      ...(payload.stop_at_ms ? {stop_at_ms:payload.stop_at_ms} : {}),
       agent_mode: payload.mode || undefined,
       ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
       event_stream: "session",
@@ -168,6 +171,8 @@ export const api = {
     questionId: string,
     payload: { answer?: string; custom_answer?: string; custom?: boolean; answers?: Record<string, unknown>; skip?: boolean },
   ) => post<{ ok: boolean; resumed_live?: boolean; turn_id?: string; summary?: AnsweredQuestionGroup | null }>(sp(sessionId, `/questions/${enc(questionId)}`), payload),
+  holdQuestion: (sessionId: string, questionId: string) =>
+    post<{ ok: boolean; held?: boolean; question_id?: string }>(sp(sessionId, `/questions/${enc(questionId)}`), { hold: true }),
   getPermissions: (sessionId?: string | null) =>
     request<PermissionsState>(sessionId ? `/api/permissions?session_id=${enc(sessionId)}` : "/api/permissions"),
   setPermissions: (body: { mode?: string; profile?: string; session_id?: string; confirm_full?: boolean }) =>
@@ -176,22 +181,30 @@ export const api = {
     post<{ ok: boolean }>(`/api/jobs/${enc(id)}/${action}`, body),
 
   // Files, Canvas & Tool Details
-  async listSessionFiles(
-    sessionId: string,
-  ): Promise<{ files?: SessionFileEntry[]; items?: SessionFileEntry[]; artifacts?: SessionFileEntry[] }> {
+  async listSessionFiles(sessionId: string): Promise<{ files: SessionFileEntry[] }> {
     type Raw = SessionFileEntry & { content_type?: string };
     const res = await request<{ artifacts?: Raw[]; files?: Raw[]; items?: Raw[] }>(sp(sessionId, "/artifacts"));
-    const normalized: SessionFileEntry[] = (res.artifacts ?? res.files ?? res.items ?? []).map((entry) => ({
-      ...entry,
-      mime: entry.mime || entry.content_type,
-      name: entry.name || entry.path.split("/").pop() || entry.path,
-    }));
-    return { files: normalized, items: normalized, artifacts: normalized };
+    return {
+      files: (res.artifacts ?? res.files ?? res.items ?? []).map((entry) => ({
+        ...entry,
+        mime: entry.mime || entry.content_type,
+        name: entry.name || entry.path.split("/").pop() || entry.path,
+      })),
+    };
   },
   listProjectFiles: (q = "", limit = 40) =>
     request<{ files: SessionFileEntry[]; project_root?: string }>(`/api/project/files?${new URLSearchParams({ q, limit: String(limit) })}`),
   getSessionCanvas: (sessionId: string) =>
-    request<{ canvas_cards: CanvasBoard | CanvasCard[] | null; inline_widgets?: Record<string, CanvasBoard> | null }>(sp(sessionId, "/canvas")),
+    request<{ canvas_cards: CanvasBoard | CanvasCard[] | null; branch?: string; inline_widgets?: Record<string, CanvasBoard> | null }>(sp(sessionId, "/canvas")),
+  updateCanvasLayout: (
+    sessionId: string,
+    payload: {
+      branch?: string;
+      expectedVersion: number;
+      layout?: CanvasBoard["layout"];
+      changes?: Array<{ id: string; placement?: CanvasPlacement | null; size?: string; priority?: number }>;
+    },
+  ) => post<{ ok: boolean; version: number; branch: string; changed: string[]; board: CanvasBoard }>(sp(sessionId, "/canvas/layout"), payload),
   getSessionPreview: (sessionId: string) => request<{ preview: SessionPreview | null }>(sp(sessionId, "/preview")),
   openSessionPreview: (sessionId: string, body: { dir_path?: string; port?: number; job_id?: string; title?: string }) =>
     post<{ preview: SessionPreview }>(sp(sessionId, "/preview"), body),
@@ -201,6 +214,25 @@ export const api = {
     sessionId: string,
     payload: { blockId: string; actionId: string; version: number; payload?: unknown; turnId?: string },
   ) => post<{ ok?: boolean; message?: string; queued?: boolean }>(sp(sessionId, "/canvas/action"), payload),
+  saveCanvasState: (
+    sessionId: string,
+    payload: { blockId: string; state: unknown; turnId?: string; expectedVersion?: number },
+  ) => post<{ ok: boolean; blockId?: string }>(sp(sessionId, "/canvas/state"), payload),
+  saveSurfaceState: (
+    surfaceId: string,
+    payload: { blockId: string; state: unknown; expectedVersion?: number },
+  ) => post<{ ok: boolean; blockId?: string }>(`/api/surfaces/${enc(surfaceId)}/state`, payload),
+  promoteInlineWidget: (
+    sessionId: string,
+    payload: { turnId: string; blockId: string },
+  ) => post<{ ok: boolean; applied?: boolean; version?: number; promotedBlockId?: string; rejected?: { id: string; reason: string }[] }>(sp(sessionId, "/canvas/promote"), payload),
+  getCanvasBindings: (sessionId: string, blockId: string, turnId?: string, signal?: AbortSignal) => {
+    const q = new URLSearchParams({ blockId, ...(turnId ? { turnId } : {}) });
+    return request<{ ok: boolean; data: Record<string, unknown>; errors?: Record<string, string>; updated_at?: number }>(
+      sp(sessionId, `/canvas/bindings?${q}`),
+      signal ? { signal } : undefined,
+    );
+  },
   getToolDetails: (sessionId: string, attemptId: string) =>
     request<{ arguments?: unknown; result?: string; error?: string; truncated?: boolean }>(sp(sessionId, `/tool-attempts/${enc(attemptId)}`)),
 
@@ -214,6 +246,8 @@ export const api = {
     request<Record<string, unknown>>(sp(sessionId, "/computer/preview"), { headers: compHeaders(providerHeader) }),
   computerOp: (sessionId: string, op: string, body: Record<string, unknown> = {}, providerHeader?: string) =>
     post<Record<string, unknown>>(sp(sessionId, `/computer/${op}`), body, compHeaders(providerHeader)),
+  getOverlay: (sessionId: string) => request<Record<string, unknown>>(sp(sessionId, "/overlay")),
+  clearOverlay: (sessionId: string) => post<Record<string, unknown>>(sp(sessionId, "/overlay/clear"), {}),
   machineCommand: (sessionId: string, command: string) => post<Record<string, unknown>>("/api/machine", { session_id: sessionId, command }),
 
   // Models, Settings, MCP, Integrations, Channels, Skills, Plugins, Hooks
@@ -289,7 +323,7 @@ export const api = {
       `/api/knowledge-bases/${enc(id)}/search?${new URLSearchParams({ q })}`,
     ),
   getKnowledgeSource: (id: string, name: string) =>
-    request<{ filename: string; content: string; sha256?: string; revision?: number }>(
+    request<{ filename: string; content: string; sha256?: string; revision?: number; editable?: boolean }>(
       `/api/knowledge-bases/${enc(id)}/sources/${enc(name)}`,
     ),
   saveKnowledgeSource: (id: string, name: string, content: string, expectedRevision?: number) =>
@@ -334,25 +368,40 @@ export const api = {
     ),
 
   // Work Surfaces (Living Desk & actionable boards)
-  getSurfaces: () => request<{ surfaces: WorkSurfaceSummary[] }>("/api/surfaces"),
   getSurface: (id: string) => request<WorkSurface>(`/api/surfaces/${enc(id)}`),
-  getSurfaceRevisions: (id: string) => request<{ surfaceId: string; revisions: Array<Record<string, unknown>> }>(`/api/surfaces/${enc(id)}/revisions`),
   postSurfaceAction: (id: string, body: { revision: number; block_id?: string; action_id: string; request_id: string; payload?: unknown }) =>
     post<{ ok: boolean; idempotent?: boolean; state: string; receipt?: Record<string, unknown>; surface: WorkSurface }>(`/api/surfaces/${enc(id)}/actions`, body),
   projectSurface: (id: string, body: { window_id?: number } = {}) =>
     post<{ ok: boolean; projectionId: string; surfaceId: string; revision: number }>(`/api/surfaces/${enc(id)}/project`, body),
-  pinCanvasAsApp: (body: { session_id: string; title?: string; cadence?: string }) =>
+  pinCanvasAsApp: (body: { session_id: string; title?: string; cadence?: string; revision?: number }) =>
     post<{ ok: boolean; surface: WorkSurface }>("/api/surfaces/pin-canvas", body),
+  refreshSurface: (id: string, body: { instruction?: string } = {}) =>
+    post<{ ok: boolean; run?: { session_id?: string; request_id?: string; turn_id?: string }; surface: WorkSurface }>(`/api/surfaces/${enc(id)}/refresh`, body),
+  recall: (q: string, limit = 10, signal?: AbortSignal) =>
+    request<{
+      ok: boolean;
+      query: string;
+      items: Array<{
+        kind: "knowledge" | "app" | "canvas" | "session";
+        id: string;
+        title: string;
+        snippet?: string;
+        meta?: string;
+        session_id?: string;
+        kb_id?: string;
+        source?: string;
+        surface_id?: string;
+      }>;
+    }>(`/api/recall?${new URLSearchParams({ q, limit: String(limit) })}`, signal ? { signal } : undefined),
   archiveSurface: (id: string) =>
     del<{ ok: boolean; id: string; state: string }>(`/api/surfaces/${enc(id)}`),
-  getCanvasHistory: (sessionId: string) =>
-    request<CanvasHistory>(`/api/sessions/${enc(sessionId)}/canvas/history`),
+  getCanvasHistory: (sessionId: string) => request<CanvasHistory>(sp(sessionId, "/canvas/history")),
   getCanvasRevision: (sessionId: string, revision: number) =>
-    request<{ revision: number; branchId: string; board: CanvasBoard; createdAt: number }>(`/api/sessions/${enc(sessionId)}/canvas/revisions/${revision}`),
+    request<{ revision: number; branchId: string; board: CanvasBoard; createdAt: number }>(sp(sessionId, `/canvas/revisions/${revision}`)),
   branchCanvas: (sessionId: string, body: { name: string; from_revision?: number; switch?: boolean }) =>
-    post<{ ok: boolean; branch: string; version: number; board: CanvasBoard }>(`/api/sessions/${enc(sessionId)}/canvas/branch`, body),
+    post<{ ok: boolean; branch: string; version: number; board: CanvasBoard }>(sp(sessionId, "/canvas/branch"), body),
   restoreCanvas: (sessionId: string, body: { revision?: number; branch?: string; promote?: boolean }) =>
-    post<{ ok: boolean; version: number; branch: string; board: CanvasBoard }>(`/api/sessions/${enc(sessionId)}/canvas/restore`, body),
+    post<{ ok: boolean; version: number; branch: string; board: CanvasBoard }>(sp(sessionId, "/canvas/restore"), body),
 
   // Generic helper for dynamic sub-endpoints inside lazy views
   json: request,

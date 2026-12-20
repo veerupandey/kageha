@@ -273,17 +273,15 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
              sequence INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL,
              request_id TEXT NOT NULL,message TEXT NOT NULL,answer TEXT,status TEXT NOT NULL,
              UNIQUE(chat_id,request_id));
-         CREATE UNIQUE INDEX IF NOT EXISTS native_chat_running ON native_chat_turns(chat_id) WHERE status IN ('running','waiting_for_unlock');
-         CREATE TABLE IF NOT EXISTS ui_runtime_runs(id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,projected_revision INTEGER NOT NULL DEFAULT 0);
-         CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state);
-         CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn'));
-         CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session'));",
+         CREATE UNIQUE INDEX IF NOT EXISTS native_chat_running ON native_chat_turns(chat_id) WHERE status IN ('running','waiting_for_unlock');",
     )?;
     // Resume pass (design section 12). Turns without a runtime run are interrupted
     // here; runtime-managed turns continue from their checkpoint, wait for credential
     // unlock, or are interrupted when the runtime host recovers below.
     crate::runtime_host::startup(&db)?;
     crate::webui::initialize(&db)?;
+    // The exclusive native-server lock fences prior processes before any new lease starts.
+    crate::ui_persistence::clear_stale_activity(&db)?;
     crate::ui_settings::initialize_workspace(&db, &workspace)?;
     let db = crate::agent_host::DatabaseState::open(db)?;
     if let Some(root) = std::env::var_os("KAGEHA_RESOURCE_DIR") {
@@ -370,6 +368,8 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
     eprintln!("Rust chat service listening on {}", server.server_addr());
     crate::ui_settings::warm_startup(Arc::clone(&db));
     crate::native_channels::start(Arc::clone(&db), &workspace);
+    #[cfg(target_os="macos")]
+    crate::ui_execution_policy::power_monitor(&db)?;
     crate::ui_schedules::start(Arc::clone(&db), workspace.clone())?;
     crate::ui_email::start(Arc::clone(&db), server.server_addr(), &token)?;
     crate::ui_channel_handoff::start(Arc::clone(&db), server.server_addr(), &token)?;

@@ -368,15 +368,19 @@ impl<B: DesktopBackend> Controller<B> {
         )
     }
 
+    fn active_preview(&self, who: &str, args: &Value) -> Result<Option<&Preview>, String> {
+        let id = identifier(args, "preview_id")?;
+        Ok(self.preview.as_ref().filter(|p| p.owner == who && p.token == id && p.expires > Instant::now()))
+    }
+
+    fn observation_expired(&self) -> bool {
+        self.observation.as_ref().is_none_or(|o| o.at.elapsed() > Duration::from_secs(30))
+    }
+
     /// Short-lived read-only frames never replace an actionable observation.
     fn preview(&mut self, who: &str, args: &Value) -> Result<Value, String> {
         fields(args, &["preview_id"])?;
-        let id = identifier(args, "preview_id")?;
-        let Some(grant) = self
-            .preview
-            .as_ref()
-            .filter(|p| p.owner == who && p.token == id && p.expires > Instant::now())
-        else {
+        let Some(grant) = self.active_preview(who, args)? else {
             return rejected("preview_expired", "Observe this window again to grant a new read-only preview");
         };
         let (pid, window) = (grant.pid, grant.window);
@@ -407,11 +411,10 @@ impl<B: DesktopBackend> Controller<B> {
         }
         fields(args, if start { &["preview_id", "max_image_dimension", "fps", "codec"] }
                      else { &["preview_id", "after_seq", "drain"] })?;
-        let id = identifier(args, "preview_id")?;
-        let Some(grant) = self.preview.as_ref()
-            .filter(|p| p.owner == who && p.token == id && p.expires > Instant::now()) else {
+        let Some(grant) = self.active_preview(who, args)? else {
             return rejected("preview_expired", "Observe this window again to grant a new read-only preview");
         };
+        let (pid, window) = (grant.pid, grant.window);
         let mut native = if start {
             let max_dim = positive_or(args, "max_image_dimension", 960, 1920)?;
             let fps = positive_or(args, "fps", 4, 60)?;
@@ -422,15 +425,15 @@ impl<B: DesktopBackend> Controller<B> {
                     _ => return Err("codec must be 'jpeg' or 'h264'".into()),
                 },
             };
-            json!({"pid":grant.pid,"window_id":grant.window,"max_image_dimension":max_dim,"fps":fps,"codec":codec})
+            json!({"pid":pid,"window_id":window,"max_image_dimension":max_dim,"fps":fps,"codec":codec})
         } else {
             let after_seq = args.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
             let drain = args.get("drain").map_or(Ok(false), |v| v.as_bool().ok_or("drain must be a boolean"))?;
-            json!({"pid":grant.pid,"window_id":grant.window,"after_seq":after_seq,"drain":drain})
+            json!({"pid":pid,"window_id":window,"after_seq":after_seq,"drain":drain})
         };
         grant.policy.apply(&mut native);
         Ok(match self.backend.call(op, native) {
-            Ok(value) if !start && (value["pid"] != grant.pid || value["window_id"] != grant.window) =>
+            Ok(value) if !start && (value["pid"] != pid || value["window_id"] != window) =>
                 error("preview_binding_failed", "Native stream did not match the granted window"),
             Ok(value) => json!({"status":"ok","result":value}),
             Err(message) => error("preview_unavailable", &message),
@@ -1167,8 +1170,7 @@ impl<B: DesktopBackend> Controller<B> {
         if !self.lease_valid(who, args) {
             return rejected("lease_invalid", "Desktop lease expired while awaiting host authorization; no input sent");
         }
-        if !screen && self.observation.as_ref().is_none_or(|observation| observation.at.elapsed() > Duration::from_secs(30))
-        {
+        if !screen && self.observation_expired() {
             return rejected("observation_stale", "Observation expired while awaiting host authorization; no input sent");
         }
         if !self.ensure_receipt_capacity()? {
@@ -1181,10 +1183,7 @@ impl<B: DesktopBackend> Controller<B> {
         let intervention = self.hold.is_some();
         let target_in_use = background && !self.virtual_lease() && !intervention && self.activity_revision.is_none();
         let lease_expired = !self.lease_valid(who, args);
-        let observation_expired = !screen && self
-            .observation
-            .as_ref()
-            .is_none_or(|observation| observation.at.elapsed() > Duration::from_secs(30));
+        let observation_expired = !screen && self.observation_expired();
         if intervention || target_in_use || lease_expired || observation_expired {
             self.observation = None;
             let reply = json!({"status":"error","execution_phase":"not_dispatched","receipt":{"request_id":request_id,"service_epoch":self.epoch,"state":"not_dispatched"},"error":{"code":if intervention {"human_intervention"} else if target_in_use {"background_target_in_use"} else if lease_expired { "lease_invalid" } else { "observation_stale" },"message":"Authority or observation changed during durable admission; no input sent"},"retryable":false});

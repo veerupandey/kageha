@@ -292,7 +292,7 @@ export interface WorkerJob {
   result?: { message?: string; error?: string } | null;
 }
 
-interface CanvasPlacement {
+export interface CanvasPlacement {
   col?: number;
   row?: number;
   colSpan?: number;
@@ -613,6 +613,7 @@ export interface ToastItem {
 /** Compact turn meter projected from backend `request_budget` events. */
 export interface TurnMeter {
   turnId?: string;
+  executionMode?: string; executionReason?: string; remainingMs?: number;
   modelCalls: number;
   maxModelCalls?: number;
   inputTokens?: number;

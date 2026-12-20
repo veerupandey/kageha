@@ -262,6 +262,17 @@ impl Read for SessionEvents {
         }
     }
 }
+pub(crate) fn try_acquire_stream(counter: &AtomicUsize, max: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    while current < max {
+        match counter.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => current = next,
+        }
+    }
+    false
+}
+
 pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
     from_snapshot: bool, include_live: bool) -> io::Result<()> {
     if after < 0 {
@@ -272,12 +283,7 @@ pub(crate) fn stream(request: Request, db: Database, chat: String, after: i64,
         );
         return Ok(());
     }
-    if STREAMS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_STREAMS).then_some(n + 1)
-        })
-        .is_err()
-    {
+    if !try_acquire_stream(&STREAMS, MAX_STREAMS) {
         server::response(
             request,
             503,

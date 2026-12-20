@@ -10,60 +10,31 @@ import { RightInspector } from "./RightInspector";
 import { SubagentsInspector } from "./SubagentsInspector";
 import { PreviewInspector } from "./PreviewInspector";
 import { AppShell } from "../shell/AppShell";
+import { makeRun } from "../../testHelpers";
 
 vi.mock("../chat/ThreadView", () => ({ ThreadView: () => <div>Chat</div> }));
 
 class FakeSocket {
   static OPEN = 1;
   static instances: FakeSocket[] = [];
-  readyState = 1;
-  binaryType = "blob";
-  onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
+  readyState = 1; binaryType = "blob";
+  onopen: (() => void) | null = null; onclose: (() => void) | null = null; onerror: (() => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  send = vi.fn();
-  close = vi.fn();
+  send = vi.fn(); close = vi.fn();
   readonly url: string | URL;
-  constructor(url: string | URL) {
-    this.url = url;
-    FakeSocket.instances.push(this);
-  }
+  constructor(url: string | URL) { this.url = url; FakeSocket.instances.push(this); }
   emit(data: unknown) { this.onmessage?.({ data }); }
 }
 
 const original = useAppStore.getState();
-const run = (workers: SessionRun["workers"]): SessionRun => ({
-  sessionId: "s1",
-  status: "streaming",
-  turnId: "t1",
-  cursor: 0,
-  liveText: "",
-  liveThinking: "",
-  activityLabel: null,
-  tools: {},
-  toolOrder: [],
-  workers,
-  pendingApproval: null,
-  browserHandoff: null,
-  taskPlan: null,
-  error: null,
-});
+const run = (workers: SessionRun["workers"]): SessionRun => makeRun({ status: "streaming", turnId: "t1", workers });
 
 beforeEach(() => {
   FakeSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeSocket);
   useAppStore.setState({
-    ...original,
-    activeSessionId: "s1",
-    artifactVersion: 0,
-    liveVersion: 0,
-    liveMode: "browser",
-    stageTabs: ["files", "subagents"],
-    agentActiveSurface: null,
-    agentSurfaceLabel: null,
-    inspectorTab: "files",
-    inspectorOpen: true,
+    ...original, activeSessionId: "s1", artifactVersion: 0, liveVersion: 0, liveMode: "browser",
+    stageTabs: ["files", "subagents"], agentActiveSurface: null, inspectorTab: "files", inspectorOpen: true,
   });
   vi.spyOn(api, "listSessionFiles").mockResolvedValue({ files: [{ path: "src/main.rs", name: "main.rs", mime: "text/plain" }] });
   vi.spyOn(api, "getSessionCanvas").mockResolvedValue({ canvas_cards: [] });
@@ -428,30 +399,94 @@ describe("unified inspector", () => {
     await waitFor(() => expect(post).toHaveBeenCalledWith("s1", { blockId: "actions", actionId: "refresh", version: 2 }));
   });
 
-  it("renders stored freeform boards as a flowing grid without pan or zoom", async () => {
-    vi.mocked(api.getSessionCanvas).mockResolvedValue({ canvas_cards: {
-      version: 1, layout: { mode: "freeform", width: 2000, height: 1600 },
-      blocks: [
-        { id: "old", type: "markdown", placement: { x: -500, y: 900, w: 200, h: 80, z: 9 }, data: { text: "Old spatial note" } },
-        { id: "new", type: "markdown", data: { text: "Unpositioned note" } },
-        {
-          id: "flow", type: "svg", title: "Flow",
-          placement: { x: 40, y: 60, w: 320, z: 2 },
-          data: { svg: "<svg viewBox='0 0 100 40'><rect width='100' height='40'/></svg>", alt: "Flow diagram" },
-        },
-      ],
-    } });
+  it("renders spatial freeform boards with clamped coordinates, touch drag/resize handles, and layout persistence", async () => {
+    const blocks = [
+      { id: "old", type: "markdown", placement: { x: -500, y: 900, w: 200, h: 80, z: 9 }, data: { text: "Old spatial note" } },
+      { id: "new", type: "markdown", data: { text: "Unpositioned note" } },
+      { id: "flow", type: "svg", title: "Flow", placement: { x: 40, y: 60, w: 320, z: 2 }, data: { svg: "<svg viewBox='0 0 100 40'><rect width='100' height='40'/></svg>", alt: "Flow diagram" } },
+    ];
+    const updateLayout = vi.spyOn(api, "updateCanvasLayout").mockResolvedValue({
+      ok: true, version: 2, branch: "main", changed: ["flow"],
+      board: {
+        version: 2, layout: { mode: "freeform", width: 1600, height: 1000 },
+        blocks: [
+          { ...blocks[0], placement: { x: 0, y: 900, w: 200, h: 120, z: 9 } },
+          blocks[1],
+          { ...blocks[2], placement: { x: 140, y: 120, w: 320, h: 320, z: 10 } },
+        ],
+      },
+    });
+    vi.mocked(api.getSessionCanvas).mockResolvedValue({ branch: "main", canvas_cards: { version: 1, layout: { mode: "freeform", width: 1600, height: 1000 }, blocks } });
     render(<CanvasInspector />);
     const note = await screen.findByText("Old spatial note");
     const article = note.closest("article");
-    expect(article?.parentElement?.getAttribute("data-canvas-mode")).toBe("grid");
-    expect(article?.style.position).toBe("");
-    expect(article?.style.left).toBe("");
+    expect(article?.parentElement?.getAttribute("data-canvas-mode")).toBe("freeform");
+    // Negative legacy x is clamped to 0 so it can never be stranded off-board.
+    expect(article?.style.position).toBe("absolute");
+    expect(article?.style.left).toBe("0px");
     expect(screen.getByText("Unpositioned note")).toBeTruthy();
     const diagram = screen.getByLabelText("Flow diagram");
     expect(diagram.querySelector("svg rect")).toBeTruthy();
-    expect(diagram.closest("article")?.parentElement).toBe(article?.parentElement);
-    expect(screen.queryByRole("button", { name: "Zoom in" })).toBeNull();
+
+    // Drag the Flow card via its touch-action:none grip handle; pointerup carries extra flick delta.
+    const grip = screen.getByRole("button", { name: "Move Flow" });
+    expect(grip.style.touchAction).toBe("none");
+    fireEvent.pointerDown(grip, { pointerId: 1, isPrimary: true, pointerType: "touch", clientX: 50, clientY: 70 });
+    expect(document.querySelector("[data-canvas-drag-shield]")).toBeTruthy();
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 110, clientY: 100 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 150, clientY: 130 });
+    expect(document.querySelector("[data-canvas-drag-shield]")).toBeNull();
+    await waitFor(() => expect(updateLayout).toHaveBeenCalledWith("s1", {
+      branch: "main",
+      expectedVersion: 1,
+      changes: [{ id: "flow", placement: { x: 140, y: 120, w: 320, h: 320, z: 10 } }],
+    }));
+
+    // Window blur mid-drag cancels cleanly without persisting or leaving a stuck shield.
+    const resizeGrip = screen.getByRole("button", { name: "Resize Flow" });
+    fireEvent.pointerDown(resizeGrip, { pointerId: 2, isPrimary: true, pointerType: "mouse", button: 0, clientX: 200, clientY: 200 });
+    expect(document.querySelector("[data-canvas-drag-shield]")).toBeTruthy();
+    fireEvent.pointerMove(window, { pointerId: 2, clientX: 260, clientY: 260 });
+    fireEvent(window, new Event("blur"));
+    expect(document.querySelector("[data-canvas-drag-shield]")).toBeNull();
+    expect(updateLayout).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports Canvas Draw-Back sketching, undo, hit-testing, and PNG attachment to composer", async () => {
+    const mockCtx = {
+      clearRect: vi.fn(), fillRect: vi.fn(), strokeRect: vi.fn(), fillText: vi.fn(),
+      beginPath: vi.fn(), arc: vi.fn(), fill: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(), stroke: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(mockCtx);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => cb(new Blob(["png"], { type: "image/png" })));
+    const upload = vi.spyOn(api, "uploadFile").mockResolvedValue({ path: "inputs/canvas-sketch-v3.png", name: "canvas-sketch-v3.png", size: 512 });
+    vi.mocked(api.getSessionCanvas).mockResolvedValue({
+      branch: "main", canvas_cards: { version: 3, blocks: [{ id: "metrics", type: "markdown", title: "Metrics", data: { text: "KPI block" } }] },
+    });
+    render(<CanvasInspector />);
+    expect(await screen.findByText("KPI block")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Sketch over Canvas" }));
+    const pad = screen.getByLabelText("Canvas sketch pad");
+    expect(pad.style.touchAction).toBe("none");
+
+    fireEvent.pointerDown(pad, { pointerId: 1, isPrimary: true, pointerType: "pen", pressure: 0.7, clientX: 20, clientY: 20 });
+    fireEvent.pointerMove(pad, { pointerId: 1, clientX: 60, clientY: 60 });
+    fireEvent.pointerUp(pad, { pointerId: 1, clientX: 60, clientY: 60 });
+    fireEvent.pointerDown(pad, { pointerId: 2, isPrimary: true, pointerType: "mouse", button: 0, clientX: 90, clientY: 90 });
+    fireEvent.pointerUp(pad, { pointerId: 2, clientX: 95, clientY: 95 });
+    fireEvent.click(screen.getByRole("button", { name: "Undo stroke" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Attach" }));
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
+    expect(upload.mock.calls[0][0]).toBe("s1");
+    expect(upload.mock.calls[0][1]).toBeInstanceOf(File);
+    expect((upload.mock.calls[0][1] as File).name).toBe("canvas-sketch-v3.png");
+    const draft = useAppStore.getState().composerDrafts.s1;
+    expect(draft?.text).toContain("[Canvas sketch · v3");
+    expect(draft?.attachments.some((a) => a.path === "inputs/canvas-sketch-v3.png")).toBe(true);
+    expect(screen.queryByLabelText("Canvas sketch pad")).toBeNull();
   });
 
   it("keeps legacy collection fields literal and discards unsafe links", async () => {
@@ -1155,14 +1190,7 @@ describe("environment commands and recovery", () => {
 
     // 1. Agent driving Browser — only Browser tab appears in the dynamic strip, canvas renders without floating LLM pill
     vi.mocked(api.json).mockResolvedValue({ bindingId: "b1", url: "https://example.com", lockedBy: "agent", tabs: [] });
-    useAppStore.setState({
-      inspectorOpen: true,
-      inspectorTab: "live",
-      liveMode: "browser",
-      stageTabs: ["browser"],
-      agentActiveSurface: "browser",
-      agentSurfaceLabel: "Agent controlling browser",
-    });
+    useAppStore.setState({ inspectorOpen: true, inspectorTab: "live", liveMode: "browser", stageTabs: ["browser"], agentActiveSurface: "browser" });
     render(<RightInspector />);
     expect(screen.getByRole("tab", { name: "Browser" })).toBeTruthy();
     expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
@@ -1177,14 +1205,7 @@ describe("environment commands and recovery", () => {
       lockedBy: "agent",
       app: "Finder",
     });
-    act(() => {
-      useAppStore.setState({
-        liveMode: "computer",
-        stageTabs: ["browser", "computer"],
-        agentActiveSurface: "computer",
-        agentSurfaceLabel: "Agent controlling desktop",
-      });
-    });
+    act(() => useAppStore.setState({ liveMode: "computer", stageTabs: ["browser", "computer"], agentActiveSurface: "computer" }));
     await screen.findByText("Agent controlling desktop…");
     const compWs = FakeSocket.instances.find((ws) => String(ws.url).includes("/computer/ws"));
     expect(compWs).toBeTruthy();
@@ -1227,15 +1248,7 @@ describe("environment commands and recovery", () => {
       lockedBy: "user",
       userControl: true,
     });
-    act(() => {
-      useAppStore.setState({
-        liveMode: "docker",
-        stageTabs: ["browser", "computer", "docker"],
-        agentActiveSurface: "docker",
-        agentSurfaceLabel: "Agent controlling Linux desktop",
-        liveVersion: 2,
-      });
-    });
+    act(() => useAppStore.setState({ liveMode: "docker", stageTabs: ["browser", "computer", "docker"], agentActiveSurface: "docker", liveVersion: 2 }));
     const linuxImg = await screen.findByAltText("Live Linux desktop viewport");
     expect(linuxImg.getAttribute("src")).toBe("data:image/jpeg;base64,AQID");
     fireEvent.click(screen.getByRole("button", { name: "Take Over" }));

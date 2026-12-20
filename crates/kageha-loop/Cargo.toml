@@ -1,6 +1,6 @@
 [package]
 name = "kageha-loop"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -59,7 +59,6 @@ kageha-execution = { path = "../kageha-execution" }
 # Fresh temporary Task_Workspaces for learned skills' tests (ui_skill_promotion.rs).
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-fontdue = "0.9.3"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [dev-dependencies]

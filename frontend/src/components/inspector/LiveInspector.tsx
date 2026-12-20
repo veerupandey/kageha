@@ -5,9 +5,10 @@ import {
   ArrowLeft, ArrowRight, Check, ChevronDown, Copy, ExternalLink, Globe, Hand, Lock,
   Maximize2, Monitor, MoreHorizontal, Pause, Play, Plus, RefreshCw, RotateCw, Smartphone, Terminal, Upload, X,
 } from "lucide-react";
-import { api } from "../../lib/api";
+import { api, makeClientRequestId } from "../../lib/api";
 import { useAppStore } from "../../store/appStore";
 import { dedupeActivityLabel } from "../chat/toolFormat";
+import { DesktopOverlayStage } from "./DesktopOverlayStage";
 
 type RecordValue = Record<string, unknown>;
 type ViewportMode = "fit" | "desktop" | "mobile";
@@ -40,10 +41,12 @@ const formatKeyCombo = (e: { metaKey?: boolean; ctrlKey?: boolean; altKey?: bool
   [e.metaKey && "Meta", e.ctrlKey && "Control", e.altKey && "Alt", e.shiftKey && "Shift", e.key === " " ? "Space" : e.key].filter(Boolean).join("+");
 const acceptsKey = (e: KeyboardEvent<HTMLElement>, taken: boolean, skipTab = false) =>
   taken && !e.nativeEvent.isComposing && !["Meta", "Control", "Shift", "Alt", ...(skipTab ? ["Tab"] : [])].includes(e.key);
-const makeManualRequestId = () =>
-  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? `man_${crypto.randomUUID().replace(/-/g, "")}`
-    : `man_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+const clearSessionHandoff = (sessionId: string, field: "browserHandoff" | "computerHandoff") =>
+  useAppStore.setState((s) => {
+    const ex = s.runsById[sessionId];
+    return ex?.[field] ? { runsById: { ...s.runsById, [sessionId]: { ...ex, [field]: null } } } : {};
+  });
+const ACTION_BTN_CLS = "inline-flex items-center gap-1.5 rounded-md bg-[var(--surface)] font-medium text-[var(--text)] ring-1 ring-[var(--border-strong)] transition hover:bg-[var(--surface-hover)] disabled:opacity-40";
 
 function IconButton({ label, title = label, className = iconBtn, ...props }: ComponentProps<"button"> & { label: string }) {
   return <button type="button" aria-label={label} title={title} className={className} {...props} />;
@@ -684,10 +687,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
         apply(res);
         if (endpoint === "lease" && (body.action === "return" || body.action === "defer-handoff")) {
           setHandBackPickerOpen(false);
-          useAppStore.setState((s) => {
-            const ex = s.runsById[sessionId];
-            return ex?.browserHandoff ? { runsById: { ...s.runsById, [sessionId]: { ...ex, browserHandoff: null } } } : {};
-          });
+          clearSessionHandoff(sessionId, "browserHandoff");
         }
       } finally { if (isPromote && mounted.current) setSwitchingProfile(false); }
     }, true, async (reason) => {
@@ -1194,8 +1194,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
                 <p className="max-w-xs text-xs text-[var(--text-muted)]">{activeProfileLabel} runs in its native macOS window. Use the toolbar button to switch windows, then click Hand Back.</p>
               </>
             )}
-            <button type="button" disabled={busy} onClick={() => void command("action", { action: "reload" })}
-              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text)] ring-1 ring-[var(--border-strong)] transition hover:bg-[var(--surface-hover)] disabled:opacity-40">
+            <button type="button" disabled={busy} onClick={() => void command("action", { action: "reload" })} className={`${ACTION_BTN_CLS} px-3 py-1.5 text-xs`}>
               <RotateCw size={12} />Refresh snapshot
             </button>
           </div>
@@ -1205,8 +1204,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
             <Globe size={26} strokeWidth={1.25} className="text-[var(--text-muted)]" />
             <p className="text-xs text-[var(--text-muted)]">{state.connected === true ? "Browser ready — enter a URL or search above." : "Browser activates automatically when the agent navigates."}</p>
             {state.connected !== true && (
-              <button type="button" disabled={busy} onClick={() => void command("connect")}
-                className="inline-flex items-center gap-1.5 rounded-md bg-[var(--surface)] px-3.5 py-1.5 text-[13px] font-medium text-[var(--text)] ring-1 ring-[var(--border-strong)] transition hover:bg-[var(--surface-hover)] disabled:opacity-40">
+              <button type="button" disabled={busy} onClick={() => void command("connect")} className={`${ACTION_BTN_CLS} px-3.5 py-1.5 text-[13px]`}>
                 <Play size={12} />{busy ? "Starting…" : "Launch browser"}
               </button>
             )}
@@ -1242,7 +1240,7 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
   const agentAccess = (linuxBackend ? state.inputAuthorized ?? state.agentAccess : state.agentAccess) !== false;
   const connected = state.connected === true, available = state.available !== false;
   const permsObj = record(state.permissions);
-  const missingMacPerms = !linuxBackend ? (["input_monitoring", "accessibility", "screen_recording"] as const).filter((k) => permsObj[k] === false) : [];
+  const missingMacPerms = provider === "local_mac" ? (["input_monitoring", "accessibility", "screen_recording"] as const).filter((k) => permsObj[k] === false) : [];
   const agentControlling = providerMatchesMode && connected && !taken && agentAccess && (state.lockedBy === "agent" || state.agentBound === true || agentActiveSurface === mode);
   const appTitle = typeof state.app === "string" && state.app ? state.app : null;
 
@@ -1350,12 +1348,7 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
     const next = await api.computerOp(sessionId, "lease", { action }, linuxBackend ? provider : undefined);
     if (!aliveRef.current) return;
     setState(next);
-    if (action === "return") {
-      useAppStore.setState((s) => {
-        const ex = s.runsById[sessionId];
-        return ex?.computerHandoff ? { runsById: { ...s.runsById, [sessionId]: { ...ex, computerHandoff: null } } } : {};
-      });
-    }
+    if (action === "return") clearSessionHandoff(sessionId, "computerHandoff");
     if (linuxBackend) void fetchPreviewSnapshot(provider);
   });
 
@@ -1369,7 +1362,7 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
     let activeFrameId = frameId;
     if (!activeFrameId) { await fetchPreviewSnapshot(linuxBackend ? provider : undefined); activeFrameId = frameId; }
     await runCommand(async () => {
-      await api.computerOp(sessionId, "action", { ...(activeFrameId ? { frame_id: activeFrameId } : {}), ...(!linuxBackend ? { request_id: makeManualRequestId() } : {}), ...payload }, linuxBackend ? provider : undefined);
+      await api.computerOp(sessionId, "action", { ...(activeFrameId ? { frame_id: activeFrameId } : {}), ...(!linuxBackend ? { request_id: makeClientRequestId("man") } : {}), ...payload }, linuxBackend ? provider : undefined);
       if (aliveRef.current) void fetchPreviewSnapshot(linuxBackend ? provider : undefined);
     }, false);
   }
@@ -1378,20 +1371,20 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
     ? framePoint(e, imageRef.current, frameSize.width || imageRef.current.naturalWidth, frameSize.height || imageRef.current.naturalHeight) : null;
   const focusActualScreen = () => linuxBackend ? undefined : runCommand(async () => { await api.computerOp(sessionId, "focus", {}); }, false);
 
-  function handleViewportClick(e: MouseEvent<HTMLImageElement>) {
-    if (!taken) { if (!linuxBackend) void focusActualScreen(); return; }
+  function dispatchDesktopClick(e: MouseEvent<HTMLImageElement>, button: string) {
     const coords = desktopCoords(e);
     if (!coords) return;
     e.currentTarget.focus();
-    void sendManualAction({ action: "click", x: coords.x, y: coords.y, button: e.button === 1 ? "middle" : "left" });
+    void sendManualAction({ action: "click", x: coords.x, y: coords.y, button });
+  }
+  function handleViewportClick(e: MouseEvent<HTMLImageElement>) {
+    if (!taken) { if (!linuxBackend) void focusActualScreen(); return; }
+    dispatchDesktopClick(e, e.button === 1 ? "middle" : "left");
   }
   function handleViewportContextMenu(e: MouseEvent<HTMLImageElement>) {
     if (!taken) return;
     e.preventDefault();
-    const coords = desktopCoords(e);
-    if (!coords) return;
-    e.currentTarget.focus();
-    void sendManualAction({ action: "click", x: coords.x, y: coords.y, button: "right" });
+    dispatchDesktopClick(e, "right");
   }
   function handleViewportWheel(e: WheelEvent<HTMLImageElement>) {
     if (!taken) return;
@@ -1448,6 +1441,7 @@ function DesktopStage({ sessionId, mode }: { sessionId: string; mode: "computer"
                 className={`block max-h-full max-w-full select-none object-contain outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${taken ? "cursor-crosshair" : !linuxBackend ? "cursor-pointer" : ""}`}
                 onClick={handleViewportClick} onContextMenu={handleViewportContextMenu} onWheel={handleViewportWheel} onKeyDown={handleViewportKey}
                 onPaste={(e) => { if (!taken) return; const t = e.clipboardData.getData("text"); if (t) { e.preventDefault(); void sendManualAction({ action: "type", text: t }); } }} />
+              <DesktopOverlayStage sessionId={sessionId} />
             </PreviewFrame>
           </div>
         ) : (

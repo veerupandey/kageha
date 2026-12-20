@@ -4,13 +4,9 @@ import { Composer } from "./Composer";
 import { ThreadView } from "./ThreadView";
 import { useAppStore } from "../../store/appStore";
 import type { SessionRun } from "../../lib/types";
+import { makeRun } from "../../testHelpers";
 
-const streamingRun = (overrides: Partial<SessionRun> = {}): SessionRun => ({
-  sessionId: "s1", status: "streaming", turnId: "t1", cursor: 0,
-  liveText: "", liveThinking: "", activityLabel: null, tools: {}, toolOrder: [],
-  workers: [], pendingApproval: null, browserHandoff: null, taskPlan: null, error: null,
-  ...overrides,
-});
+const streamingRun = (overrides: Partial<SessionRun> = {}): SessionRun => makeRun({ status: "streaming", turnId: "t1", ...overrides });
 
 describe("Composer", () => {
   const sendMessage = vi.fn().mockResolvedValue(true);
@@ -22,7 +18,7 @@ describe("Composer", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useAppStore.setState({
-      activeSessionId: "s1", composerDrafts: {}, runsById: {}, selectedPersonaId: "main",
+      activeSessionId: "s1", executionMode: "auto", composerDrafts: {}, runsById: {}, selectedPersonaId: "main",
       slashCatalog: { commands: [
         { id: "plan", label: "/plan", description: "Plan before editing" },
         { id: "browser", label: "/browser", description: "Open browser" },
@@ -42,6 +38,16 @@ describe("Composer", () => {
     await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
     expect(sendMessage).toHaveBeenCalledWith("Hello Kageha", { attachments: [], mode: null, sessionId: "s1", clientRequestId: expect.any(String), textRevision: expect.any(Number) });
     expect((input as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("can override the execution budget and return to automatic selection", () => {
+    render(<Composer />);
+    for (const mode of ["persistent", "standard", "auto"]) {
+      fireEvent.click(screen.getByRole("button", { name: /Execution mode:/ }));
+      fireEvent.click(screen.getByText(mode));
+      expect(useAppStore.getState().executionMode).toBe(mode);
+      expect(screen.getByRole("button", { name: "Execution mode: " + mode })).toBeTruthy();
+    }
   });
 
   it("keeps attach, model and autonomy controls in a quiet footer", () => {

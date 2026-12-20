@@ -544,6 +544,16 @@ fn is_checkout_url(raw: &str) -> bool {
         || path.contains("/billing/pay")
 }
 
+// A completed JS invocation proves only that the script ran. An asynchronous
+// form submission may already have committed even when JS returned nothing.
+fn annotate_empty_script_result(args: &Value, reply: &mut Value) {
+    if args["action"] == "run" && args["js"].is_string()
+        && reply["ok"] == true && reply.get("value") == Some(&Value::Null)
+    {
+        reply["verification_hint"] = json!("Script returned no value. If it submitted anything, inspect the receipt or page state before continuing. Do not repeat the submission on an unknown outcome.");
+    }
+}
+
 /// Single entry point for both the `browser` LLM tool and `kageha browser` shell CLI.
 pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
     let action = args["action"]
@@ -642,6 +652,7 @@ pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
                 json!({"mode": "headless", "transport": "headless", "updated_ms": browser_client::milliseconds()}),
             );
         }
+        annotate_empty_script_result(args, &mut reply);
         return Ok(reply);
     }
 
@@ -936,6 +947,7 @@ pub(crate) fn invoke(ctx: &Context<'_>, args: &Value) -> io::Result<Value> {
         );
     }
     attach_user_session_note(ctx.db, &browser_chat, &mut reply);
+    annotate_empty_script_result(args, &mut reply);
     Ok(reply)
 }
 
@@ -1297,6 +1309,17 @@ mod tests {
         assert!(!is_read_only(&json!({"action": "run", "js": "1+1"})));
     }
 
+    #[test]
+    fn empty_script_result_requires_inspection_before_retry() {
+        let args = json!({"action":"run","js":"button.click()"});
+        let mut empty = json!({"ok":true,"value":null});
+        annotate_empty_script_result(&args, &mut empty);
+        assert!(empty["verification_hint"].as_str().unwrap().contains("receipt"));
+        for mut reply in [json!({"ok":true,"value":0}),json!({"ok":false,"value":null}),json!({"ok":true})] {
+            annotate_empty_script_result(&args, &mut reply);
+            assert!(reply.get("verification_hint").is_none());
+        }
+    }
     #[test]
     fn upload_staging_preserves_frame_and_headless_arguments() {
         let dir = tempfile::tempdir().unwrap();

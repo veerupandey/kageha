@@ -1,5 +1,6 @@
 //! Offline reduction of the Kageha run journal.
 pub mod harness;
+pub mod checkout;
 pub mod session_client;
 pub mod ui_protocol;
 pub mod native_chat;
@@ -44,9 +45,13 @@ pub(crate) mod ui_team_dispatch;
 pub(crate) mod ui_team_log;
 mod ui_canvas;
 mod ui_surfaces;
+pub(crate) mod ui_triggers;
+pub(crate) mod ui_recall;
 pub(crate) mod ui_control;
 pub(crate) mod ui_preview;
 pub(crate) mod ui_persistence;
+pub(crate) mod ui_execution_policy;
+pub(crate) mod ui_pause;
 pub(crate) mod ui_settings;
 pub(crate) use kageha_auth::store as ui_store;
 
@@ -90,9 +95,10 @@ pub(crate) mod ui_vision;
 
 #[cfg(feature="computer")]
 pub(crate) mod computer_host;
-#[cfg(all(feature="computer", target_os="macos"))]
+pub(crate) mod ui_overlay;
+#[cfg(all(feature="computer", unix))]
 mod live_session;
-#[cfg(any(test, all(feature="computer", target_os="macos")))]
+#[cfg(any(test, all(feature="computer", unix)))]
 mod live_visual;
 #[cfg(not(feature="computer"))]
 #[path="computer_disabled.rs"]

@@ -14,7 +14,6 @@ concurrency:
 
 jobs:
   heldout:
-    # The laptop scheduler covers the nightly run until a dedicated Actions runner is registered.
     if: vars.KAGEHA_BROWSER_RUNNER_ENABLED == '1'
     runs-on: [self-hosted, macOS, kageha-live-browser]
     timeout-minutes: 40

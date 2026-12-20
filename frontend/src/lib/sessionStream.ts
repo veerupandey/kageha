@@ -21,9 +21,9 @@ interface SessionStreamCallbacks {
   onWorkers?: (workers: WorkerJob[], delta?: boolean, replay?: boolean) => void;
   onBrowserHandoff?: (handoff: Record<string, unknown> | null) => void;
   onComputerHandoff?: (handoff: Record<string, unknown> | null) => void;
-  onArtifactChanged?: (payload: Record<string, unknown>, turnId?: string) => void;
+  onArtifactChanged?: (payload: Record<string, unknown>, turnId?: string, replay?: boolean) => void;
   onInlineWidget?: (turnId: string, payload?: Record<string, unknown>) => void;
-  onUiCommand?: (command: UiCommand, turnId?: string) => void;
+  onUiCommand?: (command: UiCommand, turnId?: string, replay?: boolean) => void;
   onUiCommandCursor?: (seq: number) => void;
   onBudget?: (payload: Record<string, unknown>, turnId: string | undefined, seq: number) => void;
   onWarning?: (kind: string, payload: Record<string, unknown>, turnId?: string) => void;
@@ -112,6 +112,9 @@ export class SessionStream {
   private lastTextTurnId: string | undefined;
   private lastTextItemId: string | null = null;
   private hasEmittedText = false;
+  private lastReasoningTurnId: string | undefined;
+  private lastReasoningItemId: string | null = null;
+  private hasEmittedReasoning = false;
   private rafId: number | null = null;
 
   constructor(sessionId: string, afterSequence: number, callbacks: SessionStreamCallbacks, uiCommandCursor = 0, renderedTurns: string[] = []) {
@@ -402,15 +405,34 @@ export class SessionStream {
           }
         } else if (channel === "reasoning") {
           if (state === "delta" && text) {
-            this.pendingThinking += text;
+            if (turnId !== this.lastReasoningTurnId) {
+              this.lastReasoningTurnId = turnId;
+              this.lastReasoningItemId = null;
+              this.hasEmittedReasoning = false;
+            }
+            const itemId = typeof inner.item_id === "string" && inner.item_id ? inner.item_id : null;
+            const offset = typeof inner.offset === "number" ? inner.offset : null;
+            const isNewItem = this.hasEmittedReasoning
+              && ((itemId !== null && this.lastReasoningItemId !== null && itemId !== this.lastReasoningItemId)
+                || (offset === 0 && !this.pendingThinking.endsWith("\n\n")));
+            this.pendingThinking = isNewItem && text.trim().length > 0
+              ? `${this.pendingThinking.replace(/\n+$/, "")}\n\n${text.trimStart()}`
+              : this.pendingThinking + text;
+            if (itemId !== null) this.lastReasoningItemId = itemId;
+            this.hasEmittedReasoning = true;
             this.pendingTurnId = turnId;
             this.scheduleFlush();
           } else if (state === "completed") {
             this.pendingThinking = "";
             const full = text || (typeof inner.summary === "string" ? inner.summary : "");
-            if (full) this.callbacks.onSetThinking?.(full, turnId);
+            if (full) {
+              this.hasEmittedReasoning = true;
+              this.callbacks.onSetThinking?.(full, turnId);
+            }
           } else if (state === "discarded") {
             this.pendingThinking = "";
+            this.lastReasoningItemId = null;
+            this.hasEmittedReasoning = false;
             this.callbacks.onSetThinking?.("", turnId);
           }
         }
@@ -497,7 +519,10 @@ export class SessionStream {
         break;
       }
       case "canvas_card":
-        if (seq > this.uiCommandCursor && !historicalTurn && !(replay && turnId && this.renderedTurns.has(turnId))) this.callbacks.onArtifactChanged?.(inner, turnId);
+        if (seq > this.uiCommandCursor && !historicalTurn && !(replay && turnId && this.renderedTurns.has(turnId))) {
+          if (replay) this.callbacks.onArtifactChanged?.(inner, turnId, true);
+          else this.callbacks.onArtifactChanged?.(inner, turnId);
+        }
         break;
       case "inline_widget": {
         const widgetTurn = (typeof inner.turn_id === "string" && inner.turn_id) || turnId;
@@ -508,7 +533,9 @@ export class SessionStream {
         if (seq <= this.uiCommandCursor || typeof inner.action !== "string") break;
         if (!(replay && turnId && this.renderedTurns.has(turnId))) {
           // Replayed toasts still carry layout changes, but never notify again.
-          this.callbacks.onUiCommand?.((replay && inner.action === "toast" ? { ...inner, message: undefined } : inner) as unknown as UiCommand, turnId);
+          const cmd = (replay && inner.action === "toast" ? { ...inner, message: undefined } : inner) as unknown as UiCommand;
+          if (replay) this.callbacks.onUiCommand?.(cmd, turnId, true);
+          else this.callbacks.onUiCommand?.(cmd, turnId);
         }
         this.uiCommandCursor = seq;
         this.callbacks.onUiCommandCursor?.(seq);

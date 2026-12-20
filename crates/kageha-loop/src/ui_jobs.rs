@@ -338,6 +338,7 @@ pub(crate) fn spawn_configured(
         configuration["persistence"]=policy;
         configuration["request_budget_id"]=budget;
     } else if parent_turn.is_none() {
+        configuration["execution_policy"]=crate::ui_execution_policy::choose(&configuration,&objective).map_err(db_error)?;
         crate::ui_persistence::admit(&tx,&id,&mut configuration).map_err(db_error)?;
     }
     tx.execute(

@@ -4,7 +4,7 @@
 
 The tool list is built once per turn and sorted by name. Every model step in
 the turn sends the same definitions, which keeps the prompt-cache prefix
-stable (Requirement 11.4). A tool that is not allowed at a given step, such as
+stable. A tool that is not allowed at a given step, such as
 during wrap-up or the `Conclude` step, stays in the list. Calls to it return
 `tool_unavailable_now`.
 
@@ -140,19 +140,19 @@ action verbs remain distinct. When the BM25 match is weak, builds with the `zvec
 `KAGEHA_LOCAL_SEMANTIC_MEMORY=1` try a semantic ranking and fall back to BM25
 if it fails.
 
-Code: `crates/kageha-loop/src/ui_tools.rs` (`discover_capabilities`,
+Code: `crates/kageha-loop/src/ui_tools/` (`discover_capabilities`,
 `callable`), `crates/kageha-loop/src/ui_discovery.rs` (ranking) and
 `crates/kageha-loop/src/tool_list_tests.rs`.
 
 ## Tool admission rule
 
-New capability comes from code the agent writes, not from new built-in tools
-(Requirement 1.5). A small, stable tool list keeps prompt caching effective
+New capability comes from code the agent writes, not from new built-in tools.
+A small, stable tool list keeps prompt caching effective
 and leaves the model fewer near-duplicate choices.
 
 ### Core tool set
 
-From design section 4:
+Core host tools:
 
 - `shell` and `shell_job`;
 - `read_file`, `write_file`, `edit_file` and `list_workspace_files`;
@@ -161,11 +161,11 @@ From design section 4:
   `agent_spawn`, plus `agent_wait_any` and the agent status and cancel tools;
 - `record_required_outcomes`, `amend_required_outcome`,
   `record_outcome_evidence` and `report_blocker`;
-- the memory tools, `skill_read` and `mcp_call`.
+- the memory, knowledge, canvas, UI, event trigger, recall, `skill_read`, and `mcp_call` tools.
 
-Scripts in the Task_Workspace will read granted connectors (Gmail, GitHub and
+Scripts in the Task_Workspace read granted connectors (Gmail, GitHub and
 others) through the `kageha` CLI and the local connector API, with the same
-access checks as `integration_read` (design section 3; in progress as task 11).
+access checks as `integration_read`.
 
 ### The rule
 
@@ -195,7 +195,7 @@ If none applies, write a script or a skill instead.
 ### CapabilitySpec entry
 
 Every accepted tool needs an entry in `CAPABILITIES` in
-`crates/kageha-loop/src/ui_tools.rs`. The model never sees this metadata.
+`crates/kageha-loop/src/ui_tools/mod.rs`. The model never sees this metadata.
 
 | Field | Meaning |
 |---|---|
@@ -206,6 +206,6 @@ Every accepted tool needs an entry in `CAPABILITIES` in
 The `every_catalog_tool_has_a_capability_spec` test fails if any tool in the
 catalog has no entry or if an entry is duplicated.
 `capability_registry_follows_the_design_mapping` checks the `effect`,
-`proves` and `cacheable` values against design section 4. A tool without an
+`proves` and `cacheable` values against the host capability contract. A tool without an
 entry falls back to `UNKNOWN_CAPABILITY`: an action that proves nothing and is
 never cached.

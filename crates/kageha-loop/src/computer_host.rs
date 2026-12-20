@@ -574,20 +574,30 @@ fn request_desktop_access(
         .unwrap_or(if name == "computer_launch_app" { "Launch application" } else { "Desktop interaction" });
     let inventory;
     let bundle = if name == "computer_launch_app" {
-        if native_x11() { return Err(io::Error::other("Open the application in the X11 session before selecting its window")); }
         let target = if ["bundle_id", "name", "app"].iter().any(|k| args.get(*k).is_some()) { args } else { args.get("args").unwrap_or(args) };
-        let id = if target.get("bundle_id").is_some() {
-            installed_bundle_id(target)?
+        if native_x11() {
+            let raw = target.get("app").or_else(|| target.get("name")).or_else(|| target.get("bundle_id"))
+                .and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let app = raw.strip_prefix("linux.x11.").unwrap_or(raw);
+            if app.is_empty() || app.len() > 80 || !app.as_bytes()[0].is_ascii_alphabetic()
+                || !app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                return Err(io::Error::other("launch_app requires a valid Linux command name in `app` or `name` (e.g. 'xterm', 'galculator')."));
+            }
+            Some(app)
         } else {
-            let app = target.get("name").unwrap_or(&target["app"]).as_str().map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control))
-                .ok_or_else(|| io::Error::other("launch_app requires bundle_id, name or app"))?;
-            inventory = with_desktop(|desktop| checked_rpc(desktop, "list_apps", json!({})))?;
-            named_bundle(&inventory["result"]["apps"], app)?
-        };
-        kageha_computer::control::validate_bundle_policy(id, &[])
-            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
-        Some(id)
+            let id = if target.get("bundle_id").is_some() {
+                installed_bundle_id(target)?
+            } else {
+                let app = target.get("name").unwrap_or(&target["app"]).as_str().map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control))
+                    .ok_or_else(|| io::Error::other("launch_app requires bundle_id, name or app"))?;
+                inventory = with_desktop(|desktop| checked_rpc(desktop, "list_apps", json!({})))?;
+                named_bundle(&inventory["result"]["apps"], app)?
+            };
+            kageha_computer::control::validate_bundle_policy(id, &[])
+                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+            Some(id)
+        }
     } else { None };
     let reveal = match args.get("reveal_path").or_else(|| args["args"].get("reveal_path")) {
         None => None,
@@ -634,7 +644,7 @@ fn request_desktop_access(
             if let Some(path) = reveal { result["reveal_requested"] = json!(path); }
             Ok(result)
         })?;
-        if outcome["launched"] != true { return Err(io::Error::other(format!("macOS could not open {id}"))); }
+        if outcome["launched"] != true { return Err(io::Error::other(format!("Desktop could not open {id}"))); }
         return Ok(outcome.to_string());
     }
     if slot.as_ref().is_none_or(|d| d.client.is_closed() || !turn_input_allowed(d.input_turn.as_ref(), input_enabled(), chat, turn)) {
@@ -1018,16 +1028,20 @@ fn ensure_active_observation(
 }
 
 fn focus_window_on_screen(desktop: &mut Desktop, chat: &str) -> io::Result<()> {
-    let (_pid, _) = selected_window(desktop, chat).ok_or_else(|| io::Error::other("No active desktop window selected"))?;
+    let (_pid, _wid) = selected_window(desktop, chat).ok_or_else(|| io::Error::other("No active desktop window selected"))?;
     #[cfg(target_os = "macos")]
     if let Some(pid) = _pid.as_u64().filter(|pid| *pid > 0) {
         let script = format!("tell application \"System Events\" to set frontmost of (first process whose unix id is {pid}) to true");
         let _ = std::process::Command::new("/usr/bin/osascript").args(["-e", &script]).status();
     }
+    #[cfg(target_os = "linux")]
+    if let Some(wid) = _wid.as_u64().filter(|w| *w > 0) {
+        let _ = std::process::Command::new("xdotool").args(["windowactivate", &wid.to_string()]).status();
+    }
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn start_live(
     chat: &str,
     turn: &str,
@@ -1063,7 +1077,7 @@ pub(crate) fn start_live(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn live_update(turn: &str, generation: u64, typing: Option<bool>, cooperative: bool) -> io::Result<()> {
     with_desktop(|d| {
         let current = live_generation(d, turn)?;
@@ -1087,7 +1101,7 @@ pub(crate) fn live_update(turn: &str, generation: u64, typing: Option<bool>, coo
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn live_audio(turn: &str) -> io::Result<Vec<u8>> {
     with_desktop(|d| {
         let _ = live_generation(d, turn)?;
@@ -1098,7 +1112,7 @@ pub(crate) fn live_audio(turn: &str) -> io::Result<Vec<u8>> {
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn pause_live(turn: &str) {
     if let Ok(mut slot) = state().lock() {
         if let Some(d) = slot.as_mut().filter(|d| live_generation(d, turn).is_ok()) {
@@ -1108,7 +1122,7 @@ pub(crate) fn pause_live(turn: &str) {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub(crate) fn live_frame(turn: &str, index: usize, after: u64, fresh: bool) -> io::Result<Value> {
     with_desktop(|d| {
         let generation = live_generation(d, turn)?;
@@ -1150,6 +1164,10 @@ pub(crate) fn tool(
         })?;
     }
     if matches!(name, "overlay_draw" | "overlay_clear" | "computer_display") {
+        #[cfg(not(target_os = "macos"))]
+        if matches!(name, "overlay_draw" | "overlay_clear") {
+            return crate::ui_overlay::tool(chat, name, args, None);
+        }
         return with_desktop(|d| {
             if name == "computer_display" {
                 let mut resp = checked_rpc(d, "display", json!({"display_id":args["display_id"]}))?;
@@ -1187,10 +1205,23 @@ pub(crate) fn tool(
         })?;
         let background = args["activate"] == false || args["args"]["activate"] == false;
         return request_desktop_access(db, chat, turn, request, cancel, |id, reveal| {
-            let mut open = std::process::Command::new("/usr/bin/open");
-            if background { open.arg("-g"); }
-            if let Some(path) = reveal { open.args(["-R", path]); } else { open.args(["-b", id]); }
-            open.status().map(|s| s.success())
+            #[cfg(target_os = "macos")]
+            {
+                let mut open = std::process::Command::new("/usr/bin/open");
+                if background { open.arg("-g"); }
+                if let Some(path) = reveal { open.args(["-R", path]); } else { open.args(["-b", id]); }
+                open.status().map(|s| s.success())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (background, reveal);
+                std::process::Command::new(id)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map(|_| { std::thread::sleep(Duration::from_millis(250)); true })
+            }
         });
     }
     if matches!(name, "computer_execute" | "computer_execute_batch") {
@@ -1206,7 +1237,7 @@ pub(crate) fn tool(
                 .ok_or_else(|| io::Error::other("steps must be 1..20 actions"))?.as_slice()
         } else { std::slice::from_ref(args) };
         let mut pointer_steps = steps.iter().map(|step| action_step(step, is_batch)).collect::<io::Result<Vec<_>>>()?;
-        let screen = cfg!(target_os = "macos") && requested_obs.is_none()
+        let screen = (cfg!(target_os = "macos") || native_x11()) && requested_obs.is_none()
             && ["pid", "app", "window_id", "bundle_id", "target"].iter().all(|k| args[*k].is_null())
             && pointer_steps.iter().all(|s| s["args"].get("element_token").is_none() && s["args"].get("element_index").is_none()
                 && matches!(s["method"].as_str(), Some("click" | "move" | "drag" | "scroll" | "type_text" | "paste" | "press_key" | "sleep")));
@@ -2498,18 +2529,47 @@ fn stream_computer_ws(ws: &mut crate::http::WsConnection, db: &Database, chat: &
     Ok(())
 }
 
+pub(crate) fn window_bounds(window_id: u64) -> Option<Value> {
+    let apps = with_desktop(|d| checked_rpc(d, "list_apps", json!({}))).ok()?;
+    for app in apps["result"]["apps"].as_array()? {
+        for win in app["windows"].as_array().into_iter().flatten() {
+            if win["window_id"].as_u64() == Some(window_id) && win["bounds"].is_object() {
+                return Some(win["bounds"].clone());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn display_dimensions() -> Option<(u32, u32)> {
+    let reply = with_desktop(|d| checked_rpc(d, "display", json!({}))).ok()?;
+    let w = reply["result"]["width"].as_u64()? as u32;
+    let h = reply["result"]["height"].as_u64()? as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 pub(crate) fn project_surface_overlay(payload: Value) -> io::Result<Value> {
-    with_desktop(|d| checked_rpc(d, "overlay_draw", payload))
+    #[cfg(target_os = "macos")]
+    { with_desktop(|d| checked_rpc(d, "overlay_draw", payload)) }
+    #[cfg(not(target_os = "macos"))]
+    { crate::ui_overlay::project_host(payload) }
 }
 
 pub(crate) fn drain_overlay_actions() -> io::Result<Vec<Value>> {
-    let reply = with_desktop(|d| checked_rpc(d, "overlay_actions", json!({})))?;
-    Ok(reply["result"]["actions"].as_array().cloned().unwrap_or_default())
+    #[cfg(target_os = "macos")]
+    {
+        let reply = with_desktop(|d| checked_rpc(d, "overlay_actions", json!({})))?;
+        Ok(reply["result"]["actions"].as_array().cloned().unwrap_or_default())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { Ok(Vec::new()) }
 }
 
 pub(crate) fn clear_surface_overlay(id: &str) -> io::Result<()> {
-    let _ = with_desktop(|d| checked_rpc(d, "overlay_draw", json!({"erase_ids": [id]})))?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    { let _ = with_desktop(|d| checked_rpc(d, "overlay_draw", json!({"erase_ids": [id]})))?; Ok(()) }
+    #[cfg(not(target_os = "macos"))]
+    { crate::ui_overlay::clear_host(id) }
 }
 
 fn respond_result(request: crate::http::Request, result: io::Result<Value>) {

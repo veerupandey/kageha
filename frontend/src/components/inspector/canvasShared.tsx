@@ -11,7 +11,7 @@ export const ASPECTS: Record<string, string> = {
   square: "aspect-square", wide: "aspect-[2/1]", tall: "aspect-[2/3]", "16:9": "aspect-video", "4:3": "aspect-[4/3]",
 };
 
-export const TONES: Record<string, string> = {
+const TONES: Record<string, string> = {
   accent: "border-[var(--accent-ring)] bg-[var(--accent-soft)]",
   success: "border-[var(--success)]/30 bg-[var(--success-soft)]",
   warning: "border-[var(--warning)]/35 bg-[var(--warning-soft)]",
@@ -25,7 +25,7 @@ export const ACTION_BUTTON_STYLES: Record<string, string> = {
 };
 
 export const OVERLAY_BTN_CLS =
-  "pointer-events-auto flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--surface-elevated)]/90 text-[var(--text-secondary)] backdrop-blur-sm transition hover:text-[var(--text)]";
+  "pointer-events-auto flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--surface-elevated)]/90 text-[var(--text-secondary)] backdrop-blur-sm transition hover:text-[var(--text)] [@media(pointer:coarse)]:h-9 [@media(pointer:coarse)]:w-9";
 
 export const sortBlocksByPriority = (blocks: CanvasCard[]) =>
   [...blocks].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
@@ -39,13 +39,13 @@ const BLOCK_ICON_MAP = {
   user: User, globe: Globe, code: Code2,
 } as const;
 
-export function BlockIcon({ name, className = "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" }: { name?: string; className?: string }) {
+function BlockIcon({ name, className = "h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" }: { name?: string; className?: string }) {
   const Icon = name ? BLOCK_ICON_MAP[name as keyof typeof BLOCK_ICON_MAP] : undefined;
   return Icon ? <Icon className={className} aria-hidden="true" /> : null;
 }
 
-export function CanvasBlockHeader({ block, inline = false, trailing }: { block: CanvasCard; inline?: boolean; trailing?: ReactNode }) {
-  if (!block.title && !block.subtitle && !block.icon) return null;
+export function CanvasBlockHeader({ block, inline = false, leading, trailing }: { block: CanvasCard; inline?: boolean; leading?: ReactNode; trailing?: ReactNode }) {
+  if (!block.title && !block.subtitle && !block.icon && !leading && !trailing) return null;
   const Heading = inline ? "h4" : "h3";
   const titleCls = inline
     ? `truncate font-semibold text-[var(--text)] ${block.emphasis === "hero" ? "text-[15px]" : "text-[13px]"}`
@@ -53,6 +53,7 @@ export function CanvasBlockHeader({ block, inline = false, trailing }: { block: 
   return (
     <header className="mb-2 flex items-start justify-between gap-2">
       <div className="flex min-w-0 flex-1 items-start gap-2">
+        {leading}
         <BlockIcon name={block.icon} className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
         <div className="min-w-0 flex-1">
           {block.title && <Heading className={titleCls}>{block.title}</Heading>}

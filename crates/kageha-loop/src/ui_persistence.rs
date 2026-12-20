@@ -1,7 +1,7 @@
 //! Pinned request-wide limits. Reservations are committed before provider dispatch.
 use crate::{ui_store, webui::Database};
 use kageha_core::contracts::execution::{ModelUsage, PersistencePolicy};
-use kageha_core::contracts::request_budget::{BudgetExceeded, BudgetHandle, BudgetPort};
+use kageha_core::contracts::request_budget::{BudgetExceeded, BudgetHandle, BudgetPort, ProviderRoute};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,11 +44,21 @@ pub(crate) struct Policy {
     pub enabled: bool,
     pub max_duration_seconds: u64,
     pub max_model_calls: u32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub route_limits: Option<RouteLimits>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RouteLimits {
+    codex:u32,
+    loopback:u32,
+    remote:u32,
 }
 impl Default for Policy {
     fn default() -> Self {
         Self {
             enabled: true,
+            route_limits: None,
             max_duration_seconds: PersistencePolicy::DEFAULT_DURATION_SECONDS,
             max_model_calls: PersistencePolicy::DEFAULT_MODEL_CALLS,
         }
@@ -71,7 +81,7 @@ impl Policy {
         Ok(policy)
     }
 }
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -107,6 +117,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         input_usage_calls INTEGER NOT NULL DEFAULT 0,output_usage_calls INTEGER NOT NULL DEFAULT 0,
         reported_fresh_input_tokens INTEGER NOT NULL DEFAULT 0,fresh_input_usage_calls INTEGER NOT NULL DEFAULT 0,
         last_call_input_tokens INTEGER,last_call_output_tokens INTEGER);
+        CREATE TABLE IF NOT EXISTS ui_attempt_streak(turn TEXT PRIMARY KEY,digest BLOB NOT NULL,attempts INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ui_cache_window(
             id INTEGER PRIMARY KEY CHECK(id=1),start_ms INTEGER NOT NULL,end_ms INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ui_cache_usage(
@@ -130,6 +141,10 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     }
     // Upgrade columns independently so an interrupted migration can be resumed.
     for (name, definition) in [
+        ("execution_policy", "TEXT"),
+        ("stop_at_ms", "INTEGER"),
+        ("route_limits", "TEXT"),
+        ("route_calls", "TEXT NOT NULL DEFAULT '{}'"),
         ("context_selection_used", "INTEGER NOT NULL DEFAULT 0"),
         ("reported_input_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("reported_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -188,23 +203,50 @@ pub(crate) fn turn_configuration(db: &Connection, turn: &str) -> io::Result<Opti
 }
 /// Only called during a new request's admission transaction, never on recovery.
 pub(crate) fn admit(db: &Connection, id: &str, configuration: &mut Value) -> io::Result<()> {
-    let policy = settings(db)?;
+    let mut policy = settings(db)?;
+    if crate::ui_pause::paused(db) {
+        return Err(io::Error::other("All execution is paused. Resume Kageha before starting work."));
+    }
+    if configuration["execution_policy"]["mode"] == "standard" {
+        policy.max_model_calls = policy.max_model_calls.min(128);
+        policy.max_duration_seconds = policy.max_duration_seconds.min(1800);
+    }
+    let stop = match &configuration["stop_at_ms"] {
+        Value::Null => None,
+        v => Some(v.as_i64().filter(|t| *t > now_ms() && policy.enabled)
+            .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"A hard stop requires a future timestamp and enabled request budgets"))?),
+    };
     configuration["persistence"] = json!(policy);
     if !policy.enabled {
         return Ok(());
     }
     let now = now_ms();
-    db.execute("INSERT INTO ui_request_budgets(id,started_at_ms,deadline_ms,max_model_calls,max_duration_ms) VALUES (?,?,?,?,?)",
-        params![id,now,now+policy.max_duration_seconds as i64*1000,policy.max_model_calls,policy.max_duration_seconds as i64*1000]).map_err(io::Error::other)?;
+    db.execute("INSERT INTO ui_request_budgets(id,started_at_ms,deadline_ms,max_model_calls,max_duration_ms,execution_policy,stop_at_ms,route_limits) VALUES (?,?,?,?,?,?,?,?)",
+        params![id,now,now+policy.max_duration_seconds as i64*1000,policy.max_model_calls,policy.max_duration_seconds as i64*1000,configuration.get("execution_policy").map(Value::to_string),stop,policy.route_limits.as_ref().map(|v|json!(v).to_string())]).map_err(io::Error::other)?;
     configuration["request_budget_id"] = json!(id);
     Ok(())
 }
 static PROCESS: OnceLock<String> = OnceLock::new();
 static CLOCKS: OnceLock<Mutex<HashMap<(usize, String), Weak<ActiveClock>>>> = OnceLock::new();
-fn process_id() -> &'static str {
+pub(crate) fn process_id() -> &'static str {
     PROCESS.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
+// Settle immediately at a pause transition, outside the app database lock.
+// Waiting for the next heartbeat can charge a short pause or expire a near-limit task.
+pub(crate) fn refresh_clocks(db: &Database) -> io::Result<()> {
+    let Some(registry) = CLOCKS.get() else { return Ok(()) };
+    let clocks: Vec<_> = registry.lock()
+        .map_err(|_| io::Error::other("Active clock registry unavailable"))?
+        .values().filter_map(Weak::upgrade)
+        .filter(|clock| Arc::ptr_eq(&clock.db,db)).collect();
+    for clock in clocks {
+        let mut state=clock.state.lock().map_err(|_|io::Error::other("Active clock unavailable"))?;
+        clock.settle(&mut state)?;
+    }
+    Ok(())
+}
 struct ClockState {
+    held: bool,
     active: HashMap<(String, String), usize>,
     last: Instant,
     accrued: Duration,
@@ -215,6 +257,7 @@ struct ActiveClock {
     id: String,
     state: Mutex<ClockState>,
     origin: Instant,
+    stop_at_ms: Option<i64>,
     expiry: AtomicU64,
 }
 impl ActiveClock {
@@ -225,7 +268,7 @@ impl ActiveClock {
         let remaining = state.limit.saturating_sub(state.accrued);
         let expiry = if remaining.is_zero() {
             0
-        } else if state.active.values().any(|paused| *paused == 0) {
+        } else if !state.held && state.active.values().any(|paused| *paused == 0) {
             self.ticks(state.last)
                 .saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)
         } else {
@@ -237,12 +280,14 @@ impl ActiveClock {
         self.settle_at(state, Instant::now())
     }
     fn settle_at(&self, state: &mut ClockState, now: Instant) -> io::Result<()> {
-        if state.active.values().any(|paused| *paused == 0) {
+        let held = crate::ui_pause::paused(&*self.db.lock().map_err(|_|io::Error::other("Pause state unavailable"))?);
+        if !state.held && state.active.values().any(|paused| *paused == 0) {
             state.accrued = state
                 .accrued
                 .saturating_add(now.duration_since(state.last))
                 .min(state.limit);
         }
+        state.held = held;
         state.last = now;
         let mut db = self
             .db
@@ -305,6 +350,12 @@ impl ActiveClock {
         Ok(())
     }
 }
+/// At service startup discard abandoned heartbeat rows, including those for
+/// finished requests that will never open another clock. Keep all accrued time.
+pub(crate) fn clear_stale_activity(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM ui_request_activity WHERE process<>?", [process_id()])
+}
+
 fn clock(db: &Database, id: &str) -> io::Result<Arc<ActiveClock>> {
     let mut clocks = CLOCKS
         .get_or_init(Default::default)
@@ -314,21 +365,17 @@ fn clock(db: &Database, id: &str) -> io::Result<Arc<ActiveClock>> {
     if let Some(clock) = clocks.get(&key).and_then(Weak::upgrade) {
         return Ok(clock);
     };
-    let (accrued, max_ms) = {
+    let (accrued, max_ms, stop_at_ms) = {
         let connection = db
             .lock()
             .map_err(|_| io::Error::other("Active budget unavailable"))?;
-        let row: Option<(i64, i64)> = connection
+        let row: Option<(i64, i64, Option<i64>)> = connection
             .query_row(
-                "SELECT active_ms,max_duration_ms FROM ui_request_budgets WHERE id=?",
+                "SELECT active_ms,max_duration_ms,stop_at_ms FROM ui_request_budgets WHERE id=?",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(io::Error::other)?;
-        // Persisted accrual includes all work through the last heartbeat. No process downtime is charged.
-        connection
-            .execute("DELETE FROM ui_request_activity WHERE budget=?", [id])
             .map_err(io::Error::other)?;
         row.ok_or_else(|| io::Error::other("Pinned request budget is missing"))?
     };
@@ -337,12 +384,14 @@ fn clock(db: &Database, id: &str) -> io::Result<Arc<ActiveClock>> {
         db: db.clone(),
         id: id.into(),
         state: Mutex::new(ClockState {
+            held: false,
             active: HashMap::new(),
             last: origin,
             accrued: Duration::from_millis(accrued.max(0) as u64),
             limit: Duration::from_millis(max_ms.max(0) as u64),
         }),
         origin,
+        stop_at_ms,
         expiry: AtomicU64::new(if accrued >= max_ms { 0 } else { u64::MAX }),
     });
     clocks.insert(key, Arc::downgrade(&clock));
@@ -398,6 +447,9 @@ impl BudgetPort for DurableBudget {
     }
 
     fn check(&self) -> io::Result<()> {
+        if self.clock.stop_at_ms.is_some_and(|t|now_ms()>=t) {
+            return Err(io::Error::other(BudgetExceeded::new("Request reached its explicit stop time")));
+        }
         if self.clock.ticks(Instant::now()) >= self.clock.expiry.load(Ordering::Acquire) {
             return Err(io::Error::other(BudgetExceeded::new(
                 "Request reached its active execution time limit",
@@ -418,6 +470,12 @@ impl BudgetPort for DurableBudget {
         Ok(())
     }
     fn before_model_invocation(&self) -> io::Result<()> {
+        self.before_provider(ProviderRoute::Remote)
+    }
+    fn before_provider(&self,route:ProviderRoute) -> io::Result<()> {
+        let path=match route {
+            ProviderRoute::Codex=>"$.codex", ProviderRoute::Loopback=>"$.loopback", ProviderRoute::Remote=>"$.remote"
+        };
         self.check()?;
         {
             let mut state = self
@@ -433,14 +491,21 @@ impl BudgetPort for DurableBudget {
             .lock()
             .map_err(|_| io::Error::other("Request budget unavailable"))?;
         self.check()?;
-        let updated=db.execute("UPDATE ui_request_budgets SET used_model_calls=used_model_calls+1 WHERE id=? AND used_model_calls<max_model_calls AND active_ms<max_duration_ms",[&self.clock.id]).map_err(io::Error::other)?;
+        if crate::ui_pause::paused(&db) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted,"Global pause before model dispatch"));
+        }
+        let updated=db.execute("UPDATE ui_request_budgets SET used_model_calls=used_model_calls+1,
+            route_calls=json_set(route_calls,?2,coalesce(json_extract(route_calls,?2),0)+1)
+            WHERE id=?1 AND used_model_calls<max_model_calls AND active_ms<max_duration_ms
+            AND (route_limits IS NULL OR coalesce(json_extract(route_calls,?2),0)<json_extract(route_limits,?2))",
+            params![self.clock.id,path]).map_err(io::Error::other)?;
         if updated == 1 {
             drop(db);
             self.publish_aggregate();
             return Ok(());
         };
         Err(io::Error::other(BudgetExceeded::new(
-            "Request reached its aggregate model-call or active execution limit",
+            "Request reached its route, aggregate model-call or active execution limit",
         )))
     }
     /// Records only provider-reported usage. Counts of reported calls distinguish
@@ -559,6 +624,13 @@ pub(crate) fn snapshot(db: &Connection, id: &str) -> io::Result<Value> {
     let mut state = json!({"id":id,"started_at_ms":started,"max_duration_ms":max_ms,"active_duration_ms":active,"max_model_calls":max,"used_model_calls":used,"remaining_model_calls":max.saturating_sub(used),"remaining_duration_ms":max_ms.saturating_sub(active).max(0),"cached_tokens":cached,"last_call_cached_tokens":last_cached,
             "reported_input_tokens":input,"reported_output_tokens":output,"input_usage_calls":input_calls,"output_usage_calls":output_calls,"cache_usage_calls":cache_calls,"last_call_input_tokens":last_input,"last_call_output_tokens":last_output,
             "reported_fresh_input_tokens":fresh,"fresh_input_usage_calls":fresh_calls});
+    let (decision,stop,limits,calls): (Option<String>,Option<i64>,Option<String>,String)=db.query_row(
+        "SELECT execution_policy,stop_at_ms,route_limits,route_calls FROM ui_request_budgets WHERE id=?", [id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(io::Error::other)?;
+    if let Some(limits)=limits {state["route_limits"]=serde_json::from_str(&limits)?;}
+    state["route_calls"]=serde_json::from_str(&calls)?;
+    if let Some(policy)=decision {state["execution_policy"]=serde_json::from_str(&policy)?;}
+    if let Some(t)=stop {state["stop_at_ms"]=json!(t);}
     state["cost_usd"] = if cost_calls > 0 && cost_calls >= used && cost.is_finite() { json!(cost) } else { Value::Null };
     Ok(state)
 }
@@ -595,6 +667,7 @@ pub(crate) fn erase_chat(db:&Connection, chat:&str)->rusqlite::Result<()> {
         }
         db.execute("DELETE FROM ui_request_budgets WHERE id=?",[root])?;
     }
+    db.execute("DELETE FROM ui_attempt_streak WHERE substr(turn,1,length(?1)+1)=?1||'/'",[chat])?;
     for table in ["ui_documents","ui_document_history"] {
         db.execute(&format!("DELETE FROM {table} WHERE kind='task-completion' AND substr(id,1,length(?1)+1)=?1||'/'"),[chat])?;
     }
@@ -707,6 +780,56 @@ mod tests {
         state.last = Instant::now();
         clock.update_expiry(&state);
     }
+    #[test]
+    fn route_caps_block_unapproved_fallback_without_consuming_root_calls() {
+        let (db,_)=active_fixture();
+        let mut config=json!({});
+        {
+            let c=db.lock().unwrap();
+            ui_store::put(&c,"setting","persistence",json!({"enabled":true,"max_duration_seconds":120,"max_model_calls":8,
+                "route_limits":{"codex":1,"remote":0,"loopback":2}})).unwrap();
+            admit(&c,"limited",&mut config).unwrap();
+        }
+        let b=handle(&db,&config).unwrap().unwrap();
+        b.before_provider(ProviderRoute::Codex).unwrap();
+        assert!(b.before_provider(ProviderRoute::Codex).is_err());
+        assert!(b.before_provider(ProviderRoute::Remote).is_err());
+        b.before_provider(ProviderRoute::Loopback).unwrap();
+        let s=snapshot(&db.lock().unwrap(),"limited").unwrap();
+        assert_eq!(s["used_model_calls"],2);
+        assert_eq!(s["route_calls"],json!({"codex":1,"loopback":1}));
+    }
+
+    #[test]
+    fn global_pause_excludes_time_and_blocks_calls_and_sleep_hold() {
+        let (db,config)=active_fixture();
+        crate::runtime_host::initialize(&db.lock().unwrap()).unwrap();
+        db.lock().unwrap().execute("UPDATE ui_request_budgets SET execution_policy=? WHERE id='root'",[json!({"mode":"persistent"}).to_string()]).unwrap();
+        let (budget,_lease)=begin(&db,&config,"r","lease").unwrap();
+        let budget=budget.unwrap();
+        let c=clock(&db,"root").unwrap();
+        assert_eq!(crate::ui_execution_policy::status(&db,None).unwrap()["wake_requested"],true);
+        assert_eq!(crate::ui_execution_policy::status(&db,Some(true)).unwrap()["wake_requested"],false);
+        assert_eq!(c.expiry.load(Ordering::Acquire),u64::MAX);
+        let before=c.state.lock().unwrap().accrued;
+        advance(&c,3_600_000);
+        assert_eq!(before,c.state.lock().unwrap().accrued);
+        assert!(budget.before_model_invocation().is_err());
+        crate::ui_execution_policy::status(&db,Some(false)).unwrap();
+        budget.before_model_invocation().unwrap();
+        assert_eq!(snapshot(&db.lock().unwrap(),"root").unwrap()["used_model_calls"],1);
+    }
+
+    #[test]
+    fn explicit_stop_survives_reopen_and_standard_never_expands_limits() {
+        let (db,_)=active_fixture();
+        let mut config=json!({"execution_policy":{"mode":"standard"},"stop_at_ms":now_ms()+60000});
+        admit(&db.lock().unwrap(),"deadline",&mut config).unwrap();
+        assert_eq!(config["persistence"]["max_model_calls"],128);
+        db.lock().unwrap().execute("UPDATE ui_request_budgets SET stop_at_ms=1 WHERE id='deadline'",[]).unwrap();
+        assert!(handle(&db,&config).unwrap().unwrap().check().is_err());
+    }
+
     #[test]
     fn cache_window_separates_routes_and_rejects_missing_or_invalid_counts() {
         let (db, _) = active_fixture();
@@ -831,7 +954,13 @@ mod tests {
             config
         };
         let db = crate::agent_host::DatabaseState::open(Connection::open(path).unwrap()).unwrap();
+        {
+            let conn = db.lock().unwrap();
+            conn.execute("INSERT INTO ui_request_activity VALUES ('finished','other','lease','old-process',0,1)", []).unwrap();
+            assert_eq!(clear_stale_activity(&conn).unwrap(), 2);
+        }
         let (budget, lease) = begin(&db, &config, "resumed", "new-lease").unwrap();
+        assert_eq!(clear_stale_activity(&db.lock().unwrap()).unwrap(), 0);
         let before = snapshot(&db.lock().unwrap(), "root").unwrap();
         assert_eq!(before["used_model_calls"], 4);
         assert!((1500..1600).contains(&before["active_duration_ms"].as_i64().unwrap()));

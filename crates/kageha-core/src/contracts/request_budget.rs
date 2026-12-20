@@ -1,9 +1,16 @@
 //! Request-owned accounting propagated explicitly across execution threads.
 use std::{cell::RefCell, io, sync::Arc};
 
+#[derive(Debug, Clone, Copy)]
+pub enum ProviderRoute { Codex, Loopback, Remote }
+
 pub trait BudgetPort: Send + Sync {
     /// Reserve durably before dispatch. A crashed reservation is never refunded.
     fn before_model_invocation(&self) -> io::Result<()>;
+    /// The actual route is known only after retries and fallback selection.
+    fn before_provider(&self, _route: ProviderRoute) -> io::Result<()> {
+        self.before_model_invocation()
+    }
     /// Must be nonblocking: controls may be checked while host storage is locked.
     fn check(&self) -> io::Result<()> {
         Ok(())

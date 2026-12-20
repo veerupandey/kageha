@@ -137,7 +137,10 @@ fn metadata_safe(file: &File, reject_hardlinks: bool) -> io::Result<Option<Vec<u
     #[cfg(not(any(target_os="macos",target_os="linux")))]
     let count: isize=-1;
     if count<0 {let error=io::Error::last_os_error();if error.raw_os_error()!=Some(libc::EOPNOTSUPP){return Err(error);}}
+    #[cfg(target_os="macos")]
     let mut provenance=None;
+    #[cfg(not(target_os="macos"))]
+    let provenance: Option<Vec<u8>>=None;
     if count>0 {
         if count>65536{return Err(fail("Handoff metadata exceeds limit"));}
         let mut names=vec![0u8;count as usize];
@@ -148,10 +151,10 @@ fn metadata_safe(file: &File, reject_hardlinks: bool) -> io::Result<Option<Vec<u
         #[cfg(not(any(target_os="macos",target_os="linux")))]
         let read:isize=-1;
         if read!=count{return Err(fail("Handoff metadata changed while reading"));}
-        for name in names.split(|v|*v==0).filter(|v|!v.is_empty()) {
+        for _name in names.split(|v|*v==0).filter(|v|!v.is_empty()) {
             #[cfg(target_os="macos")]
-            if name==b"com.apple.provenance" {
-                let n=CString::new(name).map_err(|_|fail("Invalid metadata"))?;
+            if _name==b"com.apple.provenance" {
+                let n=CString::new(_name).map_err(|_|fail("Invalid metadata"))?;
                 let size=unsafe{libc::fgetxattr(file.as_raw_fd(),n.as_ptr(),std::ptr::null_mut(),0,0,0)};
                 if !(0..=1024).contains(&size){return Err(fail("Invalid provenance metadata"));}
                 let mut value=vec![0u8;size as usize];

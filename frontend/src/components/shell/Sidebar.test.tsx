@@ -4,38 +4,15 @@ import { CommandPalette } from "./CommandPalette";
 import { Sidebar } from "./Sidebar";
 import { useAppStore } from "../../store/appStore";
 import type { SessionRun, SessionSummary } from "../../lib/types";
+import { makeRun as baseRun } from "../../testHelpers";
 
 const INITIAL_STATE = useAppStore.getState();
 
 function makeSession(overrides: Partial<SessionSummary> & { session_id: string }): SessionSummary {
-  return {
-    title: "Untitled thread",
-    updated_at: Math.floor(Date.now() / 1000),
-    pinned: false,
-    archived: false,
-    ...overrides,
-  };
+  return { title: "Untitled thread", updated_at: Math.floor(Date.now() / 1000), pinned: false, archived: false, ...overrides };
 }
 
-function makeRun(sessionId: string, overrides: Partial<SessionRun> = {}): SessionRun {
-  return {
-    sessionId,
-    status: "idle",
-    turnId: null,
-    cursor: 0,
-    liveText: "",
-    liveThinking: "",
-    activityLabel: null,
-    tools: {},
-    toolOrder: [],
-    workers: [],
-    taskPlan: null,
-    pendingApproval: null,
-    browserHandoff: null,
-    error: null,
-    ...overrides,
-  };
-}
+const makeRun = (sessionId: string, overrides: Partial<SessionRun> = {}): SessionRun => baseRun({ sessionId, ...overrides });
 
 function seedStore(patch: Record<string, unknown>) {
   useAppStore.setState({

@@ -23,7 +23,7 @@ impl Scope {
             || self.agent.len() > 128
             || self.workspace.chars().any(char::is_control)
             || self.agent.chars().any(char::is_control)
-            || self.shared.len() > 64
+            || self.shared.len() > 256
         {
             return Err(io::Error::other("Invalid knowledge scope"));
         }
@@ -45,7 +45,7 @@ impl Scope {
         let mut shared = Vec::new();
         if config.inherit {
             let requested: BTreeSet<_> = selected.iter().chain(&config.extras).collect();
-            if requested.len() > 64 {
+            if requested.len() > 256 {
                 return Err(io::Error::other("Too many attached knowledge bases"));
             }
             for id in requested {

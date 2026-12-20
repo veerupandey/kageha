@@ -66,6 +66,23 @@ serve() {
     fi
     read -r KAGEHA_SERVER_TOKEN < "$state/server.token"
   fi
+  if [[ "$(uname -s)" == Linux ]]; then
+    if [[ -z "${KAGEHA_CREDENTIAL_KEY_FILE:-}" ]]; then
+      export KAGEHA_CREDENTIAL_KEY_FILE="$state/vault.key"
+      if [[ ! -e "$KAGEHA_CREDENTIAL_KEY_FILE" ]]; then
+        tmp_key="$(mktemp "$state/.vault.XXXXXXXX")"
+        dd if=/dev/urandom of="$tmp_key" bs=32 count=1 2>/dev/null
+        ln "$tmp_key" "$KAGEHA_CREDENTIAL_KEY_FILE" 2>/dev/null || [[ -f "$KAGEHA_CREDENTIAL_KEY_FILE" ]]
+        rm -f "$tmp_key"
+      fi
+    fi
+    if [[ -z "${KAGEHA_LINUX_OVERLAY_BIN:-}" && -x "$HOME/.local/bin/kageha-linux-overlay" ]]; then
+      export KAGEHA_LINUX_OVERLAY_BIN="$HOME/.local/bin/kageha-linux-overlay"
+    fi
+    if [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && -z "${KAGEHA_LINUX_BROWSER:-}" && -z "${KAGEHA_COMPUTER_NATIVE_X11+x}" && -x "${KAGEHA_COMPUTER_BIN:-$repo/target/release/kageha-computer}" ]]; then
+      export KAGEHA_COMPUTER_NATIVE_X11=1
+    fi
+  fi
   export KAGEHA_SERVER_TOKEN KAGEHA_WEBUI_DIST="$dist" KAGEHA_RESOURCE_DIR="$resources"
   export KAGEHA_MODELS_FILE="${KAGEHA_MODELS_FILE:-$resources/models.yaml}"
   exec "$bin" serve "$workspace" "$state" "$host:$port"

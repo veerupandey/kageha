@@ -33,8 +33,9 @@ interface LivePrefs {
   systemAudio: boolean;
   useWebRTC: boolean;
   micMuted: boolean;
+  hudCaptions: boolean;
 }
-const DEFAULT_PREFS: LivePrefs = { provider: "gemini", model: "", scope: "main", systemAudio: false, useWebRTC: false, micMuted: false };
+const DEFAULT_PREFS: LivePrefs = { provider: "gemini", model: "", scope: "main", systemAudio: false, useWebRTC: false, micMuted: false, hudCaptions: true };
 const canUseSystemAudio = (p: LivePrefs) => p.scope !== "window" && !(p.provider === "openai" && p.useWebRTC);
 const liveWsUrl = (q: URLSearchParams) => `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/api/live/ws?${q}`;
 
@@ -49,6 +50,7 @@ function loadPrefs(): LivePrefs {
       systemAudio: Boolean(r.systemAudio),
       useWebRTC: Boolean(r.useWebRTC),
       micMuted: Boolean(r.micMuted),
+      hudCaptions: r.hudCaptions !== false,
     };
   } catch { return DEFAULT_PREFS; }
 }
@@ -83,18 +85,22 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
   const selectedBlockId = useAppStore((s) => s.selectedCanvasCardId);
   const levelRef = useRef({ mic: 0, agent: 0 });
   const micMutedRef = useRef(prefs.micMuted);
+  const hudRef = useRef(prefs.hudCaptions);
   const focusedRef = useRef(false);
   const pendingText = useRef(0);
   const conn = useRef<WebSocket | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const cleanup = useRef<(reason?: string) => void>(() => {});
 
-  const updatePrefs = (patch: Partial<LivePrefs>) => setPrefs((cur) => {
-    const next = { ...cur, ...patch };
-    micMutedRef.current = next.micMuted;
-    try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
-    return next;
-  });
+  const updatePrefs = (patch: Partial<LivePrefs>) => {
+    if (patch.hudCaptions !== undefined) { hudRef.current = patch.hudCaptions; send({ hud_captions: patch.hudCaptions }); }
+    setPrefs((cur) => {
+      const next = { ...cur, ...patch };
+      micMutedRef.current = next.micMuted; hudRef.current = next.hudCaptions;
+      try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      return next;
+    });
+  };
 
   const send = (m: string | object) => {
     if (conn.current?.readyState !== WebSocket.OPEN) return false;
@@ -159,6 +165,7 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
     const dc = (dcRef.current = pc.createDataChannel("oai-events"));
     query.set("transport", "webrtc");
     const ws = (conn.current = new WebSocket(liveWsUrl(query)));
+    ws.onopen = () => ws.send(JSON.stringify({ hud_captions: hudRef.current }));
     const prevStop = cleanup.current;
     cleanup.current = (r = "Live session closed") => {
       dcRef.current = null;
@@ -167,7 +174,7 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
       prevStop(r);
     };
 
-    let buf = "";
+    let buf = "", lastCapSent = 0;
     dc.onmessage = ({ data }) => {
       if (isClosed()) return;
       try {
@@ -175,9 +182,14 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
         if (ev.type === "response.output_audio_transcript.delta" && ev.delta) {
           buf += ev.delta;
           if (!pendingText.current) setCaption("Agent · " + buf);
+          const now = Date.now();
+          if (hudRef.current && now - lastCapSent >= 140 && conn.current?.bufferedAmount === 0) {
+            lastCapSent = now;
+            send({ live_caption: { role: "assistant", text: Array.from(buf).slice(-220).join("") } });
+          }
         } else if (ev.type === "response.output_audio_transcript.done") {
           const text = (ev.transcript || buf).trim();
-          buf = "";
+          buf = ""; lastCapSent = 0;
           if (text) {
             if (!pendingText.current) setCaption("Agent · " + text);
             send({ save_transcript: { role: "assistant", text, id: ev.item_id } });
@@ -237,6 +249,7 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
     cleanup.current();
     const query = new URLSearchParams({ session_id: chat, provider: prefs.provider, scope: prefs.scope, resume: state === "paused" ? "1" : "0" });
     if (prefs.systemAudio && canUseSystemAudio(prefs)) query.set("system_audio", "1");
+    if (prefs.hudCaptions) query.set("hud_captions", "1");
     if (prefs.model.trim()) query.set("model", prefs.model.trim());
     pendingText.current = 0;
     setMetrics(undefined); setState("connecting"); setCaption(""); setError("");
@@ -277,6 +290,7 @@ export function useLiveSession(chat: string | null, enabled: boolean) {
       const sink = typeof ctx.createGain === "function" ? ctx.createGain() : null;
       if (sink) { sink.gain.value = 0; mic.connect(sink); sink.connect(ctx.destination); } else mic.connect(ctx.destination);
       const ws = (conn.current = new WebSocket(liveWsUrl(query)));
+      ws.onopen = () => ws.send(JSON.stringify({ hud_captions: hudRef.current }));
       ws.onclose = (ev) => {
         if (closed) return;
         stop();
@@ -434,6 +448,7 @@ function LiveSettingsPopover({ live, trigger }: { live: LiveSession; trigger: Re
           </div>
           <div className="space-y-1 border-t border-[var(--border)] pt-2">
             <ToggleRow label="Start muted / Mic mute" on={prefs.micMuted} onClick={live.toggleMute} />
+            <ToggleRow label="Desktop HUD captions" on={prefs.hudCaptions} onClick={() => updatePrefs({ hudCaptions: !prefs.hudCaptions })} />
             {canUseSystemAudio(prefs) && <ToggleRow label="System audio" on={prefs.systemAudio} disabled={active} onClick={() => updatePrefs({ systemAudio: !prefs.systemAudio })} />}
             {prefs.provider === "openai" && <ToggleRow label="WebRTC direct audio" on={prefs.useWebRTC} disabled={active} onClick={() => updatePrefs({ useWebRTC: !prefs.useWebRTC })} />}
           </div>

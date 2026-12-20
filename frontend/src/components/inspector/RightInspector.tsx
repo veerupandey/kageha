@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   AppWindow,
+  Crosshair,
   FileText,
   LayoutPanelTop,
   GitBranch,
@@ -54,6 +55,7 @@ export function RightInspector() {
   const workersCount = useAppStore((s) =>
     s.activeSessionId ? s.runsById[s.activeSessionId]?.workers?.length ?? 0 : 0,
   );
+  const spatialArmed = useAppStore((s) => s.spatialArmed);
   const [menuOpen, setMenuOpen] = useState(false);
   const tablist = useRef<HTMLDivElement>(null);
 
@@ -91,7 +93,7 @@ export function RightInspector() {
       className="flex h-full min-w-0 flex-col bg-[var(--bg-subtle)] text-[var(--text)]"
     >
       {/* Single 40px dynamic agent tab strip */}
-      <header className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] bg-[var(--bg)] px-2">
+      <header data-spatial-control="" className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-[var(--border)] bg-[var(--bg)] px-2">
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto no-scrollbar">
           <div
             ref={tablist}
@@ -166,6 +168,17 @@ export function RightInspector() {
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            data-spatial-control=""
+            aria-pressed={spatialArmed}
+            aria-label="Point or link in panel"
+            title={spatialArmed ? "Exit Point/Link mode (Esc)" : "Point or Link elements"}
+            onClick={() => useAppStore.getState().setSpatialArmed(!spatialArmed)}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition ${spatialArmed ? "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/60" : "text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"}`}
+          >
+            <Crosshair size={13} />
+          </button>
           {inspectorMode === "fullscreen" && <button type="button" aria-label="Exit full screen" title="Exit full screen (Esc)" onClick={() => setInspectorMode("default")} className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]"><Minimize2 size={14} /></button>}
           <Popover.Root open={menuOpen} onOpenChange={setMenuOpen}>
             <Popover.Trigger asChild>
@@ -180,6 +193,7 @@ export function RightInspector() {
             </Popover.Trigger>
             <Popover.Portal>
               <Popover.Content
+                data-spatial-control=""
                 align="end"
                 sideOffset={6}
                 className="z-50 w-52 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-xl"
@@ -245,7 +259,7 @@ export function RightInspector() {
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       >
         {mountedTabs.map((id) => (
-          <div key={`${sessionId}:${id}`} hidden={activeStage !== id} className={activeStage === id ? "flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+          <div key={`${sessionId}:${id}`} data-surface={id} data-surface-label={getTabLabel(id)} hidden={activeStage !== id} className={activeStage === id ? "flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden" : "hidden"}>
             {id === "preview" ? <PreviewInspector />
               : id === "files" ? <FilesInspector />
               : id === "canvas" ? <CanvasInspector />

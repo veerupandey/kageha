@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ArrowUp, Brain, Check, ChevronDown, FileText, Loader2,
+  ArrowUp, Brain, Check, ChevronDown, Crosshair, FileText, Loader2,
   Plus, Settings2, Shield, Square, X,
 } from "lucide-react";
 import { api, makeClientRequestId } from "../../lib/api";
@@ -9,6 +9,7 @@ import type { SessionFileEntry, SessionRun } from "../../lib/types";
 import { EMPTY_COMPOSER_DRAFT, getAuthGeneration, useAppStore, type ComposerDraft } from "../../store/appStore";
 import { LiveFooterControls, LiveStatusStrip, useLiveSession } from "./LiveBar";
 import { ModelPicker } from "../shared/ModelPicker";
+import { focusSpatialTarget, formatSpatialPrefix } from "../shell/SpatialLayer";
 
 const AUTONOMY_MODES = [
   { id: "full", label: "Full", desc: "Autonomous routine work; confirms irreversible sends & payments" },
@@ -90,6 +91,8 @@ export function Composer() {
   const agents = useAppStore((s) => s.agents);
   const selectedModel = useAppStore((s) => s.selectedModel);
   const selectedReasoningEffort = useAppStore((s) => s.selectedReasoningEffort);
+  const [executionOpen, setExecutionOpen] = useState(false);
+  const executionMode = useAppStore((s) => s.executionMode);
   const harnessMode = useAppStore((s) => s.harnessMode);
   const selectedPersonaId = useAppStore((s) => s.selectedPersonaId);
   const draft = useAppStore((s) => s.composerDrafts[s.activeSessionId ?? ""] ?? EMPTY_COMPOSER_DRAFT);
@@ -242,14 +245,18 @@ export function Composer() {
     const original = store.composerDrafts[sid0 ?? ""] ?? EMPTY_COMPOSER_DRAFT;
     const { isStreaming: isStreamingNow, pendingBlockingQuestion: pendingQuestionNow, waitingForPermission: waitingPermissionNow, waitingForInput: waitingInputNow } = runApprovalState(sid0 ? store.runsById[sid0] : undefined);
     const trimmed = original.text.trim();
-    if (!canSubmitDraft(original, waitingPermissionNow) || (!trimmed && !original.attachments.length)) return;
+    const spatialNow = store.spatialTargets;
+    const spatialPrefix = formatSpatialPrefix(spatialNow);
+    const composedText = spatialPrefix ? (trimmed ? `${spatialPrefix}\n\n${trimmed}` : spatialPrefix) : original.text;
+    const composedTrimmed = composedText.trim();
+    if (!canSubmitDraft(original, waitingPermissionNow) || (!composedTrimmed && !original.attachments.length)) return;
     if (trimmed === "/browser") { store.openStageTab("browser"); setText(""); return; }
-    if (live.canSendText && trimmed && !waitingInputNow && !original.attachments.length) {
-      if (live.sendText(trimmed)) setText("");
+    if (live.canSendText && composedTrimmed && !waitingInputNow && !original.attachments.length) {
+      if (live.sendText(composedTrimmed)) { setText(""); if (spatialNow.length) store.clearSpatial(); }
       return;
     }
     const attachmentNote = original.attachments.map((a) => a.path || a.name || a.filename).filter(Boolean).map((p) => `- \`${p}\``).join("\n");
-    const replyText = [trimmed, attachmentNote ? `Attached files:\n${attachmentNote}` : ""].filter(Boolean).join("\n\n");
+    const replyText = [composedTrimmed, attachmentNote ? `Attached files:\n${attachmentNote}` : ""].filter(Boolean).join("\n\n");
     // Match Rust str::trim Unicode White_Space bounds for direct question replies.
     const backendReply = replyText.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
     if (waitingInputNow && (!backendReply || new TextEncoder().encode(backendReply).length > 4096)) {
@@ -270,7 +277,7 @@ export function Composer() {
       if (waitingInputNow || isStreamingNow) {
         try {
           if (waitingInputNow && pendingQuestionNow) await store.answerQuestion(sid, pendingQuestionNow.approval_id, { custom_answer: replyText });
-          else await store.steerMessage(original.text, { attachments: original.attachments, messageId: requestId });
+          else await store.steerMessage(composedText, { attachments: original.attachments, messageId: requestId });
         } catch (err) {
           if (getAuthGeneration() !== authGen) return;
           updateOwned((d) => ({ ...d, sendError: err instanceof Error ? err.message : "Unknown error" }));
@@ -279,12 +286,13 @@ export function Composer() {
         if (getAuthGeneration() !== authGen) return;
         accepted = true;
       } else {
-        accepted = await store.sendMessage(original.text, {
+        accepted = await store.sendMessage(composedText, {
           attachments: original.attachments, mode, sessionId: sid, clientRequestId: requestId, textRevision: original.revision,
         });
         if (getAuthGeneration() !== authGen) return;
       }
       if (accepted) {
+        if (spatialNow.length) useAppStore.getState().clearSpatial();
         updateOwned((cur) => ({
           ...cur,
           text: cur.revision === original.revision ? "" : cur.text,
@@ -301,8 +309,10 @@ export function Composer() {
     }
   };
 
+  const spatialArmed = useAppStore((s) => s.spatialArmed);
+  const spatialTargets = useAppStore((s) => s.spatialTargets);
   const showStopButton = isStreaming || waitingForPermission || waitingForInput;
-  const hasDraft = Boolean(text.trim() || attachments.length);
+  const hasDraft = Boolean(text.trim() || attachments.length || spatialTargets.length);
   const attachDisabled = draft.deleting || uploading || submitting || attachments.length >= 8;
   const sendLabel = waitingForInput ? "Send answer" : live.canSendText ? "Send live message" : isStreaming ? "Send steer" : "Send message";
 
@@ -335,8 +345,41 @@ export function Composer() {
             </div>
           )}
 
-          {(attachments.length > 0 || uploading) && (
-            <div className="flex flex-wrap gap-1.5 px-3.5 pt-2.5">
+          {(attachments.length > 0 || spatialTargets.length > 0 || uploading) && (
+            <div className="flex flex-wrap items-center gap-1.5 px-3.5 pt-2.5">
+              {spatialTargets.map((target, i) => (
+                <span key={target.selector} data-testid="spatial-chip" data-spatial-control="" className="inline-flex items-center gap-1 rounded-md border border-cyan-400/45 bg-cyan-500/10 px-2 py-0.5 text-xs text-cyan-200">
+                  <button
+                    type="button"
+                    title={`Jump to ${target.label}`}
+                    onClick={() => focusSpatialTarget(target)}
+                    className="inline-flex items-center gap-1.5 text-left hover:text-white"
+                  >
+                    <span className="font-mono text-[10px] font-bold text-cyan-300">{i === 0 ? "①" : "②"}</span>
+                    <span className="max-w-[180px] truncate">{target.label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    aria-label={`Remove reference ${target.label}`}
+                    onClick={() => useAppStore.getState().removeSpatialTarget(i)}
+                    className="ml-0.5 text-cyan-300/70 hover:text-white disabled:opacity-40"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+              {spatialTargets.length === 1 && !spatialArmed && (
+                <button
+                  type="button"
+                  data-spatial-control=""
+                  onClick={() => useAppStore.getState().setSpatialArmed(true)}
+                  className="inline-flex items-center gap-1 rounded-md border border-dashed border-cyan-400/45 bg-cyan-500/5 px-2 py-0.5 text-[11px] font-medium text-cyan-300 transition hover:border-cyan-300 hover:bg-cyan-500/15 hover:text-cyan-100"
+                >
+                  <Crosshair className="h-3 w-3" />
+                  <span>Link 2nd</span>
+                </button>
+              )}
               {attachments.map((att, i) => (
                 <span key={`${att.id || att.name || i}`} className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-secondary)]">
                   <FileText className="h-3 w-3 text-[var(--accent)]" />
@@ -422,6 +465,22 @@ export function Composer() {
               ) : (
                 <button type="button" disabled={attachDisabled} onClick={() => fileInputRef.current?.click()} title="Attach files" aria-label="Attach files" className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition hover:bg-[var(--surface-hover)] hover:text-[var(--text)] disabled:opacity-40"><Plus className="h-4 w-4" /></button>
               )}
+              <button
+                type="button"
+                data-spatial-control=""
+                aria-pressed={spatialArmed}
+                aria-label="Point or link workspace elements"
+                title={spatialArmed ? "Exit Point/Link mode (Esc)" : "Point or Link anything in workspace (Alt+Click or Alt+Drag)"}
+                onClick={() => useAppStore.getState().setSpatialArmed(!spatialArmed)}
+                className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-xs font-medium transition ${
+                  spatialArmed
+                    ? "bg-cyan-500/20 text-cyan-300 ring-1 ring-cyan-400/60"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                }`}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{spatialArmed ? "Pointing" : "Point"}</span>
+              </button>
 
               <ModelPicker
                 variant="pill"
@@ -505,6 +564,22 @@ export function Composer() {
             </div>
 
             <div className="ml-auto flex shrink-0 items-center gap-1">
+              <ComposerPopover open={executionOpen} onOpenChange={setExecutionOpen} align="end"
+                contentClassName="w-64 p-1.5 text-[13px]"
+                trigger={<button type="button" aria-label={`Execution mode: ${executionMode}`}
+                  className={`inline-flex capitalize ${PILL_TRIGGER_CLS}`}>
+                  {executionMode}<ChevronDown className="h-3 w-3 opacity-65" />
+                </button>}>
+                {([["auto", "Choose a budget based on the task."],
+                  ["standard", "Up to 30 active minutes and 128 calls."],
+                  ["persistent", "Use the full configured task budget."]] as const).map(([mode, hint]) =>
+                  <button key={mode} type="button" aria-pressed={mode === executionMode}
+                    onClick={() => { useAppStore.setState({executionMode: mode}); setExecutionOpen(false); }}
+                    className="block w-full rounded-md p-2 text-left hover:bg-[var(--surface-hover)]">
+                    <span className="flex justify-between capitalize">{mode}{mode === executionMode && <Check className="h-4 w-4" />}</span>
+                    <span className="text-xs text-[var(--text-muted)]">{hint}</span>
+                  </button>)}
+              </ComposerPopover>
               <button
                 type="button"
                 aria-pressed={harnessMode === "freehand"}

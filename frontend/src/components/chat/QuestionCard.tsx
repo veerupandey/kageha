@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { Loader2, Send } from "lucide-react";
-import { ApiError } from "../../lib/api";
+import { ApiError, api } from "../../lib/api";
 import type { AnsweredQuestionGroup, ApprovalRequest, QuestionField } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 
@@ -95,8 +95,16 @@ export function QuestionCard({ sessionId, question, drafts }: { sessionId: strin
 
   const { text: freeText, answers: values } = draft;
   const otherText = draft.other ?? {};
+  const lastHoldRef = useRef(0);
+  const touchHold = () => {
+    const now = Date.now();
+    if (now - lastHoldRef.current < 10_000) return;
+    lastHoldRef.current = now;
+    void api.holdQuestion(sessionId, question.approval_id).catch(() => {});
+  };
   const patchDraft = (patch: Partial<QuestionDraft>) => {
     setError(null);
+    touchHold();
     setDraft((prev) => { const next = { ...prev, ...patch }; drafts?.set(draftKey, next); return next; });
   };
   const setField = (id: string, val: string | string[] | boolean) => patchDraft({ answers: { ...values, [id]: val } });

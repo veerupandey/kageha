@@ -1190,6 +1190,7 @@ pub(crate) fn start(db: Database, workspace: &Path) {
     }
 }
 fn poll(db: &Database, workspace: &Path, id: &str, cfg: &Value) -> ApiResult<()> {
+    if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
     let (inbox, gateway) = {
         let mut c = db.lock().map_err(db_error)?;
         if !active_revision(&c, id, cfg)? {
@@ -1332,6 +1333,7 @@ fn poll(db: &Database, workspace: &Path, id: &str, cfg: &Value) -> ApiResult<()>
                 tx.execute("INSERT INTO native_chat_turns(chat_id,request_id,message,status) VALUES (?,?,?,'running')",params![chat,request,text]).map_err(db_error)?;
                 let knowledge_scope=crate::ui_knowledge::resolve_connection(&tx,workspace,&persona,&Value::Null).map_err(db_error)?;
                 let mut configuration = json!({"agent_id":persona["id"],"persona":persona,"knowledge_scope":knowledge_scope,"agent_mode":"normal","depth":0});
+                configuration["execution_policy"]=crate::ui_execution_policy::choose(&configuration,&text).map_err(db_error)?;
                 crate::ui_persistence::admit(&tx, &turn, &mut configuration).map_err(db_error)?;
                 tx.execute("INSERT INTO ui_run_specs VALUES (?,?,?)",params![chat,request,configuration.to_string()]).map_err(db_error)?;
                 tx.execute(
@@ -1404,6 +1406,7 @@ pub(crate) fn deliver_run(
     if delivery.is_null() {
         return Ok(());
     }
+    crate::ui_pause::wait(db,cancel).map_err(db_error)?;
     let id = delivery["id"].as_str().unwrap_or("");
     let destination = delivery["destination"].as_str().unwrap_or("");
     let (cfg, private_telegram) = {

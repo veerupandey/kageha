@@ -110,7 +110,7 @@ fn valid_identifier(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
 pub struct LivePoll {
     pub generation: u64,
@@ -120,9 +120,9 @@ pub struct LivePoll {
     pub quiet_ms: f64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 pub struct InputMonitor(std::io::BufReader<std::os::unix::net::UnixStream>);
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl InputMonitor {
     pub fn connect(journal: &Path) -> io::Result<Self> {
         let path = ComputerClient::shared_socket_path(journal).map_err(io::Error::other)?;
@@ -708,7 +708,7 @@ impl<T> MaybeRawFd for T {
     }
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, unix))]
 fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     read_frame_with(reader, Instant::now() + Duration::from_secs(60), || {
         Err(io::Error::from(io::ErrorKind::WouldBlock))

@@ -4,6 +4,7 @@ import { Sidebar } from "./Sidebar";
 import { CommandPalette } from "./CommandPalette";
 import { ImageLightbox } from "./ImageLightbox";
 import { ToastHost } from "./ToastHost";
+import { SpatialLayer } from "./SpatialLayer";
 import { ThreadView } from "../chat/ThreadView";
 
 const RightInspector = lazy(() =>
@@ -70,6 +71,11 @@ export function AppShell() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         const state = useAppStore.getState();
+        if (state.spatialArmed) {
+          e.preventDefault();
+          state.setSpatialArmed(false);
+          return;
+        }
         if (state.inspectorMode === "fullscreen") {
           e.preventDefault();
           setInspectorMode("default");
@@ -257,6 +263,7 @@ export function AppShell() {
       <CommandPalette />
       <ImageLightbox />
       <ToastHost />
+      <SpatialLayer />
 
       <Suspense fallback={null}>
         {activeView === "settings" && <SettingsDialog onClose={() => setActiveView(null)} />}

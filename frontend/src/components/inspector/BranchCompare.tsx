@@ -99,7 +99,7 @@ export function BranchCompare({ sessionId, branches, onPromote, onClose }: Branc
                     <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading {branch.id}…
                   </div>
                 ) : board && board.blocks.length > 0 ? (
-                  <SurfaceBoard sessionId={sessionId} board={board} />
+                  <SurfaceBoard sessionId={sessionId} board={board} readOnly />
                 ) : (
                   <p className="py-6 text-xs text-[var(--text-muted)]">Empty branch.</p>
                 )}

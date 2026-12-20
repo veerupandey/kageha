@@ -1,5 +1,6 @@
 //! Direct typed execution loop over framework-independent model and tool ports.
 use crate::{
+    lifecycle::worker_slots::before_dispatch,
     recovery::RecoveryState,
     turn::{self, Start, Turn},
 };
@@ -102,7 +103,7 @@ pub fn execute_turn(
             "Invalid turn configuration: model call limit must be 1 to 100000",
         ));
     }
-    control.check()?;
+    before_dispatch(control)?;
     let policy = tools.persistence_policy()?.filter(|policy| policy.enabled);
     if let Some(policy) = &policy {
         policy.validate()?;
@@ -150,7 +151,7 @@ pub fn execute_turn(
     // messages. Model replies and tool batches remain typed throughout execution.
     let outcome = (|| -> io::Result<(String, &str)> {
         for step in 1..=model_limit {
-            control.check()?;
+            before_dispatch(control)?;
             let context_edit_error = tools.sync_context(&mut turn.messages);
             if let Some(summary) = turn.prepare_step(compact_window, tool_tokens) {
                 observe(&json!({"kind":"compaction","step":step,"summary":summary}))?;
@@ -246,6 +247,7 @@ pub fn execute_turn(
                 } else {
                     format!("{}{text}", std::mem::take(&mut truncated_prefix))
                 };
+                before_dispatch(control)?;
                 let check = tools.completion_check(&candidate, control)?;
                 control.check()?;
                 if check.stop_hook_blocked {
@@ -327,10 +329,11 @@ pub fn execute_turn(
             // A wholly malformed batch is paired in context without a dispatch
             // event. Valid siblings in a mixed batch still run immediately.
             if !admitted.is_empty() {
+                before_dispatch(control)?;
                 observe(&json!({"kind":"tools","calls":message["tool_calls"]}))?;
-                control.check()?;
+                before_dispatch(control)?;
                 observe(&json!({"kind":"tools_dispatched","calls":admitted}))?;
-                control.check()?;
+                before_dispatch(control)?;
                 let executed = tools.execute_batch(&admitted, control)?;
                 if executed.len() != admitted.len() {
                     return Err(io::Error::other("Tool batch result count mismatch"));
@@ -385,7 +388,8 @@ pub fn execute_turn(
     })();
     let (answer, status) = match outcome {
         Err(error) if kageha_core::contracts::request_budget::is_exceeded(&error) => {
-            (BUDGET_STOP.into(), "budget_limited")
+            observe(&json!({"kind":"budget_exhausted","reason":error.to_string()}))?;
+            (format!("{}. Review the saved progress before continuing.", error.to_string().trim_end_matches('.')), "budget_limited")
         }
         result => result?,
     };
@@ -438,7 +442,7 @@ fn complete_with_recovery(
                 messages.push(json!({"role":"system","content":meter}));
             }
         }
-        control.check()?;
+        before_dispatch(control)?;
         if !model.accounts_invocations() {
             kageha_core::contracts::request_budget::charge()?;
         }
@@ -542,6 +546,7 @@ fn report_compaction(
         );
         summary.files = files.into_iter().collect();
     }
+    before_dispatch(control)?;
     if let Err(error) = tools.on_compaction(&summary) {
         control.check()?;
         if kageha_core::contracts::policy::is_stop(&error) || is_uncertain(&error) {

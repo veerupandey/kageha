@@ -309,6 +309,18 @@ fn canvas_actions_are_rate_limited_per_chat() {
 }
 
 #[test]
+fn canvas_bindings_support_one_second_live_polling() {
+    let start = Instant::now();
+    let chat = format!("bind-rate-{}", uuid::Uuid::new_v4());
+    let mut accepted = 0;
+    for i in 0..140u64 {
+        if !binding_rate_limited(&chat, start + Duration::from_millis(i * 400)) { accepted += 1; }
+    }
+    assert_eq!(accepted, BINDING_WINDOW_LIMIT, "120 refreshes/60s allows 1s live telemetry");
+    assert!(!binding_rate_limited(&chat, start + Duration::from_secs(61)), "binding window slides");
+}
+
+#[test]
 fn a_set_whose_blocks_are_all_rejected_keeps_the_board() {
     let fixture = Fixture::new();
     apply(&fixture.db, CHAT, &fixture.turn, &json!({"action":"set","title":"Keep","blocks":[block("keep", "markdown", json!({"text":"k"}))]})).unwrap();
@@ -501,7 +513,8 @@ fn grid_legacy_freeform_and_stage_layouts_validate_placement_and_panel_shorthand
     })).unwrap();
     assert_eq!(freeform["ok"], true);
     let board = stored(&fixture.db.lock().unwrap(), CHAT).unwrap();
-    assert_eq!(board["layout"], json!({"mode":"grid"}));
+    assert_eq!(board["layout"], json!({"mode":"freeform","width":1400,"height":900}));
+    assert_eq!(board["blocks"][0]["placement"], json!({"x":100,"y":80,"w":360,"z":5}));
     assert_eq!(board["blocks"][0]["data"]["text"], "Node A");
 
     let stage = apply(&fixture.db, CHAT, &fixture.turn, &json!({
@@ -522,12 +535,12 @@ fn grid_legacy_freeform_and_stage_layouts_validate_placement_and_panel_shorthand
 #[test]
 fn advertised_canvas_contract_is_small_and_legacy_boards_remain_editable() {
     let schema = properties();
-    assert_eq!(schema["layout"]["properties"]["mode"]["enum"], json!(["bento", "stack", "grid", "stage"]));
+    assert_eq!(schema["layout"]["properties"]["mode"]["enum"], json!(["bento", "stack", "grid", "freeform", "stage"]));
     assert_eq!(schema["blocks"]["items"]["properties"]["type"]["enum"], json!(BLOCK_TYPES));
     assert_eq!(BLOCK_TYPES.len(), 10);
-    assert!(schema["layout"]["properties"].get("width").is_none());
-    assert!(schema["blocks"]["items"]["properties"]["placement"]["properties"].get("x").is_none());
-    assert!(!DESCRIPTION.contains("freeform"));
+    assert!(schema["layout"]["properties"].get("width").is_some());
+    assert!(schema["blocks"]["items"]["properties"]["placement"]["properties"].get("x").is_some());
+    assert!(DESCRIPTION.contains("freeform"));
     for raw in valid_blocks().into_iter().filter(|b| LEGACY_BLOCK_TYPES.contains(&b["type"].as_str().unwrap())) {
         let current = json!({"version":1,"layout":{"mode":"freeform","width":1200},"blocks":[raw]});
         let (board, changed, _, rejected, _) = transform(&current, &json!({"action":"patch","blocks":[{"id":raw["id"],"title":"Updated"}]})).unwrap();
@@ -535,4 +548,98 @@ fn advertised_canvas_contract_is_small_and_legacy_boards_remain_editable() {
         assert_eq!(changed.len(), 1);
         assert_eq!(board["blocks"][0]["data"], raw["data"]);
     }
+}
+
+#[test]
+fn user_layout_updates_persist_with_cas_and_keep_widget_state_isolated() {
+    let fixture = Fixture::new();
+    let res = apply(&fixture.db, CHAT, &fixture.turn, &json!({
+        "action": "set",
+        "layout": { "mode": "freeform", "width": 1600, "height": 1000 },
+        "blocks": [{
+            "id": "sim",
+            "type": "html",
+            "placement": { "x": 40, "y": 60, "w": 520, "h": 360, "z": 1 },
+            "data": { "html": "<div>Sim</div>" }
+        }]
+    })).unwrap();
+    let v1 = res["version"].as_i64().unwrap();
+    let orig_board = stored(&fixture.db.lock().unwrap(), CHAT).unwrap();
+    let orig_rev = orig_board["blocks"][0]["rev"].clone();
+    let orig_turn = orig_board["blocks"][0]["turn"].clone();
+
+    // Save transient client widget state; a subsequent drag must NOT bake it into the raw board.
+    save_widget_state(&fixture.db, CHAT, &json!({
+        "blockId": "sim",
+        "state": {"zoom": 3},
+        "expectedVersion": v1
+    })).unwrap();
+
+    // Stale expectedVersion -> 409 conflict.
+    let stale = update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "main",
+        "expectedVersion": v1 + 99,
+        "changes": [{"id": "sim", "placement": {"x": 200, "y": 140}}]
+    }));
+    assert_eq!(stale.unwrap_err().0, 409);
+
+    // Wrong branch -> 409 conflict.
+    let wrong_branch = update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "option-2",
+        "expectedVersion": v1,
+        "changes": [{"id": "sim", "placement": {"x": 200, "y": 140}}]
+    }));
+    assert_eq!(wrong_branch.unwrap_err().0, 409);
+
+    // Valid drag + resize succeeds, preserves rev/turn, and keeps raw board clean of widget state.
+    let moved = update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "main",
+        "expectedVersion": v1,
+        "changes": [{"id": "sim", "placement": {"x": 200, "y": 140, "w": 640, "h": 420, "z": 2}}]
+    })).unwrap();
+    assert_eq!(moved["ok"], true);
+    assert!(moved["version"].as_i64().unwrap() > v1);
+    assert_eq!(moved["board"]["blocks"][0]["data"]["state"], json!({"zoom": 3}));
+
+    let raw = stored_raw(&fixture.db.lock().unwrap(), CHAT).unwrap();
+    assert!(raw["blocks"][0]["data"].get("state").is_none());
+    assert_eq!(raw["blocks"][0]["rev"], orig_rev);
+    assert_eq!(raw["blocks"][0]["turn"], orig_turn);
+    assert_eq!(raw["blocks"][0]["placement"], json!({"x": 200, "y": 140, "w": 640, "h": 420, "z": 2}));
+
+    // inspect() exposes layout, totalBlocks, truncated, and per-block placement so the agent sees user edits.
+    let inspected = apply(&fixture.db, CHAT, &fixture.turn, &json!({"action": "inspect"})).unwrap();
+    assert_eq!(inspected["layout"]["mode"], "freeform");
+    assert_eq!(inspected["totalBlocks"], 1);
+    assert_eq!(inspected["truncated"], false);
+    assert_eq!(inspected["blocks"][0]["placement"]["x"], 200);
+    assert_eq!(inspected["blocks"][0]["placement"]["w"], 640);
+
+    // Partial layout update on an existing freeform board preserves width/height.
+    let v2 = moved["version"].as_i64().unwrap();
+    let resized_board = update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "main",
+        "expectedVersion": v2,
+        "layout": {"width": 1920, "height": 1200}
+    })).unwrap();
+    assert_eq!(resized_board["board"]["layout"], json!({"mode": "freeform", "width": 1920, "height": 1200}));
+
+    // col + colSpan > 13 and negative x/y are rejected.
+    let v3 = resized_board["version"].as_i64().unwrap();
+    assert_eq!(update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "main", "expectedVersion": v3,
+        "changes": [{"id": "sim", "placement": {"col": 12, "colSpan": 2}}]
+    })).unwrap_err().0, 400);
+    assert_eq!(update_user_layout(&fixture.db, CHAT, &json!({
+        "branch": "main", "expectedVersion": v3,
+        "changes": [{"id": "sim", "placement": {"x": -10}}]
+    })).unwrap_err().0, 400);
+
+    // Subsequent agent patch keeps raw board free of hydrated client widget state.
+    apply(&fixture.db, CHAT, &fixture.turn, &json!({
+        "action": "patch",
+        "blocks": [{"id": "sim", "title": "Updated Sim"}]
+    })).unwrap();
+    let raw_after_patch = stored_raw(&fixture.db.lock().unwrap(), CHAT).unwrap();
+    assert!(raw_after_patch["blocks"][0]["data"].get("state").is_none());
 }

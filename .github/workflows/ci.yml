@@ -34,13 +34,12 @@ jobs:
           cargo build --locked -p kageha-browser
           export KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop"
           export KAGEHA_BROWSER_BIN="$CARGO_TARGET_DIR/debug/kageha-browser"
-          npm --prefix integrations/whatsapp-qr ci
           if [ "$RUNNER_OS" = Linux ]; then
             export CHROMIUM_BIN="$(command -v google-chrome || command -v chromium)"
           fi
-          node --test integrations/whatsapp-qr/*.test.mjs
-          node crates/kageha-loop/tests/whatsapp_native_e2e.mjs
-          node crates/kageha-loop/tests/shell_wait_e2e.mjs
+          node crates/kageha-loop/tests/persistence_e2e.mjs
+          node crates/kageha-loop/tests/overnight_e2e.mjs
+          node crates/kageha-loop/tests/provider_outage_e2e.mjs
           node crates/kageha-loop/tests/research_briefing_e2e.mjs
 
   frontend:

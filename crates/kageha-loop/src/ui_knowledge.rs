@@ -6,7 +6,6 @@ use crate::{
 use kageha_workspace::knowledge::{
     scope::{Config, Scope},
     store::{Base, Source, Store},
-    Lexical, Retriever,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -31,6 +30,59 @@ pub(crate) fn store(db: &Database) -> io::Result<Store> {
         store_path(&db)?
     };
     Store::open(&path)
+}
+
+fn index_signal() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
+    static SIG: std::sync::OnceLock<(std::sync::Mutex<u64>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    SIG.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+fn wake_index_worker() {
+    let (m, cv) = index_signal();
+    if let Ok(mut g) = m.lock() { *g = g.wrapping_add(1); cv.notify_all(); }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+pub(crate) fn ensure_index_worker(db: &Database, workspace: &Path) {
+    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>> = std::sync::OnceLock::new();
+    let (Ok(Some(path)), Ok(owner)) = (db.lock().map(|c| store_path(&c).ok()), workspace_id(workspace)) else { return };
+    if !WORKERS.get_or_init(Default::default).lock().is_ok_and(|mut s| s.insert(path.clone())) { return; }
+    let (db_bg, ws_bg) = (db.clone(), workspace.to_path_buf());
+    let _ = std::thread::Builder::new().name("kageha-kb-indexer".into()).spawn(move || {
+        let lease = format!("kb-worker-{}", uuid::Uuid::new_v4().simple());
+        if let Ok(mut st) = Store::open(&path) { let _ = st.recover_stale_index_jobs(now_secs()); }
+        let mut last_profile = String::new();
+        let mut seen_seq = 0u64;
+        loop {
+            let mut worked = false;
+            if let Ok(mut st) = Store::open(&path) {
+                if let Ok(Some(b)) = st.claim_due_binding(now_secs(), 120, &lease, None) {
+                    if let Ok(updated) = kageha_workspace::knowledge::sync::sync_binding(&mut st, &b, &lease) {
+                        if updated > 0 {
+                            let fp = format!("sync:{}:{}:{}", b.kb, b.source_id, now_secs());
+                            crate::ui_triggers::notify_kb_change(&db_bg, &ws_bg, &b.kb, &fp);
+                        }
+                    }
+                    worked = true;
+                }
+                if let Some(emb) = kageha_workspace::embedder::EmbeddingConfig::from_env_or_models_yaml().ok().flatten() {
+                    let prof = emb.profile_fingerprint();
+                    if prof != last_profile { let _ = st.enqueue_profile_backfill(&owner, &prof, now_secs()); last_profile = prof; }
+                    worked |= st.process_one_embed_job(&emb, &lease).unwrap_or(false);
+                }
+            }
+            if !worked {
+                let (m, cv) = index_signal();
+                if let Ok(g) = m.lock() {
+                    if *g == seen_seq {
+                        if let Ok((g2, _)) = cv.wait_timeout(g, std::time::Duration::from_secs(10)) { seen_seq = *g2; }
+                    } else { seen_seq = *g; }
+                }
+            }
+        }
+    });
 }
 pub(crate) fn resolve(
     db: &Database,
@@ -62,7 +114,7 @@ pub(crate) fn pinned(workspace: &Path, persona: &Value, value: &Value) -> io::Re
 }
 fn mapped(error: io::Error) -> (u16, String) {
     use io::ErrorKind::*;
-    crate::ui_agents::io_api_error(error, &[(NotFound, 404), (AlreadyExists, 409), (InvalidInput, 400), (FileTooLarge, 413)])
+    crate::ui_agents::io_api_error(error, &[(NotFound, 404), (AlreadyExists, 409), (InvalidInput, 400), (PermissionDenied, 403), (FileTooLarge, 413)])
 }
 fn decode(s: &str) -> ApiResult<String> {
     webui::form_decode(&s.replace('+', "%2B")).ok_or((400, "Invalid URL encoding".into()))
@@ -76,29 +128,22 @@ fn summary(store: &Store, workspace: &str, base: Base) -> ApiResult<Value> {
     )
 }
 fn hits(store: &Store, workspace: &str, id: &str, query: &str, mode: &str) -> ApiResult<Value> {
-    if !matches!(mode, "auto" | "lexical" | "broad") {
-        return Err((
-            400,
-            "This adapter supports lexical search; semantic retrieval is unavailable".into(),
-        ));
-    }
-    let scope = Scope {
-        workspace: workspace.into(),
-        agent: "operator".into(),
-        shared: vec![store.binding(workspace, id).map_err(mapped)?],
-    };
+    if !matches!(mode, "auto" | "lexical" | "hybrid") { return Err((400, "Unsupported search mode; expected auto, lexical, or hybrid".into())); }
+    let scope = Scope { workspace: workspace.into(), agent: "operator".into(), shared: vec![store.binding(workspace, id).map_err(mapped)?] };
     let cancel = AtomicBool::new(false);
-    let control = kageha_core::contracts::execution::Control {
-        cancelled: &cancel,
-        deadline: None,
-    };
-    let docs = store.documents(&scope, &control).map_err(mapped)?;
-    let result = Lexical
-        .search("operator", &docs, query, 10, &control)
-        .map_err(|e| (400, e.to_string()))?;
-    Ok(json!(result.into_iter().map(|h|json!({"id":h.chunk_id,"document_id":h.document_id,"kb":id,"text":h.text,"score":h.score,"source":h.source,"sha256":h.sha256,"heading":h.heading,"citation":format!("[{id}:{}]",h.source)})).collect::<Vec<_>>()))
+    let control = kageha_core::contracts::execution::Control { cancelled: &cancel, deadline: None };
+    let embedder = kageha_workspace::embedder::EmbeddingConfig::from_env_or_models_yaml().ok().flatten();
+    let res = store.search_hybrid(&scope, query, 10, mode, embedder.as_ref(), &control).map_err(|e| (400, e.to_string()))?;
+    Ok(json!(res.hits.into_iter().map(|h| {
+        let citation = match h.location.as_deref().filter(|l| !l.is_empty()) {
+            Some(loc) => format!("[{id}:{} ({loc})]", h.source),
+            None => format!("[{id}:{}]", h.source),
+        };
+        json!({"id":h.chunk_id,"document_id":h.document_id,"kb":id,"text":h.text,"score":h.score,"source":h.source,"sha256":h.sha256,"heading":h.heading,"location":h.location,"citation":citation,"retrieval_mode":res.retrieval_mode})
+    }).collect::<Vec<_>>()))
 }
 pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> io::Result<()> {
+    ensure_index_worker(db, workspace);
     let url = request.url().to_owned();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let method = request.method().clone();
@@ -117,7 +162,14 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                     .into_iter()
                     .map(|b| summary(&store, &owner, b))
                     .collect::<ApiResult<Vec<_>>>()?;
-                return Ok((200, json!({"engines":["rust-lexical"],"items":items})));
+                return Ok((
+                    200,
+                    json!({
+                        "engines": ["rust-lexical"],
+                        "capabilities": kageha_workspace::knowledge::capabilities(),
+                        "items": items
+                    }),
+                ));
             }
             if method != Method::Post {
                 return Err((405, "GET or POST required".into()));
@@ -164,28 +216,71 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                 _ => Err((405, "GET or DELETE required".into())),
             };
         }
+        if parts.len() == 5 && parts[4] == "bindings" {
+            if method == Method::Get { return Ok((200, json!({"ok":true,"bindings":store.list_bindings(&owner, &id).map_err(mapped)?}))); }
+            if method != Method::Post { return Err((405, "GET or POST required".into())); }
+            let base = store.base(&owner, &id).map_err(mapped)?;
+            let p = webui::body(&mut request).map_err(|_| (400, "Invalid JSON".into()))?;
+            let (kind, locator) = (p["kind"].as_str().unwrap_or(""), p["locator"].as_str().map(str::trim).unwrap_or(""));
+            if locator.is_empty() || locator.len() > 2048 { return Err((400, "locator is required".into())); }
+            let short = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let (source_id, name) = match kind {
+                "url" => {
+                    kageha_workspace::knowledge::sync::validate_and_resolve_public_url(locator).map_err(mapped)?;
+                    let f = p["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("url-{short}.html"));
+                    (format!("url:{id}:{}:{f}", base.generation), f)
+                }
+                "folder" => {
+                    let path = Path::new(locator);
+                    if !path.is_absolute() || !path.is_dir() { return Err((400, "Folder locator must be an existing absolute directory".into())); }
+                    (format!("folder:{id}:{}:{short}", base.generation), format!("folder-{short}"))
+                }
+                _ => return Err((400, "kind must be 'url' or 'folder'".into())),
+            };
+            store.upsert_binding(&source_id, &owner, &id, base.generation, &name, kind, locator, Some(p["sync_interval_secs"].as_i64().unwrap_or(3600).clamp(60, 86400 * 7))).map_err(mapped)?;
+            let mut synced = 0usize;
+            if p["sync_now"].as_bool().unwrap_or(true) {
+                let lease = format!("sync-now-{}", uuid::Uuid::new_v4().simple());
+                if let Ok(Some(c)) = store.claim_due_binding(now_secs(), 120, &lease, Some(&source_id)) {
+                    synced = kageha_workspace::knowledge::sync::sync_binding(&mut store, &c, &lease).map_err(mapped)?;
+                }
+            }
+            if synced > 0 {
+                crate::ui_triggers::notify_kb_change(db, workspace, &id, &format!("bind:{id}:{source_id}:{synced}"));
+            }
+            return Ok((201, json!({"ok":true,"source_id":source_id,"kind":kind,"locator":locator,"synced":synced})));
+        }
+        if parts.len() == 6 && parts[4] == "bindings" && method == Method::Delete {
+            let sid = decode(parts[5])?;
+            store.delete_binding(&owner, &id, &sid).map_err(mapped)?;
+            return Ok((200, json!({"ok":true,"deleted":sid})));
+        }
+        if parts.len() == 5 && parts[4] == "sync" && method == Method::Post {
+            let lease = format!("manual-sync-{}", uuid::Uuid::new_v4().simple());
+            let now = now_secs();
+            let mut updated = 0usize;
+            for b in store.list_bindings(&owner, &id).map_err(mapped)? {
+                if matches!(b.kind.as_str(), "url" | "folder") {
+                    if let Ok(Some(c)) = store.claim_due_binding(now, 120, &lease, Some(&b.source_id)) {
+                        updated += kageha_workspace::knowledge::sync::sync_binding(&mut store, &c, &lease).unwrap_or(0);
+                    }
+                }
+            }
+            if updated > 0 {
+                crate::ui_triggers::notify_kb_change(db, workspace, &id, &format!("manual-sync:{id}:{}:{}", now, updated));
+            }
+            return Ok((200, json!({"ok":true,"updated":updated})));
+        }
         if parts.len() == 5 && parts[4] == "upload" && method == Method::Post {
             let (name, bytes) = crate::ui_uploads::read_upload(&mut request).map_err(mapped)?;
-            if !kageha_workspace::knowledge::store::text_source(&name) {
-                return Err((
-                    415,
-                    "Binary and media extraction is unavailable in this knowledge adapter".into(),
-                ));
+            if !kageha_workspace::documents::is_supported_source(&name) {
+                return Err((415, format!("Unsupported knowledge format. Supported: {}", kageha_workspace::documents::supported_extensions().join(", "))));
             }
-            let saved = store
-                .put(
-                    &owner,
-                    &id,
-                    &name,
-                    &bytes,
-                    crate::ui_uploads::mime(&name),
-                    None,
-                )
-                .map_err(mapped)?;
-            return Ok((
-                200,
-                json!({"ok":true,"filename":name,"revision":saved.revision,"sha256":saved.sha256,"indexed":kageha_workspace::knowledge::store::text_source(&name),"stats":{"files":1},"capabilities":kageha_workspace::knowledge::capabilities()}),
-            ));
+            let base = store.base(&owner, &id).map_err(mapped)?;
+            let prep = kageha_workspace::knowledge::prepare_source(&name, &bytes, crate::ui_uploads::mime(&name), &base.chunking).map_err(mapped)?;
+            let saved = store.put_prepared(&owner, &id, &name, &bytes, &prep, Some(kageha_workspace::knowledge::store::WriteFence { generation: base.generation, expected_revision: None })).map_err(mapped)?;
+            crate::ui_triggers::notify_kb_change(db, workspace, &id, &format!("upload:{id}:{name}:{}", saved.sha256));
+            return Ok((200, json!({"ok":true,"filename":name,"revision":saved.revision,"sha256":saved.sha256,"indexed":prep.index_status=="indexed","index_status":prep.index_status,"extraction_error":prep.extraction_error,"extractor_version":prep.extractor_version,"chunks":prep.chunks.len(),"stats":{"files":1,"chunks":prep.chunks.len()},"capabilities":kageha_workspace::knowledge::capabilities()})));
         }
         if parts.len() == 5 && parts[4] == "chunks" && method == Method::Get {
             let offset = match params.get("cursor") {
@@ -217,7 +312,7 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                 }
                 let source = store.source(&owner, &id, &name).map_err(mapped)?;
                 for c in store.source_chunks(&owner,&id,&source).map_err(mapped)? {
-                    if total>=offset&&items.len()<limit {items.push(json!({"id":c.id,"source":name,"text":c.text,"heading":c.heading,"parent_id":c.parent_id}));}
+                    if total>=offset&&items.len()<limit {items.push(json!({"id":c.id,"source":name,"text":c.text,"heading":c.heading,"location":c.location,"parent_id":c.parent_id}));}
                     total+=1;
                 }
             }
@@ -247,7 +342,7 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                     .as_str()
                     .or_else(|| p["q"].as_str())
                     .unwrap_or(""),
-                "lexical",
+                "auto",
             )?;
             let answer = passages
                 .as_array()
@@ -285,14 +380,26 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                 if !kageha_workspace::knowledge::store::text_source(&name) {
                     return Err((415, "Binary sources cannot be edited as text".into()));
                 }
+                let base = store.base(&owner, &id).map_err(mapped)?;
+                let mime = crate::ui_uploads::mime(&name);
+                let prepared = kageha_workspace::knowledge::prepare_source(
+                    &name,
+                    text.as_bytes(),
+                    mime,
+                    &base.chunking,
+                )
+                .map_err(mapped)?;
                 store
-                    .put(
+                    .put_prepared(
                         &owner,
                         &id,
                         &name,
                         text.as_bytes(),
-                        crate::ui_uploads::mime(&name),
-                        p["expected_revision"].as_u64(),
+                        &prepared,
+                        Some(kageha_workspace::knowledge::store::WriteFence {
+                            generation: base.generation,
+                            expected_revision: p["expected_revision"].as_u64(),
+                        }),
                     )
                     .map_err(mapped)?
             } else if method == Method::Get {
@@ -301,18 +408,46 @@ pub(crate) fn handle(mut request: Request, db: &Database, workspace: &Path) -> i
                 return Err((405, "Unsupported source method".into()));
             };
             if !kageha_workspace::knowledge::store::text_source(&name) {
-                return Err((415, "Binary source text extraction is unavailable".into()));
+                let chunks = store.source_chunks(&owner, &id, &source).map_err(mapped)?;
+                let content = chunks
+                    .into_iter()
+                    .map(|c| {
+                        if c.heading.is_empty() {
+                            c.text
+                        } else {
+                            format!("# {}\n{}", c.heading, c.text)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                return Ok((
+                    200,
+                    json!({
+                        "filename": source.name,
+                        "content": content,
+                        "sha256": source.sha256,
+                        "revision": source.revision,
+                        "editable": false,
+                        "extracted": true
+                    }),
+                ));
             }
             return Ok((200, source_value(source)?));
         }
         Err((404, "Knowledge operation not found".into()))
     })();
+    if result.is_ok() && matches!(method, Method::Post | Method::Put) { wake_index_worker(); }
     crate::ui_agents::respond_api(request, result)
 }
 fn source_value(s: Source) -> ApiResult<Value> {
-    Ok(
-        json!({"filename":s.name,"content":String::from_utf8(s.bytes).map_err(db_error)?,"sha256":s.sha256,"revision":s.revision}),
-    )
+    Ok(json!({
+        "filename": s.name,
+        "content": String::from_utf8(s.bytes).map_err(db_error)?,
+        "sha256": s.sha256,
+        "revision": s.revision,
+        "editable": true,
+        "extracted": false
+    }))
 }
 
 pub(crate) fn resolve_scheduled(
@@ -377,14 +512,19 @@ pub(crate) fn list_scoped(db: &Database, scope: &Scope) -> io::Result<Value> {
         return Ok(json!([]));
     }
     let store = store(db)?;
-    let mut rows = Vec::new();
-    for binding in &scope.shared {
-        let base = store.base(&scope.workspace, &binding.id)?;
-        if base.generation != binding.generation {
-            return Err(io::Error::other("Attached knowledge base was replaced"));
-        }
-        rows.push(json!({"id":base.id,"generation":base.generation,"sources":store.names(&scope.workspace,&base.id)?,"capabilities":kageha_workspace::knowledge::capabilities()}));
-    }
+    let caps = kageha_workspace::knowledge::capabilities();
+    let rows: Vec<Value> = store
+        .scoped_list(scope)?
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "generation": entry.generation,
+                "sources": entry.sources,
+                "capabilities": caps,
+            })
+        })
+        .collect();
     Ok(json!(rows))
 }
 pub(crate) fn read_scoped(

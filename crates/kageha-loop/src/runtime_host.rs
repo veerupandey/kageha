@@ -1,5 +1,6 @@
 //! Application composition and compatibility projections for the independent runtime.
 use crate::{
+    ui_pause,
     ui_store::{db_error, ApiResult},
     webui::{self, Controls, Database},
 };
@@ -16,11 +17,17 @@ use std::{
 // Turn liveness and startup cleanup, also exported under the compatibility module path.
 pub(crate) const WAITING_FOR_UNLOCK: &str = "waiting_for_unlock";
 pub(crate) const LIVE_STATUSES: &str = "('running','waiting_for_unlock')";
-/// On server startup, mark any leftover `running` or `waiting_for_unlock` turns as `interrupted`
-/// so sessions never remain wedged across restarts.
+/// Managed turns keep their session reservation until journal recovery inspects
+/// receipts. In particular, staged and queued work may still be paused.
 pub(crate) fn startup(db: &Connection) -> rusqlite::Result<usize> {
+    initialize_runs(db)?;
     db.execute(
-        &format!("UPDATE native_chat_turns SET status='interrupted' WHERE status IN {LIVE_STATUSES}"),
+        &format!("UPDATE native_chat_turns SET status='interrupted'
+                  WHERE status IN {LIVE_STATUSES} AND NOT EXISTS (
+                      SELECT 1 FROM ui_runtime_runs r
+                      WHERE json_extract(r.spec,'$.session')=native_chat_turns.chat_id
+                        AND json_extract(r.spec,'$.request')=native_chat_turns.request_id
+                  )"),
         [],
     )
 }
@@ -158,12 +165,26 @@ fn result_document(result: Value) -> Value {
     }
 }
 
+// Startup needs the run journal before WebUI backfills terminal events.
+fn initialize_runs(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ui_runtime_runs(
+             id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,
+             projected_revision INTEGER NOT NULL DEFAULT 0);
+         CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state);
+         CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn'));
+         CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session'));",
+    )
+}
+
 pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
+    ui_pause::initialize(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS ui_turn_restarts(turn_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,
              state TEXT NOT NULL,created REAL NOT NULL);",
     )?;
-    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_runtime_runs(id TEXT PRIMARY KEY,spec TEXT NOT NULL,state TEXT NOT NULL,projected_revision INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS ui_runtime_runs_state ON ui_runtime_runs(state); CREATE INDEX IF NOT EXISTS ui_runtime_runs_turn ON ui_runtime_runs(json_extract(spec,'$.turn')); CREATE INDEX IF NOT EXISTS ui_runtime_runs_session ON ui_runtime_runs(json_extract(spec,'$.session')); CREATE TABLE IF NOT EXISTS ui_runtime_results(turn TEXT PRIMARY KEY,status TEXT NOT NULL,result TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ui_runtime_steering(run TEXT,id TEXT,turn TEXT,body TEXT,attachments TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(run,id));")?;
+    initialize_runs(db)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS ui_runtime_results(turn TEXT PRIMARY KEY,status TEXT NOT NULL,result TEXT NOT NULL); CREATE TABLE IF NOT EXISTS ui_runtime_steering(run TEXT,id TEXT,turn TEXT,body TEXT,attachments TEXT NOT NULL DEFAULT '[]',PRIMARY KEY(run,id));")?;
     for (table, column, definition) in [
         ("ui_runtime_runs", "bridge_id", "TEXT"),
         ("ui_runtime_runs", "bridge_fencing", "INTEGER NOT NULL DEFAULT 0"),
@@ -305,6 +326,21 @@ impl Host {
             .ok_or((404, "Runtime preparation missing".into()))?
         };
         let spec: RunSpec = serde_json::from_str(&spec).map_err(db_error)?;
+        if state == "prepared" && spec.input["configuration"]["auto_recovery_continuation"] == true {
+            #[cfg(target_os = "macos")]
+            if spec.input["configuration"]["execution_policy"]["mode"] == "persistent"
+                && !spec.input["configuration"]["stop_at_ms"].as_i64()
+                    .is_some_and(|stop| stop <= crate::ui_persistence::now_ms())
+                && crate::ui_execution_policy::defer_recovery()
+            {
+                return Err((409, "Recovery is waiting for a full system wake".into()));
+            }
+            let db = self.db.lock().map_err(db_error)?;
+            if ui_pause::paused(&db) || spec.input["configuration"]["resume_not_before"]
+                .as_f64().is_some_and(|due| due > crate::ui_store::now()) {
+                return Err((409, "Recovery is paused or waiting for its retry time".into()));
+            }
+        }
         if state == "rejected" || state == "cancelled" {
             if let Some(record) = self.supervisor.store.get(id).map_err(api)? {
                 if !record.state.terminal() {
@@ -409,15 +445,18 @@ impl Host {
     fn dispatch_continuations(&self) -> ApiResult<()> {
         let ids = {
             let db = self.db.lock().map_err(db_error)?;
+            if ui_pause::paused(&db) {
+                return Ok(());
+            }
             let mut query = db.prepare(
                 "SELECT r.id FROM ui_runtime_runs r
-                 WHERE r.state='prepared' AND
+                 WHERE r.state='prepared'
+                 AND COALESCE(json_extract(r.spec,'$.input.configuration.resume_not_before'),0)<=?1 AND
                  ((json_extract(r.spec,'$.input.configuration.input_continuation')=1
                          AND json_extract(r.spec,'$.request') LIKE 'input-%')
                      OR json_extract(r.spec,'$.input.configuration.scheduled_occurrence')=1
-                     OR ((json_extract(r.spec,'$.input.configuration.throttle_continuation')=1
-                             OR json_extract(r.spec,'$.input.configuration.auto_recovery_continuation')=1)
-                         AND COALESCE(json_extract(r.spec,'$.input.configuration.resume_not_before'),0)<=?1))
+                     OR (json_extract(r.spec,'$.input.configuration.throttle_continuation')=1
+                             OR json_extract(r.spec,'$.input.configuration.auto_recovery_continuation')=1))
                  ORDER BY r.rowid LIMIT 16",
             ).map_err(db_error)?;
             let rows = query.query_map([crate::ui_store::now()], |row| row.get::<_, String>(0)).map_err(db_error)?
@@ -426,7 +465,11 @@ impl Host {
         };
         if !ids.is_empty() {
             for id in ids {
-                self.submit(&id)?;
+                if let Err((code, error)) = self.submit(&id) {
+                    if code != 409 {
+                        eprintln!("runtime_host: continuation {id} deferred: {error}");
+                    }
+                }
             }
             let _ = self.start();
         }
@@ -437,10 +480,13 @@ impl Host {
         let ids = {
             let db = self.db.lock().map_err(db_error)?;
             let mut q = db
-                .prepare("SELECT id FROM ui_runtime_runs ORDER BY rowid")
+                .prepare("SELECT id FROM ui_runtime_runs
+                          WHERE state!='prepared' OR COALESCE(
+                              json_extract(spec,'$.input.configuration.resume_not_before'),0
+                          )<=? ORDER BY rowid")
                 .map_err(db_error)?;
             let rows = q
-                .query_map([], |r| r.get::<_, String>(0))
+                .query_map([crate::ui_store::now()], |r| r.get::<_, String>(0))
                 .map_err(db_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_error)?;
@@ -485,6 +531,16 @@ impl Host {
     }
 }
 impl RunExecutor for Executor {
+    fn with_admission(&self, admit: &mut dyn FnMut()) {
+        // Serialize the pause write with activation and claim in the separate
+        // runtime journal. Never hold this lock while a worker sleeps or runs.
+        if let Ok(db) = self.db.lock() {
+            if !ui_pause::paused(&db) {
+                admit();
+            }
+        }
+    }
+
     fn restart(&self, _run: &RunRecord) -> kageha_core::contracts::Result<Restart> {
         Ok(Restart::Inspect)
     }
@@ -525,17 +581,28 @@ impl RunExecutor for Executor {
                 ));
             }
         }
-        self.controls
-            .lock()
-            .map_err(runtime_error)?
-            .insert(run.spec.turn.clone(), cancel.clone());
         let workspace = PathBuf::from(
             run.spec.input["workspace"]
                 .as_str()
                 .ok_or_else(|| runtime_error("Pinned workspace missing"))?,
         );
+        ui_pause::wait(&self.db, &cancel).map_err(runtime_error)?;
+        if configuration["auto_recovery_continuation"] == true {
+            let db = self.db.lock().map_err(runtime_error)?;
+            if let Some(message) = crate::ui_job_controls::recovery_blocker(&db, &run.spec).map_err(runtime_error)? {
+                return Ok(Completion {
+                    state: RunState::Failed,
+                    result: json!({"native_status":"unverified","not_dispatched":true,"message":message}),
+                });
+            }
+        }
         crate::ui_job_worktrees::prepare(&self.db,run,&cancel).map_err(runtime_error)?;
+        ui_pause::wait(&self.db, &cancel).map_err(runtime_error)?;
         let (budget,activity)=crate::ui_persistence::begin(&self.db,configuration,&run.spec.id,run.lease.as_deref().unwrap_or("local")).map_err(runtime_error)?;
+        self.controls
+            .lock()
+            .map_err(runtime_error)?
+            .insert(run.spec.turn.clone(), cancel.clone());
         kageha_core::contracts::request_budget::inherited(budget, || webui::execute(
             self.db.clone(),
             self.controls.clone(),
@@ -551,10 +618,21 @@ impl RunExecutor for Executor {
         ));
         drop(activity);
         crate::ui_persistence::publish(&self.db,configuration,&run.spec.session,&run.spec.turn).map_err(runtime_error)?;
+        let receipt = || self.inspect(run)?
+            .ok_or_else(|| runtime_error("Run finished without a committed result"));
+        let saved = receipt()?;
+        // Only a completed, unsent reply needs a dispatch. Cancellation during
+        // the hold still returns the committed result to the journal.
+        if run.spec.input["delivery"].is_null() || saved.result["delivery_status"] != "not_dispatched" {
+            return Ok(saved);
+        }
+        match ui_pause::wait(&self.db, &cancel) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(saved),
+            result => result.map_err(runtime_error)?,
+        }
         crate::native_channels::deliver_run(&self.db, &run.spec, &cancel)
             .map_err(|(_, e)| runtime_error(e))?;
-        self.inspect(run)?
-            .ok_or_else(|| runtime_error("Run finished without a committed result"))
+        receipt()
     }
 
     fn inspect(&self, run: &RunRecord) -> kageha_core::contracts::Result<Option<Completion>> {
@@ -690,19 +768,17 @@ impl RunExecutor for Executor {
                 .map_err(runtime_error)?;
             Some((native, deferred_handoffs))
         } else { None };
-        if run.state.terminal() && exists_session && !run.cancel_requested {
-            if result.as_ref().is_some_and(|result| result["task_completion_status"] == "waiting_input") {
-                crate::ui_job_controls::prepare_input_resume(&tx, &run.spec.session).map_err(runtime_error)?;
-            } else if let Some((native_status, _)) = &native {
-                let detail = result.clone().unwrap_or_else(|| json!({}));
-                let _ = crate::ui_job_controls::prepare_failure_resume(
-                    &tx,
-                    &run.spec.session,
-                    &run.spec.turn,
-                    native_status,
-                    &detail,
-                )
-                .map_err(runtime_error)?;
+        if let Some((native_status, _)) = &native {
+            if !run.cancel_requested {
+                let detail = result.as_ref().unwrap_or(&Value::Null);
+                if detail["task_completion_status"] == "waiting_input" {
+                    crate::ui_job_controls::prepare_input_resume(&tx, &run.spec.session).map_err(runtime_error)?;
+                } else {
+                    // The recovery gate owns receipt checks, including interrupted delivery.
+                    crate::ui_job_controls::prepare_failure_resume(
+                        &tx, &run.spec.session, &run.spec.turn, native_status, detail,
+                    ).map_err(runtime_error)?;
+                }
             }
         }
         tx.execute(
@@ -863,5 +939,77 @@ mod global_event_tests {
             ("session_updated".into(), Some("done".into())),
             ("notification".into(), None),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use crate::audited_session_tests::{Fixture, REQUEST};
+
+    #[test]
+    fn paused_startup_preserves_managed_turn_and_allows_cancellation() {
+        let fixture = Fixture::for_chat("pause-startup");
+        {
+            let db = fixture.db.lock().unwrap();
+            ui_pause::set(&db, true).unwrap();
+            db.execute(
+                "INSERT INTO native_chat_turns(chat_id,request_id,message,status)
+                 VALUES (?,?,'managed','running'),('orphan','old','direct','running')",
+                params![fixture.chat, REQUEST],
+            ).unwrap();
+            assert_eq!(startup(&db).unwrap(), 1);
+        }
+        let host = get(&fixture.db).unwrap();
+        let record = || host.supervisor.store.get(&fixture.turn).unwrap().unwrap();
+        assert_eq!(record().state, RunState::Staged);
+        assert!(host.cancel_turn(&fixture.chat, &fixture.turn).unwrap());
+        assert_eq!(record().state, RunState::Cancelled);
+        let status: String = fixture.db.lock().unwrap().query_row(
+            "SELECT status FROM native_chat_turns WHERE chat_id=?", [&fixture.chat], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(status, "cancelled");
+    }
+
+    #[test]
+    fn paused_recovery_inspects_receipts_and_never_requeues_an_unknown_effect() {
+        for confirmed in [false, true] {
+            let fixture = Fixture::for_chat("pause-recovery");
+            let journal = store(&fixture.db).unwrap();
+            journal.activate(&fixture.turn).unwrap();
+            journal.claim(0).unwrap().unwrap();
+            journal.effect_begin(&fixture.turn, "send", "digest").unwrap();
+            {
+                let db = fixture.db.lock().unwrap();
+                ui_pause::set(&db, true).unwrap();
+                db.execute(
+                    "INSERT INTO native_chat_turns(chat_id,request_id,message,status)
+                     VALUES (?,?,'request','running')",
+                    params![fixture.chat, REQUEST],
+                ).unwrap();
+                if confirmed {
+                    journal.effect_finish(&fixture.turn, "send", "digest", json!("receipt")).unwrap();
+                    db.execute("INSERT INTO ui_runtime_results VALUES (?,'completed','{}')", [&fixture.turn]).unwrap();
+                } else {
+                    db.execute(
+                        "INSERT INTO ui_turn_checkpoints(turn_id,messages,calls,phase,updated)
+                         VALUES (?,'[]','[]','dispatching',0)",
+                        [&fixture.turn],
+                    ).unwrap();
+                }
+                assert_eq!(startup(&db).unwrap(), 0);
+            }
+            let host = get(&fixture.db).unwrap();
+            let run = journal.get(&fixture.turn).unwrap().unwrap();
+            assert_eq!(run.state, if confirmed { RunState::Succeeded } else { RunState::Interrupted });
+            ui_pause::set(&fixture.db.lock().unwrap(), false).unwrap();
+            host.dispatch_continuations().unwrap();
+            assert!(journal.active().unwrap().is_empty());
+            let prepared: i64 = fixture.db.lock().unwrap().query_row(
+                "SELECT count(*) FROM ui_runtime_runs WHERE state='prepared'", [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(prepared, 0);
+            assert_eq!(journal.effect_get(&fixture.turn, "send").unwrap().unwrap().receipt.is_some(), confirmed);
+        }
     }
 }

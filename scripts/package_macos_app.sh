@@ -156,6 +156,7 @@ mkdir -p "$macos"
 mv "$payload" "$resources"
 mv "$resources/bin" "$stage/native-bin"
 mkdir "$resources/bin"
+cp "$repo/packaging/macos/service.sh" "$resources/service.sh"
 binaries=(kageha kageha-loop kageha-browser)
 for name in "${binaries[@]}"; do
   binary="$stage/native-bin/$name"

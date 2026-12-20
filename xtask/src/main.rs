@@ -122,6 +122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 | "tempfile"
                                 | "tokio"
                                 | "reqwest"
+                                | "futures-util"
+                                | "tokio-tungstenite"
+                                | "tokio-rustls"
+                                | "webpki-roots"
                         )
                     {
                         return Err(format!(

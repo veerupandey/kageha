@@ -522,3 +522,100 @@ fn webui_contract_streams_persists_and_cancels_without_python() {
         std::panic::resume_unwind(error);
     }
 }
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data { c ^= b as u32; for _ in 0..8 { c = (c >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(c & 1))); } }
+    !c
+}
+
+fn build_xlsx(entries: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let off = out.len() as u32;
+        let b = data.as_bytes();
+        let crc = crc32(b);
+        out.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b);
+        central.extend_from_slice(b"PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\x00\x00\x00\x00");
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn living_knowledge_base_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("workspace")).unwrap();
+    std::fs::create_dir_all(root.path().join("bin")).unwrap();
+    let curl = Command::new("which").arg("curl").output().unwrap();
+    symlink(String::from_utf8(curl.stdout).unwrap().trim(), root.path().join("bin/curl")).unwrap();
+    let (_server, base) = launch(root.path(), "http://127.0.0.1:1");
+
+    // 1. Create KB and upload multi-format files (XLSX with sheet name + Excel date, corrupt PDF).
+    assert_eq!(request(&format!("{base}/api/knowledge-bases"), TOKEN, Some(json!({"id":"research","chunking":"hierarchical"}))).0, 201);
+    let xlsx_path = root.path().join("sheet.xlsx");
+    std::fs::write(&xlsx_path, build_xlsx(&[
+        ("xl/workbook.xml", r#"<workbook><sheets><sheet name="Q4 Revenue" r:id="rId1"/></sheets></workbook>"#),
+        ("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#),
+        ("xl/styles.xml", r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>"#),
+        ("xl/worksheets/sheet1.xml", r#"<worksheet><sheetData><row><c r="A1" t="inlineStr"><is><t>Quarter</t></is></c><c r="B1" s="1"><v>45658</v></c></row></sheetData></worksheet>"#),
+    ])).unwrap();
+    let up = Command::new("curl").args(["--silent", "--header", &format!("Authorization: Bearer {TOKEN}"), "-F", &format!("file=@{};filename=sheet.xlsx", xlsx_path.display()), &format!("{base}/api/knowledge-bases/research/upload")]).output().unwrap();
+    let up_json: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_json["index_status"], "indexed", "{up_json}");
+    let preview = request(&format!("{base}/api/knowledge-bases/research/sources/sheet.xlsx"), TOKEN, None).1;
+    assert_eq!(preview["editable"], false, "{preview}");
+    assert!(preview["content"].as_str().unwrap().contains("Q4 Revenue") && preview["content"].as_str().unwrap().contains("2025-01-01"), "{preview}");
+    let hits = request(&format!("{base}/api/knowledge-bases/research/search?q=2025-01-01&mode=lexical"), TOKEN, None).1;
+    assert!(hits["items"].as_array().unwrap().iter().any(|h| h["source"].as_str().unwrap_or("").ends_with("/sheet.xlsx")), "{hits}");
+
+    let pdf_path = root.path().join("scan.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n%binary-scan-without-text\n%%EOF").unwrap();
+    let up_pdf = Command::new("curl").args(["--silent", "--header", &format!("Authorization: Bearer {TOKEN}"), "-F", &format!("file=@{};filename=scan.pdf", pdf_path.display()), &format!("{base}/api/knowledge-bases/research/upload")]).output().unwrap();
+    let pdf_json: Value = serde_json::from_slice(&up_pdf.stdout).unwrap();
+    assert_eq!(pdf_json["index_status"], "failed", "{pdf_json}");
+    assert!(pdf_json["extraction_error"].is_string(), "{pdf_json}");
+
+    // 2. Confined folder sync (skips .env & symlinks, idempotent) + SSRF rejection on URL binding.
+    let sync_dir = root.path().join("docs-sync");
+    let secret_outside = root.path().join("outside.txt");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    std::fs::write(&secret_outside, "secret outside").unwrap();
+    std::fs::write(sync_dir.join("runbook.md"), "# Runbook\nRestart cleanly.").unwrap();
+    std::fs::write(sync_dir.join(".env"), "API_KEY=nope").unwrap();
+    symlink(&secret_outside, sync_dir.join("escape.txt")).unwrap();
+    let (st, bind_res) = request(&format!("{base}/api/knowledge-bases/research/bindings"), TOKEN, Some(json!({"kind":"folder","locator":sync_dir.to_string_lossy(),"sync_now":true})));
+    assert_eq!((st, bind_res["synced"].as_u64()), (201, Some(1)), "{bind_res}");
+    assert_eq!(request(&format!("{base}/api/knowledge-bases/research/sync"), TOKEN, Some(json!({}))).1["updated"], 0);
+    assert_eq!(request(&format!("{base}/api/knowledge-bases/research/bindings"), TOKEN, Some(json!({"kind":"url","locator":"https://127.0.0.1/admin"}))).0, 403);
+    assert_eq!(request(&format!("{base}/api/knowledge-bases/research/bindings"), TOKEN, Some(json!({"kind":"url","locator":"http://example.com/a.md"}))).0, 403);
+
+    // 3. Delete + recreate KB increments generation and clears prior documents.
+    assert_eq!(request_method(&format!("{base}/api/knowledge-bases/research"), TOKEN, "DELETE", None).0, 200);
+    let recreated = request(&format!("{base}/api/knowledge-bases"), TOKEN, Some(json!({"id":"research","chunking":"hierarchical"})));
+    assert_eq!((recreated.0, recreated.1["generation"].as_u64()), (201, Some(2)), "{recreated:?}");
+    let after_hits = request(&format!("{base}/api/knowledge-bases/research/search?q=2025-01-01&mode=lexical"), TOKEN, None).1;
+    assert!(after_hits["items"].as_array().unwrap().is_empty(), "{after_hits}");
+}

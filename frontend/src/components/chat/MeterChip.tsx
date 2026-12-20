@@ -42,6 +42,10 @@ export function MeterChip({ sessionId }: { sessionId: string | null | undefined 
         <Popover.Content align="end" sideOffset={6} collisionPadding={8} aria-label="Token usage"
           className="z-50 w-72 max-w-[95vw] space-y-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-4 text-xs text-[var(--text)] shadow-xl">
           <div className="flex justify-between"><strong>Token usage</strong>{callsLabel}</div>
+          {meter.executionMode && <div>
+            <strong className="capitalize">{meter.executionMode}</strong> · {meter.executionReason}
+            {meter.remainingMs != null && <div>{Math.ceil(meter.remainingMs / 60000)} min of active time left · {Math.max(0,(meter.maxModelCalls ?? calls) - calls)} calls left</div>}
+          </div>}
           <dl className="space-y-2 tabular-nums">
             {rows.map(([label, value, reports]) => (
               <div key={label} className="flex justify-between gap-2">

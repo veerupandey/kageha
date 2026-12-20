@@ -10,5 +10,4 @@ cargo build --locked -p kageha-core --features sqlite --bin kageha-agent-profile
 cargo build --locked -p kageha-runtime -p kageha-loop
 cargo build --locked -p kageha-execution --example fixture
 node crates/kageha-core/tests/agents_repository_e2e.mjs
-KAGEHA_TEST_PROFILE_REPOSITORY=1 node crates/kageha-runtime/tests/profiles_e2e.mjs
 KAGEHA_TEST_PROFILE_REPOSITORY=1 KAGEHA_LOOP_BIN="$CARGO_TARGET_DIR/debug/kageha-loop" node crates/kageha-loop/tests/webui_runtime_e2e.mjs

@@ -115,6 +115,10 @@ pub(crate) fn execute(
         if !preamble.is_empty() {
             messages.insert(0, json!({"role":"system","content":preamble.join("\n\n")}));
         }
+        if let Some(widget_state_note) = db.lock().ok().and_then(|conn| crate::ui_canvas::user_state_summary(&conn, &chat).ok()).flatten() {
+            let position = messages.iter().rposition(|message| message["role"] == "user").unwrap_or(messages.len());
+            messages.insert(position, json!({"role":"user","content":widget_state_note}));
+        }
     }
     let scheduled = spec["scheduled_occurrence"] == true;
     let persona = spec.get("persona").cloned().unwrap_or_else(|| {
@@ -345,7 +349,6 @@ pub(crate) fn execute(
             max_model_calls,
             |frame| {
                 crate::ui_turn_checkpoints::observe(&db,&turn,&host,frame)?;
-                let _ = frame;
                 match frame["kind"].as_str() {
                     Some("model") => {
                         if std::env::var_os("KAGEHA_BENCHMARK_TIMING").is_some() {
@@ -442,15 +445,17 @@ pub(crate) fn execute(
                                     serde_json::from_str::<Value>(text.strip_prefix("Tool failed: ").unwrap_or(text)).ok()) {
                                     let paused = data["error_code"] == "computer_control_paused";
                                     let mut missing_perms: Vec<&'static str> = Vec::new();
-                                    let res = &data["result"];
-                                    for perm in ["input_monitoring", "accessibility", "screen_recording"] {
-                                        if res[perm] == false { missing_perms.push(perm); }
-                                    }
-                                    if missing_perms.is_empty() {
-                                        let err_text = data["excerpt"].as_str().or_else(|| data["message"].as_str()).or_else(|| data["error"].as_str()).unwrap_or("");
-                                        if err_text.contains("Input Monitoring") { missing_perms.push("input_monitoring"); }
-                                        if err_text.contains("Accessibility") { missing_perms.push("accessibility"); }
-                                        if err_text.contains("Screen Recording") { missing_perms.push("screen_recording"); }
+                                    if cfg!(target_os = "macos") {
+                                        let res = &data["result"];
+                                        for perm in ["input_monitoring", "accessibility", "screen_recording"] {
+                                            if res[perm] == false { missing_perms.push(perm); }
+                                        }
+                                        if missing_perms.is_empty() {
+                                            let err_text = data["excerpt"].as_str().or_else(|| data["message"].as_str()).or_else(|| data["error"].as_str()).unwrap_or("");
+                                            if err_text.contains("Input Monitoring") { missing_perms.push("input_monitoring"); }
+                                            if err_text.contains("Accessibility") { missing_perms.push("accessibility"); }
+                                            if err_text.contains("Screen Recording") { missing_perms.push("screen_recording"); }
+                                        }
                                     }
                                     if data["preview_id"].is_string() || paused || !missing_perms.is_empty() {
                                         card["computerPanel"] = json!(true);
@@ -549,26 +554,23 @@ pub(crate) fn execute(
         .err()
         .and_then(kageha_core::contracts::execution::model_failure)
         .and_then(|f| f.retry_after_ms);
+    let retryable_provider = result.as_ref().err().and_then(kageha_models::retry::retryable_provider_failure);
+    let cancelled = cancel.load(Ordering::Relaxed);
     let failure_code = match result.as_ref().err() {
-        _ if cancel.load(Ordering::Relaxed) => Some("cancelled"),
+        _ if cancelled => Some("cancelled"),
         _ if uncertain => Some("tool_outcome_unconfirmed"),
         Some(error) if crate::ui_turn_checkpoints::is_failure(error) => Some("checkpoint_failed"),
         Some(error) if kageha_core::contracts::request_budget::is_exceeded(error) => Some("request_budget_exhausted"),
-        Some(error) if error.kind() == io::ErrorKind::TimedOut => {
-            if kageha_core::contracts::execution::model_failure(error).is_some() {
-                Some("provider_timeout")
-            } else {
-                Some("deadline_exceeded")
-            }
-        }
+        Some(error) if error.kind() == io::ErrorKind::TimedOut => Some(
+            if kageha_core::contracts::execution::model_failure(error).is_some() { "provider_timeout" } else { "deadline_exceeded" },
+        ),
         Some(error) if error.to_string().starts_with("allowance_depleted:") => Some("allowance_depleted"),
         Some(error) if {
             let lower = error.to_string().to_ascii_lowercase();
             ["out of credits", "insufficient_quota", "quota exceeded", "usage limit", "add credits"]
-                .iter()
-                .any(|needle| lower.contains(needle))
+                .iter().any(|needle| lower.contains(needle))
         } => Some("quota_exhausted"),
-        Some(error) if kageha_core::contracts::execution::model_failure(error).is_some_and(|failure|failure.kind==kageha_core::contracts::execution::ModelFailureKind::RateLimited) => Some("provider_throttled"),
+        Some(error) if kageha_core::contracts::execution::model_failure(error).is_some_and(|f| f.kind == kageha_core::contracts::execution::ModelFailureKind::RateLimited) => Some("provider_throttled"),
         Some(error) if error.kind() == io::ErrorKind::ConnectionAborted => Some("runtime_disconnected"),
         Some(error) if error.kind() == io::ErrorKind::PermissionDenied => Some("authorization_required"),
         Some(_) => Some("execution_failed"),
@@ -583,33 +585,20 @@ pub(crate) fn execute(
     };
     let failure_detail = unrecognized.as_ref().and_then(|report| report.detail.clone());
     let failure_id = unrecognized.as_ref().map(|report| report.id.clone());
-    let failure_message = match result.as_ref().err() {
-        _ if uncertain => "An earlier step couldn't be confirmed, so Kageha won't repeat it. Check the site to see whether it went through, or ask Kageha to check.",
-        Some(error) if crate::ui_turn_checkpoints::is_failure(error) =>
-            "Kageha stopped because it couldn't save its progress. Check that the computer has free disk space, then try again.",
-        Some(error) if error.kind() == io::ErrorKind::TimedOut =>
-            "This took longer than the time allowed, so Kageha stopped. Progress so far is saved; say \"continue\" to resume.",
-        Some(error) if error.to_string().starts_with("allowance_depleted:") =>
-            "Managed usage allowance reached. Deterministic reminders still run; top up allowance or enable personal-provider fallback in Settings to resume.",
-        Some(error) if kageha_core::contracts::request_budget::is_exceeded(error) =>
-            "Kageha reached its step limit for this request. Start a new turn to continue from the saved files.",
-        Some(error) if {
-            let lower = error.to_string().to_ascii_lowercase();
-            ["out of credits", "insufficient_quota", "quota exceeded", "usage limit", "add credits"]
-                .iter()
-                .any(|needle| lower.contains(needle))
-        } =>
-            "This AI workspace is out of credits or reached its usage limit. Switch to another workspace or model in the composer, then try again.",
-        Some(error) if kageha_core::contracts::execution::model_failure(error).is_some_and(|failure|failure.kind==kageha_core::contracts::execution::ModelFailureKind::RateLimited) =>
-            "The AI provider is rate-limiting requests. Progress so far is saved.",
-        Some(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
-            "Kageha lost its connection while working. Progress so far is saved; say \"continue\" to resume.",
-        Some(error) if error.kind() == io::ErrorKind::PermissionDenied =>
-            "Kageha lost access to an account or tool it needs. Reconnect it in Settings, then try again.",
+    let failure_message = match failure_code {
+        Some("tool_outcome_unconfirmed") => "An earlier step couldn't be confirmed, so Kageha won't repeat it. Check the site to see whether it went through, or ask Kageha to check.",
+        Some("checkpoint_failed") => "Kageha stopped because it couldn't save its progress. Check that the computer has free disk space, then try again.",
+        Some("provider_timeout" | "deadline_exceeded") => "This took longer than the time allowed, so Kageha stopped. Progress so far is saved; say \"continue\" to resume.",
+        Some("allowance_depleted") => "Managed usage allowance reached. Deterministic reminders still run; top up allowance or enable personal-provider fallback in Settings to resume.",
+        Some("request_budget_exhausted") => "Kageha reached its step limit for this request. Start a new turn to continue from the saved files.",
+        Some("quota_exhausted") => "This AI workspace is out of credits or reached its usage limit. Switch to another workspace or model in the composer, then try again.",
+        Some("provider_throttled") => "The AI provider is rate-limiting requests. Progress so far is saved.",
+        Some("runtime_disconnected") => "Kageha lost its connection while working. Progress so far is saved; say \"continue\" to resume.",
+        Some("authorization_required") => "Kageha lost access to an account or tool it needs. Reconnect it in Settings, then try again.",
         _ => "Something went wrong and Kageha stopped before finishing. Progress so far is saved; say \"continue\" to try again.",
     };
     let policy_stop = result.as_ref().err().is_some_and(kageha_core::contracts::policy::is_stop) && !uncertain;
-    let native = result_status(&result, cancel.load(Ordering::Relaxed), &task_completion.borrow());
+    let native = result_status(&result, cancelled, &task_completion.borrow());
     let mut answer = match result {
         Ok(answer) if native != "cancelled" => Some(answer),
         Err(error) if policy_stop && native == "unverified" => Some(crate::ui_turn_failure::policy_reason(&db, &error)),
@@ -651,6 +640,7 @@ pub(crate) fn execute(
         let detail = json!({"message":message,"speaker":{"id":persona["id"],"name":persona["name"],"avatar":persona["avatar"]},
             "native_status":native,"uncertain":uncertain,"failure_code":failure_code,"failure_id":failure_id,"failure_detail":failure_detail,
             "retry_after_ms":retry_after_ms,
+            "retryable_provider":retryable_provider,
             "failure_cause":if native == "failed" {failure_message} else {""},
             "task_completion_status":completion["status"],"waiting_inputs":completion["waiting_inputs"],
             "storefront_limit":storefront_limit,"started_ms":started_ms});

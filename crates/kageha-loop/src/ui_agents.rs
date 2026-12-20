@@ -348,11 +348,11 @@ pub(crate) fn search_knowledge_scoped(
 ) -> std::io::Result<Value> {
     use kageha_workspace::knowledge::{Document, Lexical, Retriever};
     agent(db, id).map_err(|(_, e)| std::io::Error::other(e))?;
-    if args["search_mode"]
-        .as_str()
-        .is_some_and(|v| !matches!(v, "auto" | "lexical"))
-    {
-        return Err(std::io::Error::other("This adapter supports lexical retrieval; semantic and remote retrievers are not active"));
+    let search_mode = args["search_mode"].as_str().unwrap_or("auto");
+    if !matches!(search_mode, "auto" | "lexical" | "hybrid") {
+        return Err(std::io::Error::other(
+            "Unsupported search_mode; expected auto, lexical, or hybrid",
+        ));
     }
     let filter = args["kb_id"].as_str().unwrap_or("");
     let private = format!("agent-{id}");
@@ -423,9 +423,25 @@ pub(crate) fn search_knowledge_scoped(
         } else if file["content_type"]
             .as_str()
             .is_some_and(|v| matches!(v, "text/plain" | "application/json"))
+            || file["filename"]
+                .as_str()
+                .is_some_and(kageha_workspace::documents::is_supported_source)
         {
-            let text = crate::documents::read_verified(&source, Some(hash), cancel)?;
-            kageha_workspace::knowledge::chunks_from_text(hash, &text)?
+            if let Ok(text) = crate::documents::read_verified(&source, Some(hash), cancel) {
+                kageha_workspace::knowledge::chunks_from_text(hash, &text)?
+            } else if let Ok(bytes) = std::fs::read(&source) {
+                let filename = file["filename"].as_str().unwrap_or(key);
+                let suffix = std::path::Path::new(filename)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                match kageha_workspace::documents::extract_bytes(&bytes, suffix) {
+                    Ok(extracted) => kageha_workspace::knowledge::chunks_from_text(hash, &extracted)?,
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -441,18 +457,42 @@ pub(crate) fn search_knowledge_scoped(
             tombstone: false,
         });
     }
+    let mut hits = if documents.is_empty() {
+        Vec::new()
+    } else {
+        Lexical.search(id, &documents, query, limit, &control)?
+    };
+    let mut retrieval_mode = "lexical".to_owned();
     if let Some(scope) = scope {
         let mut shared = scope.clone();
         shared
             .shared
             .retain(|b| filter.is_empty() || filter == b.id);
         if !shared.shared.is_empty() {
-            documents.extend(crate::ui_knowledge::store(db)?.documents(&shared, &control)?);
+            let embedder = kageha_workspace::embedder::EmbeddingConfig::from_env_or_models_yaml()
+                .ok()
+                .flatten();
+            let shared_res = crate::ui_knowledge::store(db)?.search_hybrid(
+                &shared,
+                query,
+                limit,
+                search_mode,
+                embedder.as_ref(),
+                &control,
+            )?;
+            retrieval_mode = shared_res.retrieval_mode;
+            hits.extend(shared_res.hits);
+            hits.sort_by(|a, b| {
+                b.score
+                    .total_cmp(&a.score)
+                    .then(a.document_id.cmp(&b.document_id))
+                    .then(a.chunk_id.cmp(&b.chunk_id))
+            });
+            hits.truncate(limit);
         }
     }
-    let hits = Lexical.search(id, &documents, query, limit, &control)?;
     Ok(
-        json!({"ok":true,"agent_id":id,"kb_id":format!("agent-{id}"),"query":query,"hits":hits,"unindexed_sources":unindexed,"capabilities":kageha_workspace::knowledge::capabilities()}),
+        json!({"ok":true,"agent_id":id,"kb_id":format!("agent-{id}"),"query":query,"retrieval_mode":retrieval_mode,"hits":hits,"unindexed_sources":unindexed,"capabilities":kageha_workspace::knowledge::capabilities()}),
     )
 }
 

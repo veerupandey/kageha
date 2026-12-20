@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  AlertTriangle, AppWindow, ArrowDown, Check, ChevronRight, Copy, Download, ExternalLink,
+  AlertTriangle, AppWindow, ArrowDown, ArrowRight, Check, ChevronRight, Copy, Crosshair, Download, ExternalLink,
   FileArchive, FileAudio, FileCode2, FileImage, FileText, FileVideo,
   Globe, Pencil, Play, RotateCw, Slash,
 } from "lucide-react";
@@ -17,6 +17,7 @@ import {
 } from "./messageFormat";
 import { QuestionCard, type QuestionDraft } from "./QuestionCard";
 import { WorkProgressBlock } from "./WorkProgressBlock";
+import { focusSpatialTarget, parseSpatialPrefix } from "../shell/SpatialLayer";
 
 const InlineWidgetStrip = lazy(() =>
   import("./InlineWidgetStrip").then((m) => ({ default: m.InlineWidgetStrip })),
@@ -276,7 +277,8 @@ const UserMessageRow = memo(function UserMessageRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const hasAttachments = Boolean(message.attachments?.length);
-  const displayText = stripSyntheticAttachmentsBlock(message.text || "", hasAttachments);
+  const rawDisplayText = stripSyntheticAttachmentsBlock(message.text || "", hasAttachments);
+  const { refs: spatialRefs, body: displayText } = useMemo(() => parseSpatialPrefix(rawDisplayText), [rawDisplayText]);
   const isLongPrompt = Boolean(displayText && (displayText.length > 380 || displayText.split("\n").length > 6));
   const clamped = isLongPrompt && !expanded;
 
@@ -284,8 +286,9 @@ const UserMessageRow = memo(function UserMessageRow({
   const imageAttachments = normalizedAttachments.filter((a) => a.kind === "image");
   const fileAttachments = normalizedAttachments.filter((a) => a.kind !== "image");
 
+  const msgId = message.message_id || message.id || (message.turn_id ? `user-${message.turn_id}` : undefined);
   return (
-    <div className="group flex flex-col items-end py-2.5">
+    <div data-message-id={msgId} data-message-role="user" className="group flex flex-col items-end py-2.5">
       {imageAttachments.length > 0 && (
         <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
           {imageAttachments.map((att) => (
@@ -295,8 +298,26 @@ const UserMessageRow = memo(function UserMessageRow({
           ))}
         </div>
       )}
-      {(displayText || fileAttachments.length > 0 || message.steering) && (
+      {(displayText || spatialRefs.length > 0 || fileAttachments.length > 0 || message.steering) && (
       <div className="max-w-[88%] rounded-[18px] rounded-br-md border border-[var(--border)] bg-[var(--user-bubble)] [overflow-wrap:anywhere] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text)]">
+        {spatialRefs.length > 0 && (
+          <div data-testid="message-spatial-refs" className={`${displayText || fileAttachments.length ? "mb-2" : ""} flex flex-wrap items-center gap-1.5`}>
+            {spatialRefs.map((ref, i) => (
+              <span key={`${ref.kind}:${ref.id}:${i}`} className="inline-flex items-center gap-1.5">
+                {i > 0 && <ArrowRight className="h-3 w-3 text-cyan-400/75" />}
+                <button
+                  type="button"
+                  onClick={() => focusSpatialTarget(ref)}
+                  title={`Jump to ${ref.label}`}
+                  className="inline-flex items-center gap-1 rounded-md border border-cyan-400/40 bg-cyan-500/10 px-2 py-0.5 text-[12px] font-medium text-cyan-200 transition hover:border-cyan-300/70 hover:bg-cyan-500/20 hover:text-white"
+                >
+                  <Crosshair className="h-3 w-3 text-cyan-300" />
+                  <span className="max-w-[180px] truncate">{ref.label}</span>
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {fileAttachments.length > 0 && (
           <div className={`${displayText ? "mb-2" : ""} flex flex-wrap gap-1.5`}>
             {fileAttachments.map((att) => (
@@ -325,10 +346,10 @@ const UserMessageRow = memo(function UserMessageRow({
         {message.steering && <div className="mt-1 text-[12px] text-[var(--text-muted)]">{message.steering === "pending" ? "Sending at next step" : "Steered mid-turn"}</div>}
       </div>
       )}
-      {displayText && (
+      {rawDisplayText && (
         <div className="mt-1 flex items-center gap-0.5 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
-          <IconCopyButton text={displayText} />
-          <button type="button" title="Edit" aria-label="Edit" onClick={() => { useAppStore.getState().setComposerDraft(displayText); document.getElementById("composer-prompt")?.focus(); }} className={ICON_ACTION_CLS}>
+          <IconCopyButton text={rawDisplayText} />
+          <button type="button" title="Edit" aria-label="Edit" onClick={() => { useAppStore.getState().setComposerDraft(displayText || rawDisplayText); document.getElementById("composer-prompt")?.focus(); }} className={ICON_ACTION_CLS}>
             <Pencil className="h-3 w-3" />
           </button>
         </div>
@@ -365,8 +386,9 @@ const MessageRow = memo(function MessageRow({
   const relativeTime = formatRelativeTimestamp(message.created_at);
   const showFooter = !isLiveWork && Boolean(bodyText || relativeTime);
 
+  const msgId = message.message_id || message.id || message.turn_id || undefined;
   return (
-    <article className={interrupted && !bodyText.trim() ? "group space-y-2 py-2" : "group space-y-3 py-4"}>
+    <article data-message-id={msgId} data-message-role="assistant" className={interrupted && !bodyText.trim() ? "group space-y-2 py-2" : "group space-y-3 py-4"}>
       {customSpeakerName && (
         <div className="text-[11px] font-medium text-[var(--text-muted)]">
           {customSpeakerName}

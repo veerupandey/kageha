@@ -118,6 +118,20 @@ impl Tools<'_> {
             return crate::ui_schedules::execute(self.db, self.workspace, args, key.as_deref(), Some((self.chat,self.turn)))
                 .map(|result| result.to_string()).map_err(api_failure);
         }
+        if name == "event_trigger" {
+            if !self.canvas_allowed() {
+                return Err(tool_error(io::ErrorKind::PermissionDenied, "tool_unavailable", false,
+                    "event_trigger is only available to the main agent of a local turn"));
+            }
+            return crate::ui_triggers::execute_tool(self.db, self.workspace, self.chat, args)
+                .map(|r| r.to_string()).map_err(api_failure);
+        }
+        if name == "workspace_recall" {
+            let q = args["query"].as_str().unwrap_or("");
+            let limit = args["limit"].as_u64().unwrap_or(10) as usize;
+            return crate::ui_recall::search(self.db, self.workspace, q, limit)
+                .map(|r| r.to_string()).map_err(api_failure);
+        }
         if matches!(name, "canvas" | "ui") {
             if !self.canvas_allowed() {
                 return Err(tool_error(io::ErrorKind::PermissionDenied, "tool_unavailable", false,

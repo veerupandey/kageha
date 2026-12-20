@@ -1189,6 +1189,8 @@ fn prepare_task(
         "model":chains.executor.first().map_or("", String::as_str), "model_chains":chains, "team":team,
     });
     if let Some(model) = &job.model { config["scheduled_model"] = json!(model); }
+    config["execution_policy"]=crate::ui_execution_policy::choose(&config,&job.instruction).map_err(db_error)?;
+    crate::ui_persistence::admit(tx,&run.turn,&mut config).map_err(db_error)?;
     let insert = if one_off { "INSERT OR IGNORE" } else { "INSERT" };
     tx.execute(&format!("{insert} INTO ui_sessions(id,title,created_at,updated_at) VALUES (?,?,?,?)"),
         params![run.session, job.name, time, time]).map_err(db_error)?;
@@ -1270,6 +1272,7 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
     }));
     let mut connection = db.lock().map_err(db_error)?;
     let tx = connection.transaction().map_err(db_error)?;
+    if crate::ui_pause::paused(&tx) {return Ok(None);}
     let latest = schedule(&tx, id)?;
     if !latest.active || latest.next != Some(due) || latest.revision != current.revision {
         return Ok(None);
@@ -1571,6 +1574,7 @@ fn verify_responsibility_wakeup_active(db: &Database, schedule_id: &str) -> ApiR
 }
 
 fn tick(db: &Database, workspace: &Path, now: i64) -> ApiResult<()> {
+    if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
     if let Err((_, error)) = tick_monitors(db, now) {
         eprintln!("Proactive monitors: {error}");
     }
@@ -1612,6 +1616,7 @@ pub(crate) fn relay_delivery_for_test(db: &Database, now: i64) -> ApiResult<()> 
 }
 
 fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
+    if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
     let rows = {
         let c = db.lock().map_err(db_error)?;
         let rows = crate::ui_channel_handoff::query_rows(&c,
@@ -1644,6 +1649,7 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
         rows
     };
     for (turn, session, request, name, binding, missed, reason, channel, due, continued, prior_delivery) in rows {
+    if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
         // Guard EVERY delivery channel against silent check outcomes BEFORE any provider dispatch,
         // regardless of whether `relay_delivery` runs before or after `notify_completed_runs`.
         if !missed {

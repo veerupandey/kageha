@@ -27,14 +27,27 @@ function parsePanelSize(size?: string): { inspectorMode?: InspectorMode; inspect
   return { inspectorMode, inspectorWidth: size === "compact" ? 380 : size === "default" ? 440 : undefined };
 }
 
+export interface SpatialTarget {
+  kind: "block" | "inline-block" | "message" | "file" | "surface";
+  id: string;
+  label: string;
+  selector: string;
+  region?: string;
+  boardVersion?: number;
+}
+export interface AgentEcho { selector: string; nonce: number }
+const echoSel = (attr: string, val: string) => `[${attr}=${JSON.stringify(val)}]`;
+
 const RESET_SESSION_UI = {
   stageTabs: [] as StageTabId[],
   agentActiveSurface: null as AgentSurface | null,
-  agentSurfaceLabel: null as string | null,
   selectedFilePath: null as string | null,
   selectedFileLine: null as number | null,
   selectedCanvasCardId: null as string | null,
   changedCanvasCardIds: [] as string[],
+  spatialArmed: false,
+  spatialTargets: [] as SpatialTarget[],
+  agentEcho: null as AgentEcho | null,
 };
 
 const surfaceFocus = new Map<string, string | null>();
@@ -59,11 +72,12 @@ function routeSurface(s: AppState, stage: StageTabId, source: "manual" | "agent"
   };
 }
 
-function canvasPatch(s: AppState, payload: Record<string, unknown>, turnId?: string): Partial<AppState> {
+function canvasPatch(s: AppState, payload: Record<string, unknown>, turnId?: string, live = false): Partial<AppState> {
   const changed = Array.isArray(payload?.changed) ? payload.changed.filter((id): id is string => typeof id === "string") : [];
   const focus = typeof payload?.focus === "string" ? payload.focus : null;
   const panel = payload?.panel as { open?: boolean; size?: string } | undefined;
   const { inspectorMode, inspectorWidth } = parsePanelSize(panel?.size);
+  const echoId = live && payload.op !== "clear" ? (focus ?? changed[0] ?? null) : null;
   return {
     ...(payload.op !== "clear" || panel?.open === true ? routeSurface(s, "canvas", "inferred", turnId, {
       ...(panel?.open === false ? { inspectorOpen: false } : {}),
@@ -72,6 +86,7 @@ function canvasPatch(s: AppState, payload: Record<string, unknown>, turnId?: str
     selectedCanvasCardId: focus,
     ...(focus ? { canvasFocusNonce: s.canvasFocusNonce + 1 } : {}),
     changedCanvasCardIds: changed,
+    ...(echoId ? { agentEcho: { selector: echoSel("data-block-id", echoId), nonce: (s.agentEcho?.nonce ?? 0) + 1 } } : {}),
   };
 }
 
@@ -103,6 +118,9 @@ function restorePanel(sid: string): Partial<AppState> {
 function meterFromBudget(payload: Record<string, unknown>, turnId?: string): TurnMeter {
   const number = (key: string) => typeof payload[key] === "number" && Number.isFinite(payload[key]) ? Math.max(0, payload[key] as number) : undefined;
   return {
+    executionMode: (payload.execution_policy as {mode?:string} | null)?.mode,
+    executionReason: (payload.execution_policy as {reason?:string} | null)?.reason,
+    remainingMs: number("remaining_duration_ms"),
     turnId, modelCalls: number("used_model_calls") ?? 0, maxModelCalls: number("max_model_calls"),
     inputReports: number("input_usage_calls"), outputReports: number("output_usage_calls"),
     cacheReports: number("cache_usage_calls"),
@@ -192,7 +210,7 @@ function resolveLiveModeFromSurface(surface?: string | null, selectedTarget?: st
   if (s.includes("docker") || s.includes("linux") || s.includes("machine") || s === "ssh_desktop" || (s === "computer" && (t === "machine" || t === "remote"))) {
     return "docker";
   }
-  if (s.includes("computer") || s.includes("desktop") || s === "local_mac") return "computer";
+  if (s.includes("computer") || s.includes("desktop") || s === "local_mac" || s === "local_x11") return "computer";
   return t === "machine" ? "docker" : null;
 }
 
@@ -249,7 +267,12 @@ function buildTracesFromEvents(events: Array<Record<string, unknown>>): Record<s
       if (payload.channel === "reasoning") {
         const b = ensure(turnId);
         const text = typeof payload.text === "string" ? payload.text : "";
-        if (payload.state === "delta" && text) b.reasoning += text;
+        const offset = typeof payload.offset === "number" ? payload.offset : null;
+        if (payload.state === "delta" && text) {
+          b.reasoning = offset === 0 && b.reasoning.trim() && !b.reasoning.endsWith("\n\n")
+            ? `${b.reasoning.replace(/\n+$/, "")}\n\n${text.trimStart()}`
+            : b.reasoning + text;
+        }
         else if (payload.state === "completed") b.reasoning = text || (typeof payload.summary === "string" ? payload.summary : b.reasoning);
         else if (payload.state === "discarded") b.reasoning = "";
       }
@@ -381,33 +404,31 @@ function initialTheme(): ThemeMode {
   return attr === "light" || attr === "dark" ? attr : "dark";
 }
 
+const readStorage = (key: string): string | null => { try { return localStorage.getItem(key); } catch { return null; } };
+const writeStorage = (key: string, val: string): void => { try { localStorage.setItem(key, val); } catch { /* ignore */ } };
 const clampSidebarWidth = (width: number) => Math.max(220, Math.min(380, Math.round(width)));
+const EMPTY_LIVE_TURN = { liveText: "", liveThinking: "", inlineWidgets: null, tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null };
+const turnBasePayload = (get: () => AppState, sid: string, message: string) => ({
+  session_id: sid, message, model: get().selectedModel,
+  ...(get().selectedReasoningEffort ? { reasoning_effort: get().selectedReasoningEffort } : {}),
+  ...(get().harnessMode !== "auto" ? { harness_mode: get().harnessMode } : {}),
+  persona_id: get().selectedPersonaId,
+});
 
 function initialSidebarWidth(): number {
-  try {
-    const width = Number(localStorage.getItem("kageha.sidebarWidth") ?? 260);
-    if (Number.isFinite(width)) return clampSidebarWidth(width);
-  } catch { /* ignore */ }
-  return 260;
+  const width = Number(readStorage("kageha.sidebarWidth") ?? 260);
+  return Number.isFinite(width) ? clampSidebarWidth(width) : 260;
 }
 
 function initialSidebarOpen(): boolean {
   if (typeof window === "undefined") return true;
   if (window.innerWidth < 900) return false;
-  try {
-    const raw = localStorage.getItem("kageha.sidebarOpen");
-    if (raw === "true") return true;
-    if (raw === "false") return false;
-  } catch { /* ignore */ }
-  return true;
+  const raw = readStorage("kageha.sidebarOpen");
+  return raw === "false" ? false : true;
 }
 
 function initialHarnessMode(): "auto" | "freehand" {
-  try {
-    return localStorage.getItem("kageha.harnessMode") === "freehand" ? "freehand" : "auto";
-  } catch {
-    return "auto";
-  }
+  return readStorage("kageha.harnessMode") === "freehand" ? "freehand" : "auto";
 }
 
 function sessionIdFromLocation(): string | null {
@@ -555,9 +576,10 @@ export interface AppState {
   artifactVersion: number; liveVersion: number; toasts: ToastItem[];
   theme: ThemeMode; sidebarOpen: boolean; sidebarWidth: number; inspectorOpen: boolean; inspectorTab: InspectorTab;
   liveMode: LiveMode; stageTabs: StageTabId[]; agentActiveSurface: AgentSurface | null;
-  agentSurfaceLabel: string | null; inspectorWidth: number; inspectorMode: InspectorMode;
+  inspectorWidth: number; inspectorMode: InspectorMode;
   selectedFilePath: string | null; selectedFileLine: number | null;
   selectedCanvasCardId: string | null; canvasFocusNonce: number; changedCanvasCardIds: string[];
+  spatialArmed: boolean; spatialTargets: SpatialTarget[]; agentEcho: AgentEcho | null;
   loadingSessionId: string | null; lightboxImage: { src: string; alt: string; downloadName?: string; svg?: string } | null;
   activeView: SecondaryView; commandPaletteOpen: boolean; searchQuery: string;
 
@@ -577,6 +599,7 @@ export interface AppState {
   importSession: (file: File) => Promise<string | null>;
   setSessionModel: (model: string | null) => Promise<void>;
   setSessionReasoningEffort: (effort: string | null) => Promise<void>;
+  executionMode: "auto" | "standard" | "persistent";
   setHarnessMode: (mode: "auto" | "freehand") => void;
   setSelectedPersona: (personaId: string) => void;
   sendMessage: (text: string, opts?: { attachments?: Attachment[]; mode?: string | null; sessionId?: string; clientRequestId?: string; textRevision?: number }) => Promise<boolean>;
@@ -600,7 +623,12 @@ export interface AppState {
   closeStageTab: (tab: StageTabId) => void;
   setInspectorWidth: (width: number) => void;
   setInspectorMode: (mode: InspectorMode) => void;
-  applyUiCommand: (command: UiCommand, turnId?: string) => void;
+  applyUiCommand: (command: UiCommand, turnId?: string, live?: boolean) => void;
+  setSpatialArmed: (armed: boolean) => void;
+  setSpatialTargets: (targets: SpatialTarget[]) => void;
+  addSpatialTarget: (target: SpatialTarget) => void;
+  removeSpatialTarget: (index: number) => void;
+  clearSpatial: () => void;
   openFileInInspector: (path: string, line?: number | null) => void;
   openLightbox: (image: { src: string; alt: string; downloadName?: string; svg?: string }) => void;
   closeLightbox: () => void;
@@ -645,10 +673,11 @@ function attachSessionStream(
     updateRun((r) => {
       const t = beginTurnPatch(r, turnId);
       const prev = t.isNewTurn ? "" : r[field];
+      const nextChunk = !prev && field === "liveThinking" ? chunk.replace(/^\n+/, "") : chunk;
       return withApprovals({
         ...r, status: "streaming", turnId: t.turnId, startedAt: t.startedAt,
         ...(t.isNewTurn ? { timeline: [], tools: {}, toolOrder: [], browserHandoff: null, computerHandoff: null } : {}),
-        [field]: prev + chunk,
+        [field]: prev + nextChunk,
         ...(field === "liveText" ? { error: null, failure_code: null, failure_detail: null } : {}),
       }, approvalsFor(r));
     });
@@ -798,9 +827,9 @@ function attachSessionStream(
       });
       set((s) => ({ ...routeSurface(s, targetSurface, "inferred"), liveVersion: s.liveVersion + 1 }));
     },
-    onArtifactChanged: (payload, turnId) => {
+    onArtifactChanged: (payload, turnId, replay) => {
       if (!current()) return;
-      set((s) => ({ ...canvasPatch(s, payload ?? {}, turnId), artifactVersion: s.artifactVersion + 1 }));
+      set((s) => ({ ...canvasPatch(s, payload ?? {}, turnId, !replay), artifactVersion: s.artifactVersion + 1 }));
     },
     onInlineWidget: (widgetTurnId) => {
       if (!current()) return;
@@ -819,7 +848,7 @@ function attachSessionStream(
         });
       }).catch(() => {});
     },
-    onUiCommand: (command, turnId) => { if (current()) get().applyUiCommand(command, turnId); },
+    onUiCommand: (command, turnId, replay) => { if (current()) get().applyUiCommand(command, turnId, !replay); },
     onUiCommandCursor: (seq) => { if (current()) set((s) => ({ uiCommandSeqBySession: { ...s.uiCommandSeqBySession, [sessionId]: seq } })); },
     onBudget: (payload, turnId, seq) => {
       if (!current() || seq < (meterSequences.get(sessionId) ?? 0)) return;
@@ -928,7 +957,6 @@ function attachSessionStream(
             ? { ...s.tracesBySession, [sessionId]: { ...prevSessionTraces, [turnId]: mergeTrace(optimisticTrace, prevSessionTraces[turnId]) } }
             : s.tracesBySession,
           agentActiveSurface: null,
-          agentSurfaceLabel: null,
           liveVersion: s.liveVersion + 1,
           artifactVersion: s.artifactVersion + 1,
         };
@@ -993,13 +1021,67 @@ async function openCreatedSession(
   });
 }
 
+type SetState = (fn: Partial<AppState> | ((s: AppState) => Partial<AppState>)) => void;
+
+async function patchSessionOptimistic(
+  get: () => AppState, set: SetState, sid: string,
+  patch: { title?: string; pinned?: boolean; archived?: boolean },
+  rollback: Partial<Omit<SessionSummary, "task_plan">> | undefined,
+  errorTitle: string, opts?: { includeDetail?: boolean; successTitle?: string },
+) {
+  set((s) => patchSession(s, sid, patch, opts?.includeDetail));
+  try {
+    await api.updateSession(sid, patch);
+    if (opts?.successTitle) get().pushToast({ title: opts.successTitle, tone: "success" });
+  } catch (err) {
+    if (rollback) set((s) => patchSession(s, sid, rollback, opts?.includeDetail));
+    toastError(get, errorTitle, err);
+  }
+}
+
+async function queueModelSave(
+  get: () => AppState, set: SetState,
+  opts: {
+    selected: Partial<AppState>; patch: Partial<Omit<SessionSummary, "task_plan">>;
+    rollbackSelected: Partial<AppState>; rollbackPatch: Partial<Omit<SessionSummary, "task_plan">>;
+    save: (sid: string) => Promise<{ selected: Partial<AppState>; patch: Partial<Omit<SessionSummary, "task_plan">> }>;
+    errorTitle: string;
+  },
+) {
+  const sid = get().activeSessionId;
+  if (!sid) { set(opts.selected); return; }
+  if (openingSessions.has(sid) || admissions.has(sid)) return;
+  const generation = sessionGeneration, authGen = authGeneration;
+  const applyPatch = (sel: Partial<AppState>, p: Partial<Omit<SessionSummary, "task_plan">>, checkGen = false) =>
+    set((s) => ({ ...((!checkGen || generation === sessionGeneration) && s.activeSessionId === sid ? sel : {}), ...patchSession(s, sid, p, true) }));
+  applyPatch(opts.selected, opts.patch);
+  const previous = modelSaves.get(sid);
+  const promise = (async () => {
+    await previous;
+    if (authGen !== authGeneration || generation !== sessionGeneration) return;
+    try {
+      const resolved = await opts.save(sid);
+      if (authGen !== authGeneration) return;
+      applyPatch(resolved.selected, resolved.patch, true);
+    } catch (err) {
+      if (authGen === authGeneration) {
+        applyPatch(opts.rollbackSelected, opts.rollbackPatch, true);
+        toastError(get, opts.errorTitle, err, { sessionId: sid });
+      }
+    }
+  })();
+  modelSaves.set(sid, promise);
+  await promise;
+  if (modelSaves.get(sid) === promise) modelSaves.delete(sid);
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   booted: false, bootError: null,
   meta: null, slashCatalog: { commands: [] }, permissions: null,
   models: { models: [], all: [], default: "" }, agents: [],
   sessionsById: {}, sessionOrder: [], sessionsNextOffset: null, loadingMoreSessions: false,
   detailsById: {}, tracesBySession: {}, meterBySession: {}, uiCommandSeqBySession: {}, previewBySession: {}, runsById: {},
-  activeSessionId: null, selectedModel: null, selectedReasoningEffort: null, selectedPersonaId: "main", harnessMode: initialHarnessMode(),
+  activeSessionId: null, selectedModel: null, selectedReasoningEffort: null, selectedPersonaId: "main", harnessMode: initialHarnessMode(), executionMode: "auto",
   composerDrafts: restoredComposerDrafts(),
   notifications: [], workInbox: { attention: [], recent: [] }, artifactVersion: 0, liveVersion: 0, toasts: [],
   theme: initialTheme(), sidebarOpen: initialSidebarOpen(), sidebarWidth: initialSidebarWidth(),
@@ -1428,27 +1510,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   async renameSession(sessionId, title) {
     const trimmed = title.trim();
     if (!trimmed) return;
-    const prevTitle = get().sessionsById[sessionId]?.title;
-    set((s) => patchSession(s, sessionId, { title: trimmed }, true));
-    try {
-      await api.updateSession(sessionId, { title: trimmed });
-    } catch (err) {
-      if (prevTitle !== undefined) set((s) => patchSession(s, sessionId, { title: prevTitle }, true));
-      toastError(get, "Could not rename thread", err);
-    }
+    await patchSessionOptimistic(get, set, sessionId, { title: trimmed }, { title: get().sessionsById[sessionId]?.title }, "Could not rename thread", { includeDetail: true });
   },
 
   async togglePinSession(sessionId) {
-    const current = get().sessionsById[sessionId];
-    if (!current) return;
-    const pinned = !current.pinned;
-    set((s) => patchSession(s, sessionId, { pinned }));
-    try {
-      await api.updateSession(sessionId, { pinned });
-    } catch (err) {
-      set((s) => patchSession(s, sessionId, { pinned: !pinned }));
-      toastError(get, pinned ? "Could not pin thread" : "Could not unpin thread", err);
-    }
+    const cur = get().sessionsById[sessionId];
+    if (!cur) return;
+    const pinned = !cur.pinned;
+    await patchSessionOptimistic(get, set, sessionId, { pinned }, { pinned: !pinned }, pinned ? "Could not pin thread" : "Could not unpin thread");
   },
 
   async deleteSession(sessionId, opts) {
@@ -1502,108 +1571,49 @@ export const useAppStore = create<AppState>((set, get) => ({
   forkSession: (sessionId) => openCreatedSession(get, () => api.forkSession(sessionId), "Thread forked", "Could not fork thread"),
 
   async archiveSession(sessionId, archived) {
-    const prevArchived = get().sessionsById[sessionId]?.archived;
-    set((s) => patchSession(s, sessionId, { archived }));
-    try {
-      await api.updateSession(sessionId, { archived });
-      get().pushToast({ title: archived ? "Thread archived" : "Thread restored", tone: "success" });
-    } catch (err) {
-      if (prevArchived !== undefined) set((s) => patchSession(s, sessionId, { archived: prevArchived }));
-      toastError(get, archived ? "Could not archive thread" : "Could not restore thread", err);
-    }
+    const prev = get().sessionsById[sessionId]?.archived;
+    await patchSessionOptimistic(get, set, sessionId, { archived }, prev !== undefined ? { archived: prev } : undefined,
+      archived ? "Could not archive thread" : "Could not restore thread", { successTitle: archived ? "Thread archived" : "Thread restored" });
   },
 
   importSession: (file) => openCreatedSession(get, () => api.importSession(file), "Thread imported", "Could not import thread"),
 
   async setSessionModel(model) {
-    const sid = get().activeSessionId;
-    const prevModel = get().selectedModel;
-    const prevEffort = get().selectedReasoningEffort;
+    const prevModel = get().selectedModel, prevEffort = get().selectedReasoningEffort;
     const effectiveId = model || get().models.default || get().models.default_model || "";
     const supported = (get().models.all ?? []).find((m) => m.id === effectiveId)?.request_capabilities?.reasoning_efforts ?? [];
     const nextEffort = prevEffort && supported.includes(prevEffort) ? prevEffort : null;
-    if (!sid) { set({ selectedModel: model, selectedReasoningEffort: nextEffort }); return; }
-    if (openingSessions.has(sid) || admissions.has(sid)) return;
-    const generation = sessionGeneration;
-    const authGen = authGeneration;
-    set((s) => ({
-      ...(s.activeSessionId === sid ? { selectedModel: model, selectedReasoningEffort: nextEffort } : {}),
-      ...patchSession(s, sid, { model_override: model, reasoning_effort: nextEffort }, true),
-    }));
-    const previous = modelSaves.get(sid);
-    const promise = (async () => {
-      await previous;
-      if (authGen !== authGeneration || generation !== sessionGeneration) return;
-      try {
+    await queueModelSave(get, set, {
+      selected: { selectedModel: model, selectedReasoningEffort: nextEffort },
+      patch: { model_override: model, reasoning_effort: nextEffort },
+      rollbackSelected: { selectedModel: prevModel, selectedReasoningEffort: prevEffort },
+      rollbackPatch: { model_override: prevModel, reasoning_effort: prevEffort },
+      save: async (sid) => {
         const { model_override, reasoning_effort } = await api.setSessionModel(sid, model);
-        if (authGen !== authGeneration) return;
-        const resolvedEffort = reasoning_effort !== undefined ? reasoning_effort : nextEffort;
-        set((s) => ({
-          ...(generation === sessionGeneration && s.activeSessionId === sid
-            ? { selectedModel: model_override, selectedReasoningEffort: resolvedEffort }
-            : {}),
-          ...patchSession(s, sid, { model_override, reasoning_effort: resolvedEffort }, true),
-        }));
-      } catch (err) {
-        if (authGen === authGeneration) {
-          set((s) => ({
-            ...(generation === sessionGeneration && s.activeSessionId === sid
-              ? { selectedModel: prevModel, selectedReasoningEffort: prevEffort }
-              : {}),
-            ...patchSession(s, sid, { model_override: prevModel, reasoning_effort: prevEffort }, true),
-          }));
-          toastError(get, "Could not save model", err, { sessionId: sid });
-        }
-      }
-    })();
-    modelSaves.set(sid, promise);
-    await promise;
-    if (modelSaves.get(sid) === promise) modelSaves.delete(sid);
+        const eff = reasoning_effort !== undefined ? reasoning_effort : nextEffort;
+        return { selected: { selectedModel: model_override, selectedReasoningEffort: eff }, patch: { model_override, reasoning_effort: eff } };
+      },
+      errorTitle: "Could not save model",
+    });
   },
 
   async setSessionReasoningEffort(effort) {
-    const sid = get().activeSessionId;
-    const normalized = effort || null;
-    if (!sid) { set({ selectedReasoningEffort: normalized }); return; }
-    if (openingSessions.has(sid) || admissions.has(sid)) return;
-    const generation = sessionGeneration;
-    const authGen = authGeneration;
-    const prevEffort = get().selectedReasoningEffort;
-    set((s) => ({
-      ...(s.activeSessionId === sid ? { selectedReasoningEffort: normalized } : {}),
-      ...patchSession(s, sid, { reasoning_effort: normalized }, true),
-    }));
-    const previous = modelSaves.get(sid);
-    const promise = (async () => {
-      await previous;
-      if (authGen !== authGeneration || generation !== sessionGeneration) return;
-      try {
+    const normalized = effort || null, prevEffort = get().selectedReasoningEffort;
+    await queueModelSave(get, set, {
+      selected: { selectedReasoningEffort: normalized },
+      patch: { reasoning_effort: normalized },
+      rollbackSelected: { selectedReasoningEffort: prevEffort },
+      rollbackPatch: { reasoning_effort: prevEffort },
+      save: async (sid) => {
         const { reasoning_effort } = await api.setSessionReasoningEffort(sid, normalized);
-        if (authGen !== authGeneration) return;
-        const resolvedEffort = reasoning_effort !== undefined ? reasoning_effort : normalized;
-        set((s) => ({
-          ...(generation === sessionGeneration && s.activeSessionId === sid ? { selectedReasoningEffort: resolvedEffort } : {}),
-          ...patchSession(s, sid, { reasoning_effort: resolvedEffort }, true),
-        }));
-      } catch (err) {
-        if (authGen === authGeneration) {
-          set((s) => ({
-            ...(generation === sessionGeneration && s.activeSessionId === sid ? { selectedReasoningEffort: prevEffort } : {}),
-            ...patchSession(s, sid, { reasoning_effort: prevEffort }, true),
-          }));
-          toastError(get, "Could not save reasoning effort", err, { sessionId: sid });
-        }
-      }
-    })();
-    modelSaves.set(sid, promise);
-    await promise;
-    if (modelSaves.get(sid) === promise) modelSaves.delete(sid);
+        const eff = reasoning_effort !== undefined ? reasoning_effort : normalized;
+        return { selected: { selectedReasoningEffort: eff }, patch: { reasoning_effort: eff } };
+      },
+      errorTitle: "Could not save reasoning effort",
+    });
   },
 
-  setHarnessMode: (harnessMode) => {
-    try { localStorage.setItem("kageha.harnessMode", harnessMode); } catch { /* ignore */ }
-    set({ harnessMode });
-  },
+  setHarnessMode: (harnessMode) => { writeStorage("kageha.harnessMode", harnessMode); set({ harnessMode }); },
   setSelectedPersona: (selectedPersonaId) => set({ selectedPersonaId }),
 
   async sendMessage(text, opts) {
@@ -1676,18 +1686,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           },
           runsById: {
             ...s.runsById,
-            [sid]: {
-              ...previous, status: "streaming", turnId: null, liveText: "", liveThinking: "",
-              inlineWidgets: null, activityLabel: "Starting…", tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null,
-            },
+            [sid]: { ...previous, ...EMPTY_LIVE_TURN, status: "streaming", turnId: null, activityLabel: "Starting…" },
           },
         };
       });
       const res = await api.startTurn({
-        session_id: sid, message, model: get().selectedModel,
-        ...(get().selectedReasoningEffort ? { reasoning_effort: get().selectedReasoningEffort } : {}),
-        ...(get().harnessMode !== "auto" ? { harness_mode: get().harnessMode } : {}),
-        persona_id: get().selectedPersonaId,
+        ...turnBasePayload(get, sid, message),
+        ...(get().executionMode !== "auto" ? { execution_mode: get().executionMode } : {}),
         attachments: opts?.attachments, mode: opts?.mode ?? null, client_request_id: requestId,
       });
       if (authGen !== authGeneration) return false;
@@ -1846,16 +1851,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       detachSessionStream();
       bumpEnvSyncEpoch(sessionId);
       set((s) => ({ runsById: { ...s.runsById, [sessionId]: {
-        ...prior, status: "streaming", turnId: null, startedAt: Date.now(), liveText: "", liveThinking: "",
+        ...prior, ...EMPTY_LIVE_TURN, status: "streaming", turnId: null, startedAt: Date.now(),
         activityLabel: carriedPlan?.focus || "Resuming from checkpoint…", taskPlan: carriedPlan,
-        inlineWidgets: null, tools: {}, toolOrder: [], timeline: [], browserHandoff: null, computerHandoff: null, error: null, failure_code: null, failure_detail: null,
       } } }));
-      const res = await api.startTurn({
-        session_id: sessionId, message: label, resume_turn_id: turnId, model: get().selectedModel,
-        ...(get().selectedReasoningEffort ? { reasoning_effort: get().selectedReasoningEffort } : {}),
-        ...(get().harnessMode !== "auto" ? { harness_mode: get().harnessMode } : {}),
-        persona_id: get().selectedPersonaId,
-      });
+      const res = await api.startTurn({ ...turnBasePayload(get, sessionId, label), resume_turn_id: turnId });
       if (authGen !== authGeneration || !res.turn_id) return false;
       const cursor = res.after_sequence ?? prior.cursor, nextTurnId = res.turn_id;
       set((s) => {
@@ -2002,20 +2001,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setTheme(theme) {
     if (typeof document !== "undefined") document.documentElement.setAttribute("data-theme", theme);
-    try { localStorage.setItem("kageha.theme", theme); } catch { /* ignore */ }
+    writeStorage("kageha.theme", theme);
     set({ theme });
   },
 
   toggleTheme: () => get().setTheme(get().theme === "dark" ? "light" : "dark"),
-  setSidebarOpen(sidebarOpen) {
-    try { localStorage.setItem("kageha.sidebarOpen", String(sidebarOpen)); } catch { /* ignore */ }
-    set({ sidebarOpen });
-  },
-  setSidebarWidth(width) {
-    const sidebarWidth = clampSidebarWidth(width);
-    try { localStorage.setItem("kageha.sidebarWidth", String(sidebarWidth)); } catch { /* ignore */ }
-    set({ sidebarWidth });
-  },
+  setSidebarOpen(sidebarOpen) { writeStorage("kageha.sidebarOpen", String(sidebarOpen)); set({ sidebarOpen }); },
+  setSidebarWidth(width) { const sidebarWidth = clampSidebarWidth(width); writeStorage("kageha.sidebarWidth", String(sidebarWidth)); set({ sidebarWidth }); },
 
   setInspectorOpen(inspectorOpen, tab) {
     set((s) => {
@@ -2034,7 +2026,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         stageTabs: remaining,
         ...(!next ? { inspectorOpen: false } : active === stage ? { inspectorTab: isLiveStage(next) ? "live" : next, liveMode: isLiveStage(next) ? next : s.liveMode } : {}),
-        ...(s.agentActiveSurface === stage ? { agentActiveSurface: null, agentSurfaceLabel: null } : {}),
+        ...(s.agentActiveSurface === stage ? { agentActiveSurface: null } : {}),
       };
     });
   },
@@ -2042,7 +2034,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setInspectorMode: (inspectorMode) =>
     set(() => ({ inspectorMode, ...(inspectorMode === "wide" && collapseSidebar(1700) ? { sidebarOpen: false } : {}) })),
 
-  applyUiCommand(command, turnId) {
+  applyUiCommand(command, turnId, live = false) {
     const { action, surface, path, line, block_id, panel_size, sidebar, message, tone } = command;
     const sessionId = get().activeSessionId;
     const { inspectorMode, inspectorWidth } = parsePanelSize(panel_size);
@@ -2056,17 +2048,22 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (surface) get().closeStageTab(surface);
       set((s) => {
         lockSurface(s, turnId);
-        return { ...layout, ...(!surface ? { inspectorOpen: false, agentActiveSurface: null, agentSurfaceLabel: null } : {}) };
+        return { ...layout, ...(!surface ? { inspectorOpen: false, agentActiveSurface: null } : {}) };
       });
     } else if (action === "layout") {
       set({ ...layout, ...(panel_size ? { inspectorOpen: true } : {}) });
     } else if (action === "open" || action === "focus") {
       const target = surface ?? (command.preview || command.preview_dir || command.preview_port ? "preview" : path ? "files" : block_id ? "canvas" : undefined);
+      const echoSelector = !live ? null
+        : target === "canvas" && block_id ? echoSel("data-block-id", block_id)
+        : target === "files" && path ? echoSel("data-file-path", path)
+        : target ? echoSel("data-surface", target) : null;
       set((s) => ({
         ...(target ? routeSurface(s, target, "agent", turnId) : { inspectorOpen: true }),
         ...(s.activeSessionId && command.preview ? { previewBySession: { ...s.previewBySession, [s.activeSessionId]: command.preview } } : {}),
         ...(target === "files" && path ? { selectedFilePath: path, selectedFileLine: line ?? null, artifactVersion: s.artifactVersion + 1 } : {}),
         ...(target === "canvas" && block_id ? { selectedCanvasCardId: block_id, canvasFocusNonce: s.canvasFocusNonce + 1 } : {}),
+        ...(echoSelector ? { agentEcho: { selector: echoSelector, nonce: (s.agentEcho?.nonce ?? 0) + 1 } } : {}),
         ...(inspectorMode === "wide" && collapseSidebar(1700) ? { sidebarOpen: false } : {}),
         ...layout,
       }));
@@ -2075,6 +2072,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
   },
+  setSpatialArmed: (spatialArmed) => set({ spatialArmed }),
+  setSpatialTargets: (targets) => set({ spatialTargets: targets.slice(0, 2), spatialArmed: false }),
+  addSpatialTarget: (target) => set((s) => {
+    const dedup = s.spatialTargets.filter((t) => t.selector !== target.selector);
+    const next = [...dedup, target].slice(-2);
+    return { spatialTargets: next, spatialArmed: next.length < 2 ? s.spatialArmed : false };
+  }),
+  removeSpatialTarget: (index) => set((s) => ({ spatialTargets: s.spatialTargets.filter((_, i) => i !== index) })),
+  clearSpatial: () => set({ spatialArmed: false, spatialTargets: [] }),
   openFileInInspector: (path, line = null) => set((s) => ({ ...routeSurface(s, "files"), selectedFilePath: path, selectedFileLine: line })),
   openLightbox: (lightboxImage) => set({ lightboxImage }),
   closeLightbox: () => set({ lightboxImage: null }),
@@ -2138,7 +2144,7 @@ function invalidateAuthState() {
   openingSessions.clear();
   admissions.clear();
   clearComposerRecovery();
-  useAppStore.setState({ composerDrafts: {}, loadingSessionId: null });
+  useAppStore.setState({ composerDrafts: {}, loadingSessionId: null, spatialArmed: false, spatialTargets: [], agentEcho: null });
 }
 
 if (typeof window !== "undefined") {

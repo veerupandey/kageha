@@ -4,13 +4,7 @@ import { api, ApiError } from "../../lib/api";
 import { clearComposerRecovery, DRAFT_STORAGE_KEY } from "../../lib/composerDraftStorage";
 import { useAppStore } from "../../store/appStore";
 import { Composer } from "./Composer";
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
+import { deferred, makeRun } from "../../testHelpers";
 
 const initialActions = (() => {
   const s = useAppStore.getState();
@@ -31,14 +25,7 @@ function resetStore(overrides: Record<string, unknown> = {}) {
     sessionsById: { s_old: { session_id: "s_old", thread_id: "t_old", title: "Old thread", updated_at: 10 } },
     sessionOrder: ["s_old"],
     detailsById: { s_old: { session_id: "s_old", updated_at: 10, messages: [] } },
-    runsById: {
-      s_old: {
-        sessionId: "s_old", status: "idle", turnId: "turn_old", cursor: 4,
-        liveText: "Completed work", liveThinking: "", activityLabel: null,
-        tools: {}, toolOrder: [], workers: [], pendingApproval: null,
-        browserHandoff: null, taskPlan: null, error: null,
-      },
-    },
+    runsById: { s_old: makeRun({ sessionId: "s_old", turnId: "turn_old", cursor: 4, liveText: "Completed work" }) },
     composerDrafts: {},
     models: { models: ["m1", "m2"], all: [{ id: "m1", display_name: "M1", ready: true }, { id: "m2", display_name: "M2", ready: true }], default: "m1" },
     selectedModel: "m1", selectedPersonaId: "main", agents: [{ id: "main", name: "Kageha" }],

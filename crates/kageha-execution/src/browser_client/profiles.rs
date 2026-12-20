@@ -237,6 +237,7 @@ const RESERVED_IDS: &[&str] = &[
     "webkit",
 ];
 
+#[cfg(target_os = "macos")]
 const CDP_HINT: &str =
     "Enable chrome://inspect/#remote-debugging (or launch with --remote-debugging-port) for full CDP and live panel preview.";
 
@@ -793,12 +794,7 @@ mod tests {
     #[test]
     fn scans_devtools_active_port_for_known_and_custom_chromium_forks() {
         let dir = tempfile::tempdir().unwrap();
-        let brave_rel = if cfg!(target_os = "macos") {
-            "BraveSoftware/Brave-Browser"
-        } else {
-            "BraveSoftware/Brave-Browser"
-        };
-        let brave = dir.path().join(brave_rel);
+        let brave = dir.path().join("BraveSoftware/Brave-Browser");
         fs::create_dir_all(&brave).unwrap();
         fs::write(
             brave.join("DevToolsActivePort"),

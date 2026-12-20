@@ -18,9 +18,7 @@ pub fn windows_host_capabilities() -> Value {
 }
 
 #[derive(Default)]
-pub struct WindowsBackend {
-    held_vks: Vec<u16>,
-}
+pub struct WindowsBackend;
 
 impl WindowsBackend {
     pub fn local() -> Self {
@@ -38,10 +36,6 @@ impl DesktopBackend for WindowsBackend {
         {
             None
         }
-    }
-
-    fn release_held_inputs(&mut self) {
-        self.held_vks.clear();
     }
 
     fn call(&mut self, method: &str, args: Value) -> Result<Value, String> {

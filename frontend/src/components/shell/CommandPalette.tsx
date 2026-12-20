@@ -14,10 +14,12 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
   Users,
 } from "lucide-react";
+import { api } from "../../lib/api";
 import type { SecondaryView, StageTabId } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 
@@ -65,7 +67,56 @@ function CommandPaletteInner() {
 
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [recallItems, setRecallItems] = useState<PaletteItem[]>([]);
   const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setRecallItems([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api.recall(q, 8, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const mapped: PaletteItem[] = (res.items ?? []).map((item) => {
+            const group = item.kind === "knowledge" ? "Knowledge Base"
+              : item.kind === "app" ? "Personal Apps"
+              : item.kind === "canvas" ? "Canvas Boards" : "Thread Matches";
+            const icon = item.kind === "knowledge" ? <BookOpen className="h-3.5 w-3.5" />
+              : item.kind === "app" ? <Sparkles className="h-3.5 w-3.5" />
+              : item.kind === "canvas" ? <LayoutPanelTop className="h-3.5 w-3.5" />
+              : <MessageSquare className="h-3.5 w-3.5" />;
+            return {
+              id: `recall-${item.id}`,
+              group,
+              label: item.title,
+              hint: item.snippet ? `${item.meta ? `${item.meta} · ` : ""}${item.snippet.slice(0, 64)}` : item.meta,
+              icon,
+              run: () => {
+                const s = useAppStore.getState();
+                s.setCommandPaletteOpen(false);
+                if (item.kind === "knowledge") {
+                  s.setActiveView("knowledge");
+                } else if (item.kind === "canvas" && item.session_id) {
+                  void s.openSession(item.session_id).then(() => useAppStore.getState().openStageTab("canvas"));
+                } else if (item.kind === "app") {
+                  if (item.session_id) void s.openSession(item.session_id);
+                  else s.setActiveView(null);
+                } else if (item.session_id) {
+                  void s.openSession(item.session_id);
+                }
+              },
+            };
+          });
+          setRecallItems(mapped);
+        })
+        .catch(() => { if (!controller.signal.aborted) setRecallItems([]); });
+    }, 180);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [query]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const exec = (fn: (s: ReturnType<typeof useAppStore.getState>) => unknown) => () => {
@@ -126,8 +177,9 @@ function CommandPaletteInner() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return items;
-    return items.filter((i) => i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q) || Boolean(i.hint?.toLowerCase().includes(q)));
-  }, [items, query]);
+    const local = items.filter((i) => i.label.toLowerCase().includes(q) || i.group.toLowerCase().includes(q) || Boolean(i.hint?.toLowerCase().includes(q)));
+    return recallItems.length ? [...local, ...recallItems] : local;
+  }, [items, query, recallItems]);
 
   useEffect(() => { setSelectedIndex(0); }, [query, open]);
   useEffect(() => {
@@ -165,7 +217,7 @@ function CommandPaletteInner() {
                   filtered[selectedIndex].run();
                 }
               }}
-              placeholder="Jump to thread, command, model, or view…"
+              placeholder="Search threads, Knowledge Base, Personal Apps, Canvas, or commands…"
               className="w-full bg-transparent text-sm text-[var(--text)] placeholder:text-[var(--text-muted)] focus:outline-none"
             />
             <kbd className="rounded border border-[var(--border)] px-1.5 py-0.5 text-meta text-[var(--text-muted)]">ESC</kbd>

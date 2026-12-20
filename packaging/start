@@ -20,6 +20,8 @@ copy_token() {
     token=$(read_token) && printf '%s' "$token" | wl-copy
   elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
     token=$(read_token) && printf '%s' "$token" | xclip -selection clipboard
+  elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null 2>&1; then
+    token=$(read_token) && printf '%s' "$token" | xsel --clipboard --input
   else
     return 1
   fi
@@ -75,6 +77,15 @@ export KAGEHA_HOME=${KAGEHA_HOME:-"$data/home"}
 export KAGEHA_MODEL_ENV_FILE=${KAGEHA_MODEL_ENV_FILE:-"$data/model.env"}
 if [ -x "$bundle/bin/kageha-linux-session" ]; then
   export KAGEHA_LINUX_SESSION_BIN=${KAGEHA_LINUX_SESSION_BIN:-"$bundle/bin/kageha-linux-session"}
+fi
+if [ -x "$bundle/bin/kageha-computer" ]; then
+  export KAGEHA_COMPUTER_BIN=${KAGEHA_COMPUTER_BIN:-"$bundle/bin/kageha-computer"}
+fi
+if [ -x "$bundle/bin/kageha-linux-overlay" ]; then
+  export KAGEHA_LINUX_OVERLAY_BIN=${KAGEHA_LINUX_OVERLAY_BIN:-"$bundle/bin/kageha-linux-overlay"}
+fi
+if [ "$platform" = Linux ] && [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${KAGEHA_LINUX_BROWSER:-}" ] && [ -z "${KAGEHA_COMPUTER_NATIVE_X11+x}" ]; then
+  export KAGEHA_COMPUTER_NATIVE_X11=1
 fi
 mkdir -p "$data/workspace" "$KAGEHA_HOME"
 # Linux deployments use a private file key. Install it atomically so restarts

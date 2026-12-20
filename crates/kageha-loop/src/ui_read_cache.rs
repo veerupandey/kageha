@@ -429,7 +429,7 @@ mod tests {
             let arguments = json!({"path":"README.md","query":"q","integration":"gmail","operation":"status","name":"s","id":"m1","url":"https://example.com"});
             for spec in CAPABILITIES {
                 let plan = tools.read_cache(&call(spec.name, arguments.clone()));
-                if matches!(spec.name, "memory_get" | "memory_search") {
+                if matches!(spec.name, "memory_get" | "memory_search" | "knowledge_search" | "knowledge_list" | "workspace_recall") {
                     assert!(matches!(plan, Plan::Live), "{} must use the current private store", spec.name);
                 } else if spec.effect != Effect::Read || !spec.cacheable {
                     assert!(matches!(plan, Plan::Dispatch | Plan::Invalidate { .. }), "{} must not be cached", spec.name);

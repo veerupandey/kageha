@@ -288,19 +288,21 @@ pub(crate) fn exhausted_budget(db: &Connection, turn: &str) -> rusqlite::Result<
         .optional()?
         .flatten();
     let Some(budget) = budget else { return Ok(None) };
-    let row: Option<(i64, i64, i64, i64)> = db
+    let row: Option<(i64, i64, i64, i64, Option<i64>)> = db
         .query_row(
-            "SELECT used_model_calls,max_model_calls,active_ms,max_duration_ms FROM ui_request_budgets WHERE id=?",
+            "SELECT used_model_calls,max_model_calls,active_ms,max_duration_ms,stop_at_ms FROM ui_request_budgets WHERE id=?",
             [&budget],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
     Ok(match row {
         None => Some("The budget of this request is missing, so it cannot continue. Start a new request instead.".into()),
-        Some((used, max, _, _)) if used >= max => Some(format!(
+        Some((_, _, _, _, Some(stop))) if stop <= crate::ui_persistence::now_ms() =>
+            Some("The explicit stop time for this request has passed.".into()),
+        Some((used, max, _, _, _)) if used >= max => Some(format!(
             "This request has used all {max} of its model calls, so it cannot continue. Start a new request instead."
         )),
-        Some((_, _, active, max_ms)) if active >= max_ms => Some(format!(
+        Some((_, _, active, max_ms, _)) if active >= max_ms => Some(format!(
             "This request has used all {} minutes of its active time, so it cannot continue. Start a new request instead.",
             (max_ms + 59_999) / 60_000
         )),
@@ -428,7 +430,7 @@ fn resume_checkpoint(
     let prior: kageha_runtime::lifecycle::RunSpec = serde_json::from_str(&spec).map_err(db_error)?;
     let current = &next.input["configuration"];
     let mut config = prior.input["configuration"].clone();
-    for key in THROTTLE_KEYS {
+    for key in CONTINUATION_KEYS {
         if let Some(config) = config.as_object_mut() { config.remove(key); }
     }
     if prior.session != *chat || prior.agent != next.agent || prior.depth != 0
@@ -503,12 +505,62 @@ fn resume_checkpoint(
     Ok(carried_plan)
 }
 
-// Strip continuation/throttle metadata when resuming an old run.
-const THROTTLE_KEYS: [&str; 5] = [
+// Reset the retry chain when resuming a checkpoint. Older journals can
+// still carry throttle-only metadata, so strip those fields on read.
+const CONTINUATION_KEYS: [&str; 5] = [
     "throttle_continuation", "throttle_resumes", "resume_not_before",
     "auto_recovery_continuation", "auto_recovery_resumes",
 ];
 const MAX_AUTO_RECOVERY_RESUMES: u64 = 2;
+const MAX_PERSISTENT_RESUMES: u64 = 64;
+
+// Absolute due times survive process exit and sleep. A late wake dispatches
+// only the single staged successor, never a backlog of missed attempts.
+fn recovery_due(cfg: &Value, attempts: u64, status: &str, detail: &Value, now: f64) -> Option<f64> {
+    let restart = status == "interrupted" || detail["failure_code"] == "runtime_disconnected";
+    let extended = cfg["execution_policy"]["mode"] == "persistent"
+        && cfg["request_budget_id"].is_string()
+        && (restart || detail["retryable_provider"] == true);
+    let limit = if extended { MAX_PERSISTENT_RESUMES } else { MAX_AUTO_RECOVERY_RESUMES };
+    if attempts >= limit { return None; }
+    let base = if restart { 1.5 } else { 4.0 };
+    let backoff = if extended { (base * (1u64 << attempts.min(10)) as f64).min(900.0) } else { base };
+    let retry_after = detail["retry_after_ms"].as_u64().unwrap_or_default() as f64 / 1000.0;
+    let due = now + backoff.max(retry_after);
+    // At the cutoff the budget guard finalizes the request without another call.
+    Some(cfg["stop_at_ms"].as_i64().map_or(due, |stop| due.min(stop as f64 / 1000.0)))
+}
+
+/// Follow only supervisor-created successors in this chat. A later manual
+/// continuation or unrelated message never belongs to the original request.
+pub(crate) fn recovery_tip(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<String> {
+    let mut current = turn.to_owned();
+    let mut linked = db.prepare(
+        "SELECT 1 FROM ui_runtime_runs WHERE id=?
+         AND json_extract(spec,'$.session')=?
+         AND json_extract(spec,'$.input.configuration.chat_resume_source')=?
+         AND json_extract(spec,'$.input.configuration.auto_recovery_continuation')=1",
+    )?;
+    for _ in 0..MAX_PERSISTENT_RESUMES {
+        let next = webui::turn_id(chat, &format!("recover-{current}"));
+        if !linked.exists(params![next, chat, current])? { break; }
+        current = next;
+    }
+    Ok(current)
+}
+
+pub(crate) fn recovery_blocker(db: &Connection, run: &kageha_runtime::lifecycle::RunSpec) -> io::Result<Option<String>> {
+    if let Some(reason) = exhausted_budget(db, &run.turn).map_err(io::Error::other)? {
+        return Ok(Some(reason));
+    }
+    if !chat_open_for_continuation(db, &run.session)?
+        || !remote_target_matches(db, &run.session, &run.input["configuration"])?
+        || !latest_turn(db, &run.session)?.is_some_and(|(id, state)| id == run.request && state == "running")
+    {
+        return Ok(Some("The session or execution target changed while waiting for recovery.".into()));
+    }
+    Ok(None)
+}
 
 fn latest_turn(db: &Connection, chat: &str) -> io::Result<Option<(String, String)>> {
     db.query_row(
@@ -553,7 +605,8 @@ fn stage_continuation(
 }
 
 fn recoverable_failure(native_status: &str, detail: &Value) -> bool {
-    if detail["uncertain"] == true || detail["not_dispatched"] == true || detail["delivery_status"] == "uncertain" {
+    if detail["uncertain"] == true || detail["not_dispatched"] == true || !detail["delivery_status"].is_null()
+        || detail["retryable_provider"] == false {
         return false;
     }
     native_status == "interrupted" || (native_status == "failed" && match detail["failure_code"].as_str() {
@@ -580,8 +633,8 @@ pub(crate) fn prepare_failure_resume(db: &Connection, chat: &str, source: &str, 
     let mut next: kageha_runtime::lifecycle::RunSpec = serde_json::from_str(&spec)?;
     let cfg = &next.input["configuration"];
     let attempts = cfg["auto_recovery_resumes"].as_u64().unwrap_or(0);
+    let Some(due) = recovery_due(cfg, attempts, native_status, detail, store::now()) else { return Ok(false) };
     if next.session != chat || next.turn != source || next.depth != 0 || !cfg["workflow"].is_null()
-        || attempts >= MAX_AUTO_RECOVERY_RESUMES
         || chat_resume_blocker(db, source, &status).map_err(io::Error::other)?.is_some()
         || exhausted_budget(db, source).map_err(io::Error::other)?.is_some()
         || !remote_target_matches(db, chat, cfg)?
@@ -600,17 +653,10 @@ pub(crate) fn prepare_failure_resume(db: &Connection, chat: &str, source: &str, 
     let mut note = format!("The previous turn stopped unexpectedly ({cause}). Continue seamlessly from the saved checkpoint without repeating completed work.");
     if let Some(s) = carried.as_ref().and_then(crate::ui_task_plan::resume_summary) { note.push('\n'); note.push_str(&s); }
     next.input["messages"].as_array_mut().ok_or_else(|| io::Error::other("Resumed checkpoint messages are missing"))?.push(json!({"role":"system","content":note}));
-    let delay = if let Some(ms) = detail["retry_after_ms"].as_u64() {
-        (ms as f64 / 1000.0).clamp(1.5, 60.0)
-    } else if native_status == "interrupted" || detail["failure_code"] == "runtime_disconnected" {
-        1.5
-    } else {
-        4.0
-    };
     let cfg = &mut next.input["configuration"];
     cfg["auto_recovery_continuation"] = json!(true);
     cfg["auto_recovery_resumes"] = json!(attempts + 1);
-    cfg["resume_not_before"] = json!(store::now() + delay);
+    cfg["resume_not_before"] = json!(due);
     cfg["chat_resume_source"] = json!(source);
     let label = carried.as_ref().and_then(crate::ui_task_plan::next_step_hint)
         .map(|(i, l)| format!("Resuming step {i}: {l}…"))
@@ -1198,6 +1244,29 @@ mod sticky_tests {
             resume_state(&db.lock().unwrap(), "t", "failed").unwrap()["allowed"],
             false
         );
+    }
+
+    #[test]
+    fn overnight_retries_are_bounded_by_policy_and_absolute_stop() {
+        let mut cfg = json!({"execution_policy":{"mode":"persistent"},"request_budget_id":"root"});
+        let mut detail = json!({"retryable_provider":true,"failure_code":"provider_throttled"});
+        let mut now = 0.0;
+        for attempt in 0..64 {
+            let due = recovery_due(&cfg, attempt, "failed", &detail, now).unwrap();
+            assert!((4.0..=900.0).contains(&(due - now)));
+            now = due;
+        }
+        assert!(now > 12.0 * 3600.0);
+        assert!(recovery_due(&cfg, 64, "failed", &detail, now).is_none());
+        assert!(recovery_due(&cfg, 2, "failed", &json!({}), now).is_none());
+        assert!(recovery_due(&json!({}), 2, "failed", &detail, now).is_none());
+        detail["retry_after_ms"] = json!(3600000);
+        assert_eq!(recovery_due(&cfg, 3, "failed", &detail, now), Some(now + 3600.0));
+        cfg["stop_at_ms"] = json!(120000);
+        assert_eq!(recovery_due(&cfg, 3, "failed", &detail, 10.0), Some(120.0));
+        detail["retryable_provider"] = json!(false);
+        assert!(!recoverable_failure("failed", &detail));
+        assert!(!recoverable_failure("interrupted", &json!({"delivery_status":"confirmed"})));
     }
 
     #[test]

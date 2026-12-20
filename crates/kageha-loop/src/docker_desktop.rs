@@ -374,7 +374,12 @@ pub(crate) fn tool(host: &crate::ui_tools::Tools<'_>, call: &Value) -> io::Resul
     let d = linux_desktop(db, chat, &host.remote, true)?.ok_or_else(|| io::Error::other("Linux desktop is unavailable"))?;
     let args = &call["arguments"];
     let frame = args["observation_id"].as_str().unwrap_or("");
-    let result = match call["name"].as_str() {
+    let name = call["name"].as_str().unwrap_or("");
+    if matches!(name, "overlay_draw" | "overlay_clear") {
+        drop(guard);
+        return crate::ui_overlay::tool(chat, name, args, Some((1440, 900)));
+    }
+    let result = match Some(name) {
         Some("computer_info" | "computer_permissions" | "computer_apps" | "computer_windows" | "computer_activity") => {
             let _ = d.session.running(true, host.cancel);
             d.state(chat)

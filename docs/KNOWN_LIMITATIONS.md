@@ -25,4 +25,5 @@ This guide summarizes current operational boundaries for self-hosted Kageha depl
 
 - **SSH execution.** Remote SSH sessions require OpenSSH and standard POSIX utilities on the target host. See [kageha-execution](../crates/kageha-execution/README.md).
 - **Git worktrees.** Isolated worktrees are working copies, not OS sandboxes, and require external writers to be quiescent during cleanup. See [kageha-workspace](../crates/kageha-workspace/README.md).
-- **Desktop control.** Native macOS Computer Use requires Accessibility, Screen Recording, and Input Monitoring permissions; Linux desktop control requires X11/Xvfb on the target host.
+- **Desktop control & HUD overlays.** Native macOS Computer Use requires Accessibility, Screen Recording, and Input Monitoring permissions; Linux desktop control requires X11/Xvfb on the target host, and transparent click-through Linux HUD/AR overlays require an X11 compositor (such as `picom`, `xfwm4`, or GNOME/KDE compositing) with GTK3 + WebKit2GTK.
+- **Canvas widget sandbox.** Canvas HTML/SVG blocks run inside sandboxed iframes (`connect-src 'none'`, no external network requests) and refresh live local data through host bindings (up to 120 refreshes per 60 seconds, i.e., 1 Hz per block).

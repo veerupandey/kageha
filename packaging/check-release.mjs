@@ -208,9 +208,9 @@ async function stop() {
     }
   }
 }
-async function api(route, body) {
+async function api(route, body, method = body ? 'POST' : 'GET') {
   const res = await transport(base + route, {
-    method: body ? 'POST' : 'GET',
+    method,
     headers: { Cookie: cookie, 'Content-Type': 'application/json', Origin: base },
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(30000)
   });
@@ -242,6 +242,10 @@ try {
   assert.match(target, /^target=(macos|linux)-(arm64|x64)$/, 'Release info must record a supported target');
   assert.equal(target, `target=${expectedTarget}`, 'Release info must match the package target');
   assert.match(checkout, /^checkout=(clean|dirty)$/, 'Release info must record the checkout state');
+  if (process.env.KAGEHA_REQUIRE_CLEAN_RELEASE === '1') {
+    assert.equal(checkout, 'checkout=clean', 'Tagged release archive must be built from a clean checkout');
+    assert.match(tag, /^tag=v\S+$/, 'Tagged release archive must record its release tag');
+  }
   const doctor = execFileSync(macApp ? appLauncher : path.join(bundle, 'start'),
     [macApp ? '--doctor' : 'doctor'], {cwd: home, env, encoding: 'utf8'});
   assert.equal(JSON.parse(doctor).ready, true, 'The packaged doctor must find its binaries and resources');
@@ -249,6 +253,14 @@ try {
   assert(fs.existsSync(path.join(bundle, 'docs/CODEX_RUNTIME.md')), 'The setup guide must link to the packaged Codex guide');
   assert(fs.existsSync(path.join(bundle, 'docs/LINUX_DEPLOYMENT.md')), 'Packaged README must link to the Linux deployment guide');
   assert(fs.existsSync(path.join(bundle, 'docs/BROWSER.md')), 'Packaged README must link to the browser guide');
+  assert(fs.existsSync(path.join(bundle, 'docs/PERSISTENCE.md')), 'Packaged README must link to the persistence guide');
+  assert(fs.existsSync(path.join(bundle, 'docs/KNOWN_LIMITATIONS.md')), 'Packaged README must link to the known limitations guide');
+  if (!onMac) {
+    assert(fs.existsSync(path.join(bundle, 'bin/kageha-computer')), 'Linux archive must include kageha-computer');
+    if (process.env.KAGEHA_REQUIRE_LINUX_OVERLAY === '1') {
+      assert(fs.existsSync(path.join(bundle, 'bin/kageha-linux-overlay')), 'Linux release archive must include kageha-linux-overlay');
+    }
+  }
   assert(fs.existsSync(path.join(bundle, 'docs/assets/kageha-system-map.svg')), 'Packaged README must include its system map');
   assert(fs.existsSync(path.join(bundle, 'THIRD_PARTY_NOTICES.md')), 'Package notices for the compiled components');
   assert(fs.existsSync(path.join(bundle, 'SECURITY.md')), 'Packaged README must include its security policy');
@@ -322,6 +334,13 @@ try {
     assert.equal(await result.text(), checklist);
   }
   await assertChecklist();
+  const savedAcct = await api('/api/provider-setup/connections', {
+    provider: 'command_code', label: 'Release Vault Smoke', api_key: 'sk-release-vault-secret-0001'
+  });
+  assert.ok(savedAcct.id, 'Named provider account must save into encrypted credential vault');
+  const setupAfterSave = await api('/api/provider-setup');
+  assert.ok(setupAfterSave.named_connections.some(c => c.id === savedAcct.id), 'Saved account must appear in provider setup');
+  assert.doesNotMatch(JSON.stringify(setupAfterSave), /sk-release-vault-secret-0001/, 'Saved API key must never leak');
   await stop();
   verifyBusyPort();
   if (!onMac) fs.writeFileSync(path.join(gui, 'wl-copy'), '#!/bin/sh\nexit 1\n', {mode: 0o700});
@@ -330,6 +349,8 @@ try {
   if (!onMac) await signIn();
   await assertChecklist();
   assert.equal((await api(`/api/mcp/${importedMcp}`)).enabled, false);
+  assert.ok((await api('/api/provider-setup')).named_connections.some(c => c.id === savedAcct.id), 'Saved vault account must survive restart');
+  await api(`/api/provider-setup/connections/${savedAcct.id}`, undefined, 'DELETE');
   if (macApp) execFileSync('codesign', ['--verify', '--deep', '--strict', source]);
   console.log('Release passed doctor, desktop launch, occupied-port handling, login, web assets, MCP import, provider setup, first checklist, and restart.');
 } finally {

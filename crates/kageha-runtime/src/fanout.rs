@@ -1,6 +1,6 @@
 //! Bounded, work-conserving tool dispatch. Adapters own permissions and durable receipts.
 use crate::execution::*;
-use crate::lifecycle::worker_slots::{current_slot, with_slot};
+use crate::lifecycle::worker_slots::{before_dispatch, current_slot, with_slot};
 use std::{io, sync::mpsc};
 
 /// Serialize conflicting resources and global barriers in model order, while
@@ -54,7 +54,7 @@ pub fn execute_parallel(
                     {
                         continue;
                     }
-                    if let Err(error) = control.check() {
+                    if let Err(error) = before_dispatch(control) {
                         stopped = Some(error);
                         break;
                     }
@@ -63,8 +63,9 @@ pub fn execute_parallel(
                     let budget = kageha_core::contracts::request_budget::current();
                     // An exclusive tool owns the whole batch while the run's
                     // worker waits for it. It may lend that worker's slot.
+                    let owner = current_slot();
                     let slot = match &access[index] {
-                        DispatchAccess::Exclusive => current_slot(),
+                        DispatchAccess::Exclusive => owner.clone(),
                         DispatchAccess::Resource(_) => None,
                     };
                     // Builder returns an admission error instead of panicking on OS thread exhaustion.
@@ -74,7 +75,11 @@ pub fn execute_parallel(
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_slot(slot, || {
                                     kageha_core::contracts::request_budget::inherited(budget, || {
-                                        control.check()?;
+                                        // Resource calls share the pause gate but cannot lend the slot.
+                                        match owner {
+                                            Some(owner) => owner.before_dispatch(control)?,
+                                            None => control.check()?,
+                                        }
                                         tools.execute(call, control)
                                     })
                                 })));

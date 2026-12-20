@@ -155,7 +155,7 @@ pub(crate) fn turn_id(chat: &str, request: &str) -> String {
     format!("{:x}", Sha256::digest(format!("{chat}:{request}")))[..32].to_owned()
 }
 
-#[cfg(all(feature = "computer", target_os = "macos"))]
+#[cfg(all(feature = "computer", unix))]
 pub(crate) fn live_message(db: &Database, chat: &str, request: &str, persona: &Value, role: &str, text: &str) -> io::Result<()> {
     let turn = turn_id(chat, request);
     let user = role == "user";

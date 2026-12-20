@@ -135,12 +135,7 @@ impl Read for GlobalEventReader {
 }
 
 pub(crate) fn stream(request: Request, after: u64) -> io::Result<()> {
-    if GLOBAL_STREAMS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_GLOBAL_STREAMS).then_some(n + 1)
-        })
-        .is_err()
-    {
+    if !crate::ui_session_events::try_acquire_stream(&GLOBAL_STREAMS, MAX_GLOBAL_STREAMS) {
         server::response(
             request,
             503,

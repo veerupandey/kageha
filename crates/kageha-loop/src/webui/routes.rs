@@ -41,7 +41,7 @@ fn chat_attachments(db: &Database, chat: &str, payload: &Value) -> crate::ui_sto
 }
 
 fn metadata(workspace: &Path) -> Value {
-    let live = cfg!(all(feature = "computer", target_os = "macos")) && crate::computer_host::configured();
+    let live = cfg!(all(feature = "computer", unix)) && (cfg!(target_os = "linux") || crate::computer_host::configured());
     json!({
         "brand":"Kageha", "runtime":"rust", "project_root":workspace,
         "memory_kinds":[], "memory_states":[], "memory_scopes":[], "media_exts":[],
@@ -166,13 +166,21 @@ pub(crate) fn handle(
     let path = url.split('?').next().unwrap_or("");
     let method = request.method().clone();
     let respond = server::response;
-    #[cfg(all(feature = "computer", target_os = "macos"))]
+    #[cfg(all(feature = "computer", unix))]
     if path == "/api/live/ws" && method == Method::Get {
         return crate::live_session::handle(request, db, controls, workspace).map_err(Into::into);
     }
-    #[cfg(all(feature = "computer", target_os = "macos"))]
+    #[cfg(all(feature = "computer", unix))]
     if path == "/api/live/webrtc-session" && method == Method::Post {
         return crate::live_session::mint_webrtc_session(request, db, workspace).map_err(Into::into);
+    }
+    if path == "/api/overlay/stage" && method == Method::Get {
+        let resp = Response::from_string(crate::ui_overlay::stage_html())
+            .with_status_code(200)
+            .with_header(Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap())
+            .with_header(Header::from_bytes(&b"Cache-Control"[..], &b"no-cache"[..]).unwrap());
+        let _ = request.respond(resp);
+        return Ok(());
     }
     if path == "/api/events" && method == Method::Get {
         let after = request.headers().iter()
@@ -288,6 +296,36 @@ pub(crate) fn handle(
     if path == "/api/internal/handoff-replies" {
         return crate::ui_channel_handoff::handle_reply(request, &db, personal_stream_bearer).map_err(Into::into);
     }
+    if path == "/api/recall" && method == Method::Get {
+        let params: std::collections::BTreeMap<String, String> = url.split_once('?')
+            .map(|(_, q)| url::form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        let q = params.get("q").map(String::as_str).unwrap_or("");
+        let limit = params.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(12);
+        respond_api(request, crate::ui_recall::search(&db, workspace, q, limit));
+        return Ok(());
+    }
+    if path == "/api/triggers" {
+        crate::ui_triggers::ensure_file_watcher(&db, workspace);
+        let res = match method {
+            Method::Get => crate::ui_triggers::list(&db),
+            Method::Post => parse_json_body(&mut request).and_then(|p| crate::ui_triggers::create(&db, workspace, "main", &p)),
+            _ => Err((405, "GET or POST required".into())),
+        };
+        respond_api(request, res);
+        return Ok(());
+    }
+    if let Some(rest) = path.strip_prefix("/api/triggers/") {
+        if let Some(id) = rest.strip_suffix("/toggle").filter(|s| !s.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|p| crate::ui_triggers::toggle(&db, id, p["enabled"].as_bool().unwrap_or(true)));
+            respond_api(request, res);
+            return Ok(());
+        }
+        if !rest.contains('/') && method == Method::Delete {
+            respond_api(request, crate::ui_triggers::delete(&db, rest));
+            return Ok(());
+        }
+    }
     if path == "/api/work-inbox" && method == Method::Get {
         respond_api(request, crate::ui_work_inbox::snapshot(&db));
         return Ok(());
@@ -306,6 +344,18 @@ pub(crate) fn handle(
         if let Some(id) = rest.strip_suffix("/revisions") {
             if method == Method::Get {
                 respond_api(request, crate::ui_surfaces::revisions(&db, id));
+                return Ok(());
+            }
+        } else if let Some(id) = rest.strip_suffix("/state") {
+            if method == Method::Post {
+                let res = parse_json_body(&mut request).and_then(|payload| crate::ui_canvas::save_surface_widget_state(&db, id, &payload));
+                respond_api(request, res);
+                return Ok(());
+            }
+        } else if let Some(id) = rest.strip_suffix("/refresh") {
+            if method == Method::Post {
+                let res = parse_json_body(&mut request).and_then(|payload| crate::ui_surfaces::refresh_pinned_app(&db, workspace, id, &payload));
+                respond_api(request, res);
                 return Ok(());
             }
         } else if let Some(id) = rest.strip_suffix("/actions") {
@@ -374,6 +424,16 @@ pub(crate) fn handle(
     }
     if path == "/api/extensions/settings" || path.starts_with("/api/extensions/settings/") {
         return crate::ui_extension_settings::handle(request, &db, path).map_err(Into::into);
+    }
+    if path.starts_with("/api/persistence/") {
+        let change = match (method, path) {
+            (Method::Get, "/api/persistence/status") => None,
+            (Method::Post, "/api/persistence/pause") => Some(true),
+            (Method::Post, "/api/persistence/resume") => Some(false),
+            _ => { respond(request, 405, json!({"error":"Unknown persistence operation"})); return Ok(()); }
+        };
+        respond_io(request,crate::ui_execution_policy::status(&db,change),500);
+        return Ok(());
     }
     if crate::ui_settings::handles(path) {
         return crate::ui_settings::handle(request, &db, workspace).map_err(Into::into);
@@ -490,6 +550,7 @@ pub(crate) fn handle(
             }
             Ok(json!({
                 "canvas_cards": crate::ui_canvas::stored(&connection, &chat).map_err(crate::ui_store::db_error)?,
+                "branch": crate::ui_surfaces::canvas_active_branch(&connection, &chat),
                 "inline_widgets": crate::ui_canvas::stored_inline_for_chat(&connection, &chat).map_err(crate::ui_store::db_error)?,
             }))
         })();
@@ -506,6 +567,32 @@ pub(crate) fn handle(
         return Ok(());
     }
     if let Some(rest) = path.strip_prefix("/api/sessions/") {
+        let require_session = |chat: &str| -> crate::ui_store::ApiResult<()> {
+            let exists = db.lock().map_err(crate::ui_store::db_error).and_then(|c| session_exists(&c, chat).map_err(crate::ui_store::db_error))?;
+            if !crate::server::identifier(chat) || !exists { return Err((404, "Unknown session".into())); }
+            Ok(())
+        };
+        if let Some(chat) = rest.strip_suffix("/canvas/layout").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| { require_session(chat)?; crate::ui_canvas::update_user_layout(&db, chat, &payload) });
+            respond_api(request, res);
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/canvas/state").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| { require_session(chat)?; crate::ui_canvas::save_widget_state(&db, chat, &payload) });
+            respond_api(request, res);
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/canvas/promote").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| { require_session(chat)?; crate::ui_canvas::promote_inline(&db, chat, &payload) });
+            respond_api(request, res);
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/canvas/bindings").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Get) {
+            let query = url.split_once('?').map_or("", |(_, q)| q);
+            let res = require_session(chat).and_then(|()| crate::ui_canvas::resolve_bindings(&db, workspace, chat, query));
+            respond_api(request, res);
+            return Ok(());
+        }
         if let Some(chat) = rest.strip_suffix("/canvas/history").filter(|c| !c.contains('/') && method == Method::Get) {
             respond_api(request, crate::ui_surfaces::canvas_history(&db, chat));
             return Ok(());
@@ -524,6 +611,14 @@ pub(crate) fn handle(
             let res = rev_str.parse::<i64>().map_err(|_| (400, "Invalid revision number".into()))
                 .and_then(|rev| crate::ui_surfaces::canvas_revision(&db, chat, rev));
             respond_api(request, res);
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/overlay").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Get) {
+            respond(request, 200, crate::ui_overlay::state_for_chat(chat));
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/overlay/clear").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
+            respond(request, 200, json!({"ok": true, "overlay": crate::ui_overlay::clear_chat(chat)}));
             return Ok(());
         }
     }
@@ -608,6 +703,9 @@ pub(crate) fn handle(
                 |row| row.get(0),
             )
             .optional()?;
+        let requested = if requested.is_empty() { String::new() } else {
+            crate::ui_job_controls::recovery_tip(&connection, chat, requested)?
+        };
         drop(connection);
         let mut cancelled = false;
         if let Some(id) = running {
@@ -630,7 +728,7 @@ pub(crate) fn handle(
         if !cancelled && !requested.is_empty() {
             let mut connection = db.lock().map_err(|_| "database unavailable")?;
             let tx = connection.transaction()?;
-            cancelled = crate::ui_job_controls::cancel_input_wait(&tx, chat, requested)?;
+            cancelled = crate::ui_job_controls::cancel_input_wait(&tx, chat, &requested)?;
             tx.commit()?;
             drop(connection);
         }
@@ -1235,37 +1333,22 @@ pub(crate) fn handle(
         let mut pre_effect_state: Option<String> = None;
         if _admission.is_some() {
             if let Some(code) = crate::web_browser::reply_code(&message) {
-                {
+                let set_effect = |state: Option<&str>| -> Result<(), Box<dyn std::error::Error>> {
                     let connection = db.lock().map_err(|_| "database unavailable")?;
-                    connection.execute(
-                        "UPDATE ui_pending_admissions SET effect_state='browser_code_pending' WHERE chat_id=? AND request_id=?",
-                        params![chat, id],
-                    )?;
-                }
+                    connection.execute("UPDATE ui_pending_admissions SET effect_state=? WHERE chat_id=? AND request_id=?", params![state, chat, id])?;
+                    Ok(())
+                };
+                set_effect(Some("browser_code_pending"))?;
                 match crate::web_browser::enter_reply_code(&db, &chat, &code) {
-                    Ok(None) => {
-                        let connection = db.lock().map_err(|_| "database unavailable")?;
-                        connection.execute(
-                            "UPDATE ui_pending_admissions SET effect_state=NULL WHERE chat_id=? AND request_id=?",
-                            params![chat, id],
-                        )?;
-                    }
+                    Ok(None) => set_effect(None)?,
                     Ok(Some(_)) => {
                         pre_effect_state = Some("browser_code_entered".into());
-                        let connection = db.lock().map_err(|_| "database unavailable")?;
-                        connection.execute(
-                            "UPDATE ui_pending_admissions SET effect_state='browser_code_entered' WHERE chat_id=? AND request_id=?",
-                            params![chat, id],
-                        )?;
+                        set_effect(Some("browser_code_entered"))?;
                         message = "I sent the verification code and Kageha entered it on the original tab. Check the tab to see the current state and continue the task from there.".into();
                     }
                     Err(_) => {
                         pre_effect_state = Some("browser_code_failed".into());
-                        let connection = db.lock().map_err(|_| "database unavailable")?;
-                        connection.execute(
-                            "UPDATE ui_pending_admissions SET effect_state='browser_code_failed' WHERE chat_id=? AND request_id=?",
-                            params![chat, id],
-                        )?;
+                        set_effect(Some("browser_code_failed"))?;
                         message = "I sent the verification code, but Kageha couldn't type it on the original tab. Ask me to enter it in the browser panel.".into();
                     }
                 }
@@ -1702,6 +1785,9 @@ pub(crate) fn handle(
                     )?;
                 }
                 if resume.is_none() {
+                    spec["execution_mode"]=payload["execution_mode"].clone();
+                    spec["execution_policy"]=crate::ui_execution_policy::choose(&spec,&raw_user_text)?;
+                    spec["stop_at_ms"]=payload["stop_at_ms"].clone();
                     crate::ui_persistence::admit(&connection, &turn, &mut spec)?;
                     if session_model.is_none()
                         && (spec["model"].as_str().is_some_and(|model| crate::ui_settings::connection_id(model).is_some())
@@ -1814,13 +1900,25 @@ pub(crate) fn handle(
             return Ok(());
         }
         if path == "/api/chat/send" {
+            // Failure projection and successor staging commit atomically. Follow
+            // only Kageha's own recovery edge, never a later user turn in this chat.
+            let mut current = turn;
             loop {
-                let saved:Option<String>=db.lock().map_err(|_|"database unavailable")?.query_row(
-                    "SELECT payload FROM ui_events WHERE chat_id=? AND turn_id=? AND event='done' ORDER BY sequence DESC LIMIT 1",
-                    params![chat,turn],|row|row.get(0)).optional()?;
-                if let Some(saved) = saved {
-                    respond(request, 200, serde_json::from_str(&saved)?);
-                    return Ok(());
+                {
+                    let connection = db.lock().map_err(|_| "database unavailable")?;
+                    let saved: Option<String> = connection.query_row(
+                        "SELECT payload FROM ui_events WHERE chat_id=? AND turn_id=? AND event='done' ORDER BY sequence DESC LIMIT 1",
+                        params![chat, current], |row| row.get(0)).optional()?;
+                    if let Some(saved) = saved {
+                        let next = crate::ui_job_controls::recovery_tip(&connection, &chat, &current)?;
+                        drop(connection);
+                        if current != next {
+                            current = next;
+                            continue;
+                        }
+                        respond(request, 200, serde_json::from_str(&saved)?);
+                        return Ok(());
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -1852,7 +1950,7 @@ fn fingerprint_salt(db: &Connection) -> rusqlite::Result<String> {
 /// Computes a salted SHA-256 fingerprint of all caller-supplied execution-affecting inputs
 /// (before OTP browser-code substitution or mutable session-state lookups).
 fn compute_request_fingerprint(salt: &str, chat_id: &str, request_id: &str, payload: &Value) -> String {
-    let canonical = json!({
+    let mut canonical = json!({
         "message": payload.get("message").unwrap_or(&Value::Null),
         "attachments": payload.get("attachments").filter(|v| !v.as_array().is_some_and(Vec::is_empty)).unwrap_or(&Value::Null),
         "resume": payload.get("resume").unwrap_or(&Value::Null),
@@ -1876,6 +1974,10 @@ fn compute_request_fingerprint(salt: &str, chat_id: &str, request_id: &str, payl
         "personal_context": payload.get("personal_context").unwrap_or(&Value::Null),
         "capability_preferences": payload.get("capability_preferences").unwrap_or(&Value::Null),
     });
+    // Preserve pre-upgrade fingerprints when optional controls are absent.
+    for key in ["execution_mode","stop_at_ms"] {
+        if !payload[key].is_null(){canonical[key]=payload[key].clone();}
+    }
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
     hasher.update(b":");
@@ -2333,6 +2435,19 @@ mod client_error_tests {
             self.server.unblock();
             let _ = self.done.recv_timeout(Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn pause_routes_hold_new_calls_and_preserve_state() {
+        let dir=tempfile::tempdir().unwrap();
+        let db=crate::agent_host::DatabaseState::open(super::super::test_mem_db()).unwrap();
+        let api=TestApi::start(db.clone(),dir.path().to_owned());
+        assert_eq!(api.get("/api/persistence/pause").status(),405);
+        assert_eq!(api.post_json("/api/persistence/pause",json!({}))["paused"],true);
+        assert_eq!(api.get("/api/persistence/status").json::<Value>().unwrap()["awake"],false);
+        assert!(crate::ui_persistence::admit(&db.lock().unwrap(),"blocked",&mut json!({})).is_err());
+        assert_eq!(api.post_json("/api/persistence/resume",json!({}))["paused"],false);
+        assert_ne!(compute_request_fingerprint("s","c","r",&json!({})),compute_request_fingerprint("s","c","r",&json!({"execution_mode":"persistent"})));
     }
 
     #[test]

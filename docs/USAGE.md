@@ -57,11 +57,12 @@ prerequisite, an uncertain action receipt, or an exhausted budget.
 ## WebUI
 
 - Composer + **Enter** to send (Shift+Enter = newline)
-- `/` slash commands, `@` project files / artifacts
-- **Cmd/Ctrl+K** command palette
-- Harness selector (**Freehand**, **Guided**, **Lean**), model & reasoning effort picker, and access selectors in the composer
+- `/` slash commands, `@` project files / artifacts, and **Point** (`Click to Point, or drag A → B to Link`) to spatially pin or connect Canvas cards, Browser, Computer, Preview, or Files directly into your prompt with live edge-docked S-curve beams and clickable chat pills
+- **Cmd/Ctrl+K** command palette & unified workspace recall across threads, Canvas boards, and pinned apps
+- Harness selector (**Freehand**, **Guided**, **Lean**), execution mode (**Auto**, **Standard**, **Persistent**), model & reasoning effort picker, access selectors, and **Live** voice + Dual-Brain Canvas / desktop HUD toggle in the composer
 - Thread header meter chip showing model call count and provider prompt-cache/token coverage
-- Split-pane inspector: **Files** (images, GIFs, MP4/WebM videos, audio, PDFs, HTML, and source files), **Preview** (live static/dev web apps), **Canvas** (interactive widgets/charts), **Browser**, and **Computer**
+- Split-pane inspector: **Files** (images, GIFs, MP4/WebM videos, audio, PDFs, HTML, and source files), **Preview** (live static/dev web apps), **Canvas** (interactive widgets, 1 Hz live local bindings, **Freeform** touch/mouse drag-resize, **Draw-Back** sketching, and **Keep as App** pinned refresh), **Browser**, and **Computer** (macOS & Linux X11 desktop control + optional transparent HUD/AR visor)
+- **Knowledge** sidebar view: **Memory** (global & per-session continuity), **Knowledge Bases** (living multi-format collections with hybrid BM25 + semantic RRF retrieval and folder/URL auto-resync), and **Project Brain**
 - Approval banner: Approve / Deny / Suggest
 
 The packaged launcher stores chats and settings under `~/.kageha-local` by default. Use the same `KAGEHA_DATA_DIR` when starting an alternate instance or retrieving its sign-in token.
@@ -263,7 +264,7 @@ WebUI Live is a cinematic stage (Agent | You). It follows the agent's window fra
 
 ## Remote SSH execution
 
-Configure a remote Linux or macOS host with a pinned Ed25519 host public key in **Settings → Remote Hosts**, then select it in the chat execution picker. The agent executes shell commands, uploads, and downloads directly in the pinned remote workspace. See [LINUX_DEPLOYMENT.md](LINUX_DEPLOYMENT.md#connect-an-ssh-destination) for setup details.
+Configure a remote Linux or macOS host with a pinned Ed25519 host public key in **Settings → Remote VMs**, then select it in the chat execution picker. The agent executes shell commands, uploads, and downloads directly in the pinned remote workspace. See [LINUX_DEPLOYMENT.md](LINUX_DEPLOYMENT.md#connect-an-ssh-destination) for setup details.
 
 ## Autonomous tasks (Rust host)
 
@@ -472,8 +473,8 @@ Set role chains per agent in `~/.kageha/agents/<id>.yaml`:
 
 ```yaml
 model_preferences:
-  executor: [gpt-codex-6.1-terra, zai-glm-5.3-flash]   # routine steps
-  planner:  [gpt-codex-6.2-astra, cql/digby-dart-1]    # background reflection
+  executor: [gpt-6.3-astra, zai-glm-5.3-flash]   # routine steps
+  planner:  [gpt-6.3-astra, zai-glm-5.3]         # planning & synthesis
 ```
 
 Each role takes one model or a list (up to 8) tried in order. A chat's

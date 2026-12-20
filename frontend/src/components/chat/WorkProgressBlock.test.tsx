@@ -252,3 +252,55 @@ it("folds the last saved checkpoint when the answer starts without inventing com
   expect(screen.getByText("1 of 2 done")).toBeTruthy();
   expect(screen.getByText("Unfinished")).toBeTruthy();
 });
+
+it("surfaces plain-text OpenAI-compatible reasoning and distinct shell actions when no markdown headings or plan exist", () => {
+  const { rerender } = render(
+    <WorkProgressBlock
+      mode="live"
+      tools={[]}
+      activityLabel="Thinking…"
+      reasoning={"Okay, let me inspect the Ubuntu desktop and count PNGs in outputs/."}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Inspect the Ubuntu desktop and count PNGs in outputs/" })).toBeTruthy();
+
+  rerender(
+    <WorkProgressBlock
+      mode="live"
+      tools={[
+        { id: "s1", name: "shell", status: "done", args_preview: '{"command":"ls -la outputs/"}' },
+        { id: "s2", name: "shell", status: "done", args_preview: '{"command":"nproc && free -h"}' },
+        { id: "s3", name: "shell", status: "running", args_preview: '{"command":"df -h"}' },
+      ]}
+    />,
+  );
+  expect(screen.getByText("Recent actions")).toBeTruthy();
+  expect(screen.getByText("2 of 3 done")).toBeTruthy();
+});
+
+it("skips raw JS and HTML code drafts inside reasoning when choosing the live activity heading", () => {
+  const { rerender } = render(
+    <WorkProgressBlock
+      mode="live"
+      tools={[]}
+      activityLabel="Thinking…"
+      reasoning={
+        "Now I will build the compact Linux process monitor board.\n"
+        + "function tok(n, fb){ return (css.getPropertyValue(n)||\"\").trim() || fb; }\n"
+        + "const rows = data.procs.map(p => p.pid);\n"
+        + "<div class=\"card\">"
+      }
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Build the compact Linux process monitor board" })).toBeTruthy();
+
+  rerender(
+    <WorkProgressBlock
+      mode="live"
+      tools={[]}
+      activityLabel="Thinking…"
+      reasoning={"function tok(n, fb){ return (css.getPropertyValue(n)||\"\").trim() || fb; }"}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Thinking" })).toBeTruthy();
+});

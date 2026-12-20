@@ -233,7 +233,10 @@ function ProviderConnectionForm({ providerId, connections, action, refresh }: { 
         </div>
       </div>
     </div>}
-    <Button type="submit" disabled={action.busy}>{action.busy ? "Saving…" : connectionForm ? "Save connection" : "Save API key"}</Button>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button type="submit" disabled={action.busy}>{action.busy ? "Saving…" : connectionForm ? "Save connection" : "Save API key"}</Button>
+      {action.error && <span role="alert" className="text-xs text-[var(--danger)]">{action.error}</span>}
+    </div>
   </form>;
 }
 
@@ -656,11 +659,12 @@ export function ModelsTab() {
                   <ModelInput aria-label="Account label" value={accountLabel} onValue={setAccountLabel} placeholder={isCodex ? "e.g. Personal, Work, Team" : "e.g. Work account"} maxLength={80} className={inputClass} disabled={action.busy} />
                   {!isCodex && <ModelInput aria-label="Account API key" type="password" required value={accountApiKey} onValue={setAccountApiKey} placeholder="API key for this account" maxLength={16384} className={inputClass} disabled={action.busy} />}
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button type="submit" disabled={action.busy}>{isCodex ? "Create & sign in" : "Save account"}</Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button type="submit" disabled={action.busy}>{action.busy ? "Saving…" : isCodex ? "Create & sign in" : "Save account"}</Button>
                   <Button type="button" onClick={() => setAddingAccountFor(null)} disabled={action.busy}>
                     Cancel
                   </Button>
+                  {action.error && <span role="alert" className="text-xs text-[var(--danger)]">{action.error}</span>}
                 </div>
               </form>}
 

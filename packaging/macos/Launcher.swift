@@ -443,12 +443,20 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
 
 final class Launcher: NSObject, NSApplicationDelegate {
     private let bundle: URL
-    private var environment: [String: String], session: URL?, child: Process?, server: URL?, accessToken: String?
-    private var startupCheck: Timer?, terminationSignal: DispatchSourceSignal?, quitting = false, keepLog = false
+    private var environment: [String: String], session: URL?, server: URL?, accessToken: String?
+    private var connecting = false, opened = false, updating = false, paused = false, serviceStopped = false
+    private var generation = 0
+    private var label: String { (Bundle.main.bundleIdentifier ?? "ai.kageha.app") + ".service" }
+    private var agentURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
+    private var domain: String { "gui/\(getuid())" }
+    private var startupCheck: Timer?, terminationSignal: DispatchSourceSignal?, keepLog = false
     private var hotKey: GlobalHotKey?, quickBar: QuickBarController?
     private let openItem = NSMenuItem(title: "Open Workspace", action: #selector(openWorkspace), keyEquivalent: "o")
     private let quickBarItem = NSMenuItem(title: "Toggle Quick Bar (⌥Space)", action: #selector(toggleQuickBar), keyEquivalent: "")
     private let copyItem = NSMenuItem(title: "Copy Access Token", action: #selector(copyAccessToken), keyEquivalent: "")
+
+    private let pauseItem = NSMenuItem(title: "Pause All", action: #selector(togglePause), keyEquivalent: "")
+    private let stopItem = NSMenuItem(title: "Stop Service", action: #selector(stopService), keyEquivalent: "")
 
     init(bundle: URL) {
         self.bundle = bundle
@@ -473,19 +481,57 @@ final class Launcher: NSObject, NSApplicationDelegate {
         signal(SIGTERM, { _ in })
         let sig = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sig.setEventHandler { NSApp.terminate(nil) }; sig.resume(); terminationSignal = sig
+
+        do { try startService() }
+        catch { showError("Couldn’t start Kageha service", error.localizedDescription) }
+        startupCheck = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshStatus() }
+        refreshStatus()
+    }
+
+    private func launchctl(_ args: [String]) throws -> Int32 {
+        let task = process("/bin/launchctl", args)
+        task.standardOutput = FileHandle.nullDevice; task.standardError = FileHandle.nullDevice
+        try task.run(); task.waitUntilExit(); return task.terminationStatus
+    }
+    private func startService() throws {
+        let fm = FileManager.default
+        let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/\(label)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        session = dir
+        if try launchctl(["print", "\(domain)/\(label)"]) == 0 { return }
+        try fm.createDirectory(at: agentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let ready = dir.appendingPathComponent("address")
+        try? fm.removeItem(at: ready)
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": ["/bin/sh", bundle.appendingPathComponent("service.sh").path, bundle.appendingPathComponent("start").path, ready.path],
+            "EnvironmentVariables": ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", "KAGEHA_RESOURCE_DIR": bundle.appendingPathComponent("share/kageha").path, "KAGEHA_LOCAL_READY_FILE": ready.path],
+            "RunAtLoad": true, "KeepAlive": true,
+            "StandardOutPath": dir.appendingPathComponent("service.log").path,
+            "StandardErrorPath": dir.appendingPathComponent("service.log").path
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: agentURL, options: .atomic)
+        guard try launchctl(["bootstrap", domain, agentURL.path]) == 0 else {
+            try? fm.removeItem(at: agentURL)
+            throw NSError(domain: "Kageha", code: 1, userInfo: [NSLocalizedDescriptionKey: "launchd could not load the login service. Check service.log and macOS login item settings."])
+        }
+    }
+    @objc private func stopService() {
         do {
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kageha-launch-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            session = dir
-            let readyFile = dir.appendingPathComponent("address"), log = dir.appendingPathComponent("launcher.log")
-            environment["KAGEHA_LOCAL_READY_FILE"] = readyFile.path
-            try Data().write(to: log)
-            let out = try FileHandle(forWritingTo: log), task = command("start")
-            task.standardOutput = out; task.standardError = out
-            task.terminationHandler = { [weak self] _ in RunLoop.main.perform(inModes: [.default, .modalPanel]) { self?.childExited() } }
-            try task.run(); child = task
-            startupCheck = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in self?.checkAddress(at: readyFile) }
-        } catch { showError("Couldn’t start Kageha", error.localizedDescription); NSApp.terminate(nil) }
+            if FileManager.default.fileExists(atPath: agentURL.path) { try FileManager.default.removeItem(at: agentURL) }
+            guard try launchctl(["bootout", "\(domain)/\(label)"]) == 0 else {
+                throw NSError(domain: "Kageha", code: 2, userInfo: [NSLocalizedDescriptionKey: "launchd could not stop the service."])
+            }
+            serviceStopped = true; generation += 1; connecting = false
+            server = nil; accessToken = nil; opened = false
+            [openItem, quickBarItem, copyItem, pauseItem].forEach { $0.isEnabled = false }
+            stopItem.title = "Start Service"; stopItem.action = #selector(restartService)
+        } catch { showError("Couldn’t stop Kageha service", error.localizedDescription) }
+    }
+    @objc private func restartService() {
+        do { try startService(); serviceStopped = false; stopItem.title = "Stop Service"; stopItem.action = #selector(stopService); refreshStatus() }
+        catch { showError("Couldn’t start Kageha service", error.localizedDescription) }
     }
 
     private func installMenu() {
@@ -493,7 +539,10 @@ final class Launcher: NSObject, NSApplicationDelegate {
         menu.autoenablesItems = false
         for item in [openItem, quickBarItem, copyItem] { item.target = self; item.isEnabled = false; menu.addItem(item) }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Kageha", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        pauseItem.target = self; pauseItem.isEnabled = false; menu.addItem(pauseItem)
+        stopItem.target = self; menu.addItem(stopItem)
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Desktop App", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         root.submenu = menu; bar.addItem(root); NSApp.mainMenu = bar
     }
 
@@ -505,13 +554,49 @@ final class Launcher: NSObject, NSApplicationDelegate {
         return reader.terminationStatus == 0 && !tok.isEmpty ? tok : nil
     }
 
-    private func checkAddress(at file: URL) {
-        guard child?.isRunning == true, let v = try? String(contentsOf: file, encoding: .utf8), v.hasPrefix("127.0.0.1:"),
-              let port = UInt16(v.dropFirst(10).trimmingCharacters(in: .whitespacesAndNewlines)), port > 0 else { return }
-        server = URL(string: "http://127.0.0.1:\(port)/"); accessToken = readAccessToken()
-        startupCheck?.invalidate(); startupCheck = nil
-        [openItem, quickBarItem, copyItem].forEach { $0.isEnabled = true }
-        copyAccessToken(); openWorkspace()
+
+    private func refreshStatus() {
+        guard !serviceStopped, !connecting, !updating else { return }
+        guard let dir = session,
+              let v = try? String(contentsOf: dir.appendingPathComponent("address"), encoding: .utf8), v.hasPrefix("127.0.0.1:"),
+              let port = UInt16(v.dropFirst(10).trimmingCharacters(in: .whitespacesAndNewlines)), port > 0,
+              let url = URL(string: "http://127.0.0.1:\(port)/"), let token = (server == url ? accessToken : nil) ?? readAccessToken() else {
+            server = nil; accessToken = nil
+            [openItem, quickBarItem, copyItem, pauseItem].forEach { $0.isEnabled = false }; return
+        }
+        connecting = true
+        let requestGeneration = generation
+        var request = URLRequest(url: url.appendingPathComponent("api/persistence/status")); request.timeoutInterval = 2
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            DispatchQueue.main.async {
+                guard let self, self.generation == requestGeneration else { return }; self.connecting = false
+                guard status == 200, let object, let paused = object["paused"] as? Bool,
+                      object["active"] as? Int != nil, object["awake"] as? Bool != nil else {
+                    self.server = nil; self.accessToken = nil
+                    [self.openItem, self.quickBarItem, self.copyItem, self.pauseItem].forEach { $0.isEnabled = false }; return
+                }
+                self.server = url; self.accessToken = token; self.paused = paused
+                self.pauseItem.title = paused ? "Resume All" : "Pause All"
+                [self.openItem, self.quickBarItem, self.copyItem].forEach { $0.isEnabled = true }; self.pauseItem.isEnabled = !self.updating
+                if !self.opened { self.opened = true; self.copyAccessToken(); self.openWorkspace() }
+            }
+        }.resume()
+    }
+    @objc private func togglePause() {
+        guard !updating, let server, let token = accessToken else { return }
+        updating = true; pauseItem.isEnabled = false
+        var req = URLRequest(url: server.appendingPathComponent(paused ? "api/persistence/resume" : "api/persistence/pause"))
+        req.httpMethod = "POST"; req.timeoutInterval = 10; req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }; self.updating = false
+                if let code = (response as? HTTPURLResponse)?.statusCode, (200..<300).contains(code) { self.refreshStatus() }
+                else { self.showError("Couldn’t update persistence", error?.localizedDescription ?? "The service rejected the request."); self.refreshStatus() }
+            }
+        }.resume()
     }
 
     @objc private func toggleQuickBar() { quickBar?.toggle() }
@@ -533,23 +618,13 @@ final class Launcher: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool { openWorkspace(); return false }
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        quickBar?.stopLiveIfNeeded()
-        guard let child, child.isRunning else { return .terminateNow }
-        quitting = true; startupCheck?.invalidate(); child.terminate(); return .terminateLater
+        quickBar?.stopLiveIfNeeded(); startupCheck?.invalidate(); return .terminateNow
     }
-    func applicationWillTerminate(_: Notification) { hotKey = nil; if !keepLog, let s = session { try? FileManager.default.removeItem(at: s) } }
-
-    private func childExited() {
-        quickBar?.stopLiveIfNeeded(); startupCheck?.invalidate(); child = nil
-        if quitting { NSApp.reply(toApplicationShouldTerminate: true); return }
-        showError(server == nil ? "Kageha couldn’t start" : "Kageha stopped",
-                  server == nil ? "Check whether another copy of Kageha is running, then open Kageha again." : "Open Kageha again to return to your workspace.")
-        NSApp.terminate(nil)
-    }
+    func applicationWillTerminate(_: Notification) { hotKey = nil }
 
     private func showError(_ title: String, _ message: String) {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.addButton(withTitle: "OK")
-        let log = session?.appendingPathComponent("launcher.log")
+        let log = session?.appendingPathComponent("service.log")
         if let log, FileManager.default.fileExists(atPath: log.path) { alert.addButton(withTitle: "Show Launch Log") }
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertSecondButtonReturn, let log { keepLog = NSWorkspace.shared.open(log) }

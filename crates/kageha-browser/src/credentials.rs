@@ -47,6 +47,7 @@ fn external_credentials_configured() -> bool {
 
 /// Verify a key against the encrypted vault header before retaining it. This
 /// function may initialize a new vault and is called only after user action.
+#[cfg(any(target_os = "macos", test))]
 fn retain_authorized_key(root: &Path, key: SecretBytes) -> Result<()> {
     let key_id = browser_key_id(root);
     let repository = Arc::new(SqliteRepository::open(&root.join("shared-vault.sqlite"))

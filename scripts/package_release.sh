@@ -35,6 +35,9 @@ done
 if [[ "$os" == Linux ]]; then
   cargo build --locked --release -p kageha-computer --bin kageha-computer
   install -m 755 "${CARGO_TARGET_DIR:-target}/release/kageha-computer" "$root/bin/"
+  if command -v gcc >/dev/null 2>&1 && pkg-config --exists gtk+-3.0 webkit2gtk-4.1 x11 2>/dev/null; then
+    gcc -O2 crates/kageha-computer/native/linux_overlay.c -o "$root/bin/kageha-linux-overlay" $(pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.1 x11)
+  fi
 fi
 # Use the same checkout for Rust, the UI, and the tracked resources.
 git ls-files -z -- resources/models.yaml resources/skills |
@@ -48,7 +51,7 @@ install -m 644 docs/assets/{kageha-system-map.excalidraw,kageha-system-map.svg} 
 for media in docs/assets/kageha-demo.gif docs/assets/kageha-demo.mp4 docs/assets/kageha-hero.png docs/assets/kageha-demo-question.png docs/assets/kageha-demo-verify.png; do
   if [[ -f "$media" ]]; then install -m 644 "$media" "$root/docs/assets/"; fi
 done
-install -m 644 docs/{AGENTS,ARCHITECTURE,BROWSER,CAPABILITY_DISCOVERY,CHANNELS,CODEX_RUNTIME,LINUX_DEPLOYMENT,MIGRATION,SETUP,USAGE}.md "$root/docs/"
+install -m 644 docs/{AGENTS,ARCHITECTURE,BROWSER,CAPABILITY_DISCOVERY,CHANNELS,CODEX_RUNTIME,KNOWN_LIMITATIONS,LINUX_DEPLOYMENT,MIGRATION,PERSISTENCE,SETUP,USAGE}.md "$root/docs/"
 if [[ "$os" == Darwin ]]; then
   cp "$root/start" "$root/Start Kageha.command"
   cp "$root/start" "$root/Sign in.command"

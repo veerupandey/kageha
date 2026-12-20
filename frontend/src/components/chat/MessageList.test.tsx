@@ -1,8 +1,12 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { api } from "../../lib/api";
 import type { SessionRun } from "../../lib/types";
 import { MessageList } from "./MessageList";
 import { useAppStore } from "../../store/appStore";
+import { makeRun } from "../../testHelpers";
+
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey?: (index: number) => string | number }) => ({
@@ -16,10 +20,7 @@ vi.mock("@tanstack/react-virtual", () => ({
   }),
 }));
 
-const idleRun: SessionRun = {
-  sessionId: "s1", status: "idle", turnId: "t1", cursor: 0, liveText: "", liveThinking: "",
-  activityLabel: null, tools: {}, toolOrder: [], workers: [], taskPlan: null, browserHandoff: null, error: null, pendingApproval: null,
-};
+const idleRun: SessionRun = makeRun({ turnId: "t1" });
 
 it("keeps question form state tied to both session and approval ID", () => {
   const run: SessionRun = {
@@ -345,7 +346,6 @@ it("bounds huge image/player sets, dedups attachments & markdown images, promote
 });
 
 it("renders an interactive browser handoff card in chat so the user can hand control back directly", async () => {
-  const { api } = await import("../../lib/api");
   const browserCommand = vi.spyOn(api, "browserCommand").mockResolvedValue({ ok: true });
   const run: SessionRun = {
     ...idleRun,
@@ -367,7 +367,6 @@ it("renders an interactive browser handoff card in chat so the user can hand con
 });
 
 it("resyncs and dismisses a stale browser handoff card when the server reports Browser handoff changed", async () => {
-  const { api } = await import("../../lib/api");
   vi.spyOn(api, "browserCommand").mockRejectedValueOnce(new Error("Browser handoff changed"));
   const getSessionState = vi.spyOn(api, "getSessionState").mockResolvedValueOnce({ open_handoffs: [] });
   const run: SessionRun = {
@@ -390,7 +389,6 @@ it("resyncs and dismisses a stale browser handoff card when the server reports B
 });
 
 it("renders an inline computer handoff card after an idle paused turn and hands back control + resumes in one click", async () => {
-  const { api } = await import("../../lib/api");
   const computerOp = vi.spyOn(api, "computerOp").mockResolvedValue({ ok: true });
   const sendMessage = vi.fn().mockResolvedValue(true);
   const run: SessionRun = {
@@ -424,7 +422,6 @@ it("renders an inline computer handoff card after an idle paused turn and hands 
 });
 
 it("renders direct macOS permission dialog buttons when computer permissions are missing", async () => {
-  const { api } = await import("../../lib/api");
   const computerOp = vi.spyOn(api, "computerOp").mockResolvedValue({
     ok: true,
     input_monitoring: true,

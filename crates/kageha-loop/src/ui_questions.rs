@@ -15,6 +15,8 @@ use std::{
 
 const DEFAULT_LIVE_WAIT_SECS: u64 = 900;
 const MAX_LIVE_WAIT_SECS: u64 = 1800;
+const HOLD_EXTEND_SECS: u64 = 30;
+const MAX_HOLD_BONUS_SECS: u64 = 900;
 const SECRET_PHRASES: &[&str] = &[
     "password", "passcode", "passphrase", "api key", "api token", "access token", "auth token",
     "bearer token", "refresh token", "session token", "oauth token", "personal token",
@@ -23,7 +25,14 @@ const SECRET_PHRASES: &[&str] = &[
     "recovery code", "code sent", "enter the code", "read me the code",
 ];
 
-type WaitSlot = Arc<(Mutex<Option<String>>, Condvar)>;
+struct LiveWaitState {
+    deadline: Instant,
+    max_deadline: Instant,
+    response: Option<String>,
+    parked: bool,
+}
+
+type WaitSlot = Arc<(Mutex<LiveWaitState>, Condvar)>;
 
 fn waiters() -> &'static Mutex<HashMap<String, WaitSlot>> {
     static WAITERS: OnceLock<Mutex<HashMap<String, WaitSlot>>> = OnceLock::new();
@@ -39,8 +48,19 @@ impl Drop for WaitGuard {
     }
 }
 
-fn register_waiter(id: &str) -> (WaitSlot, WaitGuard) {
-    let slot: WaitSlot = Arc::new((Mutex::new(None), Condvar::new()));
+fn register_waiter(id: &str, initial_timeout: Duration) -> (WaitSlot, WaitGuard) {
+    let now = Instant::now();
+    let deadline = now + initial_timeout;
+    let max_deadline = deadline + Duration::from_secs(MAX_HOLD_BONUS_SECS);
+    let slot: WaitSlot = Arc::new((
+        Mutex::new(LiveWaitState {
+            deadline,
+            max_deadline,
+            response: None,
+            parked: false,
+        }),
+        Condvar::new(),
+    ));
     if let Ok(mut map) = waiters().lock() {
         map.insert(id.to_owned(), Arc::clone(&slot));
     }
@@ -48,15 +68,44 @@ fn register_waiter(id: &str) -> (WaitSlot, WaitGuard) {
 }
 
 pub(crate) fn has_live_waiter(id: &str) -> bool {
-    waiters().lock().is_ok_and(|map| map.contains_key(id))
+    waiters()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(id).cloned())
+        .is_some_and(|slot| {
+            slot.0
+                .lock()
+                .is_ok_and(|st| !st.parked && st.response.is_none())
+        })
+}
+
+/// Extends an active live question wait deadline while the user is actively interacting.
+/// Never extends an already parked or answered waiter and never writes to SQLite.
+pub(crate) fn extend_waiter(id: &str) -> bool {
+    let Some(slot) = waiters().lock().ok().and_then(|map| map.get(id).cloned()) else {
+        return false;
+    };
+    let Ok(mut st) = slot.0.lock() else { return false };
+    if st.parked || st.response.is_some() {
+        return false;
+    }
+    let proposed = Instant::now() + Duration::from_secs(HOLD_EXTEND_SECS);
+    if proposed > st.deadline {
+        st.deadline = proposed.min(st.max_deadline);
+    }
+    slot.1.notify_all();
+    true
 }
 
 fn notify_waiter(id: &str, encoded: String) -> bool {
     let Some(slot) = waiters().lock().ok().and_then(|map| map.get(id).cloned()) else {
         return false;
     };
-    let Ok(mut guard) = slot.0.lock() else { return false };
-    *guard = Some(encoded);
+    let Ok(mut st) = slot.0.lock() else { return false };
+    if st.parked || st.response.is_some() {
+        return false;
+    }
+    st.response = Some(encoded);
     slot.1.notify_all();
     true
 }
@@ -454,7 +503,8 @@ pub(crate) fn ask_with_wait(
             }
             (id, None)
         };
-        let handle = (wait && reply.1.is_none()).then(|| register_waiter(&reply.0));
+        let handle = (wait && reply.1.is_none())
+            .then(|| register_waiter(&reply.0, Duration::from_secs(wait_timeout_s)));
         tx.commit().map_err(io::Error::other)?;
         (reply.0, reply.1, created, handle)
     };
@@ -466,18 +516,20 @@ pub(crate) fn ask_with_wait(
         return Ok(existing_response);
     }
     if let Some((slot, _guard)) = wait_handle {
-        let deadline = Instant::now() + Duration::from_secs(wait_timeout_s);
         let outcome = kageha_core::contracts::request_budget::waiting(|| {
             let mut guard = slot.0.lock().map_err(|_| io::Error::other("Question wait lock poisoned"))?;
             loop {
-                if let Some(encoded) = guard.take() {
+                if let Some(encoded) = guard.response.take() {
                     return Ok(Some(encoded));
                 }
                 if cancel.load(Ordering::Relaxed) {
+                    guard.parked = true;
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "Turn cancelled"));
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = guard.deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
+                    // Atomically mark parked under the slot lock so concurrent answers reconcile durably.
+                    guard.parked = true;
                     return Ok(None);
                 }
                 (guard, _) = slot.1
@@ -501,6 +553,22 @@ pub(crate) fn ask_with_wait(
 }
 
 pub(crate) fn answer(db: &Database, chat: &str, id: &str, args: &Value) -> ApiResult<Value> {
+    if args["hold"] == true {
+        let conn = db.lock().map_err(db_error)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM ui_questions WHERE chat=? AND id=? AND response IS NULL)",
+                params![chat, id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        drop(conn);
+        if !exists {
+            return Err((404, "Pending question not found".into()));
+        }
+        let held = extend_waiter(id);
+        return Ok(json!({"ok": true, "held": held, "question_id": id}));
+    }
     answer_with_mode(db, chat, id, args, false)
 }
 
@@ -567,6 +635,16 @@ fn answer_with_mode(db: &Database, chat: &str, id: &str, args: &Value, channel_t
     tx.commit().map_err(db_error)?;
     drop(c);
     let woke_live = live_waiting && notify_waiter(id, encoded);
+    // Reconcile the live-vs-parked timeout race: if the waiter timed out & marked `parked = true`
+    // between `has_live_waiter()` and `notify_waiter()`, prepare parked input resume durably now.
+    if live_waiting && !woke_live {
+        if let Ok(mut conn) = db.lock() {
+            if let Ok(tx) = conn.transaction() {
+                let _ = crate::ui_job_controls::prepare_input_resume(&tx, chat);
+                let _ = tx.commit();
+            }
+        }
+    }
     crate::ui_session_events::notify();
     webui::publish_global_event(chat, &turn, "approval_resolved");
     Ok(json!({"ok":true,"resumed_live":woke_live,"turn_id":turn,"summary":summary}))
@@ -809,6 +887,30 @@ mod tests {
         let parked: Value = serde_json::from_str(&ask_with_wait(&db, "chat", &turn, Some("park"), &json!({"question":"Target?","options":["Local"],"wait":true,"wait_timeout_s":1}), &AtomicBool::new(false), true).unwrap()).unwrap();
         assert_eq!((&parked["status"], &parked["parked"]), (&json!("waiting_for_input"), &json!(true)));
         assert!(!has_live_waiter(parked["question_id"].as_str().unwrap()));
+        // Holding an already-parked question returns held=false and does not mutate response.
+        let hold_parked = answer(&db, "chat", parked["question_id"].as_str().unwrap(), &json!({"hold": true})).unwrap();
+        assert_eq!(hold_parked["held"], false);
+    }
+
+    #[test]
+    fn engagement_hold_extends_live_wait_past_initial_timeout() {
+        let (db, turn) = fixture();
+        let (db_bg, turn_bg) = (db.clone(), turn.clone());
+        let handle = std::thread::spawn(move || {
+            ask_with_wait(&db_bg, "chat", &turn_bg, Some("hold-test"), &json!({"question":"Pick?","options":["A","B"],"wait":true,"wait_timeout_s":1}), &AtomicBool::new(false), true)
+        });
+        let qid = (0..50).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            pending(&db.lock().unwrap(), "chat").unwrap().and_then(|p| p["approval_id"].as_str().map(str::to_owned))
+        }).expect("blocking question registered");
+        // Send hold heartbeat while live; sleep past the original 1s timeout; verify waiter is still live!
+        let hold_ack = answer(&db, "chat", &qid, &json!({"hold": true})).unwrap();
+        assert_eq!(hold_ack["held"], true);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(has_live_waiter(&qid));
+        assert_eq!(answer(&db, "chat", &qid, &json!({"answer":"B"})).unwrap()["resumed_live"], true);
+        let res: Value = serde_json::from_str(&handle.join().unwrap().unwrap()).unwrap();
+        assert_eq!(res["answer"], "B");
     }
 
     #[test]

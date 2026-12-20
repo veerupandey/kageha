@@ -19,7 +19,7 @@
 //!      `stale_observation`.
 //!    - `runtime`: re-attached on the next request; nothing to restore.
 //! 2. Queues the note "Component `<name>` restarted at `<time>`; observations before this
-//!    are stale", with what the model should do next, for every running turn in
+//!    are stale", with what the model should do next, for each affected turn in
 //!    `ui_component_notes`. `ui_tools::Tools::steering` takes the turn's notes at its next
 //!    model checkpoint and the runtime appends them as steering messages, so the context
 //!    only grows and each note reaches the model once. A later restart of the same
@@ -140,7 +140,8 @@ fn running_turns(db: &Database) -> io::Result<Vec<(String, String)>> {
 fn used_browser(db: &Database, chat: &str, turn: &str) -> bool {
     db.lock().ok().and_then(|connection| connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM ui_events WHERE chat_id=? AND turn_id=? AND event='tool_card'
-            AND json_extract(payload,'$.name') LIKE 'browser\\_%' ESCAPE '\\')",
+            AND (json_extract(payload,'$.name')='browser'
+                 OR json_extract(payload,'$.name') LIKE 'browser\\_%' ESCAPE '\\'))",
         [chat, turn], |row| row.get::<_, bool>(0)).ok()).unwrap_or(false)
 }
 
@@ -220,10 +221,13 @@ pub(crate) fn handle(db: &Database, event: &SupervisorEvent) -> io::Result<Vec<V
                 result: json!({"observations":"stale; observe again before the next action"}) },
             _ => Recovery { action: "reattach", status: "recovered", result: json!({}) },
         };
-        let text = note(component, &at, &recovery);
-        queue(&*db.lock().map_err(|_| io::Error::other("database unavailable"))?, turn, component, &text, event.at_ms)
-            .map_err(io::Error::other)?;
-        // Advisory publication: the queued note is what the turn relies on.
+        // A skipped rebind is diagnostic only. A model-facing observation
+        // request would divert unrelated tasks to a tool they may not have.
+        if recovery.status != "skipped" {
+            let text = note(component, &at, &recovery);
+            queue(&*db.lock().map_err(|_| io::Error::other("database unavailable"))?, turn, component, &text, event.at_ms)
+                .map_err(io::Error::other)?;
+        }
         let _ = webui::emit(db, chat, turn, "event", json!({"kind":"component_restarted","interesting":true,
             "payload":{"component":component,"at":at,"at_ms":event.at_ms,"reason":event.reason,
                 "restarts_in_window":event.restarts_in_window}}));
@@ -370,6 +374,14 @@ mod tests {
         assert_eq!(events[0]["label"], "Component unavailable");
     }
     #[test]
+    fn browser_recovery_recognizes_unified_and_legacy_tool_cards() {
+        for name in ["browser", "browser_observe", "browserish", "read_file"] {
+            let fixture = Fixture::new();
+            webui::emit(&fixture.db, CHAT, &fixture.turn, "tool_card", json!({"name":name,"id":"call","status":"done"})).unwrap();
+            assert_eq!(used_browser(&fixture.db, CHAT, &fixture.turn), matches!(name,"browser"|"browser_observe"));
+        }
+    }
+    #[test]
     fn notes_reach_only_running_turns_and_a_later_restart_replaces_an_undelivered_one() {
         let fixture = Fixture::new();
         fixture.db.lock().unwrap().execute_batch(&format!(
@@ -383,12 +395,9 @@ mod tests {
         handle(&fixture.db, &later).unwrap();
         handle(&fixture.db, &restarted("browser")).unwrap();
         let notes = take_notes(&fixture.db, &fixture.turn).unwrap();
-        assert_eq!(notes.len(), 2, "{notes:?}");
-        assert!(notes[0].starts_with("Component `browser` restarted at `2025-11-12T18:00:05Z`"), "{}", notes[0]);
-        // The browser was not used in this turn, so nothing was reopened.
-        assert!(notes[0].contains("browser(action=\"observe\")"));
-        assert!(notes[1].starts_with("Component `computer` restarted at `2025-11-12T18:01:05Z`"), "{}", notes[1]);
-        assert!(notes[1].contains("computer(action=\"observe\")"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("Component `computer` restarted at `2025-11-12T18:01:05Z`"), "{}", notes[0]);
+        assert!(notes[0].contains("computer(action=\"observe\")"));
         assert!(take_notes(&fixture.db, &fixture.turn).unwrap().is_empty());
         assert!(take_notes(&fixture.db, &done).unwrap().is_empty());
         let skipped: Vec<Value> = fixture.events("recovery").into_iter()

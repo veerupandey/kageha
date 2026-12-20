@@ -5,17 +5,12 @@ import { MeterChip } from "../components/chat/MeterChip";
 import { useAppStore } from "./appStore";
 import { api, ApiError } from "../lib/api";
 import type { SessionDetail } from "../lib/types";
+import { deferred } from "../testHelpers";
 
 const detail = (session_id: string, model_override: string | null = null, turn?: string): SessionDetail => ({
   session_id, model_override, persona_id: `persona-${session_id}`, updated_at: 0, messages: [],
   active_turn: turn ? { turn_id: turn } : null,
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
-}
 
 
 async function openStream(session: SessionDetail) {
@@ -396,6 +391,16 @@ describe("appStore", () => {
       { kind: "note", id: "note-0-1", text: "Step one note.", step: 1 },
       { kind: "tool", id: "c-hist" },
     ]);
+  });
+
+  it("separates consecutive OpenAI-compatible reasoning items cleanly instead of gluing sentences", async () => {
+    const emit = await openStream(detail("reason-s", null, "t-reason"));
+    await emit([
+      { sequence: 2, kind: "stream_item", turn_id: "t-reason", payload: { item_id: "r-1", channel: "reasoning", state: "delta", offset: 0, text: "Inspecting outputs." } },
+      { sequence: 3, kind: "stream_item", turn_id: "t-reason", payload: { item_id: "r-1", channel: "reasoning", state: "completed", text: "Inspecting outputs." } },
+      { sequence: 4, kind: "stream_item", turn_id: "t-reason", payload: { item_id: "r-2", channel: "reasoning", state: "delta", offset: 0, text: "Writing summary report." } },
+    ]);
+    expect(useAppStore.getState().runsById["reason-s"]?.liveThinking).toBe("Inspecting outputs.\n\nWriting summary report.");
   });
 
   it("uses the whole turn budget across history pages instead of the checklist tool interval", async () => {

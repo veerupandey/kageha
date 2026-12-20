@@ -74,6 +74,7 @@ function FileNode({ node, selected, onSelect }: { node: TreeNode; selected?: str
     <li>
       <button
         title={node.file?.path ?? node.path}
+        data-file-path={node.file?.path}
         aria-expanded={node.directory ? expanded : undefined}
         aria-current={active ? "true" : undefined}
         className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
@@ -107,7 +108,7 @@ export function FilesInspector() {
     if (!sessionId) return;
     let cancelled = false;
     void api.listSessionFiles(sessionId)
-      .then((res) => { if (!cancelled) setListing({ key: requestKey, files: (res.files ?? res.items ?? []).filter((f) => typeof f.path === "string") }); })
+      .then((res) => { if (!cancelled) setListing({ key: requestKey, files: (res.files ?? []).filter((f) => typeof f.path === "string") }); })
       .catch((reason: unknown) => { if (!cancelled) setListing({ key: requestKey, files: [], error: errorText(reason) }); });
     return () => { cancelled = true; };
   }, [sessionId, requestKey]);
@@ -192,7 +193,7 @@ function FilePreview({ sessionId, file, artifact, highlightLine }: { sessionId: 
   const fullHeightFrame = !error && (kind === "pdf" || kind === "html");
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-file-path={file.path} className="flex min-h-0 flex-1 flex-col">
       <header className="flex shrink-0 items-center gap-2 px-4 py-2 text-xs">
         <span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]" title={file.path}>{file.path.split("/").slice(0, -1).join(" / ") || (artifact ? "Session files" : "Workspace")}</span>
         {highlightLine && <button type="button" aria-label={`Show line ${highlightLine}`} className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]" onClick={() => {

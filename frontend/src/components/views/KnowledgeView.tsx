@@ -26,18 +26,12 @@ import { MemoryTab, MemoryTabActions, useContinuityMemory } from "./MemoryTab";
 
 type TabId = "memory" | "bases" | "project";
 
-interface KnowledgeBaseItem {
-  id: string;
-  engine?: string;
-  chunking?: string;
-  sources?: string[];
-  stats?: { chunks?: number; sources?: number };
-}
+interface KnowledgeSourceMeta { filename: string; chunks?: number; index_status?: string; extraction_error?: string }
+interface KnowledgeBaseItem { id: string; engine?: string; chunking?: string; sources?: string[]; files?: KnowledgeSourceMeta[]; stats?: { chunks?: number; sources?: number }; capabilities?: { supported_extensions?: string[] } }
+interface KnowledgeBasesPayload { items?: KnowledgeBaseItem[]; knowledge_bases?: KnowledgeBaseItem[] }
 
-interface KnowledgeBasesPayload {
-  items?: KnowledgeBaseItem[];
-  knowledge_bases?: KnowledgeBaseItem[];
-}
+const DEFAULT_KB_ACCEPT =
+  ".pdf,.docx,.pptx,.xlsx,.xlsm,.md,.markdown,.txt,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.htm,.css,.js,.ts,.tsx,.jsx,.rs,.py,.go,.java,.c,.cpp,.h,.sql,.sh,.bash,.zsh,.log";
 
 const isSystemKb = (id: string) =>
   id === "agent_memory" || id === "memory_v2_index" || id.startsWith("agent-") || id.startsWith("agent_") || id.startsWith("memory_");
@@ -63,31 +57,35 @@ function CopyButton({ value, copied, onCopy, title, bordered }: {
   </button>;
 }
 
-interface KnowledgeDocument { kbId: string; filename: string; content: string; revision?: number }
+interface KnowledgeDocument { kbId: string; filename: string; content: string; revision?: number; editable?: boolean }
 
 function DocumentEditor({ document, editing = false, busy, onChange, onCancel, onSubmit }: {
   document: KnowledgeDocument; editing?: boolean; busy: boolean;
   onChange: (patch: Partial<KnowledgeDocument>) => void; onCancel: () => void; onSubmit: (e: FormEvent) => void;
 }) {
+  const readOnly = editing && document.editable === false;
   return <form onSubmit={onSubmit} className={editing
     ? "space-y-2 rounded-md border border-[var(--border-strong)] bg-[var(--surface)] p-3"
     : "space-y-2.5 border-t border-[var(--border)] bg-[var(--surface)]/60 p-3.5"}>
     {editing ? (
       <div className="flex items-center justify-between text-control">
-        <span className="font-mono font-medium text-[var(--text)]">{document.filename}</span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono font-medium text-[var(--text)]">{document.filename}</span>
+          {readOnly && <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-meta text-[var(--text-muted)]">Extracted preview</span>}
+        </div>
         <button type="button" onClick={onCancel} className="text-meta text-[var(--text-muted)] hover:text-[var(--text)]">Close</button>
       </div>
     ) : (
       <input value={document.filename} onChange={(e) => onChange({ filename: e.target.value })}
         placeholder="Filename (e.g. architecture.md)" className={`${INPUT_CLS} px-2.5 font-mono`} />
     )}
-    <textarea rows={editing ? 6 : 4} value={document.content} onChange={(e) => onChange({ content: e.target.value })}
-      placeholder={editing ? undefined : "Paste or write markdown/text content to index…"}
+    <textarea rows={editing ? 6 : 4} value={document.content} readOnly={readOnly} onChange={(e) => { if (!readOnly) onChange({ content: e.target.value }); }}
+      placeholder={editing ? (readOnly ? "No extracted text available for this file." : undefined) : "Paste or write markdown/text content to index…"}
       className={editing
         ? "w-full resize-y rounded-md border border-[var(--border-strong)] bg-[var(--bg-subtle)] p-2 font-mono text-control text-[var(--text)] focus:border-[var(--accent)] focus:outline-none"
         : `${INPUT_CLS} resize-y px-2.5 py-2`} />
-    <FormFooter busy={busy} onCancel={onCancel}
-      submitLabel={editing ? (busy ? "Saving…" : "Save changes") : (busy ? "Indexing…" : "Index Document")} />
+    {!readOnly && <FormFooter busy={busy} onCancel={onCancel}
+      submitLabel={editing ? (busy ? "Saving…" : "Save changes") : (busy ? "Indexing…" : "Index Document")} />}
   </form>;
 }
 
@@ -281,6 +279,8 @@ export function KnowledgeView({ onClose }: { onClose: () => void }) {
 
   const visibleBases = bases.filter((b) => showSystem || !isSystemKb(b.id));
   const systemCount = bases.filter((b) => isSystemKb(b.id)).length;
+  const supportedExts = bases.find((b) => b.capabilities?.supported_extensions?.length)?.capabilities?.supported_extensions;
+  const acceptAttr = supportedExts?.length ? supportedExts.map((ext) => `.${ext}`).join(",") : DEFAULT_KB_ACCEPT;
 
   return <ViewDialog
     title="Knowledge & Project Brain"
@@ -288,7 +288,7 @@ export function KnowledgeView({ onClose }: { onClose: () => void }) {
     widthClass="w-[min(760px,94vw)]"
     beforeHeader={
       <input ref={fileInputRef} type="file" multiple
-        accept=".md,.markdown,.txt,.json,.csv,.tsv,.yaml,.yml,.toml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.rs,.py,.go,.java,.sql,.sh,.log"
+        accept={acceptAttr}
         className="hidden" onChange={(e) => void handleFileChange(e)} />
     }
     tabs={[
@@ -461,12 +461,18 @@ export function KnowledgeView({ onClose }: { onClose: () => void }) {
                     <div className="py-2 text-meta text-[var(--text-muted)]">No documents indexed yet. Use Upload or Add Note above.</div>
                   ) : (
                     <div className="space-y-1">
-                      {sources.map((src) => (
-                        <div key={src} className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-control hover:bg-[var(--surface-hover)]">
-                          <FileLink path={src} title={`Preview / edit ${src}`} onOpen={() => void runKbAction(async () => {
+                      {sources.map((src) => {
+                        const meta = kb.files?.find((f) => f.filename === src);
+                        const unindexed = meta?.index_status === "failed" || meta?.index_status === "unextractable";
+                        return <div key={src} className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-control hover:bg-[var(--surface-hover)]">
+                          <FileLink path={src} title={unindexed && meta?.extraction_error ? `${src} — ${meta.extraction_error}` : `Preview / edit ${src}`} onOpen={() => void runKbAction(async () => {
                             const res = await api.getKnowledgeSource(kb.id, src);
-                            setEditingSource({ kbId: kb.id, filename: res.filename || src, content: res.content, revision: res.revision });
+                            setEditingSource({ kbId: kb.id, filename: res.filename || src, content: res.content, revision: res.revision, editable: res.editable });
                           }, { fallback: "Could not load document", reload: false })} />
+                          {meta && <span title={meta.extraction_error || `${meta.chunks ?? 0} chunks`}
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${unindexed ? "bg-red-500/15 text-red-400" : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"}`}>
+                            {unindexed ? meta.index_status : `${meta.chunks ?? 0} chunks`}
+                          </span>}
                           {confirmSource === `${kb.id}/${src}` ? (
                             <ConfirmButton active label="Remove document" confirmLabel="Remove" onStart={() => {}} onCancel={() => setConfirmSource(null)} onConfirm={() => void runKbAction(async () => {
                               await api.mutateKnowledgeBase(`/api/knowledge-bases/${encodeURIComponent(kb.id)}/sources/${encodeURIComponent(src)}`, "DELETE"); setConfirmSource(null);
@@ -476,8 +482,8 @@ export function KnowledgeView({ onClose }: { onClose: () => void }) {
                             <RowMenu label={`Options for ${src}`} items={[{ label: "Remove document", danger: true, onSelect: () => setConfirmSource(`${kb.id}/${src}`) }]} />
                           )}
 
-                        </div>
-                      ))}
+                        </div>;
+                      })}
                     </div>
                   )}
                 </div>}

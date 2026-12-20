@@ -1,11 +1,15 @@
 //! Native X11 window control. Input is delivered to a verified window subtree.
 use crate::{control, DesktopBackend};
+use base64::Engine as _;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use serde_json::{json, Value};
 use std::{
+    collections::hash_map::DefaultHasher,
     fs::OpenOptions,
-    io::{BufWriter, Write},
+    hash::{Hash, Hasher},
+    io::{BufWriter, Cursor, Write},
     os::unix::fs::OpenOptionsExt,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -94,11 +98,19 @@ struct Geometry {
 struct Session {
     conn: RustConnection,
     screen: usize,
+    display_name: String,
     atoms: Atoms,
     revision: u64,
+    cancel_generation: u64,
     recent: Option<Instant>,
+    suppress_input_until: Option<Instant>,
     coverage: u64,
     target: Option<Target>,
+    live_seq: u64,
+    last_live_hash: u64,
+    live_target: Option<(u64, u64)>,
+    preview_seq: u64,
+    preview_target: Option<(u64, u64)>,
 }
 
 impl Session {
@@ -141,11 +153,19 @@ impl Session {
         Ok(Self {
             conn,
             screen,
+            display_name: display.to_owned(),
             atoms,
             revision: 0,
+            cancel_generation: 1,
             recent: None,
+            suppress_input_until: None,
             coverage: 0,
             target: None,
+            live_seq: 0,
+            last_live_hash: 0,
+            live_target: None,
+            preview_seq: 0,
+            preview_target: None,
         })
     }
 
@@ -362,23 +382,30 @@ impl Session {
                 _ => {}
             }
         }
-        self.revision += raw;
-        if raw > 0 {
+        let suppressed = self.suppress_input_until.is_some_and(|until| Instant::now() < until);
+        if raw > 0 && !suppressed {
+            if self.recent.is_none_or(|at| at.elapsed() >= RECENT_INPUT) {
+                self.cancel_generation = crate::input_generation(true);
+            }
+            self.revision += raw;
             self.recent = Some(Instant::now());
+        } else {
+            self.cancel_generation = crate::input_generation(false);
         }
         if !scoped {
             let pointer = self.conn.query_pointer(self.root())?.reply()?;
-            let buttons = u16::from(pointer.mask) & 0x1f00 != 0;
-            let keys = self
-                .conn
-                .query_keymap()?
-                .reply()?
-                .keys
-                .iter()
-                .any(|&byte| byte != 0);
+            let buttons = !suppressed && (u16::from(pointer.mask) & 0x1f00 != 0);
+            let keys = !suppressed
+                && self
+                    .conn
+                    .query_keymap()?
+                    .reply()?
+                    .keys
+                    .iter()
+                    .any(|&byte| byte != 0);
             return Ok(
                 json!({"available":true,"active":buttons || keys || self.recent.is_some_and(|at| at.elapsed() < RECENT_INPUT),
-                "revision":self.revision.to_string()}),
+                "revision":self.revision.to_string(),"cancel_generation":self.cancel_generation}),
             );
         }
         let target = self
@@ -465,76 +492,195 @@ impl Session {
             return Err("X11 redirected pixels no longer match the window geometry".into());
         };
         let attr = self.conn.get_window_attributes(id)?.reply()?;
+        self.decode_drawable(pixmap, attr.visual, geom.depth, border, border, window.width, window.height, max_dimension)
+    }
+
+    fn decode_drawable(
+        &self, drawable: u32, visual_id: u32, depth: u8, x: i16, y: i16, w16: u16, h16: u16, max_dim: u32,
+    ) -> Result<DynamicImage> {
         let setup = self.conn.setup();
-        let visual = setup.roots[self.screen]
-            .allowed_depths
-            .iter()
-            .flat_map(|depth| depth.visuals.iter())
-            .find(|visual| {
-                visual.visual_id == attr.visual && visual.class == VisualClass::TRUE_COLOR
-            })
+        let visual = setup.roots[self.screen].allowed_depths.iter().flat_map(|d| d.visuals.iter())
+            .find(|v| v.visual_id == visual_id && v.class == VisualClass::TRUE_COLOR)
             .ok_or("X11 target requires a TrueColor visual")?;
-        let format = setup
-            .pixmap_formats
-            .iter()
-            .find(|format| format.depth == geom.depth)
-            .ok_or("Unsupported X11 pixel depth")?;
-        let bytes_per_pixel = usize::from(format.bits_per_pixel / 8);
-        if !matches!(bytes_per_pixel, 2..=4) || !matches!(format.scanline_pad, 8 | 16 | 32) {
-            return Err("Unsupported X11 pixmap layout".into());
+        let fmt = setup.pixmap_formats.iter().find(|f| f.depth == depth).ok_or("Unsupported X11 pixel depth")?;
+        let bpp = usize::from(fmt.bits_per_pixel / 8);
+        let (width, height) = (usize::from(w16), usize::from(h16));
+        if !matches!(bpp, 2..=4) || !matches!(fmt.scanline_pad, 8 | 16 | 32) || width == 0 || height == 0 || width * height > 4096 * 4096 {
+            return Err("Unsupported X11 pixmap layout or size".into());
         }
-        let width = usize::from(window.width);
-        let height = usize::from(window.height);
-        if width * height > 4096 * 4096 {
-            return Err("X11 window exceeds the capture pixel limit".into());
-        }
-        let pad = usize::from(format.scanline_pad / 8);
-        let stride = (width * bytes_per_pixel).div_ceil(pad) * pad;
-        let reply = self
-            .conn
-            .get_image(
-                ImageFormatX11::Z_PIXMAP,
-                pixmap,
-                border,
-                border,
-                window.width,
-                window.height,
-                u32::MAX,
-            )?
-            .reply()?;
-        if reply.data.len() < stride * height {
-            return Err("X11 pixmap data is incomplete".into());
-        }
-        let channels = [visual.red_mask, visual.green_mask, visual.blue_mask];
-        if channels.contains(&0) {
-            return Err("X11 visual has invalid channel masks".into());
-        }
+        let pad = usize::from(fmt.scanline_pad / 8);
+        let stride = (width * bpp).div_ceil(pad) * pad;
+        let reply = self.conn.get_image(ImageFormatX11::Z_PIXMAP, drawable, x, y, w16, h16, u32::MAX)?.reply()?;
+        if reply.data.len() < stride * height { return Err("X11 pixmap data is incomplete".into()); }
+        let ch = [visual.red_mask, visual.green_mask, visual.blue_mask];
+        if ch.contains(&0) { return Err("X11 visual has invalid channel masks".into()); }
         let mut rgb = Vec::with_capacity(width * height * 3);
-        for row in reply.data.chunks_exact(stride).take(height) {
-            for pixel in row[..width * bytes_per_pixel].chunks_exact(bytes_per_pixel) {
-                let mut bytes = [0; 4];
-                let value = if setup.image_byte_order == ImageOrder::LSB_FIRST {
-                    bytes[..bytes_per_pixel].copy_from_slice(pixel);
-                    u32::from_le_bytes(bytes)
-                } else {
-                    bytes[4 - bytes_per_pixel..].copy_from_slice(pixel);
-                    u32::from_be_bytes(bytes)
-                };
-                for mask in channels {
-                    let shift = mask.trailing_zeros();
-                    let component = u64::from((value & mask) >> shift);
-                    rgb.push((component * 255 / u64::from(mask >> shift)) as u8);
+        // Zero-division fast path for standard 32bpp LSB TrueColor Xorg/Xvfb displays.
+        if bpp == 4 && setup.image_byte_order == ImageOrder::LSB_FIRST && ch == [0xff0000, 0x00ff00, 0x0000ff] {
+            for row in reply.data.chunks_exact(stride).take(height) {
+                for px in row[..width * 4].chunks_exact(4) { rgb.extend_from_slice(&[px[2], px[1], px[0]]); }
+            }
+        } else {
+            for row in reply.data.chunks_exact(stride).take(height) {
+                for px in row[..width * bpp].chunks_exact(bpp) {
+                    let mut b = [0; 4];
+                    let v = if setup.image_byte_order == ImageOrder::LSB_FIRST { b[..bpp].copy_from_slice(px); u32::from_le_bytes(b) }
+                    else { b[4 - bpp..].copy_from_slice(px); u32::from_be_bytes(b) };
+                    for m in ch { let sh = m.trailing_zeros(); rgb.push((u64::from((v & m) >> sh) * 255 / u64::from(m >> sh)) as u8); }
                 }
             }
         }
-        let image = DynamicImage::ImageRgb8(
-            RgbImage::from_raw(width as u32, height as u32, rgb).ok_or("Invalid X11 pixels")?,
-        );
-        Ok(if image.width().max(image.height()) > max_dimension {
-            image.thumbnail(max_dimension, max_dimension)
-        } else {
-            image
-        })
+        let img = DynamicImage::ImageRgb8(RgbImage::from_raw(width as u32, height as u32, rgb).ok_or("Invalid X11 pixels")?);
+        Ok(if img.width().max(img.height()) > max_dim { img.thumbnail(max_dim, max_dim) } else { img })
+    }
+
+    fn root_size(&self) -> (u16, u16) {
+        let s = &self.conn.setup().roots[self.screen];
+        (s.width_in_pixels, s.height_in_pixels)
+    }
+
+    fn root_layout(&self) -> Value {
+        let (w, h) = self.root_size();
+        json!([{"display_id": 1, "main": true, "frame": {"x": 0, "y": 0, "width": w, "height": h}, "scale": 1.0}])
+    }
+
+    fn capture_target(&self, target: Option<(u64, u64)>, max_dim: u32) -> Result<(DynamicImage, Value)> {
+        if let Some((pid, wid)) = target {
+            if let Ok(win) = self.exact_window(pid, wid) {
+                let g = self.geometry(win.id)?;
+                return Ok((self.capture(win.id, max_dim)?, json!({"x": g.x, "y": g.y, "width": g.width, "height": g.height})));
+            }
+        }
+        let s = &self.conn.setup().roots[self.screen];
+        let img = self.decode_drawable(s.root, s.root_visual, s.root_depth, 0, 0, s.width_in_pixels, s.height_in_pixels, max_dim)?;
+        Ok((img, json!({"x": 0, "y": 0, "width": s.width_in_pixels, "height": s.height_in_pixels})))
+    }
+
+    fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>> {
+        let mut buf = Cursor::new(Vec::new());
+        image.write_to(&mut buf, ImageFormat::Jpeg).map_err(std::io::Error::other)?;
+        Ok(buf.into_inner())
+    }
+
+    fn display(&self, args: &Value) -> Result<Value> {
+        let (rw, rh) = self.root_size();
+        let (image, _) = self.capture_target(None, 1920)?;
+        let mut out = json!({"ok":true,"display_id":1,"width":rw,"height":rh,"screenshot_width":image.width(),"screenshot_height":image.height(),"layout":self.root_layout()});
+        if let Some(path) = args["screenshot_out_file"].as_str().filter(|p| !p.is_empty()) {
+            let fmt = if path.ends_with(".png") { ImageFormat::Png } else { ImageFormat::Jpeg };
+            let mut w = BufWriter::new(OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?);
+            image.write_to(&mut w, fmt).map_err(std::io::Error::other).and_then(|_| w.flush())?;
+            out["screenshot_file_path"] = json!(path);
+        }
+        Ok(out)
+    }
+
+    fn live_start(&mut self, args: &Value) -> Result<Value> {
+        self.live_seq = 0; self.last_live_hash = 0;
+        self.live_target = args["pid"].as_u64().zip(args["window_id"].as_u64());
+        Ok(json!({"ok": true, "layout": self.root_layout()}))
+    }
+
+    fn live_frame(&mut self, args: &Value) -> Result<Value> {
+        let (image, bounds) = self.capture_target(self.live_target, 1280)?;
+        let bytes = Self::encode_jpeg(&image)?;
+        let mut h = DefaultHasher::new(); bytes.hash(&mut h); let hash = h.finish();
+        let changed = args["fresh"] == true || self.live_seq == 0 || hash != self.last_live_hash;
+        if !changed && self.live_seq <= args["after_seq"].as_u64().unwrap_or(0) {
+            return Ok(json!({"ok": true, "streaming": true, "seq": self.live_seq, "changed": false}));
+        }
+        self.live_seq += 1; self.last_live_hash = hash;
+        Ok(json!({"ok":true,"streaming":true,"seq":self.live_seq,"changed":true,"width":image.width(),"height":image.height(),"bounds":bounds,"mime":"image/jpeg","data_base64":base64::engine::general_purpose::STANDARD.encode(&bytes)}))
+    }
+
+    fn poll_preview_frame(&mut self, args: &Value) -> Result<Value> {
+        let (image, _) = self.capture_target(self.preview_target, 1440)?;
+        let bytes = Self::encode_jpeg(&image)?;
+        self.preview_seq += 1;
+        let has = self.preview_seq > args["after_seq"].as_u64().unwrap_or(0);
+        let (pid, wid) = self.preview_target.unwrap_or((1, 1));
+        Ok(json!({"ok":true,"streaming":self.preview_target.is_some(),"pid":pid,"window_id":wid,"codec":"jpeg","seq":self.preview_seq,"has_frame":has,"width":image.width(),"height":image.height(),"mime":"image/jpeg","data_base64":if has { base64::engine::general_purpose::STANDARD.encode(&bytes) } else { String::new() }}))
+    }
+
+    fn run_xdotool(&mut self, args: &[&str]) -> Result<()> {
+        self.suppress_input_until = Some(Instant::now() + Duration::from_millis(300));
+        let out = Command::new("xdotool").env("DISPLAY", &self.display_name).args(args).output()?;
+        for _ in 0..512 { if self.conn.poll_for_event()?.is_none() { break; } }
+        if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned().into()); }
+        Ok(())
+    }
+
+    fn execute_foreground_step(&mut self, method: &str, args: &Value) -> Result<Value> {
+        let (rw, rh) = self.root_size();
+        match method {
+            "sleep" => {
+                let ms = args["ms"].as_u64().or_else(|| args["duration_ms"].as_u64()).unwrap_or(200).min(5000);
+                std::thread::sleep(Duration::from_millis(ms));
+                return Ok(json!({"ok": true, "method": "sleep", "ms": ms}));
+            }
+            "focus_window" => {
+                let wid = args["window_id"].as_u64().ok_or("window_id required")?;
+                self.run_xdotool(&["windowactivate", "--sync", &wid.to_string()])?;
+                return Ok(json!({"ok": true, "method": "focus_window", "window_id": wid}));
+            }
+            "launch_app" => {
+                let raw = args["bundle_id"].as_str().or_else(|| args["name"].as_str()).or_else(|| args["app"].as_str()).unwrap_or("").trim();
+                let app = raw.strip_prefix("linux.x11.").unwrap_or(raw);
+                if app.is_empty() || app.len() > 80 || !app.as_bytes()[0].is_ascii_alphabetic() || !app.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) {
+                    return Ok(refused("Invalid Linux application command name"));
+                }
+                Command::new(app).env("DISPLAY", &self.display_name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+                std::thread::sleep(Duration::from_millis(250));
+                return Ok(json!({"ok": true, "launched": true, "app": app}));
+            }
+            _ => {}
+        }
+        let mut res = args.clone();
+        if let Some((wid, g)) = args["window_id"].as_u64().and_then(|w| self.geometry(w as Window).ok().map(|g| (w, g))) {
+            let shift = |v: &mut Value, kx: &str, ky: &str| {
+                if let (Some(x), Some(y)) = (v[kx].as_f64(), v[ky].as_f64()) {
+                    v[kx] = json!((f64::from(g.x) + x).clamp(0.0, f64::from(rw.saturating_sub(1))));
+                    v[ky] = json!((f64::from(g.y) + y).clamp(0.0, f64::from(rh.saturating_sub(1))));
+                }
+            };
+            for (kx, ky) in [("x", "y"), ("from_x", "from_y"), ("to_x", "to_y")] { shift(&mut res, kx, ky); }
+            for pt in res.get_mut("path").and_then(Value::as_array_mut).into_iter().flatten() { shift(pt, "x", "y"); }
+            if matches!(method, "type_text" | "press_key" | "paste" | "key_down" | "key_up") {
+                let _ = self.run_xdotool(&["windowactivate", &wid.to_string()]);
+            }
+        }
+        if method == "paste" {
+            let text = res["text"].as_str().ok_or("paste requires text")?;
+            let mut ch = Command::new("xclip").env("DISPLAY", &self.display_name).args(["-selection", "clipboard"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+            if let Some(mut s) = ch.stdin.take() { s.write_all(text.as_bytes())?; }
+            let _ = ch.wait();
+            self.run_xdotool(&["key", "--clearmodifiers", "ctrl+v"])?;
+            return Ok(json!({"ok": true, "method": "paste"}));
+        }
+        if method == "press_key" {
+            if let Some(joined) = res["keys"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("+")).filter(|s| !s.is_empty()) {
+                res["key"] = json!(joined);
+            }
+        }
+        let words = super::linux::xdotool_args_for_action(method, &res, u32::from(rw), u32::from(rh))?;
+        self.run_xdotool(&words.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(json!({"ok": true, "method": method}))
+    }
+
+    fn execute_foreground(&mut self, method: &str, args: &Value) -> Result<Value> {
+        if method != "execute_batch" { return self.execute_foreground_step(method, args); }
+        let mut results = Vec::new();
+        for step in args["steps"].as_array().ok_or("X11 batch requires steps")? {
+            let m = step["method"].as_str().ok_or("X11 step requires a method")?;
+            let mut a = step["args"].clone();
+            if a.get("window_id").is_none() && args.get("window_id").is_some() { a["window_id"] = args["window_id"].clone(); }
+            let r = self.execute_foreground_step(m, &a)?;
+            let ok = r["ok"] == true;
+            results.push(json!({"method": m, "ok": ok, "result": r}));
+            if !ok { return Ok(json!({"ok": false, "steps": results})); }
+            if let Some(ms) = a["settle_ms"].as_u64() { std::thread::sleep(Duration::from_millis(ms.min(2000))); }
+        }
+        Ok(json!({"ok": true, "steps": results}))
     }
 
     fn window_state(&mut self, method: &str, args: &Value) -> Result<Value> {
@@ -627,8 +773,10 @@ impl Session {
                 continue;
             }
             let title = self.title(id).unwrap_or_default();
+            let bounds = self.geometry(id).ok().map(|g| json!({"x": g.x, "y": g.y, "width": g.width, "height": g.height}));
             rows.push(json!({"pid":window.pid,"window_id":window.id,"title":title,
-                "name":title,"app_name":window.app,"bundle_id":window.app}));
+                "name":title,"app_name":window.app,"bundle_id":window.app,
+                "is_on_screen":true,"bounds":bounds}));
         }
         if pid.is_some() {
             return Ok(json!({"ok":true,"windows":rows}));
@@ -989,22 +1137,49 @@ impl DesktopBackend for X11Backend {
         if method == "check_permissions" {
             let available = self.session.is_ok();
             return Ok(
-                json!({"ok":true,"accessibility":false,"screen_recording":available,"input_monitoring":available,
+                json!({"ok":true,"accessibility":available,"screen_recording":available,"input_monitoring":available,
                 "error":self.session.as_ref().err()}),
             );
         }
         let session = self.session.as_mut().map_err(|error| error.to_owned())?;
+        let is_background = if method == "execute_batch" {
+            args["steps"].as_array().is_some_and(|s| s.iter().all(|step| step["args"]["background_only"] == true))
+        } else {
+            args["background_only"] == true
+        };
         let result = match method {
             "list_apps" => session.windows(None),
             "list_windows" => session.windows(args["pid"].as_u64()),
+            "display" => session.display(&args),
             "get_window_state" | "capture_window" => session.window_state(method, &args),
-            "execute_batch" | "click" | "move" | "drag" | "scroll" => {
+            "execute_batch" | "click" | "move" | "drag" | "scroll" if is_background => {
                 session.execute(method, &args)
             }
-            "start_preview_stream" | "poll_preview_frame" => {
-                Err("X11 uses polled window previews".into())
+            "execute_batch" | "click" | "move" | "drag" | "scroll" | "type_text" | "press_key"
+            | "paste" | "key_down" | "key_up" | "sleep" | "focus_window" | "launch_app" => {
+                session.execute_foreground(method, &args)
             }
-            "stop_preview_stream" => Ok(json!({"ok":true,"streaming":false})),
+            "live_start" => session.live_start(&args),
+            "live_frame" => session.live_frame(&args),
+            "live_audio" => Ok(json!({"ok": true, "pcm_base64": ""})),
+            "live_steer" => {
+                let g = args["cancel_generation"].as_u64().unwrap_or_else(|| crate::input_generation(false));
+                session.cancel_generation = g;
+                Ok(json!({"ok": true, "cancel_generation": g}))
+            }
+            "live_typing" => Ok(json!({"ok": true})),
+            "live_stop" => { session.live_target = None; Ok(json!({"ok": true})) }
+            "start_preview_stream" => {
+                let p = args["pid"].as_u64().unwrap_or(1);
+                let w = args["window_id"].as_u64().unwrap_or(1);
+                session.preview_target = Some((p, w));
+                Ok(json!({"ok": true, "streaming": true, "pid": p, "window_id": w, "codec": "jpeg", "seq": session.preview_seq}))
+            }
+            "poll_preview_frame" => session.poll_preview_frame(&args),
+            "stop_preview_stream" => {
+                session.preview_target = None;
+                Ok(json!({"ok": true, "streaming": false}))
+            }
             _ => Ok(refused(&format!(
                 "Native X11 operation {method} is unavailable"
             ))),

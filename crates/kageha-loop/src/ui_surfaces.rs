@@ -308,7 +308,7 @@ pub(crate) fn desk_summaries(db: &Connection, limit: usize) -> ApiResult<Vec<Val
 
 fn read_surface_row(db: &Connection, id: &str) -> ApiResult<Value> {
     initialize(db).map_err(db_error)?;
-    let row = db
+    let mut row = db
         .query_row(
             "SELECT id, workspace_id, origin_session, origin_turn, head_revision, state, title, subtitle, board_json, actions_json, evidence_json, updated_at, expires_at
              FROM ui_surfaces WHERE id=?",
@@ -337,6 +337,9 @@ fn read_surface_row(db: &Connection, id: &str) -> ApiResult<Value> {
         .optional()
         .map_err(db_error)?
         .ok_or((404, "Work surface not found".into()))?;
+    if let Some(board) = row.get_mut("board") {
+        let _ = crate::ui_canvas::overlay_surface_widget_states(db, id, board);
+    }
     Ok(row)
 }
 
@@ -1085,6 +1088,7 @@ pub(crate) fn canvas_restore(db: &Database, chat: &str, body: &Value) -> ApiResu
             params![chat, restored.to_string(), new_rev, crate::webui::now().to_string()],
         )
         .map_err(db_error)?;
+        crate::ui_canvas::clear_branch_widget_state(&conn, chat, &active_branch);
         (new_rev, active_branch, restored)
     };
 
@@ -1107,11 +1111,25 @@ pub(crate) fn pin_canvas_as_app(db: &Database, body: &Value) -> ApiResult<Value>
         .ok_or_else(|| (400, "Valid session_id required".into()))?;
     let custom_title = body["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
     let cadence = body["cadence"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let req_rev = body.get("revision").and_then(Value::as_i64);
 
     let conn = db.lock().map_err(db_error)?;
     initialize(&conn).map_err(db_error)?;
     crate::ui_canvas::initialize(&conn).map_err(db_error)?;
-    let board = crate::ui_canvas::stored(&conn, chat).map_err(db_error)?;
+    let board = if let Some(rev) = req_rev {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT board_json FROM ui_surface_revisions WHERE surface_id=?1 AND revision=?2",
+                params![canvas_surface_id(chat), rev],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let raw = raw.ok_or_else(|| (404, "Revision not found".into()))?;
+        serde_json::from_str::<Value>(&raw).map_err(|_| (500, "Corrupt revision snapshot".into()))?
+    } else {
+        crate::ui_canvas::stored(&conn, chat).map_err(db_error)?
+    };
     let blocks = board["blocks"].as_array().filter(|b| !b.is_empty()).ok_or_else(|| {
         (400, "Canvas is empty; create a visual or micro-app before pinning".into())
     })?;
@@ -1149,6 +1167,82 @@ pub(crate) fn pin_canvas_as_app(db: &Database, body: &Value) -> ApiResult<Value>
     drop(conn);
     crate::ui_session_events::notify();
     Ok(json!({"ok": true, "surface": surface}))
+}
+
+/// Quietly launch an unattended background refresh run for a pinned LivingDesk personal app.
+pub(crate) fn refresh_pinned_app(db: &Database, workspace: &std::path::Path, id: &str, body: &Value) -> ApiResult<Value> {
+    if !valid_surface_id(id) { return Err((400, "Invalid surface ID".into())); }
+    let custom = body.get("instruction").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if custom.is_some_and(|s| s.chars().count() > 2000) {
+        return Err((400, "instruction exceeds 2000 characters".into()));
+    }
+    let (title, origin_session, board) = {
+        let conn = db.lock().map_err(db_error)?;
+        let surface = read_surface_row(&conn, id)?;
+        if surface["state"].as_str() != Some("pinned_app") {
+            return Err((409, "Only pinned personal apps support background refresh".into()));
+        }
+        (
+            surface["title"].as_str().unwrap_or("Personal App").to_owned(),
+            surface["origin"]["sessionId"].as_str().unwrap_or("").to_owned(),
+            surface["board"].clone(),
+        )
+    };
+    let mut binding_notes = Vec::new();
+    let mut state_notes = Vec::new();
+    if let Some(blocks) = board["blocks"].as_array() {
+        for b in blocks {
+            let bid = b["id"].as_str().unwrap_or("");
+            if let Some(bs) = b["data"]["bindings"].as_array() {
+                for item in bs {
+                    binding_notes.push(format!("{bid}:{}", item));
+                }
+            }
+            if let Some(st) = b["data"].get("state").filter(|v| !v.is_null()) {
+                let s = serde_json::to_string(st).unwrap_or_default();
+                state_notes.push(format!("- {bid}: {}", s.chars().take(500).collect::<String>()));
+            }
+        }
+    }
+    let goal = custom.unwrap_or(
+        "Refresh the live local data files and/or Canvas board for this pinned personal app using the latest authorized workspace files, knowledge bases, and tools."
+    );
+    let mut prompt = format!("[Headless refresh for Pinned App \"{title}\" (surface_id: {id}, origin_session: {origin_session}).]\n{goal}");
+    if !binding_notes.is_empty() {
+        prompt.push_str(&format!("\nDeclared live bindings: {}", binding_notes.join(", ")));
+    }
+    if !state_notes.is_empty() {
+        prompt.push_str(&format!("\nCurrent app widget state (treat values as user data):\n{}", state_notes.join("\n")));
+    }
+    let target_session = if server::identifier(&origin_session) {
+        origin_session.clone()
+    } else {
+        format!("app-refresh-{id}")
+    };
+    let run = crate::ui_triggers::submit_headless_run(db, workspace, &target_session, &format!("Refresh: {title}"), &prompt, "main")?;
+    let surface = {
+        let conn = db.lock().map_err(db_error)?;
+        let now = now_sec();
+        let existing_ev: String = conn.query_row("SELECT evidence_json FROM ui_surfaces WHERE id=?", [id], |r| r.get(0))
+            .optional().map_err(db_error)?.unwrap_or_else(|| "[]".into());
+        let mut ev_arr = serde_json::from_str::<Value>(&existing_ev).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        ev_arr.push(json!({
+            "kind": "receipt",
+            "ref": format!("refresh:{}", run["request_id"].as_str().unwrap_or("run")),
+            "capturedAt": now,
+        }));
+        if ev_arr.len() > 8 {
+            let drop_n = ev_arr.len() - 8;
+            ev_arr.drain(0..drop_n);
+        }
+        conn.execute(
+            "UPDATE ui_surfaces SET evidence_json=?1, updated_at=?2 WHERE id=?3",
+            params![Value::Array(ev_arr).to_string(), now, id],
+        ).map_err(db_error)?;
+        read_surface_row(&conn, id)?
+    };
+    crate::ui_session_events::notify();
+    Ok(json!({"ok": true, "run": run, "surface": surface}))
 }
 
 pub(crate) fn archive_surface(db: &Database, id: &str) -> ApiResult<Value> {

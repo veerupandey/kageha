@@ -43,7 +43,7 @@ fn profile_footprints() -> Value {
 
 pub(crate) fn summary(db: &Database, limit: usize) -> ApiResult<Value> {
     let conn = db.lock().map_err(db_error)?;
-    let mut stmt = conn.prepare("SELECT chat_id, request_id, status FROM native_chat_turns WHERE status IN ('completed','failed','cancelled','error') ORDER BY sequence DESC LIMIT ?1").map_err(db_error)?;
+    let mut stmt = conn.prepare("SELECT chat_id, request_id, status FROM native_chat_turns WHERE status IN ('completed','failed','cancelled','error','interrupted','unverified') ORDER BY sequence DESC LIMIT ?1").map_err(db_error)?;
     let turns: Vec<(String, String, String)> = stmt.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_error)?.filter_map(Result::ok).collect();
     let mut receipts_by_turn: HashMap<String, (u64, u64)> = HashMap::new();
     if let Ok(mut s) = conn.prepare("SELECT turn_id, COUNT(*), COALESCE(SUM(duration_ms),0) FROM ui_operation_receipts GROUP BY turn_id") {
@@ -63,11 +63,11 @@ pub(crate) fn summary(db: &Database, limit: usize) -> ApiResult<Value> {
             budgets_by_turn.insert(k, (ms.max(0) as u64, calls.max(0) as u64));
         }
     }
-    let (mut verified, mut total_receipts, mut total_calls, mut attention_events) = (0u64, 0u64, 0u64, 0u64);
+    let (mut completed, mut total_receipts, mut total_calls, mut attention_events) = (0u64, 0u64, 0u64, 0u64);
     let mut durations: Vec<u64> = Vec::new();
     for (chat, req, status) in &turns {
         let tid = format!("{chat}/{req}");
-        if status == "completed" { verified += 1; }
+        if status == "completed" { completed += 1; }
         if let Some(&(rc, dur)) = receipts_by_turn.get(&tid) {
             total_receipts += rc;
             if !budgets_by_turn.contains_key(&tid) && dur > 0 { durations.push(dur); }
@@ -82,15 +82,16 @@ pub(crate) fn summary(db: &Database, limit: usize) -> ApiResult<Value> {
     let total = turns.len() as u64;
     Ok(json!({
         "turns_evaluated": total,
-        "verified_outcomes": verified,
-        "success_rate": (total > 0).then(|| verified as f64 / total as f64),
+        "completed_turns": completed,
+        "verified_outcomes": Value::Null,
+        "completion_rate": (total > 0).then(|| completed as f64 / total as f64),
         "median_duration_ms": (!durations.is_empty()).then(|| durations[durations.len() / 2]),
         "mean_duration_ms": (!durations.is_empty()).then(|| durations.iter().sum::<u64>() / durations.len() as u64),
         "total_model_calls": total_calls,
         "total_receipts": total_receipts,
         "human_attention_events": attention_events,
         "attention_source": "approval_prompts",
-        "outcomes_per_attention_event": (attention_events > 0).then(|| verified as f64 / attention_events as f64),
+        "completions_per_attention_event": (attention_events > 0).then(|| completed as f64 / attention_events as f64),
         "profiles": profile_footprints(),
     }))
 }
@@ -141,7 +142,8 @@ mod tests {
         ).unwrap();
         let db = crate::agent_host::DatabaseState::open(conn).unwrap();
         let rep = summary(&db, 50).unwrap();
-        assert_eq!((&rep["turns_evaluated"], &rep["verified_outcomes"], &rep["human_attention_events"]), (&json!(4), &json!(3), &json!(4)));
+        assert_eq!((&rep["turns_evaluated"], &rep["completed_turns"], &rep["human_attention_events"]), (&json!(4), &json!(3), &json!(4)));
+        assert!(rep["verified_outcomes"].is_null());
         assert!(rep["profiles"]["freehand"]["tool_count"].as_u64().unwrap() < rep["profiles"]["lean"]["tool_count"].as_u64().unwrap());
         assert!(rep["profiles"]["freehand"]["schema_bytes"].as_u64().unwrap() < rep["profiles"]["lean"]["schema_bytes"].as_u64().unwrap());
         let ins = insights(&db).unwrap();

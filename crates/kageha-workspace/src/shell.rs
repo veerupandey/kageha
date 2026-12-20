@@ -1585,6 +1585,7 @@ mod tests {
     }
 
     /// Swift renders an image in the shell so the fixture can verify its text with Vision.
+    #[cfg(target_os = "macos")]
     const VISION_SCRIPT: &str = r#"
 import CoreGraphics
 import CoreML

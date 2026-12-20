@@ -230,6 +230,7 @@ fn transport(direct_loopback: bool) -> io::Result<Arc<Transport>> {
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
+                .tcp_nodelay(true)
                 .pool_max_idle_per_host(8);
             if direct_loopback {
                 let localhost = [
@@ -599,8 +600,8 @@ impl HttpModel {
     ) -> io::Result<AssistantMessage> {
         if provider.protocol == "codex_app_server" {
             let home = codex::profile_home(&provider.url)?;
-            kageha_core::contracts::request_budget::charge()?;
             if let Some(budget) = kageha_core::contracts::request_budget::current() {
+                budget.before_provider(kageha_core::contracts::request_budget::ProviderRoute::Codex)?;
                 budget.observe_provider("codex_app_server", None, None);
             }
             return codex::complete(
@@ -720,7 +721,10 @@ impl HttpModel {
                 control.check()?;
                 // Error text never includes endpoint URLs, credentials or remote response bodies.
                 if let Some(budget) = &budget {
-                    budget.before_model_invocation()?;
+                    use kageha_core::contracts::request_budget::ProviderRoute;
+                    budget.before_provider(if direct_loopback_endpoint(&provider.protocol,&provider.url) {
+                        ProviderRoute::Loopback
+                    } else {ProviderRoute::Remote})?;
                     budget.observe_provider(&provider.protocol, binding.map(|b| b.reference.id.as_str()), None);
                 }
                 if let Some(visible) = visible { visible.start(); }
@@ -1074,7 +1078,7 @@ fn build_http_body(
             body["stream_options"] = json!({"include_usage": true});
         }
     }
-    configure_gemini_thinking(&mut body, provider, request, brief);
+    configure_gemini_thinking(&mut body, provider, request, explicit_effort);
     if brief == Brief::Full
         && matches!(provider.protocol.as_str(), "openai_responses" | "openai_compat")
         && reqwest::Url::parse(&provider.url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("api.openai.com"))).unwrap_or(false)
@@ -1120,19 +1124,11 @@ fn configure_gemini_thinking(
     body: &mut Value,
     provider: &Provider,
     request: &ModelRequest,
-    brief: Brief<'_>,
+    explicit_effort: Option<&str>,
 ) {
     if provider.protocol != "openai_compat" || !native_search::gemini_chat_url(&provider.url) {
         return;
     }
-    let explicit_effort = match brief {
-        Brief::Full => provider
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|e| !e.is_empty()),
-        Brief::Decision { .. } => None,
-    };
     let direct = provider.model.starts_with("gemini-4-") && request.tools.is_empty()
         && request.messages.iter().any(|message| message["role"] == "system"
             && message["content"] == kageha_core::contracts::execution::DIRECT_ANSWER_INSTRUCTION);
@@ -1360,7 +1356,7 @@ mod tests {
         let mut request = ModelRequest { messages: vec![], tools: vec![], role: Role::Executor };
         let apply = |provider: &Provider, request: &ModelRequest, stream| {
             let mut body = json!({"stream": stream});
-            configure_gemini_thinking(&mut body, provider, request, Brief::Full);
+            configure_gemini_thinking(&mut body, provider, request, provider.reasoning_effort.as_deref());
             body
         };
         let config = |body: &Value| body["extra_body"]["google"]["thinking_config"].clone();

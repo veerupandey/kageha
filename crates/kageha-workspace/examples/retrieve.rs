@@ -11,6 +11,7 @@ fn main() -> std::io::Result<()> {
             text: "Rollback uses the last verified checkpoint".into(),
             heading: "Recovery".into(),
             parent_id: None,
+            location: None,
         }],
     };
     let cancel = std::sync::atomic::AtomicBool::new(false);

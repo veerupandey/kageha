@@ -1,6 +1,7 @@
 //! Independent workspace read capabilities, memory, knowledge, skills, and secrets.
 //! Hosts supply roots, worker executables, ownership and authority; this library has no WebUI/database dependency.
 pub mod knowledge;
+pub mod embedder;
 pub mod secrets;
 pub mod memory;
 pub mod skills;
@@ -58,6 +59,30 @@ impl ReadWorkspace {
     }
     fn open(&self, path: &str) -> io::Result<File> {
         self.open_confined(path, false)
+    }
+    /// Reads up to `max_bytes` from a confined relative path without following symlinks.
+    pub fn read_bytes_confined(&self, path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        self.read_confined_inner(path, max_bytes, false)
+    }
+    /// Reads up to `max_bytes` from a confined, non-hidden relative path (rejects dotfiles/dirs).
+    pub fn read_visible_bytes_confined(&self, path: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
+        self.read_confined_inner(path, max_bytes, true)
+    }
+    fn read_confined_inner(&self, path: &str, max_bytes: usize, visible_only: bool) -> io::Result<Vec<u8>> {
+        let file = self.open_confined(path, visible_only)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > max_bytes as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "File is not a regular file or exceeds limit",
+            ));
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "File exceeds limit"));
+        }
+        Ok(buf)
     }
     pub fn open_visible_file(&self, path: &str) -> io::Result<File> {
         self.open_confined(path, true)

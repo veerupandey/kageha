@@ -127,25 +127,34 @@ fn handle_shared_client(
     while let Ok(Some(bytes)) = read_frame(&mut reader) {
         let response = match serde_json::from_slice::<Value>(&bytes) {
             // A separate local connection must be able to interrupt an in-flight batch.
-            #[cfg(all(target_os = "macos", feature = "native-macos"))]
             Ok(frame) if frame["method"] == "input_generation" => {
-                extern "C" { fn kageha_input_generation(interrupt: bool) -> u64; }
-                let generation = unsafe { kageha_input_generation(frame["interrupt"] == true) };
-                if let Some(working) = frame["working"].as_bool() {
-                    extern "C" {
-                        fn kageha_hud_state(
-                            working: bool,
-                            stopped: *mut bool,
-                            yielding: *mut bool,
-                            quiet_ms: *mut f64,
-                        ) -> f64;
-                    }
-                    let (mut stopped, mut yielding, mut quiet_ms) = (false, false, 0.0f64);
-                    let elapsed = unsafe {
-                        kageha_hud_state(working, &mut stopped, &mut yielding, &mut quiet_ms)
-                    };
-                    json!([generation, stopped, elapsed, yielding, quiet_ms])
-                } else { json!(generation) }
+                #[cfg(all(target_os = "macos", feature = "native-macos"))]
+                {
+                    extern "C" { fn kageha_input_generation(interrupt: bool) -> u64; }
+                    let generation = unsafe { kageha_input_generation(frame["interrupt"] == true) };
+                    if let Some(working) = frame["working"].as_bool() {
+                        extern "C" {
+                            fn kageha_hud_state(
+                                working: bool,
+                                stopped: *mut bool,
+                                yielding: *mut bool,
+                                quiet_ms: *mut f64,
+                            ) -> f64;
+                        }
+                        let (mut stopped, mut yielding, mut quiet_ms) = (false, false, 0.0f64);
+                        let elapsed = unsafe {
+                            kageha_hud_state(working, &mut stopped, &mut yielding, &mut quiet_ms)
+                        };
+                        json!([generation, stopped, elapsed, yielding, quiet_ms])
+                    } else { json!(generation) }
+                }
+                #[cfg(not(all(target_os = "macos", feature = "native-macos")))]
+                {
+                    let generation = kageha_computer::input_generation(frame["interrupt"] == true);
+                    if frame["working"].is_boolean() {
+                        json!([generation, false, 0.0, false, 0.0])
+                    } else { json!(generation) }
+                }
             }
             Ok(frame) => {
                 let (reply, rx) = std::sync::mpsc::channel();
@@ -390,6 +399,7 @@ fn main() -> io::Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let socket = take_flag_value(&mut args, "--socket")?;
     let shared_socket = take_flag_value(&mut args, "--shared-socket")?;
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let daemon_ready = args.iter().position(|s| s == "--daemon-ready").map(|i| { args.remove(i); }).is_some();
     if socket.is_some() && shared_socket.is_some() {
         return Err(io::Error::other("cannot combine --socket and --shared-socket"));

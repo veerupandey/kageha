@@ -7,6 +7,13 @@ mod legacy;
 // Compatibility entry points for the existing v1 helper transport.
 pub use legacy::{dispatch, instance_nonce, request_permission, request_permission_with_options};
 
+#[cfg(not(all(target_os = "macos", feature = "native-macos")))]
+pub fn input_generation(interrupt: bool) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    if interrupt { GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1) } else { GEN.load(Ordering::Acquire) }
+}
+
 /// An OS adapter is serialized by its controller. It must never retry input.
 /// An error after entering `call` is conservatively an unknown outcome unless
 /// the adapter returns independent, structured dispatch evidence.

@@ -26,7 +26,7 @@
         let tools = fixture.tools(json!({"id":"main","tool_policy":{}}));
         let canvas = tools.catalog().into_iter().find(|spec| spec["function"]["name"] == "canvas").expect("canvas tool");
         let description = canvas["function"]["description"].as_str().unwrap();
-        assert!(description.to_ascii_lowercase().contains("html") && description.contains("stage") && !description.contains("freeform"), "{description}");
+        assert!(description.to_ascii_lowercase().contains("html") && description.contains("stage") && description.contains("freeform"), "{description}");
         assert_eq!(canvas["function"]["parameters"]["required"], json!(["action"]));
         assert_eq!(capability("canvas").effect, Effect::Action);
         let mut nested = fixture.tools(json!({"id":"main","tool_policy":{}}));
@@ -132,29 +132,6 @@
         assert_eq!((capability("mcp_call").effect, capability("mcp_call").cacheable), (Effect::Action, false));
         assert_eq!(capability("some_server__send_message"), UNKNOWN_CAPABILITY);
         assert_eq!((UNKNOWN_CAPABILITY.effect, UNKNOWN_CAPABILITY.cacheable), (Effect::Action, false));
-    }
-
-    #[test]
-    fn browser_press_control_resolution() {
-        let controls = json!([
-            {"ref": "e1", "role": "button", "name": "Submit", "focused": false},
-            {"ref": "e2", "role": "textbox", "name": "Email", "focused": true}
-        ]);
-        let target = "e2";
-        let control = controls.as_array().and_then(|items| items.iter().find(|item| item["ref"] == target));
-        assert!(control.is_some_and(|c| c["focused"] == true));
-
-        let empty_target = "";
-        let resolved = if empty_target.is_empty() {
-            controls.as_array().and_then(|items| items.iter().find(|item| item["focused"] == true))
-        } else {
-            controls.as_array().and_then(|items| items.iter().find(|item| item["ref"] == empty_target))
-        };
-        assert_eq!(resolved.unwrap()["ref"], "e2");
-
-        let non_focused_target = "e1";
-        let non_focused_control = controls.as_array().and_then(|items| items.iter().find(|item| item["ref"] == non_focused_target));
-        assert!(non_focused_control.is_some_and(|c| c["focused"] != true));
     }
 
     mod workspace_tools {

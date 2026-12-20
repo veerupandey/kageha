@@ -428,11 +428,22 @@ impl PermissionJournal {
         }
         let mut db = self.db.lock().map_err(svc_err)?;
         let tx = db.transaction().map_err(svc_err)?;
+        // A replacement grant must never authorize a second submission of an ambiguous order.
+        if action=="itemized_checkout" {
+            let prior=tx.query_row("SELECT r.id,r.grant_id FROM policy_spending_reservations r
+                JOIN policy_standing_grants g ON g.id=r.grant_id WHERE g.owner=? AND g.action=? AND r.effect_key=?",
+                params![owner,action,clean_key], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional().map_err(svc_err)?;
+            if let Some((id,grant_id))=prior {
+                return Ok(Some(StandingGrantMatch{grant_id,reservation_id:Some(id),permitted_facts:vec![],replayed:true}));
+            }
+        }
         let mut stmt = tx
             .prepare(
                 "SELECT id, currency, max_per_action_cents, max_cumulative_cents, spent_cents, terms_digest, expires_at, permitted_facts_json
                  FROM policy_standing_grants
                  WHERE status='active' AND owner=? AND action=? AND (account=? OR account='*') AND (recipient=? OR recipient='*')
+                 AND (action!='itemized_checkout' OR (account!='*' AND recipient!='*' AND terms_digest IS NOT NULL
+                   AND currency IS NOT NULL AND max_per_action_cents>0 AND max_cumulative_cents>0 AND expires_at IS NOT NULL))
                  ORDER BY updated_at DESC",
             )
             .map_err(svc_err)?;
@@ -1457,7 +1468,9 @@ pub(crate) fn handle_grants(mut request: Request, db: &Database, path: &str) -> 
                 if (max_per_action_cents.is_some() || max_cumulative_cents.is_some()) && currency.is_none() {
                     return Err((400, "currency is required when setting spending limits".into()));
                 }
-                let terms_digest = body["terms_digest"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let item_terms = (action=="itemized_checkout").then(||crate::checkout::validate_rule(&body,now))
+                    .transpose().map_err(|e|(400,e.to_string()))?;
+                let terms_digest = item_terms.as_deref().or_else(||body["terms_digest"].as_str().map(str::trim).filter(|s| !s.is_empty()));
                 let grant = journal
                     .create_standing_grant("owner", account, action, recipient, &permitted_facts, currency, max_per_action_cents, max_cumulative_cents, terms_digest, expires_at, now)
                     .map_err(|e| (500, e.message))?;

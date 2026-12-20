@@ -6,7 +6,7 @@ use kageha_core::contracts::{ErrorCode, Result, ServiceError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
@@ -155,6 +155,11 @@ pub enum Restart {
     Hold,
 }
 pub trait RunExecutor: Send + Sync {
+    /// Run a short journal operation once if admission is open. Hosts can hold
+    /// their pause lock across the operation. Never wrap execution or publication.
+    fn with_admission(&self, admit: &mut dyn FnMut()) {
+        admit();
+    }
     fn execute(&self, run: &RunRecord, cancel: Arc<AtomicBool>) -> Result<Completion>;
     /// Startup decision for a run that was `running` when the previous process stopped.
     /// Only called by [`Supervisor::recover`], before any worker starts.
@@ -184,6 +189,7 @@ pub struct Supervisor {
     executor: Arc<dyn RunExecutor>,
     limits: Limits,
     flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    deferred: Mutex<HashSet<String>>,
     wake: (Mutex<u64>, Condvar),
     stopping: AtomicBool,
     started: AtomicBool,
@@ -219,6 +225,7 @@ impl Supervisor {
             executor,
             limits,
             flags: Mutex::new(HashMap::new()),
+            deferred: Mutex::default(),
             wake: (Mutex::new(0), Condvar::new()),
             stopping: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -238,11 +245,39 @@ impl Supervisor {
         }
         self.store.stage(spec, self.limits.queue_per_depth)
     }
+    fn admitted<T>(&self, action: impl Fn() -> T) -> Option<T> {
+        let mut result = None;
+        self.executor.with_admission(&mut || result = Some(action()));
+        result
+    }
     pub fn activate(&self, id: &str) -> Result<RunRecord> {
-        let run = self.store.activate(id)?;
+        let run = match self.admitted(|| self.store.activate(id)) {
+            Some(run) => run?,
+            None => {
+                let run = self.store.get(id)?.ok_or_else(|| {
+                    ServiceError::new(ErrorCode::Conflict, "Unknown runtime run")
+                })?;
+                // Only remember explicit activations. A staged run alone does
+                // not authorize dispatch. The host replays its intent on startup.
+                if run.state == RunState::Staged {
+                    self.deferred.lock().map_err(|_| fault())?.insert(id.to_owned());
+                }
+                run
+            }
+        };
         self.notify();
         self.flush()?;
         Ok(run)
+    }
+    fn claim(&self, depth: u32) -> Result<Option<RunRecord>> {
+        self.admitted(|| {
+            let mut deferred = self.deferred.lock().map_err(|_| fault())?;
+            deferred.retain(|id| {
+                self.store.activate(id).is_err_and(|e| e.code == ErrorCode::Unavailable)
+            });
+            drop(deferred);
+            self.store.claim(depth)
+        }).unwrap_or(Ok(None))
     }
     pub fn flush(&self) -> Result<()> {
         let _publication = self.publication.lock().map_err(|_| fault())?;
@@ -260,29 +295,37 @@ impl Supervisor {
             ));
         }
         for record in self.store.active()? {
-            if record.state == RunState::Running && !record.cancel_requested {
-                match self.executor.restart(&record)? {
-                    Restart::Hold => continue,
-                    Restart::Resume => match self.store.requeue(&record.spec.id) {
-                        Ok(_) => continue,
-                        Err(error) if error.code == ErrorCode::Unsupported => {}
-                        Err(error) => return Err(error),
-                    },
-                    Restart::Inspect => {}
+            if !matches!(record.state, RunState::Running | RunState::Cancelling) {
+                continue;
+            }
+            let restart = if record.state == RunState::Running && !record.cancel_requested {
+                self.executor.restart(&record)?
+            } else {
+                Restart::Inspect
+            };
+            if restart == Restart::Hold {
+                continue;
+            }
+            // A committed receipt always wins. Pause never turns an orphaned
+            // lease into permission to execute the original request again.
+            let receipt = self.executor.inspect(&record)?;
+            if receipt.is_none() && restart == Restart::Resume {
+                match self.admitted(|| self.store.requeue(&record.spec.id)) {
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) if error.code != ErrorCode::Unsupported => return Err(error),
+                    _ => {}
                 }
             }
-            if matches!(record.state, RunState::Running | RunState::Cancelling) {
-                let (state, message) = if record.cancel_requested {
-                    (RunState::Cancelled, "This request was cancelled before finishing.")
-                } else {
-                    (RunState::Interrupted, "Kageha restarted while working on this request, so it stopped before finishing. Reply again to retry.")
-                };
-                let completion = self.executor.inspect(&record)?.unwrap_or(Completion {
-                    state,
-                    result: serde_json::json!({"interrupted": true, "message": message}),
-                });
-                self.store.recover(&record.spec.id, completion)?;
-            }
+            let (state, message) = if record.cancel_requested {
+                (RunState::Cancelled, "This request was cancelled before finishing.")
+            } else {
+                (RunState::Interrupted, "Kageha restarted while working on this request, so it stopped before finishing. Reply again to retry.")
+            };
+            let completion = receipt.unwrap_or_else(|| Completion {
+                state,
+                result: serde_json::json!({"interrupted": true, "message": message}),
+            });
+            self.store.recover(&record.spec.id, completion)?;
         }
         self.flush()
     }
@@ -291,7 +334,8 @@ impl Supervisor {
         if self.flags.lock().map_err(|_| fault())?.contains_key(id) {
             return Err(ServiceError::new(ErrorCode::Conflict, "Run is already executing"));
         }
-        let record = self.store.requeue(id)?;
+        let record = self.admitted(|| self.store.requeue(id))
+            .ok_or_else(|| ServiceError::new(ErrorCode::Conflict, "Runtime is paused"))??;
         self.notify();
         self.flush()?;
         Ok(record)
@@ -357,7 +401,7 @@ impl Supervisor {
                 self.wait_for_work(observed);
                 continue;
             };
-            let claimed = self.store.claim(depth);
+            let claimed = self.claim(depth);
             if let Ok(Some(run)) = claimed {
                 let flag = Arc::new(AtomicBool::new(run.cancel_requested));
                 if let Ok(mut flags) = self.flags.lock() {
@@ -373,6 +417,11 @@ impl Supervisor {
                     flag.store(true, Ordering::SeqCst);
                 }
                 let _ = self.flush();
+                // A pause can land after claim, including during publication.
+                // Keep the same lease and cancellation flag until it clears.
+                while !flag.load(Ordering::Acquire) && self.admitted(|| ()).is_none() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 let result = if flag.load(Ordering::SeqCst) {
                     Ok(Completion {
                         state: RunState::Cancelled,
@@ -622,3 +671,6 @@ impl Supervisor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pause_tests;

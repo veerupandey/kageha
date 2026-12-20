@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, CheckCircle2, ChevronDown, Clock, Loader2, Pin, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowRight, CheckCircle2, ChevronDown, Clock, Loader2, Pin, RefreshCw, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
 import { api, makeClientRequestId } from "../../lib/api";
 import type { WorkSurface, WorkSurfaceSummary } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
@@ -28,6 +28,7 @@ function ActiveSurfaceDrawer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const [pinState, setPinState] = useState<"idle" | "pinning" | "pinned">("idle");
+  const [refreshingApp, setRefreshingApp] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -77,6 +78,22 @@ function ActiveSurfaceDrawer({
     [surface, onUpdated],
   );
 
+  const handleRefreshApp = useCallback(async () => {
+    if (!surface || refreshingApp) return;
+    setRefreshingApp(true);
+    setError(undefined);
+    try {
+      const res = await api.refreshSurface(surface.id);
+      if (res.surface) setSurface(res.surface);
+      onUpdated();
+      useAppStore.getState().pushToast({ title: `Refreshing "${surface.title}" in background…`, tone: "info" });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not start background refresh.");
+    } finally {
+      setRefreshingApp(false);
+    }
+  }, [surface, refreshingApp, onUpdated]);
+
   const handleUnpin = useCallback(async () => {
     if (!surface) return;
     try {
@@ -114,7 +131,7 @@ function ActiveSurfaceDrawer({
               type="button"
               onClick={() => void handlePinDesktop()}
               disabled={pinState === "pinning"}
-              title="Pin this Work Surface as a floating macOS desktop card"
+              title="Pin this Work Surface as a floating desktop card"
               aria-label="Pin to desktop"
               className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                 pinState === "pinned"
@@ -127,16 +144,29 @@ function ActiveSurfaceDrawer({
             </button>
           )}
           {surface && surface.state === "pinned_app" && (
-            <button
-              type="button"
-              onClick={() => void handleUnpin()}
-              title="Remove from Living Desk"
-              aria-label="Remove app"
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
-            >
-              <Trash2 className="h-3 w-3" />
-              <span>Unpin</span>
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => void handleRefreshApp()}
+                disabled={refreshingApp}
+                title="Run a quiet background Kageha refresh for this personal app"
+                aria-label="Refresh with Kageha"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)] disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${refreshingApp ? "animate-spin" : ""}`} />
+                <span>{refreshingApp ? "Refreshing…" : "Refresh with Kageha"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleUnpin()}
+                title="Remove from Living Desk"
+                aria-label="Remove app"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+              >
+                <Trash2 className="h-3 w-3" />
+                <span>Unpin</span>
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -159,6 +189,7 @@ function ActiveSurfaceDrawer({
         <>
           <SurfaceBoard
             sessionId={surface.origin.sessionId || "desk"}
+            surfaceId={surface.id}
             board={surface.board}
             onSurfaceAction={handleAction}
           />
@@ -222,51 +253,35 @@ export function LivingDesk() {
         />
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {surfaces.map((item) => {
-            const badge = STATE_BADGE[item.state] ?? { label: item.state, cls: "bg-[var(--surface-hover)] text-[var(--text-secondary)]" };
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setOpenSurfaceId(item.id)}
-                className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)]/85 p-3.5 text-left transition hover:-translate-y-px hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
-              >
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${badge.cls}`}>{badge.label}</span>
-                    <ChevronDown className="h-3.5 w-3.5 -rotate-90 text-[var(--text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--text)]" />
-                  </div>
-                  <p className="truncate text-[13px] font-semibold text-[var(--text)]">{item.title}</p>
-                  {item.subtitle && <p className="truncate text-xs text-[var(--text-secondary)]">{item.subtitle}</p>}
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                  <span>{item.evidenceCount ? `${item.evidenceCount} source${item.evidenceCount === 1 ? "" : "s"}` : "Prepared"}</span>
-                  <span className="font-medium text-[var(--accent)]">Review →</span>
-                </div>
-              </button>
-            );
-          })}
-
-          {pinnedApps.map((app) => (
-            <button
-              key={app.id}
-              type="button"
-              onClick={() => setOpenSurfaceId(app.id)}
-              className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)]/85 p-3.5 text-left transition hover:-translate-y-px hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]"
-            >
+          {[
+            ...surfaces.map((item) => {
+              const b = STATE_BADGE[item.state] ?? { label: item.state, cls: "bg-[var(--surface-hover)] text-[var(--text-secondary)]" };
+              return {
+                id: item.id, title: item.title, subtitle: item.subtitle,
+                badge: <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${b.cls}`}>{b.label}</span>,
+                meta: item.evidenceCount ? `${item.evidenceCount} source${item.evidenceCount === 1 ? "" : "s"}` : "Prepared",
+                cta: "Review →",
+              };
+            }),
+            ...pinnedApps.map((app) => ({
+              id: app.id, title: app.title, subtitle: app.subtitle,
+              badge: <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]"><Sparkles className="h-3 w-3" /> Personal app</span>,
+              meta: "Saved micro-app", cta: "Open app →",
+            })),
+          ].map((card) => (
+            <button key={card.id} type="button" onClick={() => setOpenSurfaceId(card.id)}
+              className="group flex flex-col justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)]/85 p-3.5 text-left transition hover:-translate-y-px hover:border-[var(--accent-ring)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]">
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                    <Sparkles className="h-3 w-3" /> Personal app
-                  </span>
+                  {card.badge}
                   <ChevronDown className="h-3.5 w-3.5 -rotate-90 text-[var(--text-muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--text)]" />
                 </div>
-                <p className="truncate text-[13px] font-semibold text-[var(--text)]">{app.title}</p>
-                {app.subtitle && <p className="truncate text-xs text-[var(--text-secondary)]">{app.subtitle}</p>}
+                <p className="truncate text-[13px] font-semibold text-[var(--text)]">{card.title}</p>
+                {card.subtitle && <p className="truncate text-xs text-[var(--text-secondary)]">{card.subtitle}</p>}
               </div>
               <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                <span>Saved micro-app</span>
-                <span className="font-medium text-[var(--accent)]">Open app →</span>
+                <span>{card.meta}</span>
+                <span className="font-medium text-[var(--accent)]">{card.cta}</span>
               </div>
             </button>
           ))}

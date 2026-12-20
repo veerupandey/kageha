@@ -2,7 +2,7 @@
 use super::{model_route, CredentialBinding, HttpModel, Provider};
 use kageha_core::contracts::{
     credentials::CredentialResolver,
-    execution::{Control, ModelUsage, ToolCall},
+    execution::{Control, ToolCall},
 };
 use serde_json::{json, Value};
 use std::{
@@ -38,20 +38,7 @@ impl Backend {
 
     fn route(url: &str, protocol: &str, model: &str) -> Option<Self> {
         let backend = match (url, protocol) {
-            (url, "openai_compat")
-                if gemini_chat_url(url)
-                    && matches!(
-                        model,
-                        "gemini-4-hydrogen"
-                            | "gemini-4-neon"
-                            | "gemini-4-argon"
-                            | "gemini-4-carbon"
-                            | "gemini-3.8-flash"
-                            | "gemini-3.1-pro-preview"
-                    ) =>
-            {
-                Self::Gemini
-            }
+            (url, "openai_compat") if gemini_chat_url(url) && SEEDED_GEMINI_MODELS.contains(&model) => Self::Gemini,
             ("https://api.openai.com/v1/chat/completions", "openai_compat")
             | ("https://api.openai.com/v1/responses", "openai_responses")
                 if verified(Self::OpenAi, model) =>
@@ -99,23 +86,15 @@ impl Backend {
     }
 }
 
+const SEEDED_GEMINI_MODELS: &[&str] = &[
+    "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-argon", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.1-pro-preview",
+];
+
 // Seed only model IDs for which a live provider call returned citations. Other
 // eligible routes can advertise support after their first successful search.
 fn verified(backend: Backend, model: &str) -> bool {
     match backend {
-        Backend::Gemini
-            if matches!(
-                model,
-                "gemini-4-hydrogen"
-                    | "gemini-4-neon"
-                    | "gemini-4-argon"
-                    | "gemini-4-carbon"
-                    | "gemini-3.8-flash"
-                    | "gemini-3.1-pro-preview"
-            ) =>
-        {
-            true
-        }
+        Backend::Gemini if SEEDED_GEMINI_MODELS.contains(&model) => true,
         Backend::OpenAi
             if matches!(
                 model,
@@ -255,7 +234,7 @@ impl Call {
             deadline: Some(control.deadline.map_or(end, |outer| outer.min(end))),
         };
         let response = model.request_json(&provider, binding.as_ref(), body, &deadline)?;
-        crate::record_http_usage(&provider, binding.as_ref(), usage(self.backend, &response));
+        crate::record_http_usage(&provider, binding.as_ref(), super::protocol::model_usage(&response).unwrap_or_default());
         let sources = parse_sources(self.backend, &response);
         if !sources.is_empty() && !verified(self.backend, &self.provider.model) {
             if let Ok(mut routes) = verified_routes().lock() {
@@ -263,20 +242,6 @@ impl Call {
             }
         }
         Ok(sources)
-    }
-}
-
-fn usage(backend: Backend, response: &Value) -> ModelUsage {
-    if backend != Backend::Gemini {
-        return super::protocol::model_usage(response).unwrap_or_default();
-    }
-    let usage = &response["usageMetadata"];
-    ModelUsage {
-        input_tokens: usage["promptTokenCount"].as_u64(),
-        output_tokens: usage["candidatesTokenCount"]
-            .as_u64()
-            .map(|count| count.saturating_add(usage["thoughtsTokenCount"].as_u64().unwrap_or(0))),
-        cached_tokens: usage["cachedContentTokenCount"].as_u64(),
     }
 }
 

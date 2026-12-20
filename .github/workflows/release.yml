@@ -31,20 +31,22 @@ jobs:
           cache: npm
           cache-dependency-path: |
             frontend/package-lock.json
-            integrations/whatsapp-qr/package-lock.json
-      - run: scripts/package_release.sh
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y nginx bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y nginx bubblewrap pkg-config libx11-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+      - run: scripts/package_release.sh
       - run: node packaging/check-release.mjs dist/kageha-*.tar.gz
         env:
           KAGEHA_TEST_HTTPS: ${{ runner.os == 'Linux' && '1' || '0' }}
           KAGEHA_NGINX: /usr/sbin/nginx
-          KAGEHA_TEST_WHATSAPP_INSTALL: '1'
+          KAGEHA_REQUIRE_CLEAN_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          KAGEHA_REQUIRE_LINUX_OVERLAY: ${{ runner.os == 'Linux' && '1' || '0' }}
       - if: runner.os == 'macOS'
         name: Check the native Mac app from a copied disk image
         run: |
+          app_version="0.0.1"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then app_version="${GITHUB_REF_NAME#v}"; fi
           scripts/package_macos_app.sh --archive dist/kageha-macos-arm64.tar.gz \
-            --output "$RUNNER_TEMP/kageha-macos-local-test" --version 0.0.1 --ad-hoc
+            --output "$RUNNER_TEMP/kageha-macos-local-test" --version "$app_version" --ad-hoc
       - if: runner.os == 'Linux'
         name: Start and restart the packaged systemd installation
         run: |
@@ -76,18 +78,6 @@ jobs:
           wait_for_health
           sudo systemctl stop kageha
           test "$(systemctl show kageha --property=Result --value)" = success
-      - name: Build and test released Docker image
-        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || inputs.qualify_linux || !inputs.core_only)
-        run: |
-          set -euo pipefail
-          docker build -f docker/desktop/Dockerfile -t kageha-desktop:machine-v3 .
-          tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
-          bundle="$RUNNER_TEMP/kageha-linux-x64"
-          KAGEHA_DOCKER_SECCOMP_PROFILE="$bundle/share/kageha/linux/kageha-workstation-seccomp.json" \
-            KAGEHA_LOOP_BIN="$bundle/bin/kageha-loop" KAGEHA_BROWSER_BIN="$bundle/bin/kageha-browser" \
-            KAGEHA_CHROMIUM="$(command -v google-chrome)" node crates/kageha-loop/tests/docker_machine_e2e.mjs
-          docker save kageha-desktop:machine-v3 | gzip -1 > dist/kageha-desktop-linux-x64.tar.gz
-          (cd dist && sha256sum kageha-desktop-linux-x64.tar.gz > kageha-desktop-linux-x64.tar.gz.sha256)
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.os }}
@@ -96,8 +86,6 @@ jobs:
             dist/kageha-macos-arm64.tar.gz.sha256
             dist/kageha-linux-x64.tar.gz
             dist/kageha-linux-x64.tar.gz.sha256
-            dist/kageha-desktop-linux-x64.tar.gz
-            dist/kageha-desktop-linux-x64.tar.gz.sha256
           if-no-files-found: error
   linux-qualification:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.qualify_linux)
@@ -107,7 +95,6 @@ jobs:
     timeout-minutes: 25
     outputs:
       linux_sha256: ${{ steps.prepare.outputs.linux_sha256 }}
-      workstation_sha256: ${{ steps.prepare.outputs.workstation_sha256 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -133,7 +120,6 @@ jobs:
               printf '%s_sha256=%s\n' "$1" "${digest%% *}" >> "$GITHUB_OUTPUT"
             }
             record_digest linux kageha-linux-x64.tar.gz
-            record_digest workstation kageha-desktop-linux-x64.tar.gz
           )
           tar -xzf dist/kageha-linux-x64.tar.gz -C "$RUNNER_TEMP"
           if ! IFS= read -r packaged_revision < "$RUNNER_TEMP/kageha-linux-x64/RELEASE-INFO" ||
@@ -145,9 +131,7 @@ jobs:
           sudo apt-get install -y bubblewrap curl socat xvfb xauth openbox xdotool scrot xterm
           sudo loginctl enable-linger "$(id -un)"
           sudo systemctl start "user@$(id -u).service"
-          docker load -i dist/kageha-desktop-linux-x64.tar.gz
           echo "KAGEHA_TEST_BUNDLE=$RUNNER_TEMP/kageha-linux-x64" >> "$GITHUB_ENV"
-          echo "KAGEHA_DOCKER_SECCOMP_PROFILE=$RUNNER_TEMP/kageha-linux-x64/share/kageha/linux/kageha-workstation-seccomp.json" >> "$GITHUB_ENV"
           echo "KAGEHA_TEST_CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Qualify host and SSH routes with a live model
@@ -162,8 +146,6 @@ jobs:
           KAGEHA_TEST_LIVE_MODEL: ${{ vars.LIVE_MODEL }}
           KAGEHA_TEST_LIVE_MODEL_KEY: ${{ secrets.LIVE_MODEL_KEY }}
           KAGEHA_REQUIRE_LIVE_MODEL: '1'
-          KAGEHA_TEST_DOCKER: '1'
-          KAGEHA_DESKTOP_IMAGE: kageha-desktop:machine-v3
           KAGEHA_TEST_RECEIPT: dist/linux-qualification.json
         run: |
           set -euo pipefail
@@ -241,11 +223,10 @@ jobs:
           TAG: ${{ github.ref_name }}
           QUALIFIED_MACOS_SHA256: ${{ needs.browser-qualification.outputs.macos_sha256 }}
           QUALIFIED_LINUX_SHA256: ${{ needs.linux-qualification.outputs.linux_sha256 }}
-          QUALIFIED_WORKSTATION_SHA256: ${{ needs.linux-qualification.outputs.workstation_sha256 }}
         run: |
           set -euo pipefail
-          archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz kageha-desktop-linux-x64.tar.gz)
-          qualified_digests=("$QUALIFIED_MACOS_SHA256" "$QUALIFIED_LINUX_SHA256" "$QUALIFIED_WORKSTATION_SHA256")
+          archives=(kageha-macos-arm64.tar.gz kageha-linux-x64.tar.gz)
+          qualified_digests=("$QUALIFIED_MACOS_SHA256" "$QUALIFIED_LINUX_SHA256")
           assets=()
           for index in "${!archives[@]}"; do
             archive=${archives[index]}
