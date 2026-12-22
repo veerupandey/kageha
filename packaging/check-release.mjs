@@ -46,7 +46,10 @@ const env = {
   KAGEHA_NODE_BIN: process.execPath,
   KAGEHA_DISABLE_LOCAL_CODEX: '1',
 };
-if (macApp) env.KAGEHA_RESOURCE_DIR = path.join(bundle, 'share', 'kageha');
+if (macApp) {
+  env.KAGEHA_RESOURCE_DIR = path.join(bundle, 'share', 'kageha');
+  env.KAGEHA_APP_FOREGROUND = '1';
+}
 const testTls = process.env.KAGEHA_TEST_HTTPS === '1';
 const gui = path.join(home, 'desktop fixtures');
 const openedUrl = path.join(gui, 'opened-url');

@@ -23,6 +23,7 @@ pub(super) fn scope(db: &Connection, model: &Value) -> ApiResult<Option<String>>
         "protocol",
         "base_url",
         "api_key_env",
+        "session_header",
     ]
     .map(|field| &model[field]);
     crate::ui_credentials::model_check_revision(

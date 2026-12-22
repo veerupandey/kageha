@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, CheckCircle2, ChevronDown, Clock, Loader2, Pin, RefreshCw, ShieldAlert, Sparkles, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowRight, CheckCircle2, ChevronDown, Clock, Loader2, Pause, Pin, Play, RefreshCw, ShieldAlert, Sparkles, Trash2, X, Zap } from "lucide-react";
 import { api, makeClientRequestId } from "../../lib/api";
-import type { WorkSurface, WorkSurfaceSummary } from "../../lib/types";
+import type { EventTriggerItem, WorkSurface, WorkSurfaceSummary } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 import { SurfaceBoard } from "../inspector/CanvasInspector";
 
@@ -14,6 +14,107 @@ const STATE_BADGE: Record<string, { label: string; cls: string }> = {
   completed: { label: "Done", cls: "bg-[var(--success-soft)] text-[var(--success)]" },
   pinned_app: { label: "Personal app", cls: "bg-[var(--accent-soft)] text-[var(--accent)]" },
 };
+
+const SEL_CLS = "rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text)]";
+
+function ReflexPanel({
+  surface,
+  probeActions,
+  reflexes,
+  onReload,
+  onError,
+}: {
+  surface: WorkSurface;
+  probeActions: WorkSurface["actions"];
+  reflexes: EventTriggerItem[];
+  onReload: () => Promise<void>;
+  onError: (msg?: string) => void;
+}) {
+  const [form, setForm] = useState({ key: "", cadence: 300, cooldown: 300, instruction: "", telegram: false, busy: false });
+  const openSession = useAppStore((s) => s.openSession);
+
+  const run = async (fn: () => Promise<unknown>, fallback: string) => {
+    onError(undefined);
+    try { await fn(); await onReload(); } catch (err) { onError(err instanceof Error ? err.message : fallback); }
+  };
+
+  const create = async () => {
+    const chosen = probeActions.find((a) => `${a.blockId}:${a.id}` === form.key) ?? probeActions[0];
+    if (!chosen || !form.instruction.trim() || form.busy) return;
+    setForm((f) => ({ ...f, busy: true }));
+    await run(async () => {
+      await api.createTrigger({
+        name: `${surface.title} · ${chosen.label}`.slice(0, 120), kind: "app_alert", target: surface.id,
+        block_id: chosen.blockId, action_id: chosen.id, cadence_secs: form.cadence, cooldown_secs: form.cooldown,
+        instruction: form.instruction.trim(), notify: form.telegram ? ["inbox", "telegram"] : ["inbox"],
+      });
+      setForm((f) => ({ ...f, instruction: "" }));
+    }, "Could not save reflex.");
+    setForm((f) => ({ ...f, busy: false }));
+  };
+
+  return (
+    <div className="mb-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-3 text-xs">
+      <div className="mb-2 flex items-center justify-between">
+        <span className="font-medium text-[var(--text)]">Zero-cost Event Reflexes</span>
+        <span className="text-[11px] text-[var(--text-muted)]">$0 LLM while quiet · wakes on alert</span>
+      </div>
+      {reflexes.map((r) => {
+        const st = r.reflex;
+        const statusText = !r.enabled ? (r.last_error ? "Error" : "Paused") : st?.active_turn_id ? "Running" : st?.condition_state === "active" ? "Active incident" : "Watching";
+        return (
+          <div key={r.id} className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate font-medium text-[var(--text)]">{r.name}</span>
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${r.last_error ? "bg-[var(--danger-soft)] text-[var(--danger)]" : r.enabled ? "bg-[var(--accent-soft)] text-[var(--accent)]" : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"}`}>{statusText}</span>
+                <span className="text-[10px] text-[var(--text-muted)]">every {Math.round((st?.cadence_secs ?? 300) / 60)}m · {r.fire_count} wakes{st?.skill_name ? ` · skill ${st.skill_name} v${st.skill_revision ?? 1}` : ""}</span>
+              </div>
+              {r.last_error && <p className="mt-0.5 truncate text-[11px] text-[var(--danger)]">{r.last_error}</p>}
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {st?.last_session_id && (
+                <button type="button" onClick={() => void openSession(st.last_session_id!)} className="rounded px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)]">
+                  Outcome{st.last_outcome ? ` (${st.last_outcome})` : ""}
+                </button>
+              )}
+              <button type="button" aria-label={r.enabled ? `Pause ${r.name}` : `Enable ${r.name}`} onClick={() => void run(() => api.toggleTrigger(r.id, !r.enabled), "Could not update reflex.")} className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]">
+                {r.enabled ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+              </button>
+              <button type="button" aria-label={`Delete ${r.name}`} onClick={() => void run(() => api.deleteTrigger(r.id), "Could not delete reflex.")} className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]">
+                <Trash2 className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {probeActions.length > 0 && (
+        <div className="space-y-2 border-t border-[var(--border)] pt-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <select aria-label="Check action" value={form.key || `${probeActions[0].blockId}:${probeActions[0].id}`} onChange={(e) => setForm((f) => ({ ...f, key: e.target.value }))} className={SEL_CLS}>
+              {probeActions.map((a) => <option key={`${a.blockId}:${a.id}`} value={`${a.blockId}:${a.id}`}>{a.label}</option>)}
+            </select>
+            <select aria-label="Check cadence" value={form.cadence} onChange={(e) => setForm((f) => ({ ...f, cadence: Number(e.target.value) }))} className={SEL_CLS}>
+              <option value={60}>Every 1m</option><option value={300}>Every 5m</option><option value={900}>Every 15m</option><option value={3600}>Every 1h</option>
+            </select>
+            <select aria-label="Wake cooldown" value={form.cooldown} onChange={(e) => setForm((f) => ({ ...f, cooldown: Number(e.target.value) }))} className={SEL_CLS}>
+              <option value={300}>Cooldown 5m</option><option value={1800}>Cooldown 30m</option><option value={3600}>Cooldown 1h</option>
+            </select>
+            <label className="inline-flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+              <input type="checkbox" checked={form.telegram} onChange={(e) => setForm((f) => ({ ...f, telegram: e.target.checked }))} />Telegram
+            </label>
+          </div>
+          <div className="flex items-center gap-2">
+            <input type="text" aria-label="Reflex instruction" value={form.instruction} onChange={(e) => setForm((f) => ({ ...f, instruction: e.target.value }))} placeholder="What should Kageha do when this check alerts?" className="min-w-0 flex-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]" />
+            <button type="button" disabled={form.busy || !form.instruction.trim()} onClick={() => void create()} className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-xs font-medium text-[var(--bg)] disabled:opacity-40">
+              {form.busy ? "Saving…" : "Add reflex"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function ActiveSurfaceDrawer({
   surfaceId,
@@ -29,6 +130,18 @@ function ActiveSurfaceDrawer({
   const [error, setError] = useState<string>();
   const [pinState, setPinState] = useState<"idle" | "pinning" | "pinned">("idle");
   const [refreshingApp, setRefreshingApp] = useState(false);
+  const [reflexes, setReflexes] = useState<EventTriggerItem[]>([]);
+  const [reflexOpen, setReflexOpen] = useState(false);
+  const reflexReloadRef = useRef<Promise<void> | null>(null);
+  const reflexRequest = useRef(0);
+
+  const loadReflexes = useCallback(async (sid: string) => {
+    const request = ++reflexRequest.current;
+    try {
+      const res = await api.listTriggers(sid);
+      if (request === reflexRequest.current) setReflexes(res.items ?? []);
+    } catch { /* optional */ }
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -36,14 +149,28 @@ function ActiveSurfaceDrawer({
       const data = await api.getSurface(surfaceId);
       setSurface(data);
       setError(undefined);
+      if (data.state === "pinned_app") void loadReflexes(data.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load Work Surface.");
     } finally {
       setLoading(false);
     }
-  }, [surfaceId]);
+  }, [surfaceId, loadReflexes]);
 
   useEffect(() => { void load(); }, [load]);
+
+  const pinnedId = surface?.state === "pinned_app" ? surface.id : undefined;
+  useEffect(() => {
+    if (!pinnedId) return;
+    const reload = () => {
+      const p = loadReflexes(pinnedId);
+      reflexReloadRef.current = p;
+      void p.finally(() => { if (reflexReloadRef.current === p) reflexReloadRef.current = null; });
+    };
+    if (reflexOpen) reload();
+    window.addEventListener("kageha:triggers-changed", reload);
+    return () => { reflexReloadRef.current = null; window.removeEventListener("kageha:triggers-changed", reload); };
+  }, [pinnedId, reflexOpen, loadReflexes]);
 
   const handlePinDesktop = useCallback(async () => {
     if (!surface || pinState === "pinning") return;
@@ -61,19 +188,35 @@ function ActiveSurfaceDrawer({
   const handleAction = useCallback(
     async (blockId: string, actionId: string, payload?: unknown) => {
       if (!surface) return { ok: false };
+      const isPinned = surface.state === "pinned_app";
       const res = await api.postSurfaceAction(surface.id, {
         revision: surface.revision,
         block_id: blockId,
         action_id: actionId,
         request_id: makeClientRequestId(),
+        ...(isPinned ? { compact: true } : {}),
         ...(payload !== undefined ? { payload } : {}),
       });
-      if (res.surface) setSurface(res.surface);
-      onUpdated();
-      const label = actionId === "send_email"
-        ? (res.state === "completed" ? "Sent" : "Check delivery")
-        : actionId === "discard_draft" ? "Discarded" : "Saved";
-      return { ok: res.ok, label };
+      if (res.surface) {
+        setSurface(res.surface);
+        onUpdated();
+      } else if (res.instant && res.app_state !== undefined && res.app_state !== null) {
+        setSurface((cur) => cur && cur.id === surface.id ? {
+          ...cur,
+          board: {
+            ...cur.board,
+            blocks: cur.board.blocks.map((b) => b.id === blockId ? { ...b, data: { ...(b.data ?? {}), state: res.app_state } } : b),
+          },
+        } : cur);
+      } else if (!res.instant) {
+        onUpdated();
+      }
+      const label = res.instant
+        ? (typeof res.elapsed_ms === "number" ? `Instant · ${res.elapsed_ms}ms` : "Instant")
+        : actionId === "send_email"
+          ? (res.state === "completed" ? "Sent" : "Check delivery")
+          : actionId === "discard_draft" ? "Discarded" : "Saved";
+      return { ok: res.ok, label, instant: res.instant, elapsedMs: res.elapsed_ms, data: res.data, state: res.app_state, bindings: res.bindings };
     },
     [surface, onUpdated],
   );
@@ -105,6 +248,7 @@ function ActiveSurfaceDrawer({
     }
   }, [surface, onUpdated, onClose]);
 
+  const probeActions = (surface?.actions ?? []).filter((a) => a.kind === "local_script" && a.readOnly === true);
   const badge = surface ? STATE_BADGE[surface.state] : undefined;
 
   return (
@@ -145,6 +289,23 @@ function ActiveSurfaceDrawer({
           )}
           {surface && surface.state === "pinned_app" && (
             <>
+              {(probeActions.length > 0 || reflexes.length > 0) && (
+                <button
+                  type="button"
+                  onClick={() => setReflexOpen((v) => !v)}
+                  aria-expanded={reflexOpen}
+                  aria-label="Event reflexes"
+                  title="Zero-cost local monitoring & autonomous wake-ups"
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                    reflexes.some((r) => r.enabled)
+                      ? "bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <Zap className="h-3 w-3" />
+                  <span>{reflexes.some((r) => r.enabled) ? `Reflex (${reflexes.filter((r) => r.enabled).length})` : "Reflex"}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleRefreshApp()}
@@ -185,6 +346,9 @@ function ActiveSurfaceDrawer({
         </div>
       )}
       {error && <p role="alert" className="mb-2 text-xs text-[var(--danger)]">{error}</p>}
+      {surface && surface.state === "pinned_app" && reflexOpen && (
+        <ReflexPanel surface={surface} probeActions={probeActions} reflexes={reflexes} onReload={() => reflexReloadRef.current ?? loadReflexes(surface.id)} onError={setError} />
+      )}
       {surface && (
         <>
           <SurfaceBoard

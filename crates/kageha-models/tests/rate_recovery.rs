@@ -34,6 +34,7 @@ fn rate_limit_retries_only_the_model_request_and_honors_retry_after() {
         model: "fixture".into(),
         protocol: "openai_compat".into(),
         reasoning_effort: None,
+        session_header: None,
     }])
     .unwrap()
     .with_activity(Some(Arc::new(move |event| observed.lock().unwrap().push(event))));
@@ -79,7 +80,7 @@ fn permanent_primary_failure_is_reported_once_and_fallback_is_reused() {
     let activity = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&activity);
     let model = HttpModel::new(["primary", "backup"].into_iter().map(|name| Provider {
-        url: url.clone(), key: String::new(), model: name.into(), protocol: "openai_compat".into(), reasoning_effort: None,
+        url: url.clone(), key: String::new(), model: name.into(), protocol: "openai_compat".into(), reasoning_effort: None, session_header: None,
     }).collect()).unwrap().with_activity(Some(Arc::new(move |event| observed.lock().unwrap().push(event))));
     let cancelled = AtomicBool::new(false);
     for _ in 0..2 {
@@ -105,7 +106,7 @@ fn unsupported_models_and_transient_outages_have_bounded_attempts() {
             reply(&format!("{status} Failure"), "Retry-After: 1\r\n", "application/json", "{}")
         });
         let events = Arc::new(Mutex::new(Vec::new())); let observed = events.clone();
-        let model = HttpModel::new(vec![Provider { url, key: String::new(), model: "fixture".into(), protocol: "openai_compat".into(), reasoning_effort: None }]).unwrap()
+        let model = HttpModel::new(vec![Provider { url, key: String::new(), model: "fixture".into(), protocol: "openai_compat".into(), reasoning_effort: None, session_header: None }]).unwrap()
             .with_activity(Some(Arc::new(move |event| observed.lock().unwrap().push(event))))
             .with_wait(Arc::new(|_, control: &Control<'_>| control.check()));
         let cancel = AtomicBool::new(false);
@@ -125,7 +126,7 @@ fn total_deadline_stops_a_slow_provider_without_trying_more_routes() {
         let (_socket, _) = listener.accept().unwrap();
         std::thread::sleep(Duration::from_millis(700));
     });
-    let model = HttpModel::new(vec![Provider { url, key: String::new(), model: "slow".into(), protocol: "openai_compat".into(), reasoning_effort: None }]).unwrap();
+    let model = HttpModel::new(vec![Provider { url, key: String::new(), model: "slow".into(), protocol: "openai_compat".into(), reasoning_effort: None, session_header: None }]).unwrap();
     let cancel = AtomicBool::new(false); let started = Instant::now();
     let error = model.complete(ModelRequest { messages: vec![json!({"role":"user","content":"test"})], tools: vec![], role: Default::default() }, &Control { cancelled: &cancel, deadline: Some(started+Duration::from_millis(150)) }).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);

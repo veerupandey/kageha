@@ -23,6 +23,21 @@ pub struct Provider {
     pub model: String,
     pub protocol: String,
     pub reasoning_effort: Option<String>,
+    /// Optional provider-configured HTTP header name for stable opaque per-conversation session IDs.
+    pub session_header: Option<String>,
+}
+
+const BLOCKED_SESSION_HEADERS: &[&str] = &[
+    "authorization", "proxy-authorization", "cookie", "host", "x-api-key", "x-goog-api-key",
+    "content-type", "content-length", "transfer-encoding", "connection", "accept",
+    "anthropic-version", "anthropic-beta",
+];
+
+pub fn valid_session_header(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
+        && !BLOCKED_SESSION_HEADERS.contains(&name.to_ascii_lowercase().as_str())
 }
 impl Provider {
     pub fn validate(&self) -> io::Result<()> {
@@ -52,6 +67,11 @@ impl Provider {
             return Err(io::Error::other(
                 "Provider credentials require HTTPS and valid endpoint configuration",
             ));
+        }
+        if let Some(header) = self.session_header.as_deref() {
+            if !valid_session_header(header) {
+                return Err(io::Error::other("Invalid provider session header"));
+            }
         }
         if !catalog::supported(&self.protocol) && self.protocol != "openai_embeddings" {
             return Err(io::Error::other("Unsupported provider protocol"));
@@ -185,6 +205,7 @@ pub fn discover_models(
         model: "discovery".into(),
         protocol: protocol.into(),
         reasoning_effort: None,
+        session_header: None,
     }
     .validate()?;
     let transport = transport(direct_loopback_endpoint(protocol, &url))?;
@@ -296,6 +317,8 @@ pub struct HttpModel {
     fast_failover: bool,
     /// Smallest `context_window` of the configured chain, in tokens. `None` when unknown.
     context_window: Option<u64>,
+    /// Opaque per-conversation session token. Set by [`HttpModel::with_session_id`].
+    session: Option<String>,
 }
 #[derive(Default)]
 struct RouteState {
@@ -491,6 +514,7 @@ impl HttpModel {
             route_health: None,
             fast_failover: false,
             context_window: None,
+            session: None,
         })
     }
     pub fn with_optional_credentials(
@@ -527,6 +551,12 @@ impl HttpModel {
     }
     pub fn with_activity(mut self, activity: Option<ModelActivityObserver>) -> Self {
         self.activity = activity;
+        self
+    }
+    /// Ties every request of one conversation to one stable session for providers
+    /// that require or cache by it. Only a one-way token of `conversation` leaves the host.
+    pub fn with_session_id(mut self, conversation: &str) -> Self {
+        self.session = (!conversation.is_empty()).then(|| session_token(conversation.as_bytes()));
         self
     }
 
@@ -618,7 +648,10 @@ impl HttpModel {
         let route = model_route(provider, binding);
         let body = build_http_body(provider, &route, request, brief, self.activity.is_some())?;
         let visible = VisibleOutput::new(self.activity.as_ref(), &provider.model);
-        let mut value = self.request_json_with_output(provider, binding, body, control, Some(&visible))?;
+        let session = provider.session_header.is_some()
+            .then(|| self.session.clone().or_else(|| conversation_session(request)))
+            .flatten();
+        let mut value = self.request_json_with_output(provider, binding, body, control, Some(&visible), session.as_deref())?;
         let received = Instant::now();
         // Recorded per provider call (Requirement 11.7). Usage is a metric, so a
         // recording failure never fails the model call.
@@ -680,7 +713,7 @@ impl HttpModel {
         body: Value,
         control: &Control<'_>,
     ) -> io::Result<Value> {
-        self.request_json_with_output(provider, binding, body, control, None)
+        self.request_json_with_output(provider, binding, body, control, None, None)
     }
 
     fn request_json_with_output(
@@ -690,8 +723,13 @@ impl HttpModel {
         body: Value,
         control: &Control<'_>,
         visible: Option<&VisibleOutput<'_>>,
+        session: Option<&str>,
     ) -> io::Result<Value> {
         let bytes = protocol::request_bytes(body, 8 * 1024 * 1024)?;
+        // A one-shot request without a conversation is its own opaque session when the provider declares a session header.
+        let session = provider.session_header.as_deref()
+            .filter(|h| valid_session_header(h))
+            .map(|header| (header, session.map_or_else(|| session_token(&bytes), str::to_owned)));
         // A reasoning model may stream useful output for longer than the idle
         // timeout. Keep that response alive while bytes arrive, but still bound
         // the attempt in case a peer sends indefinitely. Explicit caller/whole-call
@@ -717,6 +755,7 @@ impl HttpModel {
                 } else if provider.protocol == "gemini_grounded_search" {
                     if !key.is_empty() { builder = builder.header("x-goog-api-key", key); }
                 } else if !key.is_empty(){builder=builder.bearer_auth(key);}
+                if let Some((header, value)) = &session { builder = builder.header(*header, value.as_str()); }
                 if let(Some(resolver),Some(binding),Some(lease))=(&self.resolver,binding,&lease){resolver.validate_lease(&binding.access,lease,control).await.map_err(|_|io::Error::new(io::ErrorKind::PermissionDenied,"Model credential changed before dispatch"))?;}
                 control.check()?;
                 // Error text never includes endpoint URLs, credentials or remote response bodies.
@@ -1097,17 +1136,31 @@ fn record_http_usage(provider: &Provider, binding: Option<&CredentialBinding>, u
     }
 }
 
+fn opening_system(request: &ModelRequest) -> Option<&str> {
+    request.messages.iter().filter(|m| m["role"] == "system").filter_map(|m| m["content"].as_str())
+        .find(|s| !s.starts_with("[meter] ") && !s.starts_with("Working context error:"))
+}
+
+fn session_token(seed: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new().chain_update(b"kageha-session\0").chain_update(seed).finalize();
+    format!("kageha-{}", &format!("{hash:x}")[..32])
+}
+
+fn conversation_session(request: &ModelRequest) -> Option<String> {
+    let system = opening_system(request);
+    let user = request.messages.iter().find(|m| m["role"] == "user").map(|m| m["content"].to_string());
+    (system.is_some() || user.is_some())
+        .then(|| session_token(format!("{}\0{}", system.unwrap_or_default(), user.unwrap_or_default()).as_bytes()))
+}
+
 fn openai_prompt_cache_key(route: &str, model: &str, request: &ModelRequest) -> Option<String> {
     use sha2::{Digest, Sha256};
     // Route identical stable prefixes together across fresh chats. Keep model,
     // credential route and the advertised catalog isolated. No raw keys or text.
-    let system = request.messages.iter()
-        .filter(|m| m["role"] == "system")
-        .filter_map(|m| m["content"].as_str())
-        .find(|s| !s.starts_with("[meter] ") && !s.starts_with("Working context error:"));
     let mut h = Sha256::new();
     h.update(format!("{route}\0{model}\0").as_bytes());
-    if let Some(prefix) = system {
+    if let Some(prefix) = opening_system(request) {
         h.update(prefix.as_bytes());
     } else if request.tools.is_empty() {
         h.update(request.messages.iter().find(|m| m["role"] == "user")?["content"].to_string());
@@ -1352,6 +1405,7 @@ mod tests {
             key: String::new(),
             protocol: "openai_compat".into(),
             reasoning_effort: None,
+            session_header: None,
         };
         let mut request = ModelRequest { messages: vec![], tools: vec![], role: Role::Executor };
         let apply = |provider: &Provider, request: &ModelRequest, stream| {
@@ -1390,6 +1444,7 @@ mod tests {
                 model: model.into(),
                 protocol: "openai_responses".into(),
                 reasoning_effort: Some(effort.into()),
+                session_header: None,
             };
             let body = build_http_body(&p, "", &request, Brief::Full, true).unwrap();
             assert_eq!(body["reasoning"]["effort"], effort);
@@ -1403,6 +1458,7 @@ mod tests {
                 model: model.into(),
                 protocol: "openai_compat".into(),
                 reasoning_effort: Some(effort.into()),
+                session_header: None,
             };
             let body = build_http_body(&p, "", &request, Brief::Full, true).unwrap();
             assert_eq!(body["reasoning_effort"], effort);
@@ -1418,6 +1474,7 @@ mod tests {
                 model: model.into(),
                 protocol: "anthropic_compat".into(),
                 reasoning_effort: Some(effort.into()),
+                session_header: None,
             };
             let body = build_http_body(&p, "", &request, Brief::Full, true).unwrap();
             assert_eq!(body["output_config"]["effort"], effort);
@@ -1431,6 +1488,7 @@ mod tests {
             model: "gemini-4-neon".into(),
             protocol: "openai_compat".into(),
             reasoning_effort: Some("high".into()),
+            session_header: None,
         };
         let streamed = build_http_body(&gemini_neon, "", &request, Brief::Full, true).unwrap();
         assert_eq!(
@@ -1456,6 +1514,7 @@ mod tests {
                 model: model.into(),
                 protocol: "openai_compat".into(),
                 reasoning_effort: Some(effort.into()),
+                session_header: None,
             };
             let body = build_http_body(&p, "", &request, Brief::Full, true).unwrap();
             assert_eq!(body["reasoning_effort"], effort);
@@ -1468,6 +1527,7 @@ mod tests {
                 model: model.into(),
                 protocol: "openai_compat".into(),
                 reasoning_effort: Some(effort.into()),
+                session_header: None,
             };
             let body = build_http_body(&p, "", &request, Brief::Full, true).unwrap();
             assert_eq!(body["reasoning_effort"], effort);
@@ -1566,7 +1626,7 @@ mod tests {
                 }
                 let _ = socket.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
             });
-            (Provider { url, key: String::new(), model: "fixture".into(), protocol: "openai_compat".into(), reasoning_effort: None }, task)
+            (Provider { url, key: String::new(), model: "fixture".into(), protocol: "openai_compat".into(), reasoning_effort: None, session_header: None }, task)
         }
         fn model(provider: &Provider) -> HttpModel {
             let mut model = HttpModel::new(vec![provider.clone()]).unwrap();
@@ -1623,6 +1683,7 @@ mod tests {
             model: "fixture".into(),
             protocol: "openai_compat".into(),
             reasoning_effort: None,
+            session_header: None,
         };
         let inline = RouteIdentity::new(&provider, None);
         assert!(inline == RouteIdentity::new(&provider.clone(), None));
@@ -1656,6 +1717,7 @@ mod tests {
             model: "fixture".into(),
             protocol: "openai_compat".into(),
             reasoning_effort: None,
+            session_header: None,
         };
         assert!(config.validate().is_ok());
         config.key = "secret".into();
@@ -1771,7 +1833,7 @@ mod tests {
 
     #[test]
     fn openai_prompt_cache_key_is_stable_across_turns_and_only_sent_to_openai() {
-        let mk = |url: &str, proto: &str| Provider { url: url.into(), key: String::new(), model: "gpt-6.2-sol".into(), protocol: proto.into(), reasoning_effort: None };
+        let mk = |url: &str, proto: &str| Provider { url: url.into(), key: String::new(), model: "gpt-6.2-sol".into(), protocol: proto.into(), reasoning_effort: None, session_header: None };
         let t1 = ModelRequest { messages: vec![json!({"role":"system","content":"Env"}), json!({"role":"user","content":"Hi"})], tools: vec![], role: Default::default() };
         let t2 = ModelRequest { messages: vec![json!({"role":"system","content":"Env"}), json!({"role":"user","content":"Hi"}), json!({"role":"assistant","content":"Hello"}), json!({"role":"user","content":"Next"})], tools: vec![], role: Default::default() };
         let b1 = build_http_body(&mk("https://api.openai.com/v1/responses", "openai_responses"), "", &t1, Brief::Full, true).unwrap();
@@ -1793,6 +1855,49 @@ mod tests {
     }
 
     #[test]
+    fn configured_session_header_is_validated_stable_and_provider_agnostic() {
+        assert!(["X-Session-Id", "CommandCode-Session-Id", "x_gw_sid"].into_iter().all(valid_session_header));
+        assert!(["", "Authorization", "x-api-key", "Cookie", "Host", "Bad Header", "X-Bad\r\n"].into_iter().all(|h| !valid_session_header(h)));
+        let mut p = Provider { url: "https://gw.example/v1/chat/completions".into(), model: "m".into(), protocol: "openai_compat".into(), session_header: Some("Authorization".into()), ..Provider::default() };
+        assert!(p.validate().is_err());
+        p.session_header = Some("X-Session-Id".into());
+        assert!(p.validate().is_ok());
+
+        let t1 = ModelRequest { messages: vec![json!({"role":"system","content":"Env"}), json!({"role":"user","content":"Hi"})], tools: vec![], role: Default::default() };
+        let mut t2 = t1.clone();
+        t2.messages.extend([json!({"role":"system","content":"[meter] 3"}), json!({"role":"assistant","content":"Ok"}), json!({"role":"user","content":"Next"})]);
+        let session = conversation_session(&t1).unwrap();
+        assert_eq!(Some(&session), conversation_session(&t2).as_ref());
+        assert_ne!(Some(&session), conversation_session(&ModelRequest { messages: vec![json!({"role":"user","content":"Other"})], tools: vec![], role: Default::default() }).as_ref());
+        assert!(conversation_session(&ModelRequest { messages: vec![], tools: vec![], role: Default::default() }).is_none());
+        let explicit = session_token(b"chat-1");
+        assert!(explicit == session_token(b"chat-1") && explicit != session_token(b"chat-2") && !explicit.contains("chat-1"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            (0..2).map(|_| {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase()
+            }).collect::<Vec<_>>()
+        });
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctrl = Control { cancelled: &cancel, deadline: Some(Instant::now() + Duration::from_secs(5)) };
+        for hdr in [Some("X-Custom-Session".into()), None] {
+            let m = HttpModel::new(vec![Provider { url: url.clone(), model: "m".into(), protocol: "openai_compat".into(), session_header: hdr, ..Provider::default() }]).unwrap().with_session_id("chat-1");
+            assert_eq!(m.complete(t1.clone(), &ctrl).unwrap().content, "ok");
+        }
+        let seen = srv.join().unwrap();
+        assert!(seen[0].contains(&format!("x-custom-session: {explicit}")));
+        assert!(!seen[1].contains("x-custom-session:") && !seen[1].contains(&explicit));
+    }
+
+    #[test]
     fn route_health_respects_expiry_bound_ignores_bad_requests_and_clears_on_success() {
         let base = Instant::now();
         let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1808,6 +1913,7 @@ mod tests {
                     model: name.into(),
                     protocol: "openai_compat".into(),
                     reasoning_effort: None,
+                    session_header: None,
                 },
                 None,
             )

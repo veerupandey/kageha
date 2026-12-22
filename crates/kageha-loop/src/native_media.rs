@@ -1353,6 +1353,7 @@ mod tests {
             context_window: None,
             reasoning_effort: None,
             supported_reasoning_efforts: Vec::new(),
+            session_header: None,
         }
     }
 

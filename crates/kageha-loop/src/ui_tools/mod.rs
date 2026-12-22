@@ -238,6 +238,9 @@ pub(crate) fn capability(name: &str) -> CapabilitySpec {
 }
 
 impl native_chat::ToolHost for Tools<'_> {
+    fn conversation_id(&self) -> Option<String> {
+        Some(self.chat.to_owned())
+    }
     fn task_workspace(&self) -> Option<std::path::PathBuf> {
         crate::ui_workspace::open_for_chat(self.db, self.chat)
             .ok()

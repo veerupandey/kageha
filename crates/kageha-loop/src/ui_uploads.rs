@@ -315,9 +315,12 @@ pub(crate) fn upload(request: &mut Request, db: &Database, chat: &str) -> io::Re
 }
 
 pub(crate) fn email_input(db: &Database, chat: &str, name: &str, bytes: &[u8]) -> io::Result<String> {
+    save_input(db, chat, name, bytes)?["path"].as_str().map(str::to_owned).ok_or_else(|| io::Error::other("Upload path missing"))
+}
+
+pub(crate) fn save_input(db: &Database, chat: &str, name: &str, bytes: &[u8]) -> io::Result<Value> {
     let digest = format!("{:x}", Sha256::digest(bytes));
-    let saved = save(db, chat, &safe_filename(name), bytes, UploadOrigin::Checked(&digest))?;
-    saved["path"].as_str().map(str::to_owned).ok_or_else(|| io::Error::other("Upload path missing"))
+    save(db, chat, &safe_filename(name), bytes, UploadOrigin::Checked(&digest))
 }
 
 #[derive(Clone, Copy)]

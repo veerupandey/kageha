@@ -844,7 +844,13 @@ pub(crate) fn verified_attachment_bytes(
 }
 
 pub(crate) fn pending_review_entries(db: &Connection) -> store::ApiResult<Vec<Value>> {
-    let mut rows = store::list(db, KIND).map_err(store::db_error)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT body FROM ui_documents WHERE kind='gmail-reviewed-send' AND CASE WHEN json_valid(body)
+         THEN json_extract(body,'$.status') IN ('pending_review','unverified','dispatching') ELSE 1 END ORDER BY id",
+    ).map_err(store::db_error)?;
+    let mut rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(store::db_error)?
+        .map(|body| serde_json::from_str::<Value>(&body.map_err(store::db_error)?).map_err(store::db_error))
+        .collect::<store::ApiResult<Vec<_>>>()?;
     rows.sort_by(|a, b| b["created"].as_f64().unwrap_or(0.0).total_cmp(&a["created"].as_f64().unwrap_or(0.0)));
     let mut out = Vec::new();
     for row in rows.into_iter().filter(|r| matches!(r["status"].as_str(), Some("pending_review" | "unverified" | "dispatching"))).take(12) {

@@ -216,6 +216,7 @@ impl Catalog {
                 .into(),
             protocol: protocol.into(),
             reasoning_effort: None,
+            session_header: row["session_header"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
         };
         let endpoint = reqwest::Url::parse(&provider.url)
             .map_err(|_| io::Error::other("Invalid provider endpoint"))?;
@@ -292,7 +293,7 @@ impl Catalog {
                 )
             });
             // Copy connection references, never resolved keys, into portable catalog records.
-            for field in ["base_url", "protocol", "api_key_env"] {
+            for field in ["base_url", "protocol", "api_key_env", "session_header"] {
                 row[field] = entry
                     .get(field)
                     .filter(|v| v.is_string())
@@ -450,11 +451,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("base.yaml");
         let overlay = dir.path().join("user.yaml");
-        std::fs::write(&base,"providers:\n  gateway:\n    protocol: openai_compat\n    base_url: https://gateway.example/v1\n    api_key_env: GATEWAY_KEY\n  google:\n    protocol: gemini\n    base_url: https://generativelanguage.googleapis.com/v1beta\n    api_key_env: GEMINI_API_KEY\nmodels: []\n").unwrap();
-        std::fs::write(&overlay,"models:\n  - {id: inherited, provider: gateway, model: worker}\n  - {id: overridden, provider: gateway, model: worker, base_url: https://override.example/v1}\n  - {id: google, provider: google, model: gemini-test}\n").unwrap();
+        std::fs::write(&base,"providers:\n  gateway:\n    protocol: openai_compat\n    base_url: https://gateway.example/v1\n    api_key_env: GATEWAY_KEY\n    session_header: X-Gateway-Session\n  google:\n    protocol: gemini\n    base_url: https://generativelanguage.googleapis.com/v1beta\n    api_key_env: GEMINI_API_KEY\nmodels: []\n").unwrap();
+        std::fs::write(&overlay,"models:\n  - {id: inherited, provider: gateway, model: worker}\n  - {id: overridden, provider: gateway, model: worker, base_url: https://override.example/v1, session_header: X-Custom-Session}\n  - {id: google, provider: google, model: gemini-test}\n").unwrap();
         let catalog = Catalog::load(&[base, overlay], |_| None).unwrap();
         assert_eq!(catalog.models[0]["base_url"], "https://gateway.example/v1");
+        assert_eq!(catalog.models[0]["session_header"], "X-Gateway-Session");
         assert_eq!(catalog.models[1]["base_url"], "https://override.example/v1");
+        assert_eq!(catalog.models[1]["session_header"], "X-Custom-Session");
+        assert!(catalog.models[2]["session_header"].is_null());
         assert_eq!(catalog.models[2]["protocol"], "openai_compat");
         assert_eq!(
             catalog.models[2]["base_url"],

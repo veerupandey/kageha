@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, ClipboardEvent, ComponentProps, KeyboardEvent, MouseEvent, PointerEvent, RefObject, WheelEvent } from "react";
 import * as Popover from "@radix-ui/react-popover";
+import { shallow } from "zustand/vanilla/shallow";
 import {
-  ArrowLeft, ArrowRight, Check, ChevronDown, Copy, ExternalLink, Globe, Hand, Lock,
+  ArrowLeft, ArrowRight, Check, ChevronDown, Circle, Copy, ExternalLink, Globe, Hand, Lock,
   Maximize2, Monitor, MoreHorizontal, Pause, Play, Plus, RefreshCw, RotateCw, Smartphone, Terminal, Upload, X,
 } from "lucide-react";
 import { api, makeClientRequestId } from "../../lib/api";
@@ -11,7 +12,7 @@ import { dedupeActivityLabel } from "../chat/toolFormat";
 import { DesktopOverlayStage } from "./DesktopOverlayStage";
 
 type RecordValue = Record<string, unknown>;
-type ViewportMode = "fit" | "desktop" | "mobile";
+type ViewportMode = "fit" | "desktop" | "mobile" | "native";
 type AgentCursorPhase = "idle" | "browsing" | "clicking" | "scrolling" | "typing" | "loading" | "done";
 type InputGate = { id?: number; timer?: number; frame?: number };
 
@@ -20,7 +21,7 @@ interface AgentCursorState {
   phase: AgentCursorPhase; click_seq: number; cursor_seq: number; intent: string; label: string; updated_ms: number;
 }
 
-const VIEWPORT_PRESETS: Record<Exclude<ViewportMode, "fit">, { label: string; width: number; height: number; mobile: boolean }> = {
+const VIEWPORT_PRESETS: Record<"desktop" | "mobile", { label: string; width: number; height: number; mobile: boolean }> = {
   desktop: { label: "Desktop 1280×800", width: 1280, height: 800, mobile: false },
   mobile: { label: "Mobile 390×844", width: 390, height: 844, mobile: true },
 };
@@ -344,6 +345,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [switchingProfile, setSwitchingProfile] = useState(false);
   const [handBackPickerOpen, setHandBackPickerOpen] = useState(false);
+  const [teachGoal, setTeachGoal] = useState("");
 
   const socket = useRef<WebSocket | null>(null), liveSocket = useRef<WebSocket | null>(null);
   const stageRef = useRef<HTMLDivElement>(null), canvasRef = useRef<HTMLCanvasElement>(null), imeRef = useRef<HTMLTextAreaElement>(null);
@@ -375,7 +377,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
   const taken = state.lockedBy === "user" && (state.controlGeneration != null || isAppleScript);
   const windowMode = taken && state.presentation === "window";
   const bindingId = typeof state.bindingId === "string" ? state.bindingId : "";
-  const tabs = Array.isArray(state.tabs) ? state.tabs.map(record) : [];
+  const tabs = useMemo(() => (Array.isArray(state.tabs) ? state.tabs.map(record) : []), [state.tabs]);
   const activeTabKey = useMemo(() => {
     const active = tabs.find((t) => t.active === true);
     return active ? String(active.tabHandle ?? active.target_id ?? active.id ?? "") : "";
@@ -385,6 +387,12 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
     setFileChooser(null);
   }, [activeTabKey]);
   const manual = record(state.manualHandoff ?? handoff);
+  const teaching = record(state.teaching);
+  const teachingActive = teaching.active === true;
+  const teachingSteps = typeof teaching.steps === "number" ? teaching.steps : 0;
+  const teachingRedacted = typeof teaching.redacted === "number" ? teaching.redacted : 0;
+  const teachingTruncated = teaching.truncated === true;
+  const teachingId = typeof teaching.teachingId === "string" ? teaching.teachingId : undefined;
 
   const apply = useCallback((update: RecordValue) => {
     const prev = stateRef.current;
@@ -452,9 +460,29 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
       .finally(() => { stateRefreshInFlightRef.current = false; });
   }, [sessionId, apply]);
 
+  const sendNativeLayout = useCallback((keepalive = false) => {
+    const cur = stateRef.current, b = String(cur.bindingId ?? "");
+    if (cur.connected === false || cur.externalTransport === "applescript" || !b || b.includes(":empty:")) return;
+    lastSentLayoutRef.current = null;
+    const ws = socket.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ id: ++inputSequence.current, action: "layout", mode: "native" }));
+    } else if (keepalive && typeof fetch === "function") {
+      void fetch(`/api/sessions/${encodeURIComponent(sessionId)}/browser/layout`, {
+        method: "POST", credentials: "same-origin", keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bindingId: b, mode: "native" }),
+      }).catch(() => {});
+    } else {
+      void api.browserCommand(sessionId, "layout", { bindingId: b, mode: "native" }).catch(() => {});
+    }
+  }, [sessionId]);
+
   const sendResize = useCallback((width: number, height: number, dpr: number, mobile: boolean, force = false) => {
     const cur = stateRef.current, b = String(cur.bindingId ?? ""), p = String(cur.selectedProfile ?? cur.profile ?? "private");
-    if (cur.owned === false || isExternalProfile(p) || cur.connected === false || cur.presentation === "window" || cur.externalTransport === "applescript" || !b || b.includes(":empty:")) return;
+    const ext = cur.owned === false || isExternalProfile(p);
+    if (cur.connected === false || cur.presentation === "window" || cur.externalTransport === "applescript" || !b || b.includes(":empty:")) return;
+    if (ext && typeof document !== "undefined" && document.visibilityState === "hidden") return;
     const layout = { width: clamp(Math.round(width), 320, 3840), height: clamp(Math.round(height), 240, 2160), dpr: clamp(Number.isFinite(dpr) ? dpr : 1, 1, 2), mobile };
     const prev = lastSentLayoutRef.current;
     if (!force && prev && prev.width === layout.width && prev.height === layout.height && prev.dpr === layout.dpr && prev.mobile === layout.mobile) return;
@@ -466,6 +494,10 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
 
   const syncLayoutNow = useCallback((force = false, modeOverride?: ViewportMode) => {
     const activeMode = modeOverride ?? viewportModeRef.current;
+    if (activeMode === "native") {
+      sendNativeLayout();
+      return;
+    }
     const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
     if (activeMode !== "fit") {
       const { width, height, mobile } = VIEWPORT_PRESETS[activeMode];
@@ -474,7 +506,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
     }
     const el = stageRef.current;
     if (el && el.clientWidth > 0 && el.clientHeight > 0) sendResize(el.clientWidth, el.clientHeight, dpr, false, force);
-  }, [sendResize]);
+  }, [sendNativeLayout, sendResize]);
 
   const handleMetaEnvelope = useCallback((data: RecordValue) => {
     const patch: RecordValue = {};
@@ -486,6 +518,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
     if (typeof data.width === "number" && typeof data.height === "number" && data.width > 0 && data.height > 0) patch.viewport = { width: data.width, height: data.height };
     if (typeof data.cssCursor === "string" && data.cssCursor) patch.cssCursor = data.cssCursor;
     if (typeof data.isBrowserStepActive === "boolean") patch.isBrowserStepActive = data.isBrowserStepActive;
+    if (data.teaching !== undefined) patch.teaching = data.teaching;
     if (Object.keys(patch).length > 0) apply(patch);
   }, [apply]);
 
@@ -544,7 +577,9 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
         if (releaseGate(hover.current, ackId) && pendingMoveRef.current?.buttons === 0 && !activePressRef.current) flushPendingMove(true);
         const chooser = extractFileChooser(data.fileChooser);
         if (chooser) setFileChooser(chooser);
-        if (typeof data.cssCursor === "string" && data.cssCursor) apply({ cssCursor: data.cssCursor });
+        const current = stateRef.current;
+        if (typeof data.cssCursor === "string" && data.cssCursor && data.cssCursor !== current.cssCursor) apply({ cssCursor: data.cssCursor });
+        if (data.teaching !== undefined && !shallow(data.teaching, current.teaching)) apply({ teaching: data.teaching });
         if (typeof data.clipboard === "string" && data.clipboard) {
           if (wasCut) {
             if (navigator.clipboard?.writeText) {
@@ -941,8 +976,8 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
   const agentWorking = !taken && (isBrowserStepActive || state.lockedBy === "agent" || state.agentLocked === true || Boolean(agentCursor?.active));
   const committedHref = safeExternalHttpUrl(typeof state.url === "string" ? state.url : "");
   const externalHref = committedHref ?? safeExternalHttpUrl(address);
-  const canNavigate = !busy && !isAppleScript && (taken || ((hasVisualBinding || state.connected === true) && !agentWorking));
-  const supportsViewportPresets = !isAppleScript && !externalProfile && state.owned !== false;
+  const canNavigate = !busy && !isAppleScript && (hasVisualBinding || state.connected === true) && (taken || !agentWorking);
+  const supportsViewportPresets = !isAppleScript;
   const vpRec = record(state.viewport);
   const fallbackCursorW = Number(vpRec.width) || frameDims.width || 1280;
   const fallbackCursorH = Number(vpRec.height) || frameDims.height || 800;
@@ -953,11 +988,13 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
   const windowBtnText = stageDims.width > 0 && stageDims.width < 420 ? ""
     : stageDims.width > 0 && stageDims.width < 540 ? (windowMode ? `In ${shortProfileLabel}` : "Window")
     : (windowMode ? `In ${activeProfileLabel}` : openWindowFullLabel);
-  const srcW = viewportMode !== "fit" ? VIEWPORT_PRESETS[viewportMode].width : (frameDims.width || fallbackCursorW);
-  const srcH = viewportMode !== "fit" ? VIEWPORT_PRESETS[viewportMode].height : (frameDims.height || fallbackCursorH);
+  const isExternalView = externalProfile || state.owned === false;
+  const presetMode = viewportMode === "desktop" || viewportMode === "mobile" ? viewportMode : null;
+  const srcW = presetMode ? VIEWPORT_PRESETS[presetMode].width : (frameDims.width || fallbackCursorW);
+  const srcH = presetMode ? VIEWPORT_PRESETS[presetMode].height : (frameDims.height || fallbackCursorH);
   const aspectMismatch = stageDims.width > 0 && stageDims.height > 0 && srcW > 0 && srcH > 0
     && Math.abs(srcW / srcH - stageDims.width / stageDims.height) > 0.02;
-  const preserveAspect = externalProfile || state.owned === false || viewportMode !== "fit" || aspectMismatch;
+  const preserveAspect = viewportMode !== "fit" || aspectMismatch;
   const stageDisconnected = !isAppleScript && (connection === "Disconnected" || switchingProfile) && showStage;
   const tabItems = tabs.map(tabMeta);
   const needsTabChoiceOnReturn = windowMode && tabItems.length > 1 && windowEntryRef.current != null
@@ -971,15 +1008,61 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
     await command("lease", { action: "return", ...(manual.id ? { handoffId: manual.id } : {}) });
   };
 
+  const handleFinishTeach = useCallback(async () => {
+    const goal = teachGoal.trim();
+    await runCommand(async () => {
+      const { teachingTrace: trace, ...next } = await api.browserCommand(sessionId, "teach", {
+        action: "finish",
+        controlGeneration: stateRef.current.controlGeneration,
+        ...(teachingId ? { teachingId } : {}),
+      });
+      if (!mounted.current) return;
+      apply(next);
+      setTeachGoal("");
+      if (trace && typeof trace === "object") {
+        const goalLine = goal ? `Goal: ${goal}\n` : "";
+        const truncNote = (trace as Record<string, unknown>).truncated === true
+          ? "Note: This demonstration hit the 40-step / 8 KiB trace cap and is truncated; verify any remaining steps before saving.\n"
+          : "";
+        const prompt = `[Watch-Me-Once Browser Demonstration]\n${goalLine}${truncNote}Use your \`teach-from-demonstration\` skill to distill this privacy-scrubbed semantic trace into a reusable, parameterized \`SKILL.md\` and save it via \`skill_author(op: "save", provenance: "demonstration", ...)\`.\n\n\`\`\`json\n${JSON.stringify(trace)}\n\`\`\``;
+        void useAppStore.getState().sendMessage(prompt, { sessionId });
+      }
+    });
+  }, [apply, runCommand, sessionId, teachGoal, teachingId]);
+
   const fittedFrameStyle = useMemo(() => {
     if (!showStage || !preserveAspect) return undefined;
     if (stageDims.width > 0 && stageDims.height > 0 && srcW > 0 && srcH > 0) {
-      const pad = viewportMode !== "fit" || aspectMismatch ? 16 : 8;
+      const pad = viewportMode === "native" || (isExternalView && viewportMode === "fit") ? 0 : viewportMode !== "fit" || aspectMismatch ? 16 : 8;
       const scale = Math.min(Math.max(160, stageDims.width - pad) / srcW, Math.max(120, stageDims.height - pad) / srcH);
       return { width: `${Math.max(1, Math.floor(srcW * scale))}px`, height: `${Math.max(1, Math.floor(srcH * scale))}px` };
     }
     return { aspectRatio: `${srcW} / ${srcH}`, height: viewportMode === "mobile" ? "calc(100% - 16px)" : undefined, width: viewportMode === "desktop" ? "calc(100% - 16px)" : "100%" };
-  }, [showStage, preserveAspect, viewportMode, aspectMismatch, srcW, srcH, stageDims.width, stageDims.height]);
+  }, [showStage, preserveAspect, isExternalView, viewportMode, aspectMismatch, srcW, srcH, stageDims.width, stageDims.height]);
+
+  useEffect(() => {
+    if (connection !== "Connected" || !hasVisualBinding || windowMode || viewportMode === "native") return;
+    syncLayoutNow(true);
+  }, [connection, bindingId, hasVisualBinding, activeTabKey, windowMode, viewportMode, syncLayoutNow]);
+
+  useEffect(() => {
+    if (!isExternalView || isAppleScript) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (lastSentLayoutRef.current != null) sendNativeLayout(true);
+      } else if (document.visibilityState === "visible" && !windowMode && viewportModeRef.current !== "native") {
+        syncLayoutNow(true);
+      }
+    };
+    const onPageHide = () => { if (lastSentLayoutRef.current != null) sendNativeLayout(true); };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      if (lastSentLayoutRef.current != null) sendNativeLayout(true);
+    };
+  }, [isExternalView, isAppleScript, windowMode, sendNativeLayout, syncLayoutNow]);
 
   return (
     <section aria-label="Live browser" className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg)]">
@@ -1079,7 +1162,14 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
             className="w-0 min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text)] outline-none placeholder:text-[var(--text-muted)] disabled:text-[var(--text-secondary)]" />
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {taken ? (
+          {!isAppleScript && !teachingActive && !agentWorking && connection === "Connected" && (state.connected === true || hasVisualBinding) && (
+            <button type="button" disabled={busy} aria-label="Teach skill" title="Watch-me-once: demonstrate a workflow to save as a reusable skill (typed values & passwords are never recorded)"
+              onClick={() => void command("teach", { action: "start" })}
+              className="inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text)] transition hover:bg-[var(--surface-hover)] disabled:opacity-40">
+              <Circle size={9} className="fill-[var(--danger)] text-[var(--danger)]" />Teach
+            </button>
+          )}
+          {taken && !teachingActive ? (
             <Popover.Root open={needsTabChoiceOnReturn && handBackPickerOpen} onOpenChange={setHandBackPickerOpen}>
               <Popover.Trigger asChild>
                 <button type="button" disabled={busy} onClick={(e) => { if (!needsTabChoiceOnReturn) { e.preventDefault(); void handleReturnControl(); } }}
@@ -1103,7 +1193,12 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
                 {supportsViewportPresets && (
                   <>
                     <p className="px-2 py-1 text-xs text-[var(--text-muted)]">Viewport</p>
-                    {([["fit", "Fit Panel", Maximize2], ["desktop", VIEWPORT_PRESETS.desktop.label, Monitor], ["mobile", VIEWPORT_PRESETS.mobile.label, Smartphone]] as const).map(([id, label, Icon]) => (
+                    {([
+                      ["fit", "Fit Panel", Maximize2],
+                      ...(isExternalView ? ([["native", "Native window", ExternalLink]] as const) : []),
+                      ["desktop", VIEWPORT_PRESETS.desktop.label, Monitor],
+                      ["mobile", VIEWPORT_PRESETS.mobile.label, Smartphone],
+                    ] as const).map(([id, label, Icon]) => (
                       <LiveOption key={id} selected={viewportMode === id} onClick={() => selectViewportMode(id)}><Icon size={13} />{label}</LiveOption>
                     ))}
                   </>
@@ -1126,6 +1221,36 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
       </form>
 
       {isLoading && <div aria-label="Page loading" className="relative h-0.5 w-full shrink-0 overflow-hidden bg-[var(--accent-soft)]"><div className="kageha-loading-bar h-full w-1/3 rounded-full bg-[var(--accent)]" /></div>}
+      {teachingActive && (
+        <div role="status" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--danger)]/25 bg-[var(--danger-soft)] px-3 py-1.5 text-xs text-[var(--text)]">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--danger)]" />
+            <span className="font-medium">
+              {teachingSteps > 0 ? `Teaching · ${teachingSteps} ${teachingSteps === 1 ? "step" : "steps"}` : "Teaching · click & interact below"}
+              {teachingRedacted > 0 ? ` · ${teachingRedacted} redacted` : ""}
+              {teachingTruncated ? " · cap reached" : ""}
+            </span>
+            <span className="hidden text-[11px] text-[var(--text-muted)] xl:inline">· passwords &amp; typed values never recorded</span>
+          </div>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-1.5">
+            <input type="text" aria-label="Teaching goal" value={teachGoal} onChange={(e) => setTeachGoal(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !busy) { e.preventDefault(); void handleFinishTeach(); } }}
+              placeholder="Skill goal (optional)…"
+              className="h-6 min-w-[140px] flex-1 max-w-56 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-xs text-[var(--text)] outline-none focus:border-[var(--accent)]" />
+            <button type="button" disabled={busy} onClick={() => void handleFinishTeach()}
+              className="h-6 shrink-0 rounded-md bg-[var(--accent)] px-2.5 text-xs font-medium text-[var(--bg)] transition hover:brightness-110 disabled:opacity-40">
+              Finish &amp; Save Skill
+            </button>
+            <button type="button" disabled={busy} onClick={() => {
+              setTeachGoal("");
+              void command("teach", { action: "cancel", controlGeneration: stateRef.current.controlGeneration, ...(teachingId ? { teachingId } : {}) });
+            }}
+              className="h-6 shrink-0 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-40">
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       <input ref={fileChooserInputRef} type="file" multiple={Boolean(fileChooser?.multiple)} className="hidden" onChange={(e) => void handleFileChooserChange(e)} />
       {fileChooser && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--accent)]/25 bg-[var(--accent-soft)] px-3 py-1.5 text-xs text-[var(--text)]">
@@ -1153,7 +1278,7 @@ function BrowserStage({ sessionId, handoff }: { sessionId: string; handoff: Reco
       <div ref={stageRef} data-testid="browser-stage"
         className={`relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden ${preserveAspect ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg)]"} ${agentWorking ? "ring-2 ring-inset ring-[var(--accent)]/60" : taken ? "ring-1 ring-inset ring-[var(--accent)]/35" : ""}`}>
         <PreviewFrame cursor={agentCursor} taken={taken} width={fallbackCursorW} height={fallbackCursorH}
-          className={`${!showStage ? "hidden" : !preserveAspect ? "relative h-full w-full overflow-hidden" : "relative max-h-full max-w-full overflow-hidden rounded-lg border border-[var(--border-strong)] bg-white shadow-md"} focus-within:ring-2 focus-within:ring-inset focus-within:ring-[var(--accent)]/70 ${stageDisconnected ? "opacity-45 pointer-events-none" : ""}`}
+          className={`${!showStage ? "hidden" : !preserveAspect ? "relative h-full w-full overflow-hidden" : viewportMode === "native" || (isExternalView && viewportMode === "fit") ? "relative max-h-full max-w-full overflow-hidden bg-white" : "relative max-h-full max-w-full overflow-hidden rounded-lg border border-[var(--border-strong)] bg-white shadow-md"} focus-within:ring-2 focus-within:ring-inset focus-within:ring-[var(--accent)]/70 ${stageDisconnected ? "opacity-45 pointer-events-none" : ""}`}
           style={fittedFrameStyle}>
           <textarea ref={imeRef} aria-hidden="true" tabIndex={-1} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
             className="pointer-events-none absolute top-0 left-0 h-px w-px resize-none opacity-0"

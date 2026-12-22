@@ -19,6 +19,8 @@ pub(crate) struct Provider {
     pub reasoning_effort: Option<String>,
     /// Reasoning efforts advertised by this model (used to clamp effort on fallback).
     pub supported_reasoning_efforts: Vec<String>,
+    /// Optional provider-configured HTTP header name for stable per-conversation session IDs.
+    pub session_header: Option<String>,
 }
 impl Provider {
     pub(crate) fn same_route(&self, other: &Self) -> bool {
@@ -26,6 +28,7 @@ impl Provider {
             && self.url == other.url
             && self.model == other.model
             && self.key == other.key
+            && self.session_header == other.session_header
             && self.source.as_ref().map(|s| s.id.as_str())
                 == other.source.as_ref().map(|s| s.id.as_str())
     }
@@ -36,6 +39,7 @@ impl Provider {
             model: self.model.clone(),
             protocol: self.protocol.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
+            session_header: self.session_header.clone(),
         }
         .validate()
     }
@@ -351,37 +355,44 @@ pub(crate) fn uses_named_connection(provider: &Provider) -> bool {
         || (provider.protocol == "codex_app_server" && provider.url != "codex://local")
 }
 
-fn merge_catalog_request_capabilities(db: &rusqlite::Connection, id: &str, record: &mut Value) -> ApiResult<()> {
-    let needs_efforts = record["request_capabilities"]["reasoning_efforts"]
-        .as_array()
-        .is_none_or(|a| a.is_empty());
-    if record.get("request_capabilities").is_some() && !needs_efforts {
-        return Ok(());
-    }
+fn merge_catalog_defaults(db: &rusqlite::Connection, id: &str, record: &mut Value, catalogs: Option<&[Value]>) -> ApiResult<()> {
+    let needs_caps = record.get("request_capabilities").is_none()
+        || record["request_capabilities"]["reasoning_efforts"].as_array().is_none_or(|a| a.is_empty());
+    let needs_hdr = record["session_header"].is_null();
+    if !needs_caps && !needs_hdr { return Ok(()); }
     let catalog_id = connections::base_model_id(id).unwrap_or(id);
-    let catalog = match store::get(db, "catalog-model", catalog_id).map_err(db_error)? {
-        Some(c) if c["model"] == record["model"] && c["request_capabilities"].is_object() => Some(c),
-        _ if record["protocol"] == "codex_app_server" => store::list(db, "catalog-model")
-            .map_err(db_error)?
-            .into_iter()
-            .find(|c| {
-                c["protocol"] == "codex_app_server"
-                    && c["model"] == record["model"]
-                    && c["request_capabilities"].is_object()
-            }),
-        _ => None,
+    let by_id = match catalogs {
+        Some(list) => list.iter().find(|c| c["id"] == catalog_id).cloned(),
+        None => store::get(db, "catalog-model", catalog_id).map_err(db_error)?,
     };
-    if let Some(catalog) = catalog {
-        if !record["request_capabilities"].is_object() {
-            record["request_capabilities"] = catalog["request_capabilities"].clone();
-        } else if let (Some(dst), Some(src)) = (
-            record["request_capabilities"].as_object_mut(),
-            catalog["request_capabilities"].as_object(),
-        ) {
-            for (k, v) in src {
-                dst.entry(k.clone()).or_insert_with(|| v.clone());
+    let mut loaded: Option<Vec<Value>> = None;
+    let mut find = |pred: &dyn Fn(&Value) -> bool| -> ApiResult<Option<Value>> {
+        if let Some(list) = catalogs { return Ok(list.iter().find(|c| pred(c)).cloned()); }
+        if loaded.is_none() { loaded = Some(store::list(db, "catalog-model").map_err(db_error)?); }
+        Ok(loaded.as_deref().unwrap().iter().find(|c| pred(c)).cloned())
+    };
+    if needs_caps {
+        let cap_src = match by_id.as_ref() {
+            Some(c) if c["model"] == record["model"] && c["request_capabilities"].is_object() => Some(c.clone()),
+            _ if record["protocol"] == "codex_app_server" => find(&|c| {
+                c["protocol"] == "codex_app_server" && c["model"] == record["model"] && c["request_capabilities"].is_object()
+            })?,
+            _ => None,
+        };
+        if let Some(mut c) = cap_src {
+            if !record["request_capabilities"].is_object() {
+                record["request_capabilities"] = c["request_capabilities"].take();
+            } else if let (Some(dst), Some(src)) = (record["request_capabilities"].as_object_mut(), c["request_capabilities"].as_object()) {
+                for (k, v) in src { dst.entry(k.clone()).or_insert_with(|| v.clone()); }
             }
         }
+    }
+    if needs_hdr {
+        let same = |c: &Value| c["session_header"].as_str().is_some_and(|s| !s.is_empty())
+            && c["provider"] == record["provider"] && c["protocol"] == record["protocol"]
+            && c["base_url"].as_str().map(|s| s.trim_end_matches('/')) == record["base_url"].as_str().map(|s| s.trim_end_matches('/'));
+        let src = match by_id.filter(&same) { Some(c) => Some(c), None => find(&same)? };
+        if let Some(c) = src { record["session_header"] = c["session_header"].clone(); }
     }
     Ok(())
 }
@@ -455,7 +466,7 @@ pub(crate) fn model_record(db: &rusqlite::Connection, id: &str) -> ApiResult<Opt
         store::get(db, "model", id).map_err(db_error)?
     };
     if let Some(ref mut rec) = record {
-        merge_catalog_request_capabilities(db, id, rec)?;
+        merge_catalog_defaults(db, id, rec, None)?;
     }
     Ok(record)
 }
@@ -524,6 +535,7 @@ fn endpoint_ready_with_key(
         context_window: None,
         reasoning_effort: None,
         supported_reasoning_efforts: Vec::new(),
+        session_header: model["session_header"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
     })
     .validate()
     .is_err()
@@ -646,9 +658,10 @@ fn base_model_inventory_mode(
     let (mut rows, codex_ids) = codex_catalog(&*db.lock().map_err(db_error)?, &codex.models)?;
     {
         let connection = db.lock().map_err(db_error)?;
+        let catalogs = store::list(&connection, "catalog-model").map_err(db_error)?;
         for row in &mut rows {
             if let Some(id) = row["id"].as_str().map(str::to_owned) {
-                merge_catalog_request_capabilities(&connection, &id, row)?;
+                merge_catalog_defaults(&connection, &id, row, Some(&catalogs))?;
             }
         }
     }
@@ -833,6 +846,7 @@ fn configure_model_with_id(
             context_window: model_context_window(&model),
             reasoning_effort: None,
             supported_reasoning_efforts: extract_reasoning_efforts(&model),
+            session_header: None,
         }));
     }
     let protocol = model["protocol"].as_str().unwrap_or("openai_compat");
@@ -878,6 +892,7 @@ fn configure_model_with_id(
         context_window: model_context_window(&model),
         reasoning_effort: None,
         supported_reasoning_efforts: extract_reasoning_efforts(&model),
+        session_header: model["session_header"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
     }))
 }
 /// The `context_window` of a configured model, from its `models.yaml` entry. `None` when the
@@ -935,7 +950,7 @@ pub(crate) fn list_models_fast(db: &Database) -> ApiResult<Value> {
 fn public_model(mut row: Value) -> Value {
     let default_harness = kageha_models::catalog::default_harness(&row);
     if let Some(fields) = row.as_object_mut() {
-        for key in ["base_url", "api_key_env", "oauth_id"] {
+        for key in ["base_url", "api_key_env", "oauth_id", "session_header"] {
             fields.remove(key);
         }
         fields.insert("default_harness".into(), json!(default_harness));
@@ -1522,6 +1537,14 @@ fn operation(db: &Database, workspace: &std::path::Path, path: &str, method: &Me
                 definition["request_capabilities"] = if v.is_null() { Value::Null } else {
                     let efforts = parse_reasoning_efforts(v)?;
                     if efforts.is_empty() { Value::Null } else { json!({"reasoning_efforts": efforts}) }
+                };
+            }
+            if let Some(v) = item.get("session_header").or_else(|| payload.get("session_header")) {
+                definition["session_header"] = if v.is_null() { json!("") } else {
+                    let s = v.as_str().map(str::trim)
+                        .filter(|s| s.is_empty() || kageha_models::valid_session_header(s))
+                        .ok_or((400, "Invalid session_header name".into()))?;
+                    json!(s)
                 };
             }
             definitions.push(definition);
@@ -2597,6 +2620,24 @@ mod tests {
         }
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert!(!rt.block_on(async { off_reactor(|| tokio::runtime::Handle::try_current().is_ok()).unwrap() }));
+    }
+
+    #[test]
+    fn session_header_inherits_from_catalog_and_respects_explicit_opt_out() {
+        let db = crate::agent_host::DatabaseState::open(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let catalog = kageha_models::catalog::Catalog {
+            models: vec![json!({"id":"gw/a","provider":"gw","model":"a","protocol":"openai_compat","base_url":"https://gw.example.test/v1","session_header":"X-Gw-Session"})],
+            roles: json!({}),
+        };
+        let connect = |body| operation(&db, std::path::Path::new("."), "/api/provider-setup/connect", &Method::Post, body);
+        connect(json!({"provider":"gw","base_url":"https://gw.example.test/v1/","model":"discovered"})).unwrap();
+        connect(json!({"provider":"gw","base_url":"https://other.example.test/v1","model":"other"})).unwrap();
+        connect(json!({"provider":"gw","base_url":"https://gw.example.test/v1","model":"optout","session_header":null})).unwrap();
+        assert_eq!(connect(json!({"provider":"gw","base_url":"https://gw.example.test/v1","model":"bad","session_header":"Authorization"})).unwrap_err().0, 400);
+        sync_catalog(&db.lock().unwrap(), &catalog).unwrap();
+        assert_eq!(routable(&db, "gw/discovered", "default").unwrap().session_header.as_deref(), Some("X-Gw-Session"));
+        assert_eq!(routable(&db, "gw/other", "default").unwrap().session_header, None);
+        assert_eq!(routable(&db, "gw/optout", "default").unwrap().session_header, None);
     }
 }
 

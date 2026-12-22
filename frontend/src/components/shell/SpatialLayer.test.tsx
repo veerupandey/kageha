@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { SpatialLayer, formatSpatialPrefix, parseSpatialPrefix } from "./SpatialLayer";
 import { Composer } from "../chat/Composer";
 import { useAppStore } from "../../store/appStore";
+import { api } from "../../lib/api";
 import { makeRun, mockRect } from "../../testHelpers";
 
 const ptr = (x: number, y: number, opts: Partial<PointerEventInit> = {}) => ({
@@ -157,5 +158,39 @@ describe("SpatialLayer (Point + Link + Echo)", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send steer" })); });
     expect(steerMessage).toHaveBeenLastCalledWith(expect.stringContaining('I\'m pointing at Canvas block `card_a` ("Revenue KPI").\n\nUse Q4 instead'), expect.any(Object));
     expect(useAppStore.getState().spatialTargets).toHaveLength(0);
+  });
+
+  it("captures an OS desktop window via Point -> Desktop, pins its crop thumbnail, and round-trips desktop prefix", async () => {
+    const capSpy = vi.spyOn(api, "captureDesktopPoint").mockResolvedValueOnce({
+      ok: true,
+      cancelled: false,
+      capture: {
+        id: "dp_88",
+        window_id: 88,
+        app: "Chrome",
+        title: "Pricing Table",
+        rect: [10, 20, 640, 400],
+        preview_url: "/api/sessions/s1/files/content?path=inputs/desktop-point-1.png",
+        attachment: { id: "att1", name: "desktop-point-1.png", path: "inputs/desktop-point-1.png", size: 1200, mime_type: "image/png" },
+      },
+    });
+    useAppStore.setState({ activeSessionId: "s1", composerDrafts: {}, runsById: {}, spatialArmed: true });
+    render(<div><Composer /><SpatialLayer /></div>);
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Desktop/i })); });
+    expect(capSpy).toHaveBeenCalledWith("s1");
+
+    const targets = useAppStore.getState().spatialTargets;
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toMatchObject({ kind: "desktop", id: "dp_88", windowId: 88, app: "Chrome", title: "Pricing Table" });
+    expect(useAppStore.getState().composerDrafts.s1?.attachments).toHaveLength(1);
+    expect(screen.getByTestId("spatial-chip").querySelector("img")?.getAttribute("src")).toContain("desktop-point-1.png");
+
+    const formatted = formatSpatialPrefix(targets);
+    expect(formatted).toContain('Desktop window `Chrome` ("Pricing Table", window_id=88, rect=10,20,640x400, capture=`inputs/desktop-point-1.png`)');
+    expect(parseSpatialPrefix(`${formatted}\n\nHighlight the cheapest tier`)).toEqual({
+      refs: [{ kind: "desktop", id: "Chrome", label: "Chrome · Pricing Table" }],
+      body: "Highlight the cheapest tier",
+    });
   });
 });

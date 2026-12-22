@@ -10,6 +10,7 @@ pub struct Output {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub bytes: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 impl std::fmt::Debug for Output {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,40 +75,48 @@ pub fn run(
     control: &Control<'_>,
     limit: usize,
 ) -> io::Result<Output> {
-    let bounded = Control {
-        cancelled: control.cancelled,
-        deadline: Some(
-            control
-                .deadline
-                .unwrap_or(std::time::Instant::now() + Duration::from_secs(120)),
-        ),
-    };
+    run_with_stderr(command, input, control, limit, 0)
+}
+
+/// Execute a command with concurrent nonblocking stdin/stdout/stderr draining and `poll(2)` waiting.
+/// When `stderr_limit == 0`, stderr is routed to `/dev/null`. When `> 0`, stderr is drained fully
+/// to prevent pipe deadlock while retaining at most `stderr_limit` bytes.
+pub fn run_with_stderr(
+    command: &mut Command,
+    input: Vec<u8>,
+    control: &Control<'_>,
+    limit: usize,
+    stderr_limit: usize,
+) -> io::Result<Output> {
+    let deadline = control
+        .deadline
+        .unwrap_or_else(|| std::time::Instant::now() + Duration::from_secs(120));
+    let bounded = Control { cancelled: control.cancelled, deadline: Some(deadline) };
     let control = &bounded;
     control.check()?;
-    if input.len() > 64 * 1024 * 1024 || limit > 64 * 1024 * 1024 {
-        return Err(io::Error::other(
-            "Subprocess input/output exceeds 64 MiB limit",
-        ));
+    if input.len() > 64 * 1024 * 1024 || limit > 64 * 1024 * 1024 || stderr_limit > 16 * 1024 * 1024 {
+        return Err(io::Error::other("Subprocess input/output exceeds limit"));
     }
     command
         .env_remove("KAGEHA_API_KEY")
         .env_remove("KAGEHA_SERVER_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if stderr_limit > 0 { Stdio::piped() } else { Stdio::null() })
         .process_group(0);
-    let mut owned = OwnedChild {
-        child: command.spawn()?,
-        reaped: false,
-    };
-    let mut stdin = Some(owned.child.stdin.take().unwrap());
+    let mut owned = OwnedChild { child: command.spawn()?, reaped: false };
+    let mut stdin = owned.child.stdin.take();
     let mut stdout = owned.child.stdout.take().unwrap();
-    nonblocking(stdin.as_ref().unwrap())?;
+    let mut stderr_pipe = owned.child.stderr.take();
+    if let Some(ref s) = stdin { nonblocking(s)?; }
     nonblocking(&stdout)?;
+    if let Some(ref e) = stderr_pipe { nonblocking(e)?; }
     let mut offset = 0;
     let mut bytes = Vec::new();
+    let mut stderr = Vec::new();
     let mut buffer = [0; 16384];
     let mut eof = false;
+    let mut stderr_eof = stderr_pipe.is_none();
     let mut success = None;
     let mut exit_code = None;
     loop {
@@ -118,25 +127,16 @@ pub fn run(
                 stdin = None;
             } else {
                 match pipe.write(&input[offset..input.len().min(offset + 16384)]) {
-                    Ok(n) => {
-                        offset += n;
-                        progress = n > 0;
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {
-                        stdin = None;
-                    }
+                    Ok(n) => { offset += n; progress = n > 0; }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => { stdin = None; }
                     Err(e) => return Err(e),
                 }
             }
         }
         if !eof {
             match stdout.read(&mut buffer) {
-                Ok(0) => eof = true,
+                Ok(0) => { eof = true; progress = true; }
                 Ok(n) => {
                     if bytes.len() + n > limit {
                         return Err(io::Error::other("Native output exceeds limit"));
@@ -144,30 +144,59 @@ pub fn run(
                     bytes.extend_from_slice(&buffer[..n]);
                     progress = true;
                 }
-                Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted) => {}
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e),
             }
         }
-        if success.is_none() && owned.exited()? {
-            // Keep the unreaped leader as the process-group identity until descendants are stopped.
-            unsafe {
-                libc::kill(-(owned.child.id() as i32), libc::SIGKILL);
+        if !stderr_eof {
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => { stderr_eof = true; progress = true; }
+                    Ok(n) => {
+                        let keep = stderr_limit.saturating_sub(stderr.len()).min(n);
+                        if keep > 0 { stderr.extend_from_slice(&buffer[..keep]); }
+                        progress = true;
+                    }
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                    Err(e) => return Err(e),
+                }
             }
+        }
+        if success.is_none() && owned.exited()? {
+            unsafe { libc::kill(-(owned.child.id() as i32), libc::SIGKILL); }
             let status = owned.child.wait()?;
             owned.reaped = true;
             success = Some(status.success());
             exit_code = status.code();
             stdin = None;
+            progress = true;
         }
-        if eof && success.is_some() {
-            return Ok(Output {
-                success: success.unwrap(),
-                exit_code,
-                bytes,
-            });
+        if eof && stderr_eof && success.is_some() {
+            return Ok(Output { success: success.unwrap(), exit_code, bytes, stderr });
         }
         if !progress {
-            std::thread::sleep(Duration::from_millis(5));
+            let mut fds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 3];
+            let mut nfds = 0usize;
+            if let Some(ref s) = stdin {
+                fds[nfds] = libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                nfds += 1;
+            }
+            if !eof {
+                fds[nfds] = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                nfds += 1;
+            }
+            if !stderr_eof {
+                if let Some(ref e) = stderr_pipe {
+                    fds[nfds] = libc::pollfd { fd: e.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    nfds += 1;
+                }
+            }
+            let rem_ms = deadline.saturating_duration_since(std::time::Instant::now()).as_millis().min(20) as i32;
+            if nfds > 0 {
+                unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, rem_ms.max(1)); }
+            } else {
+                std::thread::sleep(Duration::from_millis((rem_ms.max(1) as u64).min(5)));
+            }
         }
     }
 }

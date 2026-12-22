@@ -68,7 +68,7 @@ Detect your operating system and architecture, download and SHA-256 verify the
 matching Kageha release, install it cleanly, and check local readiness.
 
 Options:
-  -v, --version TAG      Install a specific release tag (e.g. v0.2.0)
+  -v, --version TAG      Install a specific release tag (e.g. v0.3.1)
       --prerelease       Include prereleases when resolving the latest version
       --repo OWNER/REPO  GitHub repository (default: veerupandey/kageha)
       --install-dir DIR  Install location for release bundles

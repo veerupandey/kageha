@@ -131,8 +131,12 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
            missed INTEGER NOT NULL DEFAULT 0, reason TEXT, delivery TEXT NOT NULL,
            poll_after INTEGER NOT NULL DEFAULT 0, prepare_after INTEGER NOT NULL DEFAULT 0,
            channel TEXT NOT NULL DEFAULT 'imessage', continued_request TEXT,
+           priority TEXT NOT NULL DEFAULT 'normal',
            PRIMARY KEY(schedule_id,due));
          CREATE INDEX IF NOT EXISTS ui_schedule_delivery ON ui_schedule_runs(delivery,poll_after);
+         CREATE INDEX IF NOT EXISTS ui_schedule_relay ON ui_schedule_runs(poll_after,due)
+           WHERE binding IS NOT NULL AND delivery NOT IN ('sent','delivered','failed','silent');
+         CREATE INDEX IF NOT EXISTS ui_schedule_runs_due_sched ON ui_schedule_runs(due,schedule_id);
          CREATE TABLE IF NOT EXISTS ui_schedule_receipts(
            id TEXT PRIMARY KEY, arguments TEXT NOT NULL, result TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS ui_notifications(
@@ -177,6 +181,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     for (table, col, ddl) in [
         ("ui_schedule_runs", "channel", "TEXT NOT NULL DEFAULT 'imessage'"),
         ("ui_schedule_runs", "continued_request", "TEXT"),
+        ("ui_schedule_runs", "priority", "TEXT NOT NULL DEFAULT 'normal'"),
         ("ui_notifications", "snoozed_schedule_id", "TEXT"),
         ("ui_responsibilities", "checkpoint_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("ui_monitor_cursors", "last_checked_at", "INTEGER"),
@@ -184,14 +189,7 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         ("ui_monitor_cursors", "last_error", "TEXT"),
         ("ui_monitor_cursors", "last_result", "TEXT"),
     ] {
-        let exists: bool = db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
-            [col],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {ddl}"), [])?;
-        }
+        crate::ui_channel_handoff::ensure_column(db, table, col, ddl)?;
     }
     Ok(())
 }
@@ -239,6 +237,22 @@ pub(crate) fn continue_email_result(
             params![next_request,timestamp(),session,turn],
         ).map_err(db_error)?;
     }
+    Ok(())
+}
+
+/// Link recovered continuations on reflex occurrences so notifications, inbox, and concurrency fencing track them.
+pub(crate) fn continue_reflex_result(db: &Connection, session: &str, previous_request: &str, next_request: &str) -> ApiResult<()> {
+    if !session.starts_with("scheduled-") { return Ok(()); }
+    let turn: Option<String> = db.query_row(
+        "UPDATE ui_schedule_runs SET continued_request=?3, reason=NULL, poll_after=?4,
+                delivery=CASE WHEN channel='chat' THEN 'chat' ELSE 'pending' END
+         WHERE session=?1 AND COALESCE(continued_request,request)=?2 AND schedule_id LIKE 'reflex-%' AND missed=0
+         RETURNING turn",
+        params![session, previous_request, next_request, timestamp()], |r| r.get(0),
+    ).optional().map_err(db_error)?;
+    let Some(turn) = turn else { return Ok(()); };
+    let _ = db.execute("DELETE FROM ui_notifications WHERE id=?1 AND status='failed'", [&turn]);
+    let _ = db.execute("UPDATE ui_reflex_state SET active_turn_id=?1 WHERE last_session_id=?2", params![turn, session]);
     Ok(())
 }
 
@@ -339,11 +353,13 @@ fn describe(db: &Connection, current: &Schedule, job: &Job) -> Value {
 }
 
 fn last_run_summary(db: &Connection, id: &str) -> ApiResult<Option<Value>> {
-    let row = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT r.due_local,r.session,r.missed,r.reason,r.delivery,n.status
          FROM ui_schedule_runs r LEFT JOIN native_chat_turns n
          ON n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request)
          WHERE r.schedule_id=? ORDER BY r.due DESC LIMIT 1",
+    ).map_err(db_error)?;
+    let row = stmt.query_row(
         [id],
         |r| {
             let missed = r.get::<_, bool>(2)?;
@@ -1037,33 +1053,19 @@ pub(crate) fn handle_notifications(mut request: Request, db: &Database, path: &s
 }
 
 fn record_notification(
-    tx: &Connection,
-    id: &str,
-    schedule_id: Option<&str>,
-    kind: &str,
-    title: &str,
-    body: &str,
-    origin_session_id: &str,
-    session_id: Option<&str>,
-    status: &str,
-    priority: &str,
-    created_at: i64,
+    tx: &Connection, id: &str, schedule_id: Option<&str>, kind: &str, title: &str, body: &str,
+    origin_session_id: &str, session_id: Option<&str>, status: &str, priority: &str, created_at: i64,
 ) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO ui_notifications
          (id,schedule_id,kind,title,body,origin_session_id,session_id,status,priority,created_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)",
         params![id, schedule_id, kind, title, body, origin_session_id, session_id, status, priority, created_at],
-    )?;
-    Ok(())
+    ).map(|_| ())
 }
 
 pub(crate) fn is_scheduled(db: &Connection, chat: &str) -> rusqlite::Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ui_schedule_runs WHERE session=?)",
-        [chat],
-        |row| row.get(0),
-    )
+    db.query_row("SELECT EXISTS(SELECT 1 FROM ui_schedule_runs WHERE session=?)", [chat], |row| row.get(0))
 }
 
 struct Occurrence {
@@ -1073,15 +1075,8 @@ struct Occurrence {
 }
 
 fn occurrence(id: &str, due: i64) -> Occurrence {
-    let hash = webui::turn_id(id, &due.to_string());
-    let session = format!("scheduled-{hash}");
-    let request = session.clone();
-    let turn = webui::turn_id(&session, &request);
-    Occurrence {
-        session,
-        request,
-        turn,
-    }
+    let session = format!("scheduled-{}", webui::turn_id(id, &due.to_string()));
+    Occurrence { turn: webui::turn_id(&session, &session), request: session.clone(), session }
 }
 
 fn snooze(c: &mut Connection, id: &str, minutes: i64, now: i64) -> ApiResult<Value> {
@@ -1329,13 +1324,7 @@ fn settle_due(db: &Database, workspace: &Path, id: &str, now: i64) -> ApiResult<
     if job.kind == ScheduleKind::Reminder {
         record_reminder(&tx, id, &run.turn, &job, now, missed)?;
     } else if let Some(agent) = agent {
-        let running: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM native_chat_turns WHERE status='running'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
+        let running: i64 = tx.query_row(COUNT_RUNNING, [], |row| row.get(0)).map_err(db_error)?;
         let ready = agent.and_then(|resolved| {
             if running >= 32 {
                 return Err("The backend is busy".to_owned());
@@ -1426,49 +1415,122 @@ fn run_one_off(
     Ok(Some(run.turn))
 }
 
-fn is_silent_schedule_outcome(trimmed: &str) -> bool {
-    if trimmed.is_empty() {
-        return true;
-    }
-    let upper = trimmed.to_ascii_uppercase();
-    upper == "SILENT_OK" || upper == "NO_UPDATE_NEEDED" || upper == "[SILENT]"
+// Match the `native_chat_running` partial index while counting only running turns toward the cap.
+const COUNT_RUNNING: &str = "SELECT COUNT(*) FILTER (WHERE status='running') FROM native_chat_turns WHERE status IN ('running','waiting_for_unlock')";
+
+pub(crate) struct ReflexAdmission {
+    pub trigger_id: String,
+    pub name: String,
+    pub origin_session: String,
+    pub instruction: String,
+    pub due: i64,
+    pub telegram: bool,
+    pub priority: String,
 }
 
+/// Atomically admit one Event Reflex occurrence through the native scheduled-task pipeline.
+pub(crate) fn admit_reflex_occurrence<F>(db: &Database, workspace: &Path, req: &ReflexAdmission, pre_commit_fence: F) -> ApiResult<Option<String>>
+where
+    F: FnOnce(&Connection, &str, &str) -> ApiResult<bool>,
+{
+    let schedule_id = format!("reflex-{}", req.trigger_id);
+    let run = occurrence(&schedule_id, req.due);
+    let due_local = chrono::DateTime::from_timestamp(req.due, 0).map_or_else(|| req.due.to_string(), |d| d.to_rfc3339());
+    let persona_id = db.lock().map_err(db_error)
+        .and_then(|c| crate::ui_store::get(&c, "session-persona", &req.origin_session).map_err(db_error))?
+        .and_then(|v| v["id"].as_str().map(str::to_owned)).unwrap_or_else(|| "main".into());
+    let persona = crate::ui_agents::agent(db, &persona_id).or_else(|_| crate::ui_agents::agent(db, "main"))?;
+    let telegram_binding = req.telegram.then(|| crate::native_channels::scheduled_telegram_binding(db).ok()).flatten();
+    let delivery_kind = if telegram_binding.is_some() { Delivery::Telegram } else { Delivery::Chat };
+    let job = Job {
+        name: format!("Reflex: {}", req.name), instruction: req.instruction.clone(), kind: ScheduleKind::Task,
+        timing: Timing { cadence: Cadence::Once, timezone: "UTC".into(), time: "00:00".into(), start_date: None },
+        delivery: delivery_kind, inline_report: false, media_followup: false, required_attachments: vec![],
+        exact_attachments: false, knowledge_bases: vec![], capture: None, email: None, team_id: None, model: None,
+        origin_session_id: (!req.origin_session.is_empty()).then(|| req.origin_session.clone()),
+        priority: Some(req.priority.clone()),
+    };
+    let chains = scheduled_models(db, &job, &persona, true)?;
+    {
+        let mut c = db.lock().map_err(db_error)?;
+        let tx = c.transaction().map_err(db_error)?;
+        let running: i64 = tx.query_row(COUNT_RUNNING, [], |r| r.get(0)).map_err(db_error)?;
+        if crate::ui_pause::paused(&tx) || running >= 32 { return Ok(None); }
+        if !pre_commit_fence(&tx, &run.turn, &run.session)? {
+            tx.commit().map_err(db_error)?;
+            return Ok(None);
+        }
+        let knowledge = crate::ui_knowledge::resolve_scheduled(&tx, workspace, &persona, &job.knowledge_bases)
+            .map_err(|_| (409, "Knowledge source unavailable for reflex coordinator".into()))?;
+        let delivery = if telegram_binding.is_some() { "pending" } else { "chat" };
+        let priority = if req.priority == "important" { "important" } else { "normal" };
+        tx.execute(
+            "INSERT OR IGNORE INTO ui_schedule_runs(schedule_id,due,due_local,session,request,turn,name,binding,delivery,channel,priority) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            params![schedule_id, req.due, due_local, run.session, run.request, run.turn, job.name, telegram_binding, delivery, delivery_kind.channel(), priority],
+        ).map_err(db_error)?;
+        prepare_task(&tx, workspace, &job, &run, &due_local, &persona, &knowledge, None, chains, true)?;
+        tx.commit().map_err(db_error)?;
+    }
+    let _ = crate::runtime_host::get(db).and_then(|rt| rt.submit(&run.turn));
+    crate::ui_session_events::notify();
+    Ok(Some(run.turn))
+}
+
+fn is_silent_schedule_outcome(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || ["SILENT_OK", "NO_UPDATE_NEEDED", "[SILENT]"]
+            .iter()
+            .any(|marker| trimmed.eq_ignore_ascii_case(marker))
+}
+
+#[cfg(test)]
 pub(crate) fn notify_completed_runs(db: &Database, now: i64) -> ApiResult<()> {
+    notify_changed_runs(db, now, &mut None)
+}
+
+fn notify_changed_runs(db: &Database, now: i64, empty: &mut Option<(u64, i64)>) -> ApiResult<()> {
     let mut c = db.lock().map_err(db_error)?;
-    let rows = {
-        let collected = crate::ui_channel_handoff::query_rows(&c,
-            "SELECT r.turn,r.schedule_id,r.session,r.name,r.channel,r.delivery,n.status,COALESCE(n.answer,'')
+    // Both local writes and commits from other connections invalidate an empty scan.
+    let stamp = c
+        .query_row("PRAGMA main.data_version", [], |r| r.get(0))
+        .ok()
+        .map(|version| (c.total_changes(), version));
+    if stamp.is_some() && stamp == *empty {
+        return Ok(());
+    }
+    let rows: Vec<(String, String, String, String, String, String, String, String, String)> =
+        crate::ui_channel_handoff::query_rows(&c,
+            "SELECT r.turn,r.schedule_id,r.session,r.name,r.channel,r.delivery,n.status,COALESCE(n.answer,''),COALESCE(r.priority,'normal')
                  FROM ui_schedule_runs r
                  JOIN native_chat_turns n ON n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request)
-                 WHERE n.status IN ('completed','failed')
+                 WHERE (n.status IN ('completed','failed') OR (r.schedule_id LIKE 'reflex-%' AND n.status='unverified'))
                    AND r.delivery != 'silent'
                    AND NOT EXISTS (SELECT 1 FROM ui_notifications u WHERE u.id=r.turn)
                  ORDER BY r.due DESC LIMIT 16",
-            [], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })?;
-        collected
-    };
+            [],
+            |r| r.try_into(),
+        )?;
     if rows.is_empty() {
+        *empty = stamp;
         return Ok(());
     }
+    *empty = None;
     let tx = c.transaction().map_err(db_error)?;
     let mut notifications = Vec::with_capacity(rows.len());
-    for (turn, schedule_id, session, name, channel, delivery, turn_status, answer) in rows {
+    for (turn, schedule_id, session, name, channel, delivery, turn_status, answer, row_priority) in rows {
         let ok = turn_status == "completed";
         let trimmed = answer.trim();
+        let silent = ok && is_silent_schedule_outcome(trimmed);
+        let is_reflex = schedule_id.starts_with("reflex-");
+        if is_reflex {
+            let outcome = if silent { "silent" } else if ok { "completed" } else { turn_status.as_str() };
+            let _ = tx.execute(
+                "UPDATE ui_reflex_state SET active_turn_id=NULL, last_outcome=?1 WHERE active_turn_id=?2",
+                params![outcome, turn],
+            );
+        }
         // Retain explicit silent outcomes cleanly without manufacturing noisy notifications.
-        if ok && is_silent_schedule_outcome(trimmed) {
+        if silent {
             tx.execute(
                 "UPDATE ui_schedule_runs SET delivery='silent' WHERE turn=?",
                 [&turn],
@@ -1491,17 +1553,19 @@ pub(crate) fn notify_completed_runs(db: &Database, now: i64) -> ApiResult<()> {
                 .unwrap_or(0);
             if end < trimmed.len() { format!("{}…", &trimmed[..end]) } else { trimmed.to_owned() }
         };
+        let notif_kind = if is_reflex { "app_reflex" } else { "schedule_run" };
+        let notif_priority = if !ok || row_priority == "important" { "important" } else { "normal" };
         record_notification(
             &tx,
             &turn,
             Some(&schedule_id),
-            "schedule_run",
+            notif_kind,
             &name,
             &preview,
             &session,
             Some(&session),
             if ok { "success" } else { "failed" },
-            if ok { "normal" } else { "important" },
+            notif_priority,
             now,
         )
         .map_err(db_error)?;
@@ -1517,6 +1581,32 @@ pub(crate) fn notify_completed_runs(db: &Database, now: i64) -> ApiResult<()> {
     tx.commit().map_err(db_error)?;
     for (turn, session) in notifications {
         crate::ui_global_events::publish("notification", Some(&session), json!({"notification_id":turn}));
+    }
+    Ok(())
+}
+
+/// Surfaces failures that happen after a run completes (delivery) or outside runs
+/// (monitors) exactly once, so the owner hears about them without asking.
+fn notify_health_failures(db: &Database, now: i64) -> ApiResult<()> {
+    let c = db.lock().map_err(db_error)?;
+    let day = now / 86_400;
+    let failed = crate::ui_channel_handoff::query_rows(&c,
+        "SELECT schedule_id,MAX(due),session,name,channel,COALESCE(reason,'') FROM ui_schedule_runs
+         WHERE delivery='failed' AND channel!='chat' AND due>?1 GROUP BY schedule_id LIMIT 8", [now - 86_400],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
+    for (sid, session, name, channel, reason) in failed {
+        let body = format!("\"{name}\" was prepared but not delivered by {channel}. {reason}");
+        record_notification(&c, &format!("{sid}:delivery:{day}"), Some(&sid), "delivery_failed", "Delivery failed",
+            body.trim(), &session, Some(&session), "failed", "important", now).map_err(db_error)?;
+    }
+    let broken = crate::ui_channel_handoff::query_rows(&c,
+        "SELECT source_kind,account_id,last_error FROM ui_monitor_cursors
+         WHERE enabled=1 AND last_result='error' AND last_error IS NOT NULL", [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+    for (kind, account, error) in broken {
+        record_notification(&c, &format!("monerr:{kind}:{account}:{day}"), None, "monitor_error",
+            &format!("{kind} watch stopped"), &error, "owner", None, "failed", "important", now).map_err(db_error)?;
     }
     Ok(())
 }
@@ -1573,13 +1663,16 @@ fn verify_responsibility_wakeup_active(db: &Database, schedule_id: &str) -> ApiR
     Ok(valid)
 }
 
-fn tick(db: &Database, workspace: &Path, now: i64) -> ApiResult<()> {
+fn tick(db: &Database, workspace: &Path, now: i64, empty: &mut Option<(u64, i64)>) -> ApiResult<()> {
     if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
     if let Err((_, error)) = tick_monitors(db, now) {
         eprintln!("Proactive monitors: {error}");
     }
-    if let Err((_, error)) = notify_completed_runs(db, now) {
+    if let Err((_, error)) = notify_changed_runs(db, now, empty) {
         eprintln!("Scheduled notifications: {error}");
+    }
+    if let Err((_, error)) = notify_health_failures(db, now) {
+        eprintln!("Health notifications: {error}");
     }
     let ids = {
         let c = db.lock().map_err(db_error)?;
@@ -1616,37 +1709,27 @@ pub(crate) fn relay_delivery_for_test(db: &Database, now: i64) -> ApiResult<()> 
 }
 
 fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
-    if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
-    let rows = {
+    type DeliveryRow = (String, String, String, String, String, bool, Option<String>, String, i64, Option<String>, String);
+    let rows: Vec<DeliveryRow> = {
         let c = db.lock().map_err(db_error)?;
-        let rows = crate::ui_channel_handoff::query_rows(&c,
+        if crate::ui_pause::paused(&c) { return Ok(()); }
+        crate::ui_channel_handoff::query_rows(&c,
             "SELECT r.turn,r.session,r.request,r.name,r.binding,r.missed,r.reason,r.channel,
                     r.due,r.continued_request,r.delivery
              FROM ui_schedule_runs r WHERE r.binding IS NOT NULL AND r.poll_after<=?
              AND (r.channel='email')=?2
-             AND (r.delivery NOT IN ('sent','delivered','failed','uncertain','silent')
-                  OR (?2 AND r.delivery='uncertain' AND r.due>=?3))
+             AND r.delivery NOT IN ('sent','delivered','failed','silent')
+             AND (r.delivery!='uncertain' OR (?2 AND r.due>=?3))
              AND (r.missed=1
                   OR EXISTS(SELECT 1 FROM native_chat_turns n
-                            WHERE n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request))
+                            WHERE n.chat_id=r.session AND n.request_id=COALESCE(r.continued_request,r.request)
+                              AND ((?2 AND n.status NOT IN ('running','waiting_for_unlock'))
+                                   OR (NOT ?2 AND n.status IN ('completed','failed','cancelled'))))
                   OR EXISTS(SELECT 1 FROM ui_notifications u WHERE u.id=r.turn AND u.kind='reminder'))
              ORDER BY r.poll_after,r.due LIMIT 8",
-            params![now, email, now.saturating_sub(RETRY_WINDOW)], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, bool>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, String>(10)?,
-                ))
-            })?;
-        rows
+            params![now, email, now.saturating_sub(RETRY_WINDOW)],
+            |r| r.try_into(),
+        )?
     };
     for (turn, session, request, name, binding, missed, reason, channel, due, continued, prior_delivery) in rows {
     if crate::ui_pause::paused(&*db.lock().map_err(db_error)?) {return Ok(());}
@@ -1656,42 +1739,22 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
             let is_silent = {
                 let c = db.lock().map_err(db_error)?;
                 let req = continued.as_deref().unwrap_or(&request);
-                let row: Option<(String, Option<String>)> = c
-                    .query_row(
-                        "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
-                        params![session, req],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(db_error)?;
+                let row: Option<(String, Option<String>)> = c.query_row("SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
+                    params![session, req], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db_error)?;
                 let silent = matches!(row, Some((ref st, ref ans)) if st == "completed" && is_silent_schedule_outcome(ans.as_deref().unwrap_or("").trim()));
                 if silent {
-                    let _ = c.execute(
-                        "UPDATE ui_schedule_runs SET delivery='silent' WHERE turn=?",
-                        [&turn],
-                    );
+                    let _ = c.execute("UPDATE ui_schedule_runs SET delivery='silent' WHERE turn=?", [&turn]);
                 }
                 silent
             };
-            if is_silent {
-                continue;
-            }
+            if is_silent { continue; }
         }
         if email {
             if prior_delivery == "uncertain" {
                 recheck_email_delivery(db, &turn, &binding, now)?;
                 continue;
             }
-            let delivery = crate::ui_email::scheduled_delivery(
-                db,
-                &turn,
-                &session,
-                &request,
-                &name,
-                &binding,
-                missed,
-                reason.as_deref(),
-            );
+            let delivery = crate::ui_email::scheduled_delivery(db, &turn, &session, &request, &name, &binding, missed, reason.as_deref());
             let result = delivery.unwrap_or_else(|| gmail_send::scheduled_delivery(
                 db, &turn, &session, &request, &name, &binding, missed, reason.as_deref(),
             ));
@@ -1714,22 +1777,13 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
                 return Ok(Some(format!("{name}\n\n{text}")));
             }
             let req = continued.as_deref().unwrap_or(&request);
-            let row: Option<(String, Option<String>)> = c
-                .query_row(
-                    "SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
-                    params![session, req],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(db_error)?;
+            let row: Option<(String, Option<String>)> = c.query_row("SELECT status,answer FROM native_chat_turns WHERE chat_id=? AND request_id=?",
+                params![session, req], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(db_error)?;
             Ok(match row {
                 Some((st, ans)) if st == "completed" => {
                     let body = ans.unwrap_or_default();
                     if is_silent_schedule_outcome(body.trim()) {
-                        let _ = c.execute(
-                            "UPDATE ui_schedule_runs SET delivery='silent' WHERE turn=?",
-                            [&turn],
-                        );
+                        let _ = c.execute("UPDATE ui_schedule_runs SET delivery='silent' WHERE turn=?", [&turn]);
                         None
                     } else {
                         Some(format!("{name}\n\n{}", body.trim()))
@@ -1768,16 +1822,9 @@ fn relay_delivery(db: &Database, now: i64, email: bool) -> ApiResult<()> {
             Err((409, _)) => "failed",
             Err(_) => "pending",
         };
-        db.lock()
-            .map_err(db_error)?
-            .execute(
-                "UPDATE ui_schedule_runs SET delivery=?,poll_after=? WHERE turn=?",
-                params![state, now + POLL_INTERVAL, turn],
-            )
-            .map_err(db_error)?;
-        if matches!(result, Err((503, _))) {
-            break;
-        }
+        db.lock().map_err(db_error)?.execute("UPDATE ui_schedule_runs SET delivery=?,poll_after=? WHERE turn=?",
+            params![state, now + POLL_INTERVAL, turn]).map_err(db_error)?;
+        if matches!(result, Err((503, _))) { break; }
     }
     Ok(())
 }
@@ -1814,10 +1861,11 @@ pub(crate) fn start(db: Database, workspace: PathBuf) -> io::Result<()> {
                 std::thread::sleep(Duration::from_secs(2));
             })?;
     }
+    let mut empty = None;
     std::thread::Builder::new()
         .name("scheduled-jobs".into())
         .spawn(move || loop {
-            if let Err((_, error)) = tick(&db, &workspace, timestamp()) {
+            if let Err((_, error)) = tick(&db, &workspace, timestamp(), &mut empty) {
                 eprintln!("Scheduled jobs: {error}");
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -2951,6 +2999,22 @@ mod tests {
             crate::ui_email::scheduled_binding_warning(&c, &stale_binding).as_deref(),
             Some("This schedule’s Gmail pairing changed.")
         );
+    }
+
+    #[test]
+    fn health_sweep_reports_failed_delivery_and_broken_monitor_once() {
+        let c = schedule_connection(None);
+        c.execute_batch("INSERT INTO ui_schedule_runs(schedule_id,due,due_local,session,request,turn,name,delivery,channel,reason)
+             VALUES ('vocab',1700000000,'08:00','scheduled-v','scheduled-v','turn-v','Daily Vocab','failed','email','Connect and verify the selected Gmail account first.');
+             INSERT INTO ui_monitor_cursors(source_kind,account_id,enabled,cadence_secs,revision,updated_at,last_result,last_error)
+             VALUES ('email','primary',1,300,1,0,'error','OAuth grant needs reconnection');").unwrap();
+        let db = crate::agent_host::DatabaseState::open(c).unwrap();
+        for _ in 0..2 { notify_health_failures(&db, 1700000100).unwrap(); }
+        let rows = crate::ui_channel_handoff::query_rows(&db.lock().unwrap(), "SELECT id,body,priority FROM ui_notifications ORDER BY id", [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].0.starts_with("monerr:email:primary:") && rows[1].0.starts_with("vocab:delivery:"));
+        assert!(rows[1].1.contains("Connect and verify") && rows.iter().all(|r| r.2 == "important"));
     }
 
     #[test]

@@ -179,6 +179,48 @@ pub async fn read_css_cursor(
     }
 }
 
+const SENSITIVE_HINTS: &[&str] = &[
+    "password", "passcode", "one-time", "otp", "2fa", "mfa", "pin code", "cvv", "cvc",
+    "card number", "security code", "secret", "api key", "access token", "ssn", "social security",
+];
+
+/// Fail-closed normalizer for semantic click targets; suppresses labels on sensitive inputs.
+pub fn normalize_semantic_target(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let tag: String = raw["tag"].as_str()?.trim().to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(24).collect();
+    if tag.is_empty() { return None; }
+    let role: String = raw["role"].as_str().unwrap_or("").trim().to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(32).collect();
+    let raw_name = raw["name"].as_str().unwrap_or("");
+    let lower = raw_name.to_ascii_lowercase();
+    let sensitive = raw["sensitive"].as_bool().unwrap_or(false) || SENSITIVE_HINTS.iter().any(|kw| lower.contains(kw));
+    let name: String = if sensitive { String::new() } else { raw_name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(256).collect() };
+    Some(json!({"tag": tag, "role": role, "name": name, "sensitive": sensitive}))
+}
+
+/// Sample the clicked UI target in the isolated world when teaching mode is active.
+/// Pierces open shadow roots (<= 8 levels), skips cross-origin iframes, never reads `value` or `innerHTML`.
+pub async fn read_semantic_target(cdp: &mut Cdp, session: &str, context: u64, x: f64, y: f64) -> Option<serde_json::Value> {
+    if !x.is_finite() || !y.is_finite() { return None; }
+    let expr = format!(
+        r#"(() => {{
+  let el = document.elementFromPoint({x},{y});
+  for (let d = 0; d < 8 && el?.shadowRoot; d++) {{ const i = el.shadowRoot.elementFromPoint({x},{y}); if (!i || i === el) break; el = i; }}
+  if (!el) return null;
+  const h = el.closest?.('button,a[href],input,select,textarea,label,[role]') || el, tag = (h.tagName || '').toLowerCase();
+  if (tag === 'iframe') return {{ tag, role: 'iframe', name: '', sensitive: false }};
+  const type = (h.getAttribute?.('type') || '').toLowerCase(), ac = (h.getAttribute?.('autocomplete') || '').toLowerCase();
+  const role = h.getAttribute?.('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'input' ? (type || 'textbox') : tag);
+  const aria = h.getAttribute?.('aria-label') || '', ph = h.getAttribute?.('placeholder') || '', lbl = h.labels?.[0]?.textContent || '';
+  const hint = [type, ac, h.name || '', h.id || '', aria, ph, lbl].join(' ').toLowerCase();
+  const sensitive = type === 'password' || /(password|one-time-code|^cc-|cc-number|cc-csc|cc-exp)/.test(ac)
+    || /(password|passcode|otp|one[-_ ]?time|pin\b|secret|token|cvv|cvc|ssn|card[-_ ]?num|security[-_ ]?code|api[-_ ]?key)/.test(hint);
+  if (sensitive) return {{ tag, role, name: '', sensitive: true }};
+  const isField = tag === 'input' || tag === 'textarea' || tag === 'select' || h.isContentEditable;
+  return {{ tag, role, name: String(aria || lbl || ph || (!isField ? (h.innerText || h.textContent || '') : '')).trim().slice(0, 256), sensitive: false }};
+}})()"#
+    );
+    normalize_semantic_target(&cdp.evaluate(session, Some(context), expr, json!({})).await.ok()?["result"]["value"])
+}
+
 pub struct Layout {
     pub cdp: Cdp,
     pub session: String,
@@ -630,5 +672,17 @@ mod tests {
         assert!(vp.point(-1.0, 400.0).is_err());
         assert!(vp.point(1280.0, 400.0).is_err());
         assert!(vp.point(f64::NAN, 100.0).is_err());
+    }
+
+    #[test]
+    fn semantic_target_normalizer_suppresses_sensitive_labels_and_truncates() {
+        use super::normalize_semantic_target;
+        let pwd = normalize_semantic_target(&json!({"tag":"INPUT","role":"password","name":"Enter password","sensitive":true})).unwrap();
+        assert_eq!(pwd, json!({"tag":"input","role":"password","name":"","sensitive":true}));
+        let otp = normalize_semantic_target(&json!({"tag":"input","role":"textbox","name":"One-Time Code","sensitive":false})).unwrap();
+        assert_eq!(otp, json!({"tag":"input","role":"textbox","name":"","sensitive":true}));
+        let btn = normalize_semantic_target(&json!({"tag":"BUTTON","role":"button","name":"  Download   Invoice  ","sensitive":false})).unwrap();
+        assert_eq!(btn, json!({"tag":"button","role":"button","name":"Download Invoice","sensitive":false}));
+        assert!(normalize_semantic_target(&json!({"tag":"","role":"button"})).is_none());
     }
 }

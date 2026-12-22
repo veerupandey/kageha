@@ -64,33 +64,22 @@ fn cached_phone_receipts(
 
 fn attention(db: &Database, erased: &str) -> ApiResult<Vec<Value>> {
     // Pending questions and browser handoffs can outlive the active turn.
-    let sessions = {
-        let c = db.lock().map_err(db_error)?;
-        let mut q = c
-            .prepare(
-                "SELECT s.id,COALESCE(s.title,r.name,'Untitled task')
-             FROM ui_sessions s LEFT JOIN ui_schedule_runs r ON r.session=s.id
-             WHERE s.id NOT IN (SELECT value FROM json_each(?))
-             AND NOT EXISTS (SELECT 1 FROM ui_internal_sessions i WHERE i.id=s.id)
-             AND (EXISTS (SELECT 1 FROM native_chat_turns t
-                WHERE t.chat_id=s.id AND t.status IN ('running','waiting_for_unlock'))
-                OR EXISTS (SELECT 1 FROM ui_browser_handoffs h
-                WHERE h.chat=s.id AND h.state IN ('waiting','taken'))
-                OR EXISTS (SELECT 1 FROM ui_questions q WHERE q.chat=s.id AND q.response IS NULL))
-             ORDER BY s.updated_at DESC LIMIT 50",
-            )
-            .map_err(db_error)?;
-        let rows = q
-            .query_map([erased], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?;
-        rows
-    };
-    let mut entries = Vec::new();
     let connection = db.lock().map_err(db_error)?;
+    let sessions: Vec<(String, String)> = crate::ui_channel_handoff::query_rows(
+        &connection,
+        "SELECT s.id,COALESCE(s.title,r.name,'Untitled task')
+         FROM ui_sessions s LEFT JOIN ui_schedule_runs r ON r.session=s.id
+         WHERE s.id NOT IN (SELECT value FROM json_each(?))
+           AND NOT EXISTS (SELECT 1 FROM ui_internal_sessions i WHERE i.id=s.id)
+           AND s.id IN (
+               SELECT chat_id FROM native_chat_turns WHERE status IN ('running','waiting_for_unlock')
+               UNION ALL SELECT chat FROM ui_browser_handoffs WHERE state IN ('waiting','taken')
+               UNION ALL SELECT chat FROM ui_questions WHERE response IS NULL)
+         ORDER BY s.updated_at DESC,s.id LIMIT 50",
+        [erased],
+        |r| r.try_into(),
+    )?;
+    let mut entries = Vec::new();
     for (session, title) in sessions {
         if let Some(handoff) = web_browser::pending_handoff_in(&connection, &session, None, None).map_err(db_error)? {
             let detail = match handoff["kind"].as_str() {
@@ -177,6 +166,7 @@ fn results(c: &Connection, erased: &str) -> ApiResult<(Vec<Value>, Vec<Value>)> 
          FROM native_chat_turns t JOIN ui_sessions s ON s.id=t.chat_id
          LEFT JOIN ui_schedule_runs r ON r.session=t.chat_id
          WHERE t.status='completed'
+         AND COALESCE(r.delivery,'') != 'silent'
          AND s.id NOT IN (SELECT value FROM json_each(?))
          AND NOT EXISTS (SELECT 1 FROM ui_internal_sessions i WHERE i.id=s.id)
          AND (r.session IS NULL OR t.request_id=COALESCE(r.continued_request,r.request))

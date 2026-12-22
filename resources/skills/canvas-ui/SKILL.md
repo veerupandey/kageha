@@ -50,3 +50,23 @@ Declared assets (`assets: [{key: "before", path: "outputs/before.png"}]`) are al
 `controls` contains `actionId`, optional `submitLabel`, and `fields: [{id, type, label, value?, options?, min?, max?, step?, placeholder?}]`. Field types are `select`, `toggle`, `range`, `text`, and `segmented`.
 
 `ui(action: "open", surface: "files", path: "...", line: 42)` opens a file; `ui(action: "layout", panel_size: "wide", sidebar: "collapse")` changes the workspace panels.
+
+## Zero-Latency Living Apps (Pinned Apps)
+
+When building a Canvas micro-app meant to be pinned via **Keep as App**, you can attach deterministic **zero-LLM direct actions** to `html` block `actions` (or `actions` block `buttons`) so user clicks run locally in ~20ms without waking an LLM:
+
+- `kind: "state_patch"` — merges the button/widget JSON payload directly into the pinned app's persisted widget state (`~2ms`).
+- `kind: "local_script"` — declare `script: "scripts/toggle.py"` (safe workspace `.py`, `.mjs`, `.js`, or `.sh` path). At pin time Kageha locks the script's SHA-256 digest; clicking runs it confined inside `ProcessSandbox` (network off, JSON payload on stdin, 10s limit). Return JSON `{ "data": ..., "state": ..., "alert": { "severity": "info|warning|high", "title": "...", "summary": "...", "dedupe_key": "..." } }` on stdout to update the widget and optionally emit a cooldown-deduped alert.
+- `kind: "kb_sync"` — declare `kb_id` and `source_id` to resync a Knowledge Base source immediately.
+
+Inside an `html` widget on a pinned app, calling `window.kagehaCanvas.action(actionId, payload)` executes a declared `kind` action immediately, delivers `{ actionId, ok, instant, elapsedMs, data, state }` to `window.kagehaCanvas.onActionResult(fn)` (and the `actionresult` event), and automatically refreshes declared live `bindings`.
+
+## Zero-Cost Event Reflexes (Unattended Local Checks)
+
+To let a pinned app monitor local state at zero LLM cost and wake Kageha only when something real changes:
+- Mark the `local_script` check action with `read_only: true` on the block's `actions` array (never attach a mutating button as a reflex).
+- Background probes run strictly read-only (`network: false`, workspace read-only, ephemeral `$TMPDIR` writable, SHA-256 verified, 10s timeout) with `{ "mode": "probe", "surface_id", "block_id", "action_id" }` on stdin.
+- Emit strict JSON on stdout:
+  - Normal/clear: `{ "data": { ... }, "alert": null }` (optional `"fresh_at": <unix_secs>, "max_age_secs": 900` or `"stale": true` to guard against stale data).
+  - Actionable incident: `{ "data": { ... }, "alert": { "severity": "info|warning|high|critical", "title": "...", "summary": "...", "dedupe_key": "stable-incident-id" } }`. Keep `dedupe_key` stable across changing counts/timestamps so one ongoing incident wakes Kageha once and rearms only after two consecutive clear checks.
+- Register the reflex with `event_trigger(action: "create", kind: "app_alert", name, target: surface_id, block_id, action_id, cadence_secs: 300, cooldown_secs: 300, instruction, notify?: ["inbox", "telegram"])`. Reflex turns reply `SILENT_OK` when no user attention is needed.

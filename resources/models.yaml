@@ -21,11 +21,13 @@ providers:
     protocol: openai_compat
     base_url: https://api.commandcode.ai/provider/v1
     api_key_env: CMD_API_KEY
+    session_header: CommandCode-Session-Id
   # Command Code also serves Anthropic Messages-only models from this root.
   commandcode-messages:
     protocol: anthropic_compat
     base_url: https://api.commandcode.ai/provider
     api_key_env: CMD_API_KEY
+    session_header: CommandCode-Session-Id
   gemini:
     protocol: gemini
     base_url: https://generativelanguage.googleapis.com/v1beta

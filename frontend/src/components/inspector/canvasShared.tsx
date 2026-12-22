@@ -97,75 +97,79 @@ export function CopyButton({
   );
 }
 
+export type SurfaceActionResult = {
+  ok: boolean;
+  label?: string;
+  instant?: boolean;
+  elapsedMs?: number;
+  data?: unknown;
+  state?: unknown;
+  bindings?: { data: Record<string, unknown>; errors?: Record<string, string> };
+  error?: string;
+};
+
 export type SurfaceActionHandler = (
   blockId: string,
   actionId: string,
   payload?: unknown,
-) => Promise<{ ok: boolean; label?: string }>;
+) => Promise<SurfaceActionResult>;
 
 export function useCanvasAction({
-  sessionId, blockId, version, turnId, onSurfaceAction, confirmMs = 2200, defaultConfirm = "Sent",
+  sessionId, blockId, version, turnId, onSurfaceAction, onActionResult, confirmMs = 2200, defaultConfirm = "Sent",
   failureMessage = "Canvas action failed.",
   notStartedMessage = "The action could not start a turn. Try again when the conversation is ready.",
 }: {
   sessionId: string; blockId: string; version: number; turnId?: string;
   onSurfaceAction?: SurfaceActionHandler;
+  onActionResult?: (actionId: string, res: SurfaceActionResult) => void;
   confirmMs?: number; defaultConfirm?: string; failureMessage?: string; notStartedMessage?: string;
 }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState<{ id: string; text: string } | null>(null);
   const [error, setError] = useState<string>();
+  const inFlightRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   useEffect(() => () => { if (timerRef.current) window.clearTimeout(timerRef.current); }, []);
 
+  const markConfirmed = (id: string, text: string) => {
+    setConfirmed({ id, text });
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setConfirmed(null), confirmMs);
+  };
+
   async function submit(actionId: string, payload?: unknown): Promise<boolean> {
-    if (busyId || !actionId) return false;
-    if (onSurfaceAction) {
-      setBusyId(actionId);
-      setError(undefined);
-      try {
-        const res = await onSurfaceAction(blockId, actionId, payload);
-        if (res.ok) {
-          setConfirmed({ id: actionId, text: res.label || defaultConfirm });
-          if (timerRef.current) window.clearTimeout(timerRef.current);
-          timerRef.current = window.setTimeout(() => setConfirmed(null), confirmMs);
-        }
-        return res.ok;
-      } catch (reason) {
-        setError(reason instanceof Error ? reason.message : failureMessage);
-        return false;
-      } finally {
-        setBusyId(null);
-      }
-    }
+    if (inFlightRef.current || !actionId) return false;
     const authGen = getAuthGeneration();
-    const state = useAppStore.getState();
-    if (state.activeSessionId !== sessionId) return false;
+    if (!onSurfaceAction && useAppStore.getState().activeSessionId !== sessionId) return false;
+    inFlightRef.current = true;
     setBusyId(actionId);
     setError(undefined);
     try {
+      if (onSurfaceAction) {
+        const res = await onSurfaceAction(blockId, actionId, payload);
+        onActionResult?.(actionId, res);
+        if (res.ok) markConfirmed(actionId, res.label || defaultConfirm);
+        else if (res.error) setError(res.error);
+        return res.ok;
+      }
       const result = await api.postCanvasAction(sessionId, {
-        blockId, actionId, version,
-        ...(payload !== undefined ? { payload } : {}),
-        ...(turnId ? { turnId } : {}),
+        blockId, actionId, version, ...(payload !== undefined ? { payload } : {}), ...(turnId ? { turnId } : {}),
       });
       if (getAuthGeneration() !== authGen) return false;
       if (result.message) {
-        const started = await state.sendMessage(result.message, { sessionId });
+        const started = await useAppStore.getState().sendMessage(result.message, { sessionId });
         if (getAuthGeneration() !== authGen) return false;
-        if (!started && useAppStore.getState().activeSessionId === sessionId) {
-          setError(notStartedMessage);
-          return false;
-        }
+        if (!started && useAppStore.getState().activeSessionId === sessionId) { setError(notStartedMessage); return false; }
       }
-      setConfirmed({ id: actionId, text: result.queued ? "Queued" : defaultConfirm });
-      if (timerRef.current) window.clearTimeout(timerRef.current);
-      timerRef.current = window.setTimeout(() => setConfirmed(null), confirmMs);
+      markConfirmed(actionId, result.queued ? "Queued" : defaultConfirm);
       return true;
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : failureMessage);
+      const message = reason instanceof Error ? reason.message : failureMessage;
+      setError(message);
+      if (onSurfaceAction) onActionResult?.(actionId, { ok: false, error: message });
       return false;
     } finally {
+      inFlightRef.current = false;
       setBusyId(null);
     }
   }

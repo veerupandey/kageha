@@ -27,13 +27,16 @@ export function AppShell() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const sidebarWidth = useAppStore((s) => s.sidebarWidth);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
+  const inspectorTab = useAppStore((s) => s.inspectorTab);
   const inspectorWidth = useAppStore((s) => s.inspectorWidth);
+  const inspectorWidthManual = useAppStore((s) => s.inspectorWidthManual);
   const inspectorMode = useAppStore((s) => s.inspectorMode);
   const activeView = useAppStore((s) => s.activeView);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen);
   const setInspectorWidth = useAppStore((s) => s.setInspectorWidth);
+  const resetInspectorWidth = useAppStore((s) => s.resetInspectorWidth);
   const setInspectorMode = useAppStore((s) => s.setInspectorMode);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -42,8 +45,16 @@ export function AppShell() {
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const isMobile = viewportWidth < 768;
   const compactPanel = viewportWidth < 1200 && !isMobile && inspectorOpen;
+  const visualStage = inspectorTab === "live" || inspectorTab === "preview" || inspectorTab === "canvas";
+  const autoPanelWidth = Math.round(
+    Math.min(Math.max(viewportWidth * (visualStage ? 0.48 : 0.36), 440), visualStage ? 1200 : 760),
+  );
   const panelWidth = Math.min(
-    inspectorMode === "wide" ? Math.min(viewportWidth * 0.62, 1200) : inspectorWidth,
+    inspectorMode === "wide"
+      ? Math.min(viewportWidth * 0.62, 1480)
+      : inspectorWidthManual
+        ? inspectorWidth
+        : autoPanelWidth,
     Math.max(0, viewportWidth - (sidebarOpen ? sidebarWidth : 48) - 496),
   );
   const sidebarDrag = useRef<{ id: number; x: number; width: number } | null>(null);
@@ -212,10 +223,11 @@ export function AppShell() {
               aria-label="Resize Agent panel"
               tabIndex={0}
               aria-valuemin={340}
-              aria-valuemax={1400}
-              aria-valuenow={inspectorWidth}
+              aria-valuemax={1600}
+              aria-valuenow={Math.round(panelWidth)}
+              title="Drag to resize · Double-click to auto-fit screen"
               onPointerDown={(event) => {
-                drag.current = { id: event.pointerId, x: event.clientX, width: event.currentTarget.nextElementSibling?.getBoundingClientRect().width ?? inspectorWidth };
+                drag.current = { id: event.pointerId, x: event.clientX, width: event.currentTarget.nextElementSibling?.getBoundingClientRect().width ?? panelWidth };
                 event.currentTarget.setPointerCapture(event.pointerId);
               }}
               onPointerMove={(event) => {
@@ -225,10 +237,11 @@ export function AppShell() {
                 }
               }}
               onLostPointerCapture={() => { drag.current = null; }}
+              onDoubleClick={() => resetInspectorWidth()}
               onKeyDown={(event) => {
                 if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
                 event.preventDefault();
-                const width = event.currentTarget.nextElementSibling?.getBoundingClientRect().width ?? inspectorWidth;
+                const width = event.currentTarget.nextElementSibling?.getBoundingClientRect().width ?? panelWidth;
                 if (inspectorMode === "wide") setInspectorMode("default");
                 setInspectorWidth(width + (event.key === "ArrowLeft" ? 24 : -24));
               }}

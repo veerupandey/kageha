@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import WebKit
 
 private func tint(_ rgb: Int, alpha: CGFloat = 1) -> CGColor {
@@ -120,9 +121,12 @@ enum AnnotationOverlay {
   private static var reviewPill: NSPanel?
   private static var reviewProgress: CALayer?
   private static var liveCaptionPanel: OverlayLiveCaptionPanel?
+  private static var capturePanels: [SpatialCapturePanel] = []
+  private static var activeCaptureId: String?
   private static weak var button: PauseButton?
   static var windowIDs: Set<CGWindowID> {
-    let extra: [NSPanel] = [hud, dismissPill, reviewPill, liveCaptionPanel].compactMap { $0 } + Array(widgets.values) + Array(surfaceCards.values)
+    let extra: [NSPanel] = [hud, dismissPill, reviewPill, liveCaptionPanel].compactMap { $0 }
+      + Array(widgets.values) + Array(surfaceCards.values) + capturePanels
     return Set((screens.map(\.panel) + extra).map { CGWindowID($0.windowNumber) })
   }
 
@@ -189,6 +193,83 @@ enum AnnotationOverlay {
     }
     clear()
   }
+
+  fileprivate struct CapWin { let id: UInt64; let app, title: String; let rect: CGRect }
+  private static var cachedWindows: [CapWin] = [], lastWinScan: CFTimeInterval = 0
+
+  private static func teardownCapture() {
+    if !capturePanels.isEmpty { NSCursor.pop() }
+    capturePanels.forEach { $0.orderOut(nil) }; capturePanels.removeAll(); cachedWindows.removeAll(); activeCaptureId = nil
+  }
+
+  static func capture(_ args: [String: Any]) -> [String: Any] {
+    let reqId = (args["request_id"] as? String) ?? ""
+    if args["cancel"] as? Bool == true { cancelCapture(reqId: reqId.isEmpty ? nil : reqId, emit: true); return ["ok": true, "cancelled": true] }
+    guard !reqId.isEmpty else { return ["ok": false, "error": "request_id required"] }
+    prepare(); teardownCapture(); activeCaptureId = reqId; refreshWindows(force: true)
+    let snap = (args["snapshot_path"] as? String) ?? "", mainH = CGDisplayBounds(CGMainDisplayID()).height
+    capturePanels = NSScreen.screens.map { s in
+      SpatialCapturePanel(screenFrame: s.frame, quartz: CGRect(x: s.frame.minX, y: mainH - s.frame.maxY, width: s.frame.width, height: s.frame.height), requestId: reqId, snapshotPath: snap)
+    }
+    NSApp.activate(ignoringOtherApps: true); capturePanels.forEach { $0.orderFrontRegardless() }
+    capturePanels.first?.makeKeyAndOrderFront(nil); NSCursor.crosshair.push()
+    return ["ok": true, "started": true, "request_id": reqId]
+  }
+
+  fileprivate static func cancelCapture(reqId: String?, emit: Bool) {
+    guard let cur = activeCaptureId, reqId == nil || reqId == cur else { return }
+    teardownCapture()
+    if emit { OverlayActionQueue.enqueue(["kind": "desktop_point", "request_id": cur, "cancelled": true]) }
+  }
+
+  fileprivate static func finishCapture(requestId: String, snapshotPath: String, quartzRect: CGRect,
+                                        windowId: UInt64, app: String, title: String, strokeNorm: [[Double]]) {
+    guard activeCaptureId == requestId else { return }
+    teardownCapture(); CATransaction.flush()
+    if HUDSignal.state == .paused {
+      OverlayActionQueue.enqueue(["kind": "desktop_point", "request_id": requestId, "cancelled": true])
+      return
+    }
+    let cg = (!snapshotPath.isEmpty && quartzRect.width >= 4 && quartzRect.height >= 4)
+      ? CGWindowListCreateImage(quartzRect, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution]) : nil
+    let rectArr = [quartzRect.minX, quartzRect.minY, quartzRect.width, quartzRect.height].map { Int($0.rounded()) }
+    DispatchQueue.global(qos: .userInitiated).async {
+      var saved = false
+      if var img = cg {
+        if strokeNorm.count >= 2, let cs = img.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+           let ctx = CGContext(data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+          let w = CGFloat(img.width), h = CGFloat(img.height)
+          ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+          ctx.setStrokeColor(tint(0x22d3ee, alpha: 0.92)); ctx.setLineWidth(max(3, min(w, h) * 0.006))
+          ctx.setLineCap(.round); ctx.setLineJoin(.round); ctx.beginPath()
+          for (i, pt) in strokeNorm.enumerated() where pt.count == 2 {
+            let p = CGPoint(x: pt[0] * w, y: (1 - pt[1]) * h); i == 0 ? ctx.move(to: p) : ctx.addLine(to: p)
+          }
+          ctx.strokePath(); if let out = ctx.makeImage() { img = out }
+        }
+        let tmp = URL(fileURLWithPath: snapshotPath + ".tmp")
+        if let dest = CGImageDestinationCreateWithURL(tmp as CFURL, "public.png" as CFString, 1, nil) {
+          CGImageDestinationAddImage(dest, img, nil)
+          if CGImageDestinationFinalize(dest) { try? FileManager.default.removeItem(atPath: snapshotPath); saved = (try? FileManager.default.moveItem(at: tmp, to: URL(fileURLWithPath: snapshotPath))) != nil }
+          else { try? FileManager.default.removeItem(at: tmp) }
+        }
+      }
+      OverlayActionQueue.enqueue(["kind": "desktop_point", "request_id": requestId, "cancelled": false, "window_id": windowId, "app": app, "title": title, "rect": rectArr, "snapshot_path": saved ? snapshotPath : ""])
+    }
+  }
+
+  fileprivate static func refreshWindows(force: Bool = false) {
+    let now = CACurrentMediaTime(); if !force && now - lastWinScan < 0.15 { return }
+    lastWinScan = now; let skip = windowIDs
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
+    cachedWindows = list.compactMap { info in
+      guard (info[kCGWindowLayer as String] as? Int ?? 0) == 0, let wid = info[kCGWindowNumber as String] as? UInt32, !skip.contains(wid),
+            let b = info[kCGWindowBounds as String] as? [String: Any], let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width >= 32, r.height >= 32 else { return nil }
+      return CapWin(id: UInt64(wid), app: (info[kCGWindowOwnerName as String] as? String) ?? "Window", title: (info[kCGWindowName as String] as? String) ?? "", rect: r)
+    }
+  }
+
+  fileprivate static func windowAt(quartzPoint pt: CGPoint, force: Bool = false) -> CapWin? { refreshWindows(force: force); return cachedWindows.first { $0.rect.contains(pt) } }
 
   static func updateHUD() {
     guard let button else { return }
@@ -1407,7 +1488,7 @@ enum OverlayActionQueue {
   }
 
   static func clear() {
-    lock.withLock { items.removeAll() }
+    lock.withLock { items.removeAll { ($0["kind"] as? String) != "desktop_point" } }
   }
 }
 
@@ -1563,6 +1644,95 @@ private final class OverlaySurfacePanel: NSPanel {
       }
       statusLabel.frame = NSRect(x: pad, y: 48, width: innerW, height: 15)
     }
+  }
+}
+
+/// One-shot interactive transparent capture lens for OS-wide Spatial Point & Draw-Back.
+private final class SpatialCapturePanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  init(screenFrame: NSRect, quartz: CGRect, requestId: String, snapshotPath: String) {
+    super.init(contentRect: screenFrame, styleMask: [.borderless], backing: .buffered, defer: false)
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    level = .screenSaver; hidesOnDeactivate = false; ignoresMouseEvents = false
+    isOpaque = false; hasShadow = false; backgroundColor = NSColor(srgbRed: 0.01, green: 0.03, blue: 0.09, alpha: 0.14)
+    sharingType = .none; animationBehavior = .none; acceptsMouseMovedEvents = true
+    contentView = SpatialCaptureView(frame: NSRect(origin: .zero, size: screenFrame.size), quartz: quartz, requestId: requestId, snapshotPath: snapshotPath)
+  }
+}
+
+private final class SpatialCaptureView: NSView {
+  private let quartz: CGRect, requestId, snapshotPath: String
+  private var hovered: AnnotationOverlay.CapWin?, dragPoints: [CGPoint] = [], dragBox: CGRect = .null, dragging = false
+  private static let cyan = NSColor(srgbRed: 0.13, green: 0.83, blue: 0.93, alpha: 0.9), pillBg = NSColor(srgbRed: 0.03, green: 0.09, blue: 0.18, alpha: 0.92)
+  private static let tagAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: NSColor.white]
+  private static let hintAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .foregroundColor: NSColor(srgbRed: 0.88, green: 0.95, blue: 1, alpha: 1)]
+
+  init(frame: NSRect, quartz: CGRect, requestId: String, snapshotPath: String) {
+    self.quartz = quartz; self.requestId = requestId; self.snapshotPath = snapshotPath; super.init(frame: frame)
+    addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseMoved, .inVisibleRect], owner: self, userInfo: nil))
+  }
+  required init?(coder: NSCoder) { fatalError() }
+  override var acceptsFirstResponder: Bool { true }
+  private func toQuartz(_ p: CGPoint) -> CGPoint { CGPoint(x: quartz.minX + p.x, y: quartz.maxY - p.y) }
+  private func fromQuartz(_ r: CGRect) -> CGRect { CGRect(x: r.minX - quartz.minX, y: quartz.maxY - r.maxY, width: r.width, height: r.height) }
+  private func drawPill(_ text: String, rect: CGRect, radius: CGFloat, attrs: [NSAttributedString.Key: Any], border: Bool = false, dx: CGFloat = 9, dy: CGFloat = 4) {
+    let p = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+    Self.pillBg.setFill(); p.fill()
+    if border { Self.cyan.withAlphaComponent(0.55).setStroke(); p.lineWidth = 1; p.stroke() }
+    (text as NSString).draw(at: CGPoint(x: rect.minX + dx, y: rect.minY + dy), withAttributes: attrs)
+  }
+
+  override func keyDown(with event: NSEvent) { if event.keyCode == 53 { AnnotationOverlay.cancelCapture(reqId: requestId, emit: true) } }
+  override func rightMouseDown(with event: NSEvent) { AnnotationOverlay.cancelCapture(reqId: requestId, emit: true) }
+  override func mouseMoved(with event: NSEvent) {
+    let hit = AnnotationOverlay.windowAt(quartzPoint: toQuartz(convert(event.locationInWindow, from: nil)))
+    if hit?.id == hovered?.id && hit?.rect == hovered?.rect { return }
+    let dirty = [hovered, hit].compactMap { $0.map { fromQuartz($0.rect).insetBy(dx: -8, dy: -36) } }.reduce(CGRect.null) { $0.union($1) }
+    hovered = hit; if !dirty.isNull { setNeedsDisplay(dirty) }
+  }
+  override func mouseDown(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    dragging = true; dragPoints = [p]; dragBox = CGRect(origin: p, size: .zero)
+    hovered = AnnotationOverlay.windowAt(quartzPoint: toQuartz(p)); needsDisplay = true
+  }
+  override func mouseDragged(with event: NSEvent) {
+    guard dragging else { return }
+    let p = convert(event.locationInWindow, from: nil)
+    if let last = dragPoints.last, hypot(p.x - last.x, p.y - last.y) < 3 { return }
+    let prev = dragBox; if dragPoints.count < 256 { dragPoints.append(p) } else { dragPoints[255] = p }
+    dragBox = dragBox.union(CGRect(origin: p, size: .zero)); setNeedsDisplay(prev.union(dragBox).insetBy(dx: -14, dy: -14))
+  }
+  override func mouseUp(with event: NSEvent) {
+    guard dragging else { return }; dragging = false
+    let end = convert(event.locationInWindow, from: nil)
+    if dragPoints.count < 256 { dragPoints.append(end) } else { dragPoints[255] = end }
+    dragBox = dragBox.union(CGRect(origin: end, size: .zero))
+    let win = AnnotationOverlay.windowAt(quartzPoint: toQuartz(CGPoint(x: dragBox.midX, y: dragBox.midY)), force: true) ?? hovered
+    var normStroke: [[Double]] = []; var targetQ = win?.rect ?? quartz
+    if dragBox.width >= 16 && dragBox.height >= 16 {
+      let padded = dragBox.insetBy(dx: -18, dy: -18).intersection(bounds)
+      targetQ = CGRect(x: quartz.minX + padded.minX, y: quartz.maxY - padded.maxY, width: padded.width, height: padded.height)
+      normStroke = dragPoints.map { [Double(($0.x - padded.minX) / max(1, padded.width)), Double((padded.maxY - $0.y) / max(1, padded.height))] }
+    }
+    AnnotationOverlay.finishCapture(requestId: requestId, snapshotPath: snapshotPath, quartzRect: targetQ, windowId: win?.id ?? 0, app: win?.app ?? "Desktop", title: win?.title ?? "", strokeNorm: normStroke)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    super.draw(dirtyRect)
+    if let h = hovered, !dragging {
+      let r = fromQuartz(h.rect), p = NSBezierPath(roundedRect: r, xRadius: 10, yRadius: 10)
+      Self.cyan.withAlphaComponent(0.12).setFill(); p.fill(); Self.cyan.setStroke(); p.lineWidth = 2; p.stroke()
+      let tag = h.title.isEmpty ? h.app : "\(h.app) · \(h.title.prefix(40))", sz = (tag as NSString).size(withAttributes: Self.tagAttrs)
+      drawPill(tag, rect: CGRect(x: max(12, min(r.minX, bounds.maxX - sz.width - 28)), y: min(bounds.maxY - 30, r.maxY + 6), width: sz.width + 18, height: 22), radius: 11, attrs: Self.tagAttrs)
+    }
+    if dragging && dragPoints.count >= 2 {
+      let rp = NSBezierPath(roundedRect: dragBox, xRadius: 8, yRadius: 8)
+      Self.cyan.withAlphaComponent(0.12).setFill(); rp.fill(); Self.cyan.withAlphaComponent(0.55).setStroke(); rp.lineWidth = 1.5; rp.setLineDash([6, 4], count: 2, phase: 0); rp.stroke()
+      let sp = NSBezierPath(); sp.move(to: dragPoints[0]); dragPoints.dropFirst().forEach { sp.line(to: $0) }
+      NSColor(srgbRed: 0.22, green: 0.91, blue: 0.98, alpha: 0.95).setStroke(); sp.lineWidth = 2.5; sp.lineCapStyle = .round; sp.lineJoinStyle = .round; sp.stroke()
+    }
+    let hint = "Click a window or drag to lasso · Esc to cancel", hSz = (hint as NSString).size(withAttributes: Self.hintAttrs)
+    drawPill(hint, rect: CGRect(x: (bounds.width - hSz.width - 28) / 2, y: bounds.height - 56, width: hSz.width + 28, height: 28), radius: 14, attrs: Self.hintAttrs, border: true, dx: 14, dy: 6)
   }
 }
 

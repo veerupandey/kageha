@@ -10,11 +10,21 @@ private func hotKeyTrampoline(_: EventHandlerCallRef?, _: EventRef?, _: UnsafeMu
 
 final class GlobalHotKey {
     private var ref: EventHotKeyRef?, handler: EventHandlerRef?
+    let status: OSStatus
+    var registered: Bool { status == noErr && ref != nil }
     init(keyCode: UInt32 = 49, modifiers: UInt32 = UInt32(optionKey), onPress: @escaping () -> Void) {
         hotKeyAction = onPress
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), hotKeyTrampoline, 1, &spec, nil, &handler)
-        RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: 0x4B47_4841, id: 1), GetApplicationEventTarget(), 0, &ref)
+        let hStatus = InstallEventHandler(GetApplicationEventTarget(), hotKeyTrampoline, 1, &spec, nil, &handler)
+        if hStatus != noErr {
+            status = hStatus; hotKeyAction = nil; return
+        }
+        let rStatus = RegisterEventHotKey(keyCode, modifiers, EventHotKeyID(signature: 0x4B47_4841, id: 1), GetApplicationEventTarget(), 0, &ref)
+        status = rStatus
+        if rStatus != noErr {
+            if let handler { RemoveEventHandler(handler); self.handler = nil }
+            hotKeyAction = nil
+        }
     }
     deinit {
         if let ref { UnregisterEventHotKey(ref) }
@@ -209,7 +219,9 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     private let caption = NSTextField(labelWithString: "")
     private let live = NativeLiveClient()
     private let getServer: () -> (URL, String)?
-    private var activeSessionID: String?, isMuted = false, sendingPrompt = false, liveStarting = false, liveStartToken: UInt64 = 0
+    private var activeSessionID: String?, hotkeyNotice: String?, pendingRequest: (text: String, sessionID: String, clientReqID: String)?
+    private var isMuted = false, sendingPrompt = false, liveStarting = false, liveStartToken: UInt64 = 0
+    func setHotkeyNotice(_ msg: String?) { hotkeyNotice = msg; if let msg, caption.stringValue.isEmpty { caption.stringValue = msg } }
 
     init(serverProvider: @escaping () -> (URL, String)?) {
         self.getServer = serverProvider
@@ -217,16 +229,18 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         panel.level = .floating; panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
         panel.hidesOnDeactivate = false; panel.isMovableByWindowBackground = true; panel.animationBehavior = .none; panel.delegate = self
-        let surface: NSView
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: panel.frame)
-            glass.cornerRadius = 26; surface = glass
-        } else {
+        let surface: NSView = {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                let glass = NSGlassEffectView(frame: panel.frame)
+                glass.cornerRadius = 26; return glass
+            }
+            #endif
             let glass = NSVisualEffectView(frame: panel.frame)
             glass.material = .hudWindow; glass.blendingMode = .behindWindow; glass.state = .active
             glass.wantsLayer = true; glass.layer?.cornerRadius = 26; glass.layer?.cornerCurve = .continuous; glass.layer?.masksToBounds = true
-            surface = glass
-        }
+            return glass
+        }()
         surface.autoresizingMask = [.width, .height]; surface.wantsLayer = true
         dot.wantsLayer = true
         halo.frame = dot.bounds; halo.cornerRadius = 15
@@ -319,7 +333,7 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         if ["listening", "working", "yielding"].contains(st) && panel.isKeyWindow && panel.firstResponder === input.currentEditor() {
             syncLiveFocus(true)
         }
-        if caption.stringValue.isEmpty || ["listening", "yielding", "reconnecting"].contains(st) { caption.stringValue = on ? "Live · \(st)" : "" }
+        if caption.stringValue.isEmpty || ["listening", "yielding", "reconnecting"].contains(st) { caption.stringValue = on ? "Live · \(st)" : (hotkeyNotice ?? "") }
     }
 
     private func resetPulse() {
@@ -357,6 +371,7 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
     @objc private func toggleMute() { isMuted.toggle(); live.setMuted(isMuted); if isMuted { micLevel = 0 }; muteBtn.title = isMuted ? "Unmute" : "Mute" }
     @objc private func toggleLive() {
         if live.isActive || liveStarting { stopLiveIfNeeded(); return }
+        guard !sendingPrompt else { caption.stringValue = "Wait for prompt to send…"; return }
         guard let (server, token) = getServer() else { caption.stringValue = "Kageha is still starting…"; return }
         liveStartToken &+= 1; let startToken = liveStartToken; liveStarting = true
         liveBtn.title = "Stop"; caption.stringValue = "Connecting live session…"
@@ -381,6 +396,8 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
             if live.isActive {
                 input.stringValue = ""
                 live.sendJSON(["text": text]); caption.stringValue = "You · \(text)"
+            } else if liveStarting {
+                caption.stringValue = "Connecting live session…"
             } else {
                 sendPrompt(text)
             }
@@ -394,43 +411,87 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
         guard let (server, token) = getServer() else { caption.stringValue = "Kageha is still starting…"; return }
         sendingPrompt = true
         caption.stringValue = "Sending to Kageha…"
-        let clientReqID = UUID().uuidString
-        resolveSession(server: server, token: token) { [weak self] id in
+        let retry = pendingRequest.flatMap { $0.text == text ? $0 : nil }
+        resolveSession(server: server, token: token, retrySessionID: retry?.sessionID) { [weak self] id in
             guard let self, let id else {
                 DispatchQueue.main.async { self?.sendingPrompt = false; self?.caption.stringValue = "Could not reach server" }
                 return
             }
             self.activeSessionID = id
-            var req = URLRequest(url: server.appendingPathComponent("api/chat/send"))
-            req.httpMethod = "POST"; req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            let reqID = (retry?.sessionID == id) ? retry!.clientReqID : UUID().uuidString
+            var req = URLRequest(url: server.appendingPathComponent("api/chat/stream"))
+            req.httpMethod = "POST"; req.timeoutInterval = 10
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["session_id": id, "client_request_id": clientReqID, "message": text])
-            URLSession.shared.dataTask(with: req) { _, resp, err in
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                "session_id": id, "client_request_id": reqID, "message": text, "event_stream": "session",
+            ])
+            URLSession.shared.dataTask(with: req) { data, resp, err in
+                let code = (resp as? HTTPURLResponse)?.statusCode
+                let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let detail = obj.flatMap { ($0["error"] as? String) ?? ($0["detail"] as? String) }
+                let admissionInFlight = (obj?["admission"] as? String) == "in_progress"
+                    || (detail?.lowercased().contains("in progress") == true)
                 DispatchQueue.main.async {
                     self.sendingPrompt = false
-                    let ok = err == nil && (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true
-                    if ok {
+                    if err == nil, let code, (200..<300).contains(code) {
+                        self.pendingRequest = nil
                         if self.input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == text { self.input.stringValue = "" }
-                        self.caption.stringValue = "Sent · \(text)"
+                        self.caption.stringValue = "Started · \(text)"
                     } else if let err {
+                        self.pendingRequest = (text, id, reqID)
                         self.caption.stringValue = "Send failed: \(err.localizedDescription)"
                     } else {
-                        if (resp as? HTTPURLResponse)?.statusCode == 404 { self.activeSessionID = nil }
-                        self.caption.stringValue = "Server rejected prompt"
+                        if code == 409 && admissionInFlight {
+                            self.pendingRequest = (text, id, reqID)
+                        } else if code == 404 || code == 409 {
+                            self.activeSessionID = nil; self.pendingRequest = nil
+                        } else if let code, code >= 500 {
+                            self.pendingRequest = (text, id, reqID)
+                        } else {
+                            self.pendingRequest = nil
+                        }
+                        self.caption.stringValue = detail ?? "Server rejected prompt"
                     }
                 }
             }.resume()
         }
     }
 
-    private func resolveSession(server: URL, token: String, done: @escaping (String?) -> Void) {
-        if let id = activeSessionID { done(id); return }
+    private static let backgroundSessionPrefixes = ["ch-", "scheduled-", "reflex-", "trigger-", "app-refresh-", "job-", "worker-", "email-", "telegram-", "whatsapp-", "imessage-", "sms-"]
+    private static func isLocalSession(_ item: [String: Any]) -> Bool {
+        guard let id = item["session_id"] as? String, !id.isEmpty else { return false }
+        if (item["archived"] as? Bool) == true || (item["remote_active"] as? Bool) == true { return false }
+        if (item["lifecycle_status"] as? String) == "closed" { return false }
+        return !backgroundSessionPrefixes.contains(where: { id.hasPrefix($0) })
+    }
+    private static func isInteractiveSession(_ item: [String: Any]) -> Bool {
+        isLocalSession(item) && (item["active"] as? Bool) != true && (item["status"] as? String) != "running"
+    }
+
+    private func resolveSession(server: URL, token: String, retrySessionID: String? = nil, done: @escaping (String?) -> Void) {
+        let cached = activeSessionID
         var req = URLRequest(url: server.appendingPathComponent("api/sessions"))
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let first = (obj["sessions"] as? [[String: Any]])?.first?["session_id"] as? String, !first.isEmpty {
-                DispatchQueue.main.async { done(first) }; return
+        req.timeoutInterval = 5; req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let okHttp = err == nil && (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true
+            guard okHttp else {
+                DispatchQueue.main.async { done(nil) }; return
+            }
+            let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let list = obj?["sessions"] as? [[String: Any]] ?? []
+            if let retryID = retrySessionID {
+                // Fail closed on retry whenever the original local session cannot be validated (preserves pendingRequest & avoids duplicates).
+                let valid = list.contains(where: { ($0["session_id"] as? String) == retryID && Self.isLocalSession($0) })
+                DispatchQueue.main.async { done(valid ? retryID : nil) }; return
+            }
+            let interactive = list.filter(Self.isInteractiveSession)
+            if let cached, interactive.contains(where: { ($0["session_id"] as? String) == cached }) {
+                DispatchQueue.main.async { done(cached) }; return
+            }
+            let chosen = interactive.first(where: { ($0["title"] as? String) == "Quick Bar" }) ?? interactive.first
+            if let id = chosen?["session_id"] as? String {
+                DispatchQueue.main.async { done(id) }; return
             }
             req.httpMethod = "POST"; req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = Data("{}".utf8)
             URLSession.shared.dataTask(with: req) { d, _, _ in
@@ -443,9 +504,10 @@ final class QuickBarController: NSObject, NSTextFieldDelegate, NSWindowDelegate 
 
 final class Launcher: NSObject, NSApplicationDelegate {
     private let bundle: URL
-    private var environment: [String: String], session: URL?, server: URL?, accessToken: String?
-    private var connecting = false, opened = false, updating = false, paused = false, serviceStopped = false
+    private var environment: [String: String], session: URL?, child: Process?, server: URL?, accessToken: String?
+    private var connecting = false, opened = false, updating = false, paused = false, serviceStopped = false, quitting = false
     private var generation = 0
+    private var foreground: Bool { environment["KAGEHA_APP_FOREGROUND"] == "1" }
     private var label: String { (Bundle.main.bundleIdentifier ?? "ai.kageha.app") + ".service" }
     private var agentURL: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist") }
     private var domain: String { "gui/\(getuid())" }
@@ -477,14 +539,20 @@ final class Launcher: NSObject, NSApplicationDelegate {
         quickBar = QuickBarController { [weak self] in
             guard let self, let s = self.server, let t = self.accessToken else { return nil }; return (s, t)
         }
-        hotKey = GlobalHotKey { [weak self] in self?.toggleQuickBar() }
+        let hk = GlobalHotKey { [weak self] in self?.toggleQuickBar() }
+        hotKey = hk
+        if !hk.registered {
+            fputs("Kageha Quick Bar hotkey (⌥Space) unavailable (OSStatus \(hk.status)); use Kageha menu.\n", stderr)
+            quickBarItem.title = "Toggle Quick Bar (⌥Space busy)"
+            quickBar?.setHotkeyNotice("⌥Space is in use by another app — use Kageha menu")
+        }
         signal(SIGTERM, { _ in })
         let sig = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sig.setEventHandler { NSApp.terminate(nil) }; sig.resume(); terminationSignal = sig
 
         do { try startService() }
         catch { showError("Couldn’t start Kageha service", error.localizedDescription) }
-        startupCheck = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshStatus() }
+        startupCheck = Timer.scheduledTimer(withTimeInterval: foreground ? 0.25 : 3, repeats: true) { [weak self] _ in self?.refreshStatus() }
         refreshStatus()
     }
 
@@ -495,6 +563,23 @@ final class Launcher: NSObject, NSApplicationDelegate {
     }
     private func startService() throws {
         let fm = FileManager.default
+        if foreground {
+            let dir = fm.temporaryDirectory.appendingPathComponent("kageha-app-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            session = dir
+            let ready = dir.appendingPathComponent("address"), log = dir.appendingPathComponent("service.log")
+            try Data().write(to: log)
+            let out = try FileHandle(forWritingTo: log)
+            var env = environment; env["KAGEHA_LOCAL_READY_FILE"] = ready.path
+            let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
+            p.arguments = [bundle.appendingPathComponent("start").path, "start"]; p.environment = env
+            p.standardOutput = out; p.standardError = out
+            p.terminationHandler = { [weak self] _ in
+                RunLoop.main.perform(inModes: [.common]) { self?.childExited() }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
+            try p.run(); child = p; return
+        }
         let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/\(label)", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         session = dir
@@ -519,9 +604,13 @@ final class Launcher: NSObject, NSApplicationDelegate {
     }
     @objc private func stopService() {
         do {
-            if FileManager.default.fileExists(atPath: agentURL.path) { try FileManager.default.removeItem(at: agentURL) }
-            guard try launchctl(["bootout", "\(domain)/\(label)"]) == 0 else {
-                throw NSError(domain: "Kageha", code: 2, userInfo: [NSLocalizedDescriptionKey: "launchd could not stop the service."])
+            if foreground {
+                child?.terminate(); child = nil
+            } else {
+                if FileManager.default.fileExists(atPath: agentURL.path) { try FileManager.default.removeItem(at: agentURL) }
+                guard try launchctl(["bootout", "\(domain)/\(label)"]) == 0 else {
+                    throw NSError(domain: "Kageha", code: 2, userInfo: [NSLocalizedDescriptionKey: "launchd could not stop the service."])
+                }
             }
             serviceStopped = true; generation += 1; connecting = false
             server = nil; accessToken = nil; opened = false
@@ -618,9 +707,19 @@ final class Launcher: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool { openWorkspace(); return false }
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        quickBar?.stopLiveIfNeeded(); startupCheck?.invalidate(); return .terminateNow
+        quickBar?.stopLiveIfNeeded(); startupCheck?.invalidate()
+        guard let child, child.isRunning else { return .terminateNow }
+        quitting = true; child.terminate(); return .terminateLater
     }
-    func applicationWillTerminate(_: Notification) { hotKey = nil }
+    func applicationWillTerminate(_: Notification) {
+        hotKey = nil
+        if foreground, !keepLog, let s = session { try? FileManager.default.removeItem(at: s) }
+    }
+    private func childExited() {
+        quickBar?.stopLiveIfNeeded(); startupCheck?.invalidate(); child = nil
+        if quitting { NSApp.reply(toApplicationShouldTerminate: true); return }
+        if !serviceStopped { NSApp.terminate(nil) }
+    }
 
     private func showError(_ title: String, _ message: String) {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.addButton(withTitle: "OK")

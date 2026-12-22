@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ComponentProps, FormEvent, ReactNode } from "react";
-import { AlertCircle, Bell, CalendarClock, Clock, Inbox, Plus, RefreshCw } from "lucide-react";
+import { AlertCircle, Bell, CalendarClock, Clock, Inbox, Plus, RefreshCw, Zap } from "lucide-react";
 import { openSettingsTab } from "./SettingsDialog";
 import { api } from "../../lib/api";
+import type { EventTriggerItem } from "../../lib/types";
 import { useAppStore } from "../../store/appStore";
 import { Button, ConfirmButton, RowMenu, EmptyBox, ErrorBanner, FormFooter, ICON_BTN_CLS, INPUT_CLS, ViewDialog } from "./viewPrimitives";
 
@@ -155,7 +156,7 @@ function RunStatus({ state }: { state?: string | null }) {
     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />{label}
   </span>;
 }
-const kindLabel = (kind: string) => kind === "schedule_run" ? "Scheduled run" : kind.replaceAll("_", " ");
+const kindLabel = (kind: string) => kind === "schedule_run" ? "Scheduled run" : kind === "app_reflex" ? "Event reflex" : kind.replaceAll("_", " ");
 
 function ScheduleField({ label, children }: { label: string; children: ReactNode }) {
   return <label className="block space-y-1">
@@ -188,6 +189,7 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
 
   const [tab, setTab] = useState<TabId>("inbox");
   const [jobs, setJobs] = useState<ScheduledJob[]>([]);
+  const [triggers, setTriggers] = useState<EventTriggerItem[]>([]);
   const [loadingSchedules, setLoadingSchedules] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [busyJobId, setBusyJobId] = useState<string | null>(null);
@@ -200,15 +202,27 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
 
   const patchForm = (patch: Partial<ScheduleForm>) => setForm((f) => ({ ...f, ...patch }));
   const attentionItems = workInbox.attention ?? [];
-  const recentItems = workInbox.recent ?? [];
+  const recentItems = workInbox.results ?? workInbox.recent ?? [];
   const inboxBadge = notifications.length + attentionItems.length;
   const parsedSpec = parseScheduleSpec(form.scheduleInput, form.cadence, "09:00");
+
+  const triggerRequest = useRef(0);
+  const loadTriggers = useCallback(async () => {
+    const request = ++triggerRequest.current;
+    try {
+      const { items } = await api.listTriggers();
+      if (request === triggerRequest.current) setTriggers(Array.isArray(items) ? items : []);
+    } catch { /* Keep the last list on transient failure. */ }
+  }, []);
 
   const loadSchedules = useCallback(async (isCancelled?: () => boolean) => {
     setLoadingSchedules(true);
     setScheduleError(null);
     try {
-      const raw = (await api.getSchedules()) as SchedulesPayload;
+      const [raw] = await Promise.all([
+        api.getSchedules() as Promise<SchedulesPayload>,
+        loadTriggers(),
+      ]);
       if (isCancelled?.()) return;
       setJobs(Array.isArray(raw.jobs) ? raw.jobs : []);
       if (raw.timezone_preference?.timezone) setDefaultTz(raw.timezone_preference.timezone);
@@ -217,13 +231,15 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
     } finally {
       if (!isCancelled?.()) setLoadingSchedules(false);
     }
-  }, []);
+  }, [loadTriggers]);
 
   useEffect(() => {
     let cancelled = false;
     void loadSchedules(() => cancelled);
-    return () => { cancelled = true; };
-  }, [loadSchedules]);
+    const onTriggersChanged = () => { void loadTriggers(); };
+    window.addEventListener("kageha:triggers-changed", onTriggersChanged);
+    return () => { cancelled = true; triggerRequest.current += 1; window.removeEventListener("kageha:triggers-changed", onTriggersChanged); };
+  }, [loadSchedules, loadTriggers]);
 
   const handleOpenSession = (sessionId: string) => {
     void openSession(sessionId);
@@ -316,7 +332,7 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
     icon={<CalendarClock className="h-4 w-4 text-[var(--accent)]" />}
     tabs={[
       { id: "inbox", label: "Work Inbox", icon: <Inbox className="h-3.5 w-3.5" />, badge: inboxBadge, badgeTone: "accent" },
-      { id: "schedules", label: "Schedules", icon: <Clock className="h-3.5 w-3.5" />, badge: jobs.length },
+      { id: "schedules", label: "Schedules", icon: <Clock className="h-3.5 w-3.5" />, badge: jobs.length + triggers.length },
     ]}
     activeTab={tab}
     onTabChange={setTab}
@@ -510,13 +526,14 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
             } />
         </form>}
 
-        {loadingSchedules && jobs.length === 0 ? (
+        {loadingSchedules && jobs.length === 0 && triggers.length === 0 ? (
           <div className="py-10 text-center text-control text-[var(--text-muted)]">Loading schedules…</div>
-        ) : jobs.length === 0 ? (
+        ) : jobs.length === 0 && triggers.length === 0 ? (
           <EmptyBox title="No schedules configured yet"
             subtitle="Create recurring tasks or one-time reminders that run automatically." />
         ) : (
-          <div className="space-y-2.5">
+          <div className="space-y-4">
+            {jobs.length > 0 && <div className="space-y-2.5">
             {jobs.map((job) => {
               const busy = busyJobId === job.id;
               const cadenceLabel = job.timing?.cadence ? CADENCE_LABELS[job.timing.cadence] || job.timing.cadence : "Scheduled";
@@ -572,6 +589,46 @@ export function SchedulesInboxView({ onClose }: { onClose: () => void }) {
                 </div>
               </div>;
             })}
+            </div>}
+            {triggers.length > 0 && (
+              <section className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="inline-flex items-center gap-1.5 text-control font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+                    <Zap className="h-3.5 w-3.5 text-[var(--accent)]" /> Event Reflexes &amp; Triggers
+                  </h3>
+                  <span className="text-meta text-[var(--text-muted)]">$0 LLM while quiet</span>
+                </div>
+                {triggers.map((t) => {
+                  const rx = t.reflex;
+                  const status = !t.enabled ? (t.last_error ? "Error" : "Paused")
+                    : rx?.active_turn_id ? "Running"
+                    : rx?.condition_state === "active" ? "Active incident"
+                    : rx ? "Watching" : "Active";
+                  return (
+                    <div key={t.id} className="flex items-start justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`h-2 w-2 rounded-full ${t.last_error ? "bg-[var(--danger)]" : t.enabled ? "bg-[var(--accent)]" : "bg-[var(--text-muted)]"}`} />
+                          <span className="truncate text-control font-semibold text-[var(--text)]">{t.name}</span>
+                          <span className={`rounded-full border border-[var(--border)] px-2 py-0.5 text-meta ${t.last_error ? "text-[var(--danger)]" : t.enabled ? "text-[var(--accent)]" : "text-[var(--text-muted)]"}`}>{status}</span>
+                        </div>
+                        <p className="mt-1 text-meta text-[var(--text-muted)]">
+                          {rx ? `Every ${Math.round(rx.cadence_secs / 60)}m · ${t.fire_count} wakes${rx.skill_name ? ` · skill ${rx.skill_name} v${rx.skill_revision ?? 1}` : ""}` : `${t.kind.replace("_", " ")} · ${t.target} · ${t.fire_count} wakes`}
+                          {rx?.last_session_id && (
+                            <> · <button type="button" onClick={() => handleOpenSession(rx.last_session_id!)} className="font-medium text-[var(--accent)] hover:underline">Open last run</button></>
+                          )}
+                        </p>
+                        {t.last_error && <p className="mt-1 text-meta text-[var(--danger)]">{t.last_error}</p>}
+                      </div>
+                      <RowMenu label={`Options for ${t.name}`} items={[
+                        { label: t.enabled ? "Pause reflex" : "Resume reflex", onSelect: () => void runScheduleAction(async () => { await api.toggleTrigger(t.id, !t.enabled); }, "Could not update reflex", () => {}) },
+                        { label: "Delete reflex", danger: true, onSelect: () => void runScheduleAction(async () => { await api.deleteTrigger(t.id); }, "Could not delete reflex", () => {}) },
+                      ]} />
+                    </div>
+                  );
+                })}
+              </section>
+            )}
           </div>
         )}
       </div>

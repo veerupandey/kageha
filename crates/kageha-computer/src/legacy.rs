@@ -100,7 +100,7 @@ fn dispatch_request(request: Value, generation: &mut u64, controller: bool) -> V
     if !request.is_object() || !id.is_u64() { return error("invalid_request", "request requires an unsigned numeric id"); }
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let controller_method = controller && matches!(method,
-        "display" | "live_typing" | "live_start" | "live_frame" | "live_audio" | "live_steer" | "live_stop" | "overlay_draw" | "overlay_clear" | "overlay_actions"
+        "display" | "live_typing" | "live_start" | "live_frame" | "live_audio" | "live_steer" | "live_stop" | "overlay_draw" | "overlay_clear" | "overlay_actions" | "overlay_capture"
         | "inspect_region" | "release_held_inputs"
         | "move" | "key_down" | "key_up" | "drag_handle" | "wait_until" | "assert_ax" | "sleep");
     if !METHODS.contains(&method) && !controller_method {

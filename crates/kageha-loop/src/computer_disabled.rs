@@ -57,3 +57,6 @@ pub(crate) fn project_surface_overlay(_payload: Value) -> io::Result<Value> {
 }
 pub(crate) fn drain_overlay_actions() -> io::Result<Vec<Value>> { Ok(Vec::new()) }
 pub(crate) fn clear_surface_overlay(_id: &str) -> io::Result<()> { Ok(()) }
+pub(crate) fn overlay_capture_rpc(_payload: Value) -> io::Result<Value> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "Desktop overlay is not available in this host build"))
+}

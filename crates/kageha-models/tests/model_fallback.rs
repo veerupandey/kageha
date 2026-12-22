@@ -46,7 +46,7 @@ fn chain(url: &str, models: &[&str], record_waits: bool) -> Chain {
     let (observed, recorded) = (events.clone(), waits.clone());
     let providers = models
         .iter()
-        .map(|name| Provider { url: url.into(), key: String::new(), model: (*name).into(), protocol: "openai_compat".into(), reasoning_effort: None })
+        .map(|name| Provider { url: url.into(), key: String::new(), model: (*name).into(), protocol: "openai_compat".into(), reasoning_effort: None, session_header: None })
         .collect();
     let mut model = HttpModel::new(providers)
         .unwrap()
@@ -104,7 +104,7 @@ fn matcha_subagent_research_works_with_a_strict_chat_template() {
         ok("The source describes the Signature Ceremonial tin.")
     });
     let model = HttpModel::new(vec![Provider {
-        url, key:String::new(), model:"strict-fixture".into(), protocol:"openai_compat".into(), reasoning_effort: None,
+        url, key:String::new(), model:"strict-fixture".into(), protocol:"openai_compat".into(), reasoning_effort: None, session_header: None,
     }]).unwrap().with_timeout(Duration::from_secs(3)).unwrap();
     let cancelled = AtomicBool::new(false);
     let control = Control {cancelled:&cancelled,deadline:None};

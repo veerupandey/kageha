@@ -2572,6 +2572,13 @@ pub(crate) fn clear_surface_overlay(id: &str) -> io::Result<()> {
     { crate::ui_overlay::clear_host(id) }
 }
 
+pub(crate) fn overlay_capture_rpc(payload: Value) -> io::Result<Value> {
+    #[cfg(target_os = "macos")]
+    { with_desktop(|d| checked_rpc(d, "overlay_capture", payload)) }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = payload; Err(io::Error::new(io::ErrorKind::Unsupported, "macOS overlay capture unavailable")) }
+}
+
 fn respond_result(request: crate::http::Request, result: io::Result<Value>) {
     match result {
         Ok(value) => respond(request, 200, value),

@@ -171,7 +171,7 @@ describe("unified inspector", () => {
     const extra = screen.getByText("Extra").closest("[data-block-id]");
     expect(primary?.getAttribute("data-block-id")).toBe("primary");
     expect(extra?.getAttribute("data-changed")).toBe("true");
-    expect(scroll.mock.contexts.at(-1)).toBe(primary);
+    await waitFor(() => expect(scroll.mock.contexts.at(-1)).toBe(primary));
     act(() => useAppStore.setState({ selectedCanvasCardId: "extra", canvasFocusNonce: 1 }));
     expect(scroll.mock.contexts.at(-1)).toBe(extra);
     expect(extra?.className).toContain("ring-2");
@@ -300,6 +300,41 @@ describe("unified inspector", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(useAppStore.getState().inspectorMode).toBe("default");
     await screen.findByText("1 file");
+  });
+
+  it("scales right panel width responsively with screen size until manually resized and resets on double-click", async () => {
+    const viewport = vi.spyOn(window, "innerWidth", "get").mockReturnValue(1920);
+    useAppStore.setState({
+      booted: true, bootError: null, boot: vi.fn().mockResolvedValue(undefined),
+      sidebarOpen: true, sidebarWidth: 260, inspectorOpen: true, inspectorTab: "live", liveMode: "browser",
+      inspectorWidth: 440, inspectorWidthManual: false, inspectorMode: "default",
+    });
+    render(<AppShell />);
+    const sep = screen.getByRole("separator", { name: "Resize Agent panel" });
+    const panel = sep.nextElementSibling as HTMLElement;
+    expect(parseFloat(panel.style.width)).toBe(Math.round(1920 * 0.48));
+
+    viewport.mockReturnValue(2560);
+    fireEvent(window, new Event("resize"));
+    expect(parseFloat(panel.style.width)).toBe(1200);
+
+    viewport.mockReturnValue(1440);
+    fireEvent(window, new Event("resize"));
+    expect(parseFloat(panel.style.width)).toBe(684);
+
+    // Manual keyboard resize pins width until double-click restores screen-proportional scaling.
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({ width: 684 } as DOMRect);
+    fireEvent.keyDown(sep, { key: "ArrowRight" });
+    expect(useAppStore.getState().inspectorWidthManual).toBe(true);
+    expect(parseFloat(panel.style.width)).toBe(660);
+
+    viewport.mockReturnValue(2560);
+    fireEvent(window, new Event("resize"));
+    expect(parseFloat(panel.style.width)).toBe(660);
+
+    fireEvent.doubleClick(sep);
+    expect(useAppStore.getState().inspectorWidthManual).toBe(false);
+    expect(parseFloat(panel.style.width)).toBe(1200);
   });
 
   it("counts one file using the singular label", async () => {
@@ -996,22 +1031,19 @@ describe("browser protocol", () => {
     const inputWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/browser/ws"))!;
     act(() => inputWs.onopen?.());
 
-    // Idle state hides Take Over and permanent Reconnect, and hides unsupported viewport presets on external Chrome.
+    // Idle state hides Take Over and permanent Reconnect, and exposes Fit Panel + Native window for external Chrome.
     expect(screen.queryByRole("button", { name: "Take Over" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Reconnect browser" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
-    expect(screen.queryByRole("button", { name: "Fit Panel" })).toBeNull();
-    expect(await screen.findByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Fit Panel" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Native window" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
 
     const canvas = screen.getByRole("img", { name: "Live browser viewport" });
     vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
       left: 0, top: 0, width: 640, height: 400, right: 640, bottom: 400, x: 0, y: 0, toJSON: () => ({}),
     });
-
-    // External Chrome must NOT receive resize commands that corrupt its viewport mapping.
-    const sentBefore = inputWs.send.mock.calls.map(([p]) => JSON.parse(String(p)));
-    expect(sentBefore.some((m) => m.action === "resize")).toBe(false);
 
     // Passive wheel inspects without acquiring persistent ownership (inspect: true, no autoTake).
     const wheelEv1 = new WheelEvent("wheel", { clientX: 320, clientY: 200, deltaY: 60, cancelable: true });
@@ -1124,6 +1156,137 @@ describe("browser protocol", () => {
     expect(sent.filter((m) => m.action === "move")).toHaveLength(1);
     expect(sent.filter((m) => m.action === "mousedown")).toHaveLength(1);
     expect(sent.filter((m) => m.action === "mouseup")).toHaveLength(1);
+  });
+
+  it("auto-resizes external Comet/Chrome and private browser to panel size and restores native layout when hidden", async () => {
+    const origRo = globalThis.ResizeObserver;
+    vi.stubGlobal("ResizeObserver", class {
+      cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; }
+      observe() { this.cb([{ contentRect: { width: 720, height: 860 } } as ResizeObserverEntry], this as unknown as ResizeObserver); }
+      disconnect() {}
+    });
+
+    // External Comet tab automatically sends resize for panel dimensions once binding loads after ws.onopen.
+    let resolveComet!: (v: Record<string, unknown>) => void;
+    vi.mocked(api.json).mockImplementationOnce(() => new Promise((r) => { resolveComet = r; }));
+    const { unmount } = render(<LiveInspector />);
+    const stage = screen.getByTestId("browser-stage");
+    Object.defineProperty(stage, "clientWidth", { configurable: true, value: 720 });
+    Object.defineProperty(stage, "clientHeight", { configurable: true, value: 860 });
+    const cometWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/browser/ws"))!;
+    act(() => cometWs.onopen?.());
+    expect(cometWs.send).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveComet({
+        bindingId: "b-comet", connected: true, owned: false, selectedProfile: "comet",
+        url: "https://www.linkedin.com/feed/update/1", viewport: { width: 720, height: 860 },
+        tabs: [{ tabHandle: "t1", title: "Post | LinkedIn", url: "https://www.linkedin.com/feed/update/1", active: true }],
+      });
+    });
+    await waitFor(() => {
+      const resizes = cometWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).filter((m) => m.action === "resize");
+      expect(resizes.at(-1)).toMatchObject({ action: "resize", width: 720, height: 860, mobile: false });
+    });
+
+    // Switching away from the Kageha tab restores Comet to native window size, and returning re-fits automatically.
+    const vis = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(cometWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).at(-1)).toMatchObject({ action: "layout", mode: "native" });
+
+    vis.mockReturnValue("visible");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    expect(cometWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).at(-1)).toMatchObject({ action: "resize", width: 720, height: 860, mobile: false });
+
+    // Selecting Native window in Browser options explicitly restores native layout.
+    fireEvent.click(screen.getByRole("button", { name: "Browser options" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Native window" }));
+    expect(cometWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).at(-1)).toMatchObject({ action: "layout", mode: "native" });
+    unmount();
+
+    // Private browser also resizes automatically once binding resolves after ws.onopen.
+    let resolvePriv!: (v: Record<string, unknown>) => void;
+    vi.mocked(api.json).mockImplementationOnce(() => new Promise((r) => { resolvePriv = r; }));
+    FakeSocket.instances.length = 0;
+    render(<LiveInspector />);
+    const privStage = screen.getByTestId("browser-stage");
+    Object.defineProperty(privStage, "clientWidth", { configurable: true, value: 680 });
+    Object.defineProperty(privStage, "clientHeight", { configurable: true, value: 820 });
+    const privWs = FakeSocket.instances.find((ws) => String(ws.url).endsWith("/browser/ws"))!;
+    act(() => privWs.onopen?.());
+    await act(async () => {
+      resolvePriv({
+        bindingId: "b-priv", connected: true, owned: true, selectedProfile: "private",
+        url: "https://example.com", viewport: { width: 1280, height: 800 },
+        tabs: [{ tabHandle: "p1", title: "Example", url: "https://example.com", active: true }],
+      });
+    });
+    await waitFor(() => {
+      const resizes = privWs.send.mock.calls.map(([p]) => JSON.parse(String(p))).filter((m) => m.action === "resize");
+      expect(resizes.at(-1)).toMatchObject({ action: "resize", width: 680, height: 820, mobile: false });
+    });
+
+    vis.mockRestore();
+    vi.stubGlobal("ResizeObserver", origRo);
+  });
+
+  it("supports Watch-Me-Once Teach recording strip, live step updates, and Finish & Save Skill", async () => {
+    const sendSpy = vi.fn().mockResolvedValue(true);
+    useAppStore.setState({ sendMessage: sendSpy });
+    vi.mocked(api.json).mockResolvedValueOnce({
+      bindingId: "b-teach", connected: true, owned: true, selectedProfile: "private",
+      url: "https://portal.example/dashboard", viewport: { width: 1280, height: 800 },
+      tabs: [{ tabHandle: "t1", title: "Portal", url: "https://portal.example/dashboard", active: true }],
+    });
+    vi.spyOn(api, "browserCommand").mockImplementation(async (_sid, op, body) => {
+      if (op === "teach" && body?.action === "start") {
+        return { bindingId: "b-teach", connected: true, owned: true, lockedBy: "user", controlGeneration: 3, teaching: { active: true, steps: 1, redacted: 0, seconds: 0 } };
+      }
+      if (op === "teach" && body?.action === "finish") {
+        return {
+          bindingId: "b-teach", connected: true, owned: true, lockedBy: null, controlGeneration: null, teaching: null,
+          teachingTrace: { steps: 2, redacted: 1, events: [{ kind: "navigate", url: "https://portal.example/dashboard" }, { kind: "click", tag: "button", role: "button", name: "Export CSV" }] },
+        };
+      }
+      return { bindingId: "b-teach", connected: true, owned: true };
+    });
+
+    render(<LiveInspector />);
+    const ws = FakeSocket.instances.find((s) => String(s.url).endsWith("/browser/ws"))!;
+    act(() => ws.onopen?.());
+    const teachBtn = await screen.findByRole("button", { name: "Teach skill" });
+    fireEvent.click(teachBtn);
+    await screen.findByText(/Teaching · 1 step/);
+
+    // WS ack + live-ws meta updates tick live step & redaction counters immediately.
+    act(() => ws.emit(JSON.stringify({ kind: "ack", id: 1, ok: true, teaching: { active: true, steps: 2, redacted: 1, seconds: 5 } })));
+    await screen.findByText(/Teaching · 2 steps · 1 redacted/);
+    const liveWs = FakeSocket.instances.find((s) => String(s.url).endsWith("/browser/live-ws"))!;
+    act(() => liveWs.emit(JSON.stringify({ kind: "meta", url: "https://portal.example/billing", teaching: { active: true, steps: 3, redacted: 1, seconds: 7 } })));
+    await screen.findByText(/Teaching · 3 steps · 1 redacted/);
+
+    const goalInput = screen.getByLabelText("Teaching goal");
+    fireEvent.change(goalInput, { target: { value: "Export monthly billing CSV" } });
+    fireEvent.keyDown(goalInput, { key: "Enter" });
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    const [prompt, opts] = sendSpy.mock.calls[0] as [string, { sessionId: string }];
+    expect(opts.sessionId).toBe("s1");
+    expect(prompt).toContain("teach-from-demonstration");
+    expect(prompt).toContain("Goal: Export monthly billing CSV");
+    expect(prompt).toContain("Export CSV");
+  });
+
+  it("hides Teach skill and keeps Browser address disabled until a browser is launched", async () => {
+    vi.mocked(api.json).mockResolvedValueOnce({
+      bindingId: "s1:empty:0", connected: false, owned: true, selectedProfile: "private", tabs: [],
+    });
+    render(<LiveInspector />);
+    const ws = FakeSocket.instances.find((s) => String(s.url).endsWith("/browser/ws"))!;
+    act(() => ws.onopen?.());
+    await screen.findByRole("button", { name: /Launch browser/i });
+    expect(screen.queryByRole("button", { name: "Teach skill" })).toBeNull();
+    expect((screen.getByLabelText("Browser address") as HTMLInputElement).disabled).toBe(true);
   });
 });
 

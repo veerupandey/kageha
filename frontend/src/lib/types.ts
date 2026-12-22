@@ -490,8 +490,39 @@ export interface SurfaceAction {
   label: string;
   kind: "local" | "steer" | "operation" | string;
   operationRef?: string;
+  script?: string;
+  readOnly?: boolean;
   review?: "none" | "required" | "standing_grant" | string;
   expiresAt?: number;
+}
+
+export interface EventTriggerItem {
+  id: string;
+  name: string;
+  kind: "kb_change" | "file_change" | "app_alert" | string;
+  target: string;
+  instruction: string;
+  origin_session: string;
+  cooldown_secs: number;
+  enabled: boolean;
+  last_fired_at?: number | null;
+  fire_count: number;
+  last_error?: string | null;
+  created_at: number;
+  reflex?: {
+    block_id: string;
+    action_id: string;
+    cadence_secs: number;
+    condition_state: "clear" | "active" | "clearing" | string;
+    consecutive_failures: number;
+    active_turn_id?: string | null;
+    last_session_id?: string | null;
+    last_outcome?: string | null;
+    notify: string[];
+    next_check_at?: number | null;
+    skill_name?: string | null;
+    skill_revision?: number | null;
+  };
 }
 
 export interface CanvasRevisionSummary {

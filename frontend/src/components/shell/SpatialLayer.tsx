@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Crosshair, Sparkles, X } from "lucide-react";
+import { Crosshair, Loader2, Monitor, Sparkles, X } from "lucide-react";
+import { api } from "../../lib/api";
+import { resolveSessionAssetUrl } from "../../lib/sessionFiles";
 import type { StageTabId } from "../../lib/types";
-import { useAppStore, type SpatialTarget } from "../../store/appStore";
+import { getAuthGeneration, useAppStore, type SpatialTarget } from "../../store/appStore";
 
 type TargetKind = SpatialTarget["kind"];
 interface Box { left: number; top: number; right: number; bottom: number; width: number; height: number }
@@ -11,7 +13,7 @@ interface DragTether { from: Box; origin: SpatialTarget; x: number; y: number; h
 interface ParsedSpatialRef { kind: TargetKind; id: string; label: string }
 
 const KIND_ATTR: Record<TargetKind, string> = {
-  block: "data-block-id", "inline-block": "data-inline-block-id", file: "data-file-path", message: "data-message-id", surface: "data-surface",
+  block: "data-block-id", "inline-block": "data-inline-block-id", file: "data-file-path", message: "data-message-id", surface: "data-surface", desktop: "data-desktop-point",
 };
 const ANCHOR_SEL = Object.values(KIND_ATTR).map((a) => `[${a}]`).join(",");
 const STAGES = new Set<string>(["canvas", "files", "browser", "computer", "docker", "preview", "subagents"]);
@@ -54,6 +56,15 @@ function resolveAnchor(x: number, y: number, fallback: EventTarget | null): Spat
 }
 
 function describeTarget(t: SpatialTarget): string {
+  if (t.kind === "desktop") {
+    const bits: string[] = [];
+    if (t.title) bits.push(`"${t.title}"`);
+    if (t.windowId) bits.push(`window_id=${t.windowId}`);
+    if (t.rect?.length === 4 && t.rect[2] > 0 && t.rect[3] > 0) bits.push(`rect=${t.rect[0]},${t.rect[1]},${t.rect[2]}x${t.rect[3]}`);
+    const path = typeof t.attachment?.path === "string" ? t.attachment.path : undefined;
+    if (path) bits.push(`capture=\`${path}\``);
+    return `Desktop window \`${t.app || t.label}\`${bits.length ? ` (${bits.join(", ")})` : ""}`;
+  }
   const meta = [t.region, t.boardVersion ? `board v${t.boardVersion}` : null].filter(Boolean).join(", ");
   const tail = meta ? ` (${meta})` : "", title = t.label !== t.id ? ` ("${t.label}")` : "";
   if (t.kind === "block" || t.kind === "inline-block") return `${t.kind === "block" ? "Canvas block" : "Inline widget"} \`${t.id}\`${title}${tail}`;
@@ -69,6 +80,7 @@ export function formatSpatialPrefix(targets: SpatialTarget[]): string {
 }
 
 const REF_MATCHERS: Array<[RegExp, (m: RegExpMatchArray) => ParsedSpatialRef]> = [
+  [/^Desktop window `([^`]+)`(?:\s+\("([^"]+)"[^)]*\))?/, (m) => ({ kind: "desktop", id: m[1], label: m[2] ? `${m[1]} · ${m[2]}` : m[1] })],
   [/^Canvas block `([^`]+)`(?:\s+\("([^"]+)"\))?/, (m) => ({ kind: "block", id: m[1], label: m[2] || m[1] })],
   [/^Inline widget `([^`]+)`(?:\s+\("([^"]+)"\))?/, (m) => ({ kind: "inline-block", id: m[1], label: m[2] || m[1] })],
   [/^File `([^`]+)`/, (m) => ({ kind: "file", id: m[1], label: m[1].split("/").pop() || m[1] })],
@@ -94,6 +106,10 @@ export function parseSpatialPrefix(text: string): { refs: ParsedSpatialRef[]; bo
 
 export function focusSpatialTarget(target: ParsedSpatialRef & { selector?: string }): void {
   const store = useAppStore.getState(), selector = target.selector ?? selFor(target.kind, target.id);
+  if (target.kind === "desktop") {
+    store.openStageTab("computer");
+    return;
+  }
   if (target.kind === "block") {
     store.openStageTab("canvas");
     useAppStore.setState((s) => ({ selectedCanvasCardId: target.id, canvasFocusNonce: s.canvasFocusNonce + 1 }));
@@ -190,14 +206,25 @@ export function SpatialLayer() {
   const [drag, setDrag] = useState<DragTether | null>(null);
   const [rects, setRects] = useState<Array<Box | null>>([]);
   const [echoRect, setEchoRect] = useState<Box | null>(null);
+  const [capturingDesktop, setCapturingDesktop] = useState(false);
+  const capRef = useRef<{ sid: string | null; seq: number }>({ sid: null, seq: 0 });
   const swallowRef = useRef<{ target: EventTarget | null; until: number } | null>(null);
   const gestureRef = useRef<{ id: number; x: number; y: number; moved: boolean; type: string; origin: SpatialTarget | null; dragging: boolean } | null>(null);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
 
+  const cancelCapture = () => {
+    const sid = capRef.current.sid;
+    if (!sid) return;
+    capRef.current = { sid: null, seq: capRef.current.seq + 1 };
+    void api.captureDesktopPoint(sid, { cancel: true }).catch(() => {});
+  };
   useEffect(() => {
     if (armed) document.body.dataset.spatialArmed = "";
-    else { delete document.body.dataset.spatialArmed; setHover(null); }
+    else { delete document.body.dataset.spatialArmed; setHover(null); cancelCapture(); }
     return () => { delete document.body.dataset.spatialArmed; };
   }, [armed]);
+  useEffect(() => { if (capRef.current.sid && capRef.current.sid !== activeSessionId) cancelCapture(); }, [activeSessionId]);
+  useEffect(() => cancelCapture, []);
 
   useEffect(() => {
     if (!targets.length) { setRects([]); return; }
@@ -306,6 +333,39 @@ export function SpatialLayer() {
 
   const hoverTag = hover ? (targets.some((t) => t.selector === hover.target.selector) ? `✕ Remove ${hover.target.label}` : targets.length === 1 ? `Link → ${hover.target.label}` : `+ ${hover.target.label}`) : undefined;
 
+  const triggerDesktopCapture = async () => {
+    if (capturingDesktop) return;
+    const store = useAppStore.getState(), sid = store.activeSessionId;
+    if (!sid) { store.pushToast({ title: "Open a thread first", body: "Start or select a chat thread before pointing at a desktop window.", tone: "info" }); return; }
+    const seq = ++capRef.current.seq, authGen = getAuthGeneration();
+    capRef.current.sid = sid;
+    setCapturingDesktop(true);
+    try {
+      const res = await api.captureDesktopPoint(sid), cur = useAppStore.getState();
+      if (seq !== capRef.current.seq || getAuthGeneration() !== authGen || cur.activeSessionId !== sid || !cur.spatialArmed || res.cancelled || !res.capture) return;
+      const cap = res.capture, attPath = typeof cap.attachment?.path === "string" ? cap.attachment.path : undefined;
+      const shortTitle = cap.title ? (cap.title.length > 26 ? `${cap.title.slice(0, 26)}…` : cap.title) : "";
+      cur.addSpatialTarget({
+        kind: "desktop", id: cap.id, label: shortTitle ? `${cap.app} · ${shortTitle}` : cap.app,
+        selector: selFor("desktop", cap.id), windowId: cap.window_id || undefined, app: cap.app, title: cap.title || undefined,
+        rect: cap.rect, previewUrl: (attPath ? resolveSessionAssetUrl(attPath, sid) : null) ?? cap.preview_url ?? undefined,
+        attachment: cap.attachment || undefined,
+      });
+      if (cap.attachment && typeof cap.attachment === "object") {
+        cur.updateComposerDraft(sid, (d) => ({
+          ...d,
+          attachments: d.attachments.length >= 8 || d.attachments.some((a) => a.path && a.path === attPath) ? d.attachments : [...d.attachments, cap.attachment as never],
+        }));
+      }
+      focusComposer(true);
+    } catch (err) {
+      if (seq === capRef.current.seq) useAppStore.getState().pushToast({ title: "Desktop Point unavailable", body: err instanceof Error ? err.message : "Could not capture desktop region", tone: "error" });
+    } finally {
+      if (capRef.current.sid === sid) capRef.current.sid = null;
+      setCapturingDesktop(false);
+    }
+  };
+
   return createPortal(
     <div data-spatial-layer="" className="pointer-events-none fixed inset-0 z-[90]">
       {armed && !drag && hover && <Brackets rect={hover.rect} tone="cyan" tag={hoverTag} dashed />}
@@ -329,7 +389,17 @@ export function SpatialLayer() {
         <div data-spatial-control="" role="status"
           className="pointer-events-auto fixed top-12 left-1/2 z-[95] flex -translate-x-1/2 items-center gap-2 rounded-full border border-cyan-400/50 bg-slate-950/92 px-3.5 py-1.5 text-xs text-sky-100 shadow-2xl backdrop-blur-md">
           <Crosshair size={13} className="text-cyan-300" />
-          <span>{targets.length === 0 ? "Click to Point, or drag A → B to Link" : "1 locked — click a 2nd to Link, or Done"}</span>
+          <span>{capturingDesktop ? "Click a window or drag to lasso on desktop (Esc to cancel)…" : targets.length === 0 ? "Click to Point, or drag A → B to Link" : "1 locked — click a 2nd to Link, or Done"}</span>
+          <button
+            type="button"
+            disabled={capturingDesktop}
+            onClick={() => void triggerDesktopCapture()}
+            className="inline-flex items-center gap-1 rounded-full border border-cyan-400/40 bg-cyan-500/15 px-2.5 py-0.5 font-medium text-cyan-100 hover:bg-cyan-500/25 disabled:opacity-60"
+            title="Point at or lasso any window on your OS desktop"
+          >
+            {capturingDesktop ? <Loader2 size={11} className="animate-spin" /> : <Monitor size={11} />}
+            <span>Desktop</span>
+          </button>
           <button type="button" onClick={() => focusComposer(true)} className="rounded-full bg-cyan-400/20 px-2.5 py-0.5 font-medium text-cyan-200 hover:bg-cyan-400/30">Done</button>
           <button type="button" aria-label="Cancel point mode" onClick={() => useAppStore.getState().setSpatialArmed(false)} className="rounded-full p-0.5 text-slate-400 hover:text-white"><X size={13} /></button>
         </div>

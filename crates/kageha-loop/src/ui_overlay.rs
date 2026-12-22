@@ -1,7 +1,7 @@
 //! Compact cross-platform desktop overlay engine (native Linux X11 HUD + WebUI stage).
-use crate::ui_global_events;
+use crate::{ui_global_events, ui_store::ApiResult, webui::Database};
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, path::PathBuf, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{collections::HashMap, io, path::{Path, PathBuf}, sync::{mpsc, Mutex, OnceLock}, time::{Duration, Instant}};
 
 const MAX_SHAPES: usize = 128;
 
@@ -147,7 +147,7 @@ pub(crate) fn tool(chat: &str, name: &str, args: &Value, size: Option<(u32, u32)
     Ok(json!({"status": "ok", "result": res}).to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "computer", not(target_os = "macos")))]
 pub(crate) fn project_host(payload: Value) -> io::Result<Value> {
     let state = {
         let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
@@ -161,48 +161,179 @@ pub(crate) fn project_host(payload: Value) -> io::Result<Value> {
     Ok(json!({"ok": true, "revision": state["revision"]}))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(feature = "computer", not(target_os = "macos")))]
 pub(crate) fn clear_host(id: &str) -> io::Result<()> {
     project_host(json!({"erase_ids": [id]})).map(|_| ())
+}
+
+struct CaptureSlot { req_id: String, chat: String, tx: mpsc::Sender<Value> }
+static CAPTURE_SLOT: OnceLock<Mutex<Option<CaptureSlot>>> = OnceLock::new();
+fn capture_slot() -> &'static Mutex<Option<CaptureSlot>> { CAPTURE_SLOT.get_or_init(|| Mutex::new(None)) }
+pub(crate) fn capture_active() -> bool { capture_slot().lock().is_ok_and(|g| g.is_some()) }
+
+pub(crate) fn deliver_desktop_point(item: Value) -> bool {
+    let Some(req_id) = item["request_id"].as_str() else { return false; };
+    let tx = capture_slot().lock().unwrap_or_else(|e| e.into_inner())
+        .take_if(|s| s.req_id == req_id).map(|s| s.tx);
+    tx.is_some_and(|s| s.send(item).is_ok())
+}
+
+pub(crate) fn cancel_desktop_capture(chat: &str, req_id: Option<&str>) -> Value {
+    let prev = capture_slot().lock().unwrap_or_else(|e| e.into_inner())
+        .take_if(|s| s.chat == chat && req_id.is_none_or(|id| s.req_id == id));
+    let Some(slot) = prev else { return json!({"ok": true, "cancelled": false}); };
+    let _ = slot.tx.send(json!({"kind": "desktop_point", "request_id": slot.req_id, "cancelled": true}));
+    let _ = crate::computer_host::overlay_capture_rpc(json!({"cancel": true, "request_id": slot.req_id}));
+    #[cfg(target_os = "linux")]
+    native_x11::cancel_capture(&slot.req_id);
+    json!({"ok": true, "cancelled": true, "request_id": slot.req_id})
+}
+
+fn read_verified_png(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 16 * 1024 * 1024 { return None; }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 16 * 1024 * 1024 && bytes.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(bytes)
+}
+
+fn finalize_desktop_point(db: &Database, chat: &str, raw: &Value, expected_snap: &Path) -> ApiResult<Value> {
+    if raw["cancelled"] == true { return Ok(json!({"ok": true, "cancelled": true})); }
+    let id = format!("dp-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    let rect: Vec<i64> = raw["rect"].as_array().map(|a| a.iter().filter_map(Value::as_i64).take(4).collect())
+        .filter(|v: &Vec<i64>| v.len() == 4).unwrap_or_else(|| vec![0, 0, 0, 0]);
+    let (attachment, preview_url) = match read_verified_png(expected_snap) {
+        Some(bytes) => {
+            let saved = crate::ui_uploads::save_input(db, chat, &format!("desktop-point-{id}.png"), &bytes)
+                .map_err(|e| (500, format!("Could not store desktop capture: {e}")))?;
+            let url = saved["path"].as_str().map(|p| json!(format!("/api/sessions/{chat}/files/{p}"))).unwrap_or(Value::Null);
+            (saved, url)
+        }
+        None => (Value::Null, Value::Null),
+    };
+    let capture = json!({
+        "id": id, "window_id": raw["window_id"].as_u64().unwrap_or(0),
+        "app": raw["app"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Desktop").chars().take(80).collect::<String>(),
+        "title": raw["title"].as_str().map(str::trim).unwrap_or("").chars().take(120).collect::<String>(),
+        "rect": rect, "attachment": attachment, "preview_url": preview_url,
+    });
+    ui_global_events::publish("desktop_point_ready", Some(chat), capture.clone());
+    Ok(json!({"ok": true, "cancelled": false, "capture": capture}))
+}
+
+pub(crate) fn capture_desktop_point(db: &Database, chat: &str, body: &Value) -> ApiResult<Value> {
+    if body["cancel"] == true { return Ok(cancel_desktop_capture(chat, body["request_id"].as_str())); }
+    let req_id = format!("cap-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let (tx, rx) = mpsc::channel::<Value>();
+    {
+        let mut g = capture_slot().lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() { return Err((409, "Desktop capture already in progress".into())); }
+        *g = Some(CaptureSlot { req_id: req_id.clone(), chat: chat.to_owned(), tx });
+    }
+    let dir = crate::computer_host::captures_dir().unwrap_or_else(|| std::env::temp_dir().join("kageha-overlay"));
+    let _ = std::fs::create_dir_all(&dir);
+    let snap = dir.join(format!("spatial-{req_id}.png"));
+    struct Guard(String, PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = capture_slot().lock().unwrap_or_else(|e| e.into_inner()).take_if(|s| s.req_id == self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _guard = Guard(req_id.clone(), snap.clone());
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::computer_host::overlay_capture_rpc(json!({"request_id": req_id, "snapshot_path": snap}))
+            .map_err(|e| (503, format!("Desktop capture unavailable: {e}")))?;
+        crate::ui_surfaces::ensure_overlay_watcher(db.clone());
+    }
+    #[cfg(target_os = "linux")]
+    native_x11::start_capture(&req_id, &snap).ok_or_else(|| (503, "Linux X11 overlay helper unavailable for desktop capture".into()))?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    { let _ = rx; return Err((501, "Desktop spatial capture is supported on macOS and Linux X11".into())); }
+
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(raw) => finalize_desktop_point(db, chat, &raw, &snap),
+        Err(_) => {
+            let _ = crate::computer_host::overlay_capture_rpc(json!({"cancel": true, "request_id": req_id}));
+            #[cfg(target_os = "linux")]
+            native_x11::cancel_capture(&req_id);
+            Ok(json!({"ok": true, "cancelled": true, "timed_out": true}))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod native_x11 {
     use super::*;
-    use std::{collections::BTreeSet, io::{BufRead, BufReader, Write}, path::Path, process::{Child, ChildStdin, ChildStdout, Command, Stdio}};
-    struct Helper { child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout> }
-    static HELPER: OnceLock<Mutex<Option<Helper>>> = OnceLock::new();
+    use std::{collections::BTreeSet, io::{BufRead, BufReader, Write}, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::Arc};
+    struct Helper { stdin: Mutex<ChildStdin>, sync_mu: Mutex<()>, sync_rx: Mutex<mpsc::Receiver<String>>, child: Mutex<Child>, _dir: tempfile::TempDir }
+    static HELPER: OnceLock<Mutex<Option<Arc<Helper>>>> = OnceLock::new();
 
-    fn spawn() -> Option<Helper> {
-        if std::env::var("DISPLAY").ok().is_none_or(|d| !d.starts_with(':'))
-            || kageha_computer::backends::linux::is_wayland_session() { return None; }
-        let bin = [
-            std::env::var_os("KAGEHA_LINUX_OVERLAY_BIN").map(PathBuf::from),
-            std::env::current_exe().ok()?.parent().map(|d| d.join("kageha-linux-overlay")),
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/kageha-linux-overlay")),
-        ].into_iter().flatten().find(|p| p.is_file())?;
-        let stage = std::env::temp_dir().join(format!("kageha-overlay-stage-{}.html", unsafe { libc::geteuid() }));
-        std::fs::write(&stage, super::stage_html()).ok()?;
-        let mut child = Command::new(bin).arg(&stage).env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        Some(Helper { stdin: child.stdin.take()?, stdout: BufReader::new(child.stdout.take()?), child })
-    }
-
-    pub(super) fn sync(state: &Value, snap: Option<&Path>) -> bool {
+    fn helper() -> Option<Arc<Helper>> {
         let mut g = HELPER.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_mut().is_some_and(|h| h.child.try_wait().ok().flatten().is_some()) { *g = None; }
-        if g.is_none() { *g = spawn(); }
-        let Some(h) = g.as_mut() else { return false };
-        let wids: String = state["shapes"].as_array().into_iter().flatten()
-            .filter_map(|s| s["window_id"].as_u64()).collect::<BTreeSet<_>>()
-            .into_iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
-        let snap_s = snap.and_then(Path::to_str).unwrap_or("").replace(['\t', '\n', '\r'], "");
-        let ok = writeln!(h.stdin, "SYNC\t{wids}\t{snap_s}\t{state}").and_then(|_| h.stdin.flush()).is_ok();
-        let mut line = String::new();
-        if !ok || h.stdout.read_line(&mut line).ok().filter(|n| *n > 0).is_none() {
-            let _ = h.child.kill(); *g = None; return false;
+        if g.as_ref().is_some_and(|h| h.child.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()).is_some()) { *g = None; }
+        if g.is_none() {
+            if std::env::var("DISPLAY").ok().is_none_or(|d| !d.starts_with(':')) || kageha_computer::backends::linux::is_wayland_session() { return None; }
+            let bin = [std::env::var_os("KAGEHA_LINUX_OVERLAY_BIN").map(PathBuf::from), std::env::current_exe().ok()?.parent().map(|d| d.join("kageha-linux-overlay")),
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/kageha-linux-overlay"))].into_iter().flatten().find(|p| p.is_file())?;
+            let dir = tempfile::Builder::new().prefix("kageha-ov-").tempdir().ok()?;
+            let stage = dir.path().join("stage.html");
+            std::fs::write(&stage, super::stage_html()).ok()?;
+            let mut child = Command::new(bin).arg(&stage).env("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+            let (stdin, stdout, (sync_tx, sync_rx)) = (child.stdin.take()?, BufReader::new(child.stdout.take()?), mpsc::channel());
+            std::thread::spawn(move || {
+                for line in stdout.lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(line.trim()) { if v["kind"] == "desktop_point" { super::deliver_desktop_point(v); continue; } }
+                    let _ = sync_tx.send(line);
+                }
+                // Wake any pending capture immediately if helper exits unexpectedly.
+                if let Some(slot) = super::capture_slot().lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = slot.tx.send(json!({"kind": "desktop_point", "request_id": slot.req_id, "cancelled": true}));
+                }
+            });
+            *g = Some(Arc::new(Helper { stdin: Mutex::new(stdin), sync_mu: Mutex::new(()), sync_rx: Mutex::new(sync_rx), child: Mutex::new(child), _dir: dir }));
         }
-        line.contains("\"ok\":true")
+        g.clone()
+    }
+    fn kill(h: &Arc<Helper>) {
+        if let Ok(mut c) = h.child.lock() { let _ = c.kill(); let _ = c.wait(); }
+        if let Ok(mut g) = HELPER.get_or_init(|| Mutex::new(None)).lock() { let _ = g.take_if(|cur| Arc::ptr_eq(cur, h)); }
+    }
+    fn send(h: &Arc<Helper>, line: &str) -> bool {
+        let ok = h.stdin.lock().ok().is_some_and(|mut s| writeln!(s, "{line}").and_then(|_| s.flush()).is_ok());
+        if !ok { kill(h); }
+        ok
+    }
+    pub(super) fn sync(state: &Value, snap: Option<&Path>) -> bool {
+        let Some(h) = helper() else { return false };
+        let _seq = h.sync_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let wids: String = state["shapes"].as_array().into_iter().flatten().filter_map(|s| s["window_id"].as_u64())
+            .collect::<BTreeSet<_>>().into_iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        let snap_s = snap.and_then(Path::to_str).unwrap_or("").replace(['\t', '\n', '\r'], "");
+        if !send(&h, &format!("SYNC\t{wids}\t{snap_s}\t{state}")) { return false; }
+        match h.sync_rx.lock().ok().and_then(|rx| rx.recv_timeout(Duration::from_secs(3)).ok()) {
+            Some(line) => line.contains("\"ok\":true"),
+            None => { kill(&h); false }
+        }
+    }
+    pub(super) fn start_capture(req_id: &str, snap: &Path) -> Option<()> {
+        let h = helper()?;
+        send(&h, &format!("CAPTURE\t{req_id}\t{}", snap.to_str().unwrap_or("").replace(['\t', '\n', '\r'], ""))).then_some(())
+    }
+    pub(super) fn cancel_capture(req_id: &str) {
+        let h = HELPER.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|g| g.clone());
+        if let Some(h) = h { let _ = send(&h, &format!("CAPTURE_CANCEL\t{req_id}")); }
     }
 }
 
@@ -220,5 +351,38 @@ mod tests {
         assert_eq!((doc.items.len(), doc.cap.as_ref().map(|c| c.text.as_str())), (1, Some("Scanning")));
         apply_draw(&mut doc, &json!({"erase_ids":["__live_caption","c"]}), None);
         assert!(doc.items.is_empty() && doc.cap.is_none());
+    }
+
+    #[test]
+    fn desktop_point_finalize_saves_verified_png_and_rejects_bad_paths() {
+        let f = crate::audited_session_tests::Fixture::new();
+        let chat = crate::audited_session_tests::CHAT;
+        let tmp = tempfile::tempdir().unwrap();
+        let snap = tmp.path().join("cap.png");
+        let png = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+        std::fs::write(&snap, png).unwrap();
+
+        let cancelled = finalize_desktop_point(&f.db, chat, &json!({"cancelled": true}), &snap).unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+
+        let res = finalize_desktop_point(&f.db, chat, &json!({
+            "cancelled": false, "window_id": 88, "app": "Chrome", "title": "Pricing Table",
+            "rect": [10, 20, 640, 400], "snapshot_path": "/etc/passwd",
+        }), &snap).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["capture"]["window_id"], 88);
+        assert_eq!(res["capture"]["app"], "Chrome");
+        let url = res["capture"]["preview_url"].as_str().unwrap();
+        assert!(url.starts_with(&format!("/api/sessions/{chat}/files/")), "{url}");
+        assert!(res["capture"]["attachment"]["path"].as_str().is_some_and(|p| p.contains("desktop-point-")));
+    }
+
+    #[test]
+    fn desktop_point_delivery_matches_request_id() {
+        let (tx, rx) = mpsc::channel();
+        *capture_slot().lock().unwrap() = Some(CaptureSlot { req_id: "cap-test-1".into(), chat: "s1".into(), tx });
+        assert!(!deliver_desktop_point(json!({"request_id": "cap-other", "cancelled": true})));
+        assert!(deliver_desktop_point(json!({"request_id": "cap-test-1", "window_id": 7})));
+        assert_eq!(rx.recv().unwrap()["window_id"], 7);
     }
 }

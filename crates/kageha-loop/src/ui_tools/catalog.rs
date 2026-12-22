@@ -75,7 +75,7 @@ impl Tools<'_> {
         tools.push(one_arg_spec("skill_read"));
         if self.local_admin_allowed() {
             tools.push(spec("skill_author", "Create, update, list, or restore private reusable skills in Kageha's versioned registry (`op`: `list`|`save`|`versions`|`restore`). For `save`, pass YAML-frontmatter Markdown (`---\\nname: ...\\ndescription: ...\\n---\\n...`) without personal secrets.",
-                json!({"op":{"type":"string","enum":["list","save","versions","restore"]},"name":{"type":"string","maxLength":64},"content":{"type":"string","maxLength":65536},"expected_revision":{"type":"integer"},"target_revision":{"type":"integer"},"fixtures":{"type":"array","items":{"type":"object"}}}), vec!["op"]));
+                json!({"op":{"type":"string","enum":["list","save","versions","restore"]},"name":{"type":"string","maxLength":64},"content":{"type":"string","maxLength":65536},"expected_revision":{"type":"integer"},"target_revision":{"type":"integer"},"provenance":{"type":"string","enum":["agent_authored","demonstration"]},"fixtures":{"type":"array","items":{"type":"object"}}}), vec!["op"]));
             tools.push(spec("mcp_manage", "List, register/update, dry-run test, or remove standalone MCP servers (`op`: `list`|`save`|`test`|`remove`). Store self-built stdio servers persistently under your workspace (`mcp/<name>/`). For `save`, `enabled=true` (default) live-discovers tools and persists immediately for same-turn `mcp_call`; pass `enabled=false` when registering a server that still needs an owner API key in Personal Desk.",
                 json!({"op":{"type":"string","enum":["list","save","test","remove"]},"name":{"type":"string","maxLength":64},"transport":{"type":"string","enum":["stdio","http","streamable_http"]},"command":{"type":"string","maxLength":512},"args":{"type":"array","items":{"type":"string"}},"url":{"type":"string","maxLength":2048},"env":{"type":"object"},"headers":{"type":"object"},"enabled":{"type":"boolean"},"expected_revision":{"type":"integer"}}), vec!["op"]));
             tools.push(spec("scheduled_jobs", "Manage scheduled tasks (`kind='task'`) and reminders (`kind='reminder'`). Use `delay_minutes` or `timing` (24h HH:MM), `run_now`/`run_existing`, and `delivery`. Fetch `id`+`revision` before mutating.",
@@ -292,13 +292,18 @@ impl Tools<'_> {
             tools.push(spec("ui", crate::ui_control::DESCRIPTION, crate::ui_control::properties(), vec!["action"]));
             tools.push(spec(
                 "event_trigger",
-                "Manage reactive event triggers that launch unattended runs when a Knowledge Base syncs/updates (`kind: \"kb_change\"`) or a visible workspace file changes (`kind: \"file_change\"`).",
+                "Manage reactive event triggers that launch unattended runs on Knowledge Base updates (`kb_change`), confined workspace file changes (`file_change`), or zero-cost read-only Living App check scripts (`app_alert` with `target` = surface_id, `block_id`, `action_id`, `cadence_secs`).",
                 json!({
                     "action":{"type":"string","enum":["list","create","delete","toggle"]},
                     "id":{"type":"string","maxLength":64},
                     "name":{"type":"string","maxLength":120},
-                    "kind":{"type":"string","enum":["kb_change","file_change"]},
+                    "kind":{"type":"string","enum":["kb_change","file_change","app_alert"]},
                     "target":{"type":"string","maxLength":512},
+                    "block_id":{"type":"string","maxLength":64},
+                    "action_id":{"type":"string","maxLength":64},
+                    "cadence_secs":{"type":"integer","minimum":60,"maximum":86400},
+                    "skill_name":{"type":"string","maxLength":64},
+                    "notify":{"type":"array","items":{"type":"string","enum":["inbox","telegram"]}},
                     "instruction":{"type":"string","maxLength":2000},
                     "cooldown_secs":{"type":"integer","minimum":30,"maximum":86400},
                     "enabled":{"type":"boolean"}

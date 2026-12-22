@@ -21,19 +21,29 @@ const collapseSidebar = (maxWidth = 1100): boolean =>
 const sidebarPatch = (sidebar?: string): Partial<AppState> =>
   sidebar === "open" ? { sidebarOpen: true } : sidebar === "collapse" ? { sidebarOpen: false } : {};
 
-function parsePanelSize(size?: string): { inspectorMode?: InspectorMode; inspectorWidth?: number } {
+function parsePanelSize(size?: string): { inspectorMode?: InspectorMode; inspectorWidth?: number; inspectorWidthManual?: boolean } {
   const inspectorMode: InspectorMode | undefined =
     size === "fullscreen" ? "fullscreen" : size === "wide" ? "wide" : size === "default" || size === "compact" ? "default" : undefined;
-  return { inspectorMode, inspectorWidth: size === "compact" ? 380 : size === "default" ? 440 : undefined };
+  return {
+    inspectorMode,
+    inspectorWidth: size === "compact" ? 380 : size === "default" ? 440 : undefined,
+    inspectorWidthManual: size === "compact" ? true : size === "default" ? false : undefined,
+  };
 }
 
 export interface SpatialTarget {
-  kind: "block" | "inline-block" | "message" | "file" | "surface";
+  kind: "block" | "inline-block" | "message" | "file" | "surface" | "desktop";
   id: string;
   label: string;
   selector: string;
   region?: string;
   boardVersion?: number;
+  windowId?: number;
+  app?: string;
+  title?: string;
+  rect?: [number, number, number, number];
+  previewUrl?: string;
+  attachment?: Record<string, unknown>;
 }
 export interface AgentEcho { selector: string; nonce: number }
 const echoSel = (attr: string, val: string) => `[${attr}=${JSON.stringify(val)}]`;
@@ -76,12 +86,13 @@ function canvasPatch(s: AppState, payload: Record<string, unknown>, turnId?: str
   const changed = Array.isArray(payload?.changed) ? payload.changed.filter((id): id is string => typeof id === "string") : [];
   const focus = typeof payload?.focus === "string" ? payload.focus : null;
   const panel = payload?.panel as { open?: boolean; size?: string } | undefined;
-  const { inspectorMode, inspectorWidth } = parsePanelSize(panel?.size);
+  const { inspectorMode, inspectorWidth, inspectorWidthManual } = parsePanelSize(panel?.size);
   const echoId = live && payload.op !== "clear" ? (focus ?? changed[0] ?? null) : null;
   return {
     ...(payload.op !== "clear" || panel?.open === true ? routeSurface(s, "canvas", "inferred", turnId, {
       ...(panel?.open === false ? { inspectorOpen: false } : {}),
       ...(inspectorMode ? { inspectorMode } : {}), ...(inspectorWidth ? { inspectorWidth } : {}),
+      ...(inspectorWidthManual !== undefined ? { inspectorWidthManual } : {}),
     }) : {}),
     selectedCanvasCardId: focus,
     ...(focus ? { canvasFocusNonce: s.canvasFocusNonce + 1 } : {}),
@@ -109,6 +120,7 @@ function restorePanel(sid: string): Partial<AppState> {
     surfaceFocus.set(sid, saved.focusTurnId ?? null);
     return {
       ...Object.fromEntries(PANEL_FIELDS.map((key) => [key, saved[key]])),
+      inspectorWidthManual: typeof saved.inspectorWidth === "number" && saved.inspectorWidth !== 440,
       previewBySession: { ...useAppStore.getState().previewBySession, [sid]: saved.preview ?? null },
       uiCommandSeqBySession: { ...useAppStore.getState().uiCommandSeqBySession, [sid]: saved.uiCommandSeq || 0 },
     };
@@ -576,7 +588,7 @@ export interface AppState {
   artifactVersion: number; liveVersion: number; toasts: ToastItem[];
   theme: ThemeMode; sidebarOpen: boolean; sidebarWidth: number; inspectorOpen: boolean; inspectorTab: InspectorTab;
   liveMode: LiveMode; stageTabs: StageTabId[]; agentActiveSurface: AgentSurface | null;
-  inspectorWidth: number; inspectorMode: InspectorMode;
+  inspectorWidth: number; inspectorWidthManual: boolean; inspectorMode: InspectorMode;
   selectedFilePath: string | null; selectedFileLine: number | null;
   selectedCanvasCardId: string | null; canvasFocusNonce: number; changedCanvasCardIds: string[];
   spatialArmed: boolean; spatialTargets: SpatialTarget[]; agentEcho: AgentEcho | null;
@@ -622,6 +634,7 @@ export interface AppState {
   openStageTab: (tab: StageTabId) => void;
   closeStageTab: (tab: StageTabId) => void;
   setInspectorWidth: (width: number) => void;
+  resetInspectorWidth: () => void;
   setInspectorMode: (mode: InspectorMode) => void;
   applyUiCommand: (command: UiCommand, turnId?: string, live?: boolean) => void;
   setSpatialArmed: (armed: boolean) => void;
@@ -1086,7 +1099,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   notifications: [], workInbox: { attention: [], recent: [] }, artifactVersion: 0, liveVersion: 0, toasts: [],
   theme: initialTheme(), sidebarOpen: initialSidebarOpen(), sidebarWidth: initialSidebarWidth(),
   inspectorOpen: false, inspectorTab: "live", liveMode: "browser", ...RESET_SESSION_UI,
-  inspectorWidth: 440, inspectorMode: "default", canvasFocusNonce: 0, loadingSessionId: null,
+  inspectorWidth: 440, inspectorWidthManual: false, inspectorMode: "default", canvasFocusNonce: 0, loadingSessionId: null,
   lightboxImage: null, activeView: null, commandPaletteOpen: false, searchQuery: "",
 
   boot() {
@@ -1179,6 +1192,16 @@ export const useAppStore = create<AppState>((set, get) => ({
               const latest = res.notifications?.find((item) => !known.has(item.id));
               if (latest) get().pushToast({ title: latest.title, body: latest.body, tone: "info", sessionId: latest.session_id ?? undefined });
             }).catch(() => {});
+          } else if (ev.kind === "app_alert") {
+            const d = ev.data ?? {};
+            const title = typeof d.title === "string" ? d.title : "App alert";
+            const app = typeof d.app_title === "string" ? d.app_title : "";
+            const summary = typeof d.summary === "string" ? d.summary : undefined;
+            get().pushToast({
+              title: app ? `${app}: ${title}` : title,
+              body: summary,
+              tone: d.severity === "high" ? "error" : "info",
+            });
           } else if (ev.kind === "config_changed") {
             void get().refreshConfig();
           }
@@ -2030,16 +2053,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     });
   },
-  setInspectorWidth: (w) => set({ inspectorWidth: Math.max(340, Math.min(1400, Math.round(w))) }),
+  setInspectorWidth: (w) => set({ inspectorWidth: Math.max(340, Math.min(1600, Math.round(w))), inspectorWidthManual: true }),
+  resetInspectorWidth: () => set({ inspectorWidth: 440, inspectorWidthManual: false, inspectorMode: "default" }),
   setInspectorMode: (inspectorMode) =>
     set(() => ({ inspectorMode, ...(inspectorMode === "wide" && collapseSidebar(1700) ? { sidebarOpen: false } : {}) })),
 
   applyUiCommand(command, turnId, live = false) {
     const { action, surface, path, line, block_id, panel_size, sidebar, message, tone } = command;
     const sessionId = get().activeSessionId;
-    const { inspectorMode, inspectorWidth } = parsePanelSize(panel_size);
+    const { inspectorMode, inspectorWidth, inspectorWidthManual } = parsePanelSize(panel_size);
     const layout = {
-      ...(inspectorMode ? { inspectorMode } : {}), ...(inspectorWidth ? { inspectorWidth } : {}), ...sidebarPatch(sidebar),
+      ...(inspectorMode ? { inspectorMode } : {}), ...(inspectorWidth ? { inspectorWidth } : {}),
+      ...(inspectorWidthManual !== undefined ? { inspectorWidthManual } : {}), ...sidebarPatch(sidebar),
     };
     if (action === "toast") {
       set(layout);
@@ -2079,7 +2104,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = [...dedup, target].slice(-2);
     return { spatialTargets: next, spatialArmed: next.length < 2 ? s.spatialArmed : false };
   }),
-  removeSpatialTarget: (index) => set((s) => ({ spatialTargets: s.spatialTargets.filter((_, i) => i !== index) })),
+  removeSpatialTarget: (index) => {
+    const removed = get().spatialTargets[index];
+    set((s) => ({ spatialTargets: s.spatialTargets.filter((_, i) => i !== index) }));
+    const attPath = removed?.kind === "desktop" && typeof removed.attachment?.path === "string" ? removed.attachment.path : undefined;
+    const sid = get().activeSessionId;
+    if (attPath && sid) {
+      get().updateComposerDraft(sid, (d) => ({ ...d, attachments: d.attachments.filter((a) => a.path !== attPath) }));
+    }
+  },
   clearSpatial: () => set({ spatialArmed: false, spatialTargets: [] }),
   openFileInInspector: (path, line = null) => set((s) => ({ ...routeSurface(s, "files"), selectedFilePath: path, selectedFileLine: line })),
   openLightbox: (lightboxImage) => set({ lightboxImage }),

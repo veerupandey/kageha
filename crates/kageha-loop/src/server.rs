@@ -371,6 +371,7 @@ pub fn run(workspace: &Path, state: &Path, bind: &str) -> Result<(), Box<dyn std
     #[cfg(target_os="macos")]
     crate::ui_execution_policy::power_monitor(&db)?;
     crate::ui_schedules::start(Arc::clone(&db), workspace.clone())?;
+    crate::ui_triggers::ensure_file_watcher(&db, &workspace);
     crate::ui_email::start(Arc::clone(&db), server.server_addr(), &token)?;
     crate::ui_channel_handoff::start(Arc::clone(&db), server.server_addr(), &token)?;
     if let Some(path) = std::env::var_os("KAGEHA_LOCAL_READY_FILE") {

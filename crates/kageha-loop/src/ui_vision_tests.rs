@@ -58,7 +58,7 @@ fn rule_order_executor_then_planner_then_vision_model_then_none() {
     let mk = |name: &str| Provider {
         url: "http://127.0.0.1:1/v1".into(), key: String::new(), model: name.into(),
         protocol: "openai_compat".into(), source: None, context_window: None,
-        reasoning_effort: None, supported_reasoning_efforts: Vec::new(),
+        reasoning_effort: None, supported_reasoning_efforts: Vec::new(), session_header: None,
     };
     let (seen, blind) = (mk("seen"), mk("blind"));
     assert_eq!(role_routing(&db, Some(&seen), Some(&blind), None), (false, true));

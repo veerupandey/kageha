@@ -363,7 +363,7 @@ mod tests {
     fn provider(model: &str) -> Provider {
         Provider { url: "https://models.example/v1".into(), key: String::new(), model: model.into(),
             protocol: "openai_compat".into(), source: None, context_window: None,
-            reasoning_effort: None, supported_reasoning_efforts: Vec::new() }
+            reasoning_effort: None, supported_reasoning_efforts: Vec::new(), session_header: None }
     }
     fn configure(chain: &[&str], ready: &[&str], policy: &[&str]) -> ConfiguredChain {
         let chain: Vec<ModelRef> = chain.iter().map(|model| (*model).to_owned()).collect();

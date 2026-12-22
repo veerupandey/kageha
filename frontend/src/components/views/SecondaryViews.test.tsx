@@ -10,6 +10,7 @@ const initial = useAppStore.getState();
 beforeEach(() => {
   useAppStore.setState({ notifications: [], workInbox: { attention: [], recent: [] }, pushToast: vi.fn() });
   vi.spyOn(api, "getSchedules").mockResolvedValue({ jobs: [] });
+  vi.spyOn(api, "listTriggers").mockResolvedValue({ ok: true, items: [] });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); useAppStore.setState(initial, true); });
 const openMenu = (name: string) => fireEvent.pointerDown(screen.getByRole("button", { name }), { button: 0, ctrlKey: false });
@@ -70,4 +71,19 @@ it("opens pairing recovery on the integrations tab", async () => {
   view.unmount();
   render(<SettingsDialog onClose={() => {}} />);
   expect(screen.getByRole("tabpanel", { name: "MCP & integrations" })).toBeTruthy();
+});
+
+it("lists Event Reflexes in the Schedules tab with pause and delete actions", async () => {
+  vi.mocked(api.listTriggers).mockResolvedValue({
+    ok: true,
+    items: [{ id: "trig-1", name: "Workspace Health · Degraded", kind: "app_alert", target: "app-1", instruction: "Inspect", origin_session: "s1", cooldown_secs: 300, enabled: true, fire_count: 2, created_at: 1, reflex: { block_id: "health", action_id: "check", cadence_secs: 300, condition_state: "clear", consecutive_failures: 0, notify: ["inbox"] } }],
+  });
+  const toggleSpy = vi.spyOn(api, "toggleTrigger").mockResolvedValue({ ok: true, id: "trig-1", enabled: false });
+  render(<SchedulesInboxView onClose={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: /Schedules/ }));
+  await screen.findByText("Workspace Health · Degraded");
+  expect(screen.getByText("Watching")).toBeTruthy();
+  openMenu("Options for Workspace Health · Degraded");
+  fireEvent.click(screen.getByRole("menuitem", { name: "Pause reflex" }));
+  await waitFor(() => expect(toggleSpy).toHaveBeenCalledWith("trig-1", false));
 });

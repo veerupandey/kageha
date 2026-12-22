@@ -170,6 +170,33 @@ pub(crate) struct LoadedSkill {
     pub dependencies: Vec<String>,
 }
 
+/// Resolve an authorized, active, non-degraded skill pinned to an optional exact revision.
+/// Used by Phase 1+2 Skill-on-Reflex bindings so archived/deleted/edited skills fail closed.
+pub(crate) fn resolve_pinned_skill(
+    db: &Database,
+    persona: &Value,
+    name: &str,
+    expected_revision: Option<u64>,
+    shell: bool,
+) -> ApiResult<(u64, String)> {
+    if !kageha_workspace::skills::valid_name(name) {
+        return Err((400, "Invalid skill name".into()));
+    }
+    let registry = owned(db)?;
+    let record = registry
+        .get(name)
+        .map_err(db_error)?
+        .filter(|r| !r.deleted && r.skill.name == name && suggested(r, persona, shell))
+        .ok_or_else(|| (403, format!("Skill '{name}' is unavailable, archived, or outside authorized scope")))?;
+    if let Some(exp) = expected_revision {
+        if record.revision != exp {
+            return Err((409, format!("Pinned skill '{name}' changed from rev {exp} to rev {}; re-verify reflex", record.revision)));
+        }
+    }
+    let loaded = format_loaded_skill(&registry, &record).map_err(db_error)?;
+    Ok((record.revision, loaded.text))
+}
+
 /// The instructions and file list of `name` for `skill_read`. A degraded skill can still
 /// be read by name; its active revision is the restored passing one.
 pub(crate) fn load_for_model(db: &Database, persona: &Value, name: &str, shell: bool) -> std::io::Result<LoadedSkill> {
@@ -551,12 +578,19 @@ pub(crate) fn author_from_agent(
         "save" => {
             let content = store::text(args, "content", 65536)?;
             validate_skill_content(db, content, &[])?;
+            let trust_origin = if args["provenance"].as_str() == Some("demonstration") {
+                "taught_demonstration"
+            } else {
+                "agent_authored"
+            };
             let (fixture_passed, summary) =
                 if let Some(arr) = args["fixtures"].as_array().filter(|a| !a.is_empty()) {
                     let n = validate_skill_fixtures(content, arr)?;
                     (true, format!("{n} fixture(s) passed"))
+                } else if trust_origin == "taught_demonstration" {
+                    return Err((400, "Taught demonstration skills require at least one behavioral fixture".into()));
                 } else {
-                    (true, "agent-authored skill validated".to_string())
+                    (false, "agent-authored skill validated without fixtures".to_string())
                 };
             let existing = registry.get(name).map_err(db_error)?;
             let saved = if let Some(cur) = existing.filter(|r| !r.deleted) {
@@ -578,7 +612,7 @@ pub(crate) fn author_from_agent(
                 &mut registry,
                 name,
                 saved.revision,
-                "agent_authored",
+                trust_origin,
                 Some(chat),
                 Some(turn),
                 fixture_passed,
@@ -588,7 +622,7 @@ pub(crate) fn author_from_agent(
                 "ok": true,
                 "name": name,
                 "revision": saved.revision,
-                "trust_origin": "agent_authored",
+                "trust_origin": trust_origin,
                 "summary": summary,
             }))
         }
@@ -896,7 +930,9 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()>
             }
             "save" => {
                 let content = store::text(&payload, "content", 65536)?;
-                let package = Package::plain(name, content);
+                if kageha_workspace::secrets::contains_secret(content, &crate::ui_secret_scan::VaultSecrets::new(db)).is_some() {
+                    return Err((400, "Skill content contains a secret or vault credential; parameterize it instead".into()));
+                }
                 if registry
                     .get(name)
                     .map_err(db_error)?
@@ -906,7 +942,7 @@ pub(crate) fn handle(mut request: Request, db: &Database) -> std::io::Result<()>
                         .edit(name, content, expected)
                         .map_err(|e| (409, e.to_string()))?;
                 } else {
-                    let package = package.map_err(|e| (400, e.to_string()))?;
+                    let package = Package::plain(name, content).map_err(|e| (400, e.to_string()))?;
                     if package.skill.name != name {
                         return Err((400, "Skill identity must match the requested name".into()));
                     }

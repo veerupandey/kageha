@@ -306,9 +306,13 @@ pub(crate) fn handle(
         return Ok(());
     }
     if path == "/api/triggers" {
-        crate::ui_triggers::ensure_file_watcher(&db, workspace);
         let res = match method {
-            Method::Get => crate::ui_triggers::list(&db),
+            Method::Get => {
+                let surface_id = url.split_once('?').and_then(|(_, q)| {
+                    url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "surface_id").map(|(_, v)| v.into_owned())
+                });
+                crate::ui_triggers::list_filtered(&db, surface_id.as_deref())
+            }
             Method::Post => parse_json_body(&mut request).and_then(|p| crate::ui_triggers::create(&db, workspace, "main", &p)),
             _ => Err((405, "GET or POST required".into())),
         };
@@ -350,6 +354,12 @@ pub(crate) fn handle(
             if method == Method::Post {
                 let res = parse_json_body(&mut request).and_then(|payload| crate::ui_canvas::save_surface_widget_state(&db, id, &payload));
                 respond_api(request, res);
+                return Ok(());
+            }
+        } else if let Some(id) = rest.strip_suffix("/bindings") {
+            if method == Method::Get {
+                let query = url.split_once('?').map_or("", |(_, q)| q);
+                respond_api(request, crate::ui_surfaces::resolve_surface_bindings(&db, workspace, id, query));
                 return Ok(());
             }
         } else if let Some(id) = rest.strip_suffix("/refresh") {
@@ -619,6 +629,11 @@ pub(crate) fn handle(
         }
         if let Some(chat) = rest.strip_suffix("/overlay/clear").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
             respond(request, 200, json!({"ok": true, "overlay": crate::ui_overlay::clear_chat(chat)}));
+            return Ok(());
+        }
+        if let Some(chat) = rest.strip_suffix("/overlay/capture").filter(|c| !c.is_empty() && !c.contains('/') && method == Method::Post) {
+            let res = parse_json_body(&mut request).and_then(|payload| { require_session(chat)?; crate::ui_overlay::capture_desktop_point(&db, chat, &payload) });
+            respond_api(request, res);
             return Ok(());
         }
     }
@@ -1090,7 +1105,11 @@ pub(crate) fn handle(
                 .optional()?;
             if let Some(native) = value {
                 let turn = turn_id(chat, parts[5]);
-                let wait = if native == "unverified" {input_wait(&connection, &turn)?} else {None};
+                let wait = match native.as_str() {
+                    "unverified" => input_wait(&connection, &turn)?,
+                    "interrupted" => super::recovered_wait(&connection, chat, &turn)?,
+                    _ => None,
+                };
                 let phase = match wait.as_ref().and_then(|wait| wait["state"].as_str()) {
                     Some("waiting") => "waiting_input",
                     Some("continued") => "continued",
@@ -1099,7 +1118,7 @@ pub(crate) fn handle(
                 respond(
                     request,
                     200,
-                    json!({"receipt":{"state":if native=="running" {"accepted"} else if native=="interrupted" {"interrupted"} else {"finished"},
+                    json!({"receipt":{"state":if native=="running" || phase=="continued" {"accepted"} else if native=="interrupted" {"interrupted"} else {"finished"},
                     "turn_id":turn,"result_status":status(&native)},"turn":{"turn_id":turn,"status":status(&native),"phase":phase}}),
                 );
             } else if let Some(rejection) = crate::ui_store::get(&connection, "request-rejection", &format!("{chat}/{}", parts[5]))? {

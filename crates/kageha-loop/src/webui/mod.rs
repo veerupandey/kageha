@@ -72,6 +72,10 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     crate::ui_approvals::initialize(db)?;
     crate::ui_questions::initialize(db)?;
     crate::ui_preview::initialize(db)?;
+    crate::ui_canvas::initialize(db)?;
+    crate::ui_surfaces::initialize(db)?;
+    crate::ui_triggers::initialize(db)?;
+    crate::browser_user_session::initialize(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS ui_run_specs(chat_id TEXT NOT NULL,request_id TEXT NOT NULL,spec TEXT NOT NULL,PRIMARY KEY(chat_id,request_id));
          CREATE TABLE IF NOT EXISTS ui_request_admissions(chat_id TEXT NOT NULL,request_id TEXT NOT NULL,fingerprint TEXT NOT NULL,admission_cursor INTEGER NOT NULL DEFAULT 0,pre_effect_state TEXT,created_at REAL NOT NULL,PRIMARY KEY(chat_id,request_id));
@@ -85,6 +89,9 @@ pub(crate) fn initialize(db: &Connection) -> rusqlite::Result<()> {
              chat_id TEXT NOT NULL,turn_id TEXT NOT NULL,event TEXT NOT NULL,payload TEXT NOT NULL);
          CREATE INDEX IF NOT EXISTS ui_turn_events ON ui_events(chat_id,turn_id,sequence);
          CREATE INDEX IF NOT EXISTS ui_sessions_updated ON ui_sessions(updated_at DESC,id);
+         CREATE INDEX IF NOT EXISTS gmail_pending ON ui_documents(kind,id)
+             WHERE kind='gmail-reviewed-send' AND CASE WHEN json_valid(body)
+             THEN json_extract(body,'$.status') IN ('pending_review','unverified','dispatching') ELSE 1 END;
          CREATE INDEX IF NOT EXISTS native_chat_session_sequence ON native_chat_turns(chat_id,sequence);
          CREATE INDEX IF NOT EXISTS ui_jobs_parent_created ON ui_jobs(parent_chat,created,id);
          CREATE INDEX IF NOT EXISTS ui_jobs_child ON ui_jobs(child_chat);
@@ -216,6 +223,12 @@ pub(crate) fn input_wait(db: &Connection, turn: &str) -> rusqlite::Result<Option
             })
         },
     ).optional()
+}
+
+/// A supervisor-recovered interruption continues in Kageha's own successor turn.
+pub(crate) fn recovered_wait(db: &Connection, chat: &str, turn: &str) -> rusqlite::Result<Option<Value>> {
+    let tip = crate::ui_job_controls::recovery_tip(db, chat, turn)?;
+    Ok((tip != turn).then(|| json!({"state":"continued","turn_id":tip})))
 }
 
 pub(crate) fn body(request: &mut Request) -> io::Result<Value> {
@@ -470,6 +483,10 @@ pub(crate) fn replay(db: &Connection, chat: &str, turn: &str, after: i64, limit:
             }
             if native == "unverified" {
                 if let Some(wait) = input_wait(db, &id)? {
+                    current["input_wait"] = wait;
+                }
+            } else if native == "interrupted" {
+                if let Some(wait) = recovered_wait(db, chat, &id)? {
                     current["input_wait"] = wait;
                 }
             }

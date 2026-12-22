@@ -42,7 +42,7 @@ fn complete(model: HttpModel, recorder: &Arc<Recorder>) -> String {
 }
 
 fn provider(url: String, protocol: &str) -> Provider {
-    Provider { url, key: String::new(), model: "fixture".into(), protocol: protocol.into(), reasoning_effort: None }
+    Provider { url, key: String::new(), model: "fixture".into(), protocol: protocol.into(), reasoning_effort: None, session_header: None }
 }
 
 #[test]

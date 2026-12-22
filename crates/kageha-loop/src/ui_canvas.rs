@@ -322,7 +322,12 @@ fn validate_action_buttons(
     }
     let mut seen = std::collections::HashSet::new();
     for item in items {
-        let item = object(item, &["id", "label", "style"], what)?;
+        let item = object(item, &["id", "label", "style", "kind", "script", "kb_id", "source_id", "read_only"], what)?;
+        if let Some(v) = item.get("read_only") {
+            if !v.is_boolean() {
+                return Err(format!("{what} read_only must be a boolean"));
+            }
+        }
         let id = require_id(item, "id", &format!("{what} id"))?;
         if !seen.insert(id.to_owned()) {
             return Err(format!("{what} ids must be unique"));
@@ -331,6 +336,26 @@ fn validate_action_buttons(
             return Err(format!("{what} label is required"));
         }
         choice(item, "style", &["primary", "secondary", "danger"], false)?;
+        choice(item, "kind", &["state_patch", "local_script", "kb_sync"], false)?;
+        if let Some(kind) = item.get("kind").and_then(Value::as_str) {
+            match kind {
+                "local_script" => {
+                    let s = text(item, "script", 256, true)?.unwrap_or("");
+                    let lower = s.to_ascii_lowercase();
+                    if !is_safe_binding_path(s) || !matches!(lower.rsplit_once('.').map(|(_, e)| e), Some("py" | "mjs" | "js" | "sh")) {
+                        return Err("local_script action requires a safe workspace .py/.mjs/.js/.sh path".into());
+                    }
+                }
+                "kb_sync" => {
+                    let kb = text(item, "kb_id", 64, true)?.unwrap_or("");
+                    let sid = text(item, "source_id", 128, true)?.unwrap_or("");
+                    if !kageha_workspace::knowledge::scope::valid_id(kb) || sid.is_empty() || sid.chars().any(char::is_control) {
+                        return Err("kb_sync action requires valid kb_id and source_id".into());
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     Ok(())
 }
@@ -1235,7 +1260,7 @@ pub(crate) fn action_note(db: &Connection, chat: &str, payload: &Value) -> crate
         quoted(&label), quoted(action_id), quoted(block_id)))
 }
 
-fn sliding_window_limited(
+pub(crate) fn sliding_window_limited(
     store: &'static OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>>,
     chat: &str,
     now: Instant,
@@ -1565,6 +1590,27 @@ pub(crate) fn save_widget_state(db: &webui::Database, chat: &str, payload: &Valu
     Ok(json!({"ok": true, "blockId": block_id}))
 }
 
+pub(crate) fn read_surface_widget_state(conn: &Connection, surface_id: &str, block_id: &str) -> rusqlite::Result<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT state FROM ui_canvas_widget_state WHERE chat=?1 AND scope_key=?2",
+            params![surface_state_chat(surface_id), format!("app:{block_id}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()))
+}
+
+pub(crate) fn write_surface_widget_state(conn: &Connection, surface_id: &str, block_id: &str, state_val: &Value) -> crate::ui_store::ApiResult<()> {
+    let encoded = check_bounded_json(state_val, 6, MAX_WIDGET_STATE_BYTES, "widget state").map_err(|e| (400, e))?;
+    conn.execute(
+        "INSERT INTO ui_canvas_widget_state(chat,scope_key,state,updated_at) VALUES (?,?,?,?)
+         ON CONFLICT(chat,scope_key) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at",
+        params![surface_state_chat(surface_id), format!("app:{block_id}"), encoded, webui::now().to_string()],
+    ).map_err(crate::ui_store::db_error)?;
+    Ok(())
+}
+
 /// Persist independent local state for a pinned LivingDesk Work Surface app.
 pub(crate) fn save_surface_widget_state(db: &webui::Database, surface_id: &str, payload: &Value) -> crate::ui_store::ApiResult<Value> {
     if !crate::server::identifier(surface_id) {
@@ -1573,23 +1619,30 @@ pub(crate) fn save_surface_widget_state(db: &webui::Database, surface_id: &str, 
     let map = object(payload, &["blockId", "state", "expectedVersion"], "surface widget state").map_err(|e| (400, e))?;
     let block_id = map.get("blockId").and_then(Value::as_str).filter(|id| valid_id(id)).ok_or((400, "Invalid blockId".into()))?;
     let state_val = map.get("state").ok_or((400, "state is required".into()))?;
-    let encoded = check_bounded_json(state_val, 6, MAX_WIDGET_STATE_BYTES, "widget state").map_err(|e| (400, e))?;
+    let expected_ver = match map.get("expectedVersion") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_i64().filter(|n| *n >= 0).ok_or((400, "Invalid expectedVersion".into()))?),
+    };
     let conn = db.lock().map_err(crate::ui_store::db_error)?;
-    initialize(&conn).map_err(crate::ui_store::db_error)?;
-    let raw_board: String = conn.query_row("SELECT board_json FROM ui_surfaces WHERE id=?", [surface_id], |r| r.get(0))
+    let (surf_state, head_rev, raw_board): (String, i64, String) = conn
+        .query_row("SELECT state, head_revision, board_json FROM ui_surfaces WHERE id=?", [surface_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional().map_err(crate::ui_store::db_error)?
         .ok_or((404, "Work surface not found".into()))?;
+    if surf_state == "archived" {
+        return Err((409, "Work surface is archived".into()));
+    }
+    if expected_ver.is_some_and(|exp| exp < head_rev) {
+        return Err((409, "Work surface was updated by a newer revision".into()));
+    }
     let board: Value = serde_json::from_str(&raw_board).unwrap_or(Value::Null);
     let block = board["blocks"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == block_id))
         .ok_or((404, "Unknown surface block".into()))?;
     if block["type"].as_str() != Some("html") {
         return Err((400, "Widget state is only supported on html blocks".into()));
     }
-    conn.execute(
-        "INSERT INTO ui_canvas_widget_state(chat,scope_key,state,updated_at) VALUES (?,?,?,?)
-         ON CONFLICT(chat,scope_key) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at",
-        params![surface_state_chat(surface_id), format!("app:{block_id}"), encoded, webui::now().to_string()],
-    ).map_err(crate::ui_store::db_error)?;
+    write_surface_widget_state(&conn, surface_id, block_id, state_val)?;
     Ok(json!({"ok": true, "blockId": block_id}))
 }
 
@@ -1661,30 +1714,40 @@ pub(crate) fn promote_inline(db: &webui::Database, chat: &str, payload: &Value) 
 
 /// Resolve declared read-only local data bindings (`file` / `knowledge`) for an HTML block.
 pub(crate) fn resolve_bindings(db: &webui::Database, workspace: &std::path::Path, chat: &str, query: &str) -> crate::ui_store::ApiResult<Value> {
-    if binding_rate_limited(chat, Instant::now()) {
-        return Err((429, "Too many Canvas data refreshes; wait a moment and try again".into()));
-    }
     let params: std::collections::BTreeMap<String, String> = url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
     let block_id = params.get("blockId").map(String::as_str).filter(|id| valid_id(id)).ok_or((400, "Invalid blockId".into()))?;
     let turn_id = params.get("turnId").map(String::as_str).filter(|s| !s.trim().is_empty() && s.len() <= 128);
-    let (bindings, persona_id) = {
+    let board = {
         let conn = db.lock().map_err(crate::ui_store::db_error)?;
-        let board = match turn_id {
+        match turn_id {
             Some(tid) => stored_inline(&conn, chat, tid),
             None => stored(&conn, chat),
-        }.map_err(crate::ui_store::db_error)?;
-        let block = board["blocks"].as_array()
-            .and_then(|bs| bs.iter().find(|b| b["id"] == block_id))
-            .ok_or((404, "Unknown canvas block".into()))?;
-        let pid = crate::ui_store::get(&conn, "session-persona", chat).ok().flatten()
-            .and_then(|v| v["id"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "main".into());
-        (block["data"]["bindings"].as_array().cloned().unwrap_or_default(), pid)
+        }.map_err(crate::ui_store::db_error)?
     };
+    let block = board["blocks"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == block_id))
+        .ok_or((404, "Unknown canvas block".into()))?;
+    let specs = block["data"]["bindings"].as_array().cloned().unwrap_or_default();
+    resolve_binding_specs(db, Some(workspace), chat, &specs, Some(chat))
+}
+
+/// Resolve pre-extracted binding specs lazily (resolves workspace/persona/KB store at most once and only when needed).
+/// Pass `workspace = None` to skip slow knowledge queries during inline compact action responses.
+pub(crate) fn resolve_binding_specs(
+    db: &webui::Database,
+    workspace: Option<&std::path::Path>,
+    chat: &str,
+    bindings: &[Value],
+    rate_key: Option<&str>,
+) -> crate::ui_store::ApiResult<Value> {
+    if let Some(key) = rate_key {
+        if binding_rate_limited(key, Instant::now()) {
+            return Err((429, "Too many Canvas data refreshes; wait a moment and try again".into()));
+        }
+    }
     let mut data = Map::new();
     let mut errors = Map::new();
-    let chat_root = crate::ui_workspace::existing_root(db, chat).ok().flatten();
-    let persona = crate::ui_agents::agent(db, &persona_id).unwrap_or_else(|_| json!({"id": persona_id}));
+    let mut chat_root: Option<Option<std::path::PathBuf>> = None;
+    let mut kb_ctx: Option<(Value, Option<kageha_workspace::knowledge::store::Store>)> = None;
     for b in bindings.iter().take(MAX_HTML_BINDINGS) {
         let Some(key) = b["key"].as_str().filter(|k| valid_id(k)) else { continue };
         match b["kind"].as_str() {
@@ -1694,7 +1757,8 @@ pub(crate) fn resolve_bindings(db: &webui::Database, workspace: &std::path::Path
                     errors.insert(key.into(), json!("Blocked sensitive or hidden file path"));
                     continue;
                 }
-                let Some(ref root) = chat_root else {
+                let root_opt = chat_root.get_or_insert_with(|| crate::ui_workspace::existing_root(db, chat).ok().flatten());
+                let Some(ref root) = root_opt else {
                     errors.insert(key.into(), json!("Session workspace is not initialized"));
                     continue;
                 };
@@ -1703,9 +1767,8 @@ pub(crate) fn resolve_bindings(db: &webui::Database, workspace: &std::path::Path
                 {
                     Ok(bytes) => match std::str::from_utf8(&bytes) {
                         Ok(text) => {
-                            let parsed = if rel.to_ascii_lowercase().ends_with(".json") {
-                                serde_json::from_str::<Value>(text).ok()
-                            } else { None };
+                            let parsed = rel.to_ascii_lowercase().ends_with(".json")
+                                .then(|| serde_json::from_str::<Value>(text).ok()).flatten();
                             data.insert(key.into(), parsed.unwrap_or_else(|| Value::String(text.to_owned())));
                         }
                         Err(_) => { errors.insert(key.into(), json!("Binary or non-UTF-8 file cannot be bound")); }
@@ -1714,6 +1777,7 @@ pub(crate) fn resolve_bindings(db: &webui::Database, workspace: &std::path::Path
                 }
             }
             Some("knowledge") => {
+                let Some(ws) = workspace else { continue };
                 let kb_id = b["kb_id"].as_str().unwrap_or("");
                 if !kageha_workspace::knowledge::scope::valid_id(kb_id) {
                     errors.insert(key.into(), json!("Invalid or private knowledge base id"));
@@ -1721,13 +1785,21 @@ pub(crate) fn resolve_bindings(db: &webui::Database, workspace: &std::path::Path
                 }
                 let q = b["query"].as_str().unwrap_or("");
                 let limit = b["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+                let (persona, store_opt) = kb_ctx.get_or_insert_with(|| {
+                    let pid = db.lock().ok()
+                        .and_then(|c| crate::ui_store::get(&c, "session-persona", chat).ok().flatten())
+                        .and_then(|v| v["id"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "main".into());
+                    let p = crate::ui_agents::agent(db, &pid).unwrap_or_else(|_| json!({"id": pid}));
+                    (p, crate::ui_knowledge::store(db).ok())
+                });
                 let res = (|| -> io::Result<Value> {
-                    let mut scope = crate::ui_knowledge::resolve(db, workspace, &persona, &json!([kb_id]))?;
+                    let mut scope = crate::ui_knowledge::resolve(db, ws, persona, &json!([kb_id]))?;
                     scope.shared.retain(|s| s.id == kb_id);
                     if scope.shared.is_empty() {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Knowledge base is outside this session's scope"));
                     }
-                    let store = crate::ui_knowledge::store(db)?;
+                    let store = store_opt.as_ref().ok_or_else(|| io::Error::other("Knowledge store unavailable"))?;
                     let cancel = std::sync::atomic::AtomicBool::new(false);
                     let control = kageha_core::contracts::execution::Control {
                         cancelled: &cancel,

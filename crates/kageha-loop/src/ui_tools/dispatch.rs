@@ -605,7 +605,23 @@ impl Tools<'_> {
             )
             .and_then(|v| {
                 if v["isError"] == true {
-                    Err(io::Error::other("MCP tool reported failure"))
+                    let detail: String = v["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| item["text"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(400)
+                        .collect();
+                    Err(io::Error::other(if detail.is_empty() {
+                        "MCP tool reported failure".to_owned()
+                    } else {
+                        format!("MCP tool error: {detail}")
+                    }))
                 } else {
                     Ok(v.to_string())
                 }

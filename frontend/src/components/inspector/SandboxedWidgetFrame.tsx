@@ -110,7 +110,10 @@ window.kagehaCanvas={
   saveState:saveState,setState:saveState,
   refreshData:function(){parent.postMessage({type:"kageha:refresh-data"},"*");},
   action:function(id,payload){parent.postMessage({type:"canvas-action",action:id,payload:payload},"*");},
-  setPayload:function(id,payload){parent.postMessage({type:"canvas-payload",action:id,payload:payload},"*");}
+  setPayload:function(id,payload){parent.postMessage({type:"canvas-payload",action:id,payload:payload},"*");},
+  onData:function(fn){window.addEventListener("datachange",function(ev){fn(ev.detail.data,ev.detail.errors);});if(Object.keys(curData).length)fn(curData,curDataErrors);},
+  onState:function(fn){window.addEventListener("statechange",function(ev){fn(ev.detail.state);});},
+  onActionResult:function(fn){window.addEventListener("actionresult",function(ev){fn(ev.detail);});}
 };
 function reportErr(m,line,col){parent.postMessage({type:"kageha:error",message:String(m).slice(0,240),line:typeof line==="number"?line:undefined,col:typeof col==="number"?col:undefined},"*");}
 window.addEventListener("error",function(ev){reportErr(ev&&ev.message?ev.message:"Widget script error",ev&&ev.lineno,ev&&ev.colno);});
@@ -121,6 +124,7 @@ window.addEventListener("message",function(e){
   if(m.type==="kageha:theme"&&(m.theme==="dark"||m.theme==="light")){applyTheme(m.theme,m.tokens);window.dispatchEvent(new CustomEvent("themechange",{detail:{theme:curTheme}}));}
   else if(m.type==="kageha:state"){curState=m.state;window.dispatchEvent(new CustomEvent("statechange",{detail:{state:curState}}));}
   else if(m.type==="kageha:data"){curData=m.data||{};curDataErrors=m.errors||{};window.dispatchEvent(new CustomEvent("datachange",{detail:{data:curData,errors:curDataErrors}}));}
+  else if(m.type==="kageha:action-result"){window.dispatchEvent(new CustomEvent("actionresult",{detail:m.result||{}}));}
 });
 ${resizeScript}
 })();</script>`;
@@ -134,7 +138,7 @@ ${resizeScript}
 var f=document.getElementById("preview");
 window.addEventListener("message",function(e){
   var m=e.data;if(!m||typeof m!=="object")return;
-  if(e.source===window.parent&&(m.type==="kageha:theme"||m.type==="kageha:state"||m.type==="kageha:data")){f.contentWindow&&f.contentWindow.postMessage(m,"*");return;}
+  if(e.source===window.parent&&(m.type==="kageha:theme"||m.type==="kageha:state"||m.type==="kageha:data"||m.type==="kageha:action-result")){f.contentWindow&&f.contentWindow.postMessage(m,"*");return;}
   if(e.source!==f.contentWindow)return;
   if(m.type==="kageha:resize"&&typeof m.height==="number"&&isFinite(m.height)){parent.postMessage({type:"kageha:resize",height:Math.round(m.height)},"*");return;}
   if(m.type==="kageha:error"&&typeof m.message==="string"){parent.postMessage({type:"kageha:error",message:m.message.slice(0,240),line:typeof m.line==="number"?m.line:undefined,col:typeof m.col==="number"?m.col:undefined},"*");return;}
@@ -148,7 +152,7 @@ window.addEventListener("message",function(e){
 })();</script></body></html>`;
 }
 
-type DeclaredAction = { id: string; label: string; style?: string };
+type DeclaredAction = { id: string; label: string; style?: string; kind?: "state_patch" | "local_script" | "kb_sync" };
 type DeclaredAsset = { key: string; path: string };
 
 function clampPayload(value: unknown): unknown | undefined {
@@ -187,8 +191,36 @@ export function SandboxedWidgetFrame({
   const bindingSeqRef = useRef(0);
   const lastRefreshRef = useRef(0);
   const iframeLoadedRef = useRef(false);
+  const loadedBindingsKeyRef = useRef("");
   const { copied: copiedHtml, copy: copyHtml } = useCopyState();
-  const { busyId, confirmed, error, submit } = useCanvasAction({ sessionId, blockId: block.id, version, turnId, onSurfaceAction });
+  const applyBindings = (boundData: Record<string, unknown> | undefined, boundErrors?: Record<string, string>) => {
+    const errs = boundErrors && Object.keys(boundErrors).length ? boundErrors : undefined;
+    postToFrame({ type: "kageha:data", data: boundData ?? {}, ...(errs ? { errors: errs } : {}) });
+    if (errs) {
+      setWidgetError({ kind: "binding", message: `Live data binding error: ${Object.entries(errs).map(([k, v]) => `${k}: ${v}`).join("; ")}` });
+    } else {
+      setWidgetError((prev) => (prev?.kind === "binding" ? null : prev));
+    }
+  };
+  const { busyId, confirmed, error, submit } = useCanvasAction({
+    sessionId, blockId: block.id, version, turnId, onSurfaceAction,
+    onActionResult: (actionId, res) => {
+      postToFrame({ type: "kageha:action-result", result: { actionId, ok: res.ok, instant: res.instant, elapsedMs: res.elapsedMs, data: res.data, state: res.state, ...(res.error ? { error: res.error } : {}) } });
+      if (res.state !== undefined && res.state !== null) {
+        initialStateRef.current = res.state;
+        postToFrame({ type: "kageha:state", state: res.state });
+      }
+      if (res.bindings) {
+        bindingAbortRef.current?.abort();
+        bindingSeqRef.current += 1;
+        applyBindings(res.bindings.data, res.bindings.errors);
+      } else if (res.instant && hasBindings) {
+        loadBindings(false);
+      }
+    },
+  });
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
 
   const data = block.data ?? {};
   const bindingsKey = useMemo(() => (Array.isArray(data.bindings) && data.bindings.length > 0 ? JSON.stringify(data.bindings) : ""), [data.bindings]);
@@ -201,7 +233,8 @@ export function SandboxedWidgetFrame({
   const actions = useMemo<DeclaredAction[]>(() => (Array.isArray(data.actions) ? data.actions : []).flatMap((item) => {
     const rec = item && typeof item === "object" ? (item as Record<string, unknown>) : null;
     const id = typeof rec?.id === "string" ? rec.id : "", label = typeof rec?.label === "string" ? rec.label : "";
-    return /^[\w-]{1,64}$/.test(id) && label ? [{ id, label, style: typeof rec?.style === "string" ? rec.style : undefined }] : [];
+    const kind = rec?.kind === "state_patch" || rec?.kind === "local_script" || rec?.kind === "kb_sync" ? rec.kind : undefined;
+    return /^[\w-]{1,64}$/.test(id) && label ? [{ id, label, style: typeof rec?.style === "string" ? rec.style : undefined, kind }] : [];
   }), [data.actions]);
 
   const assetsKey = useMemo(() => {
@@ -276,8 +309,8 @@ export function SandboxedWidgetFrame({
       body = body.replace(CSS_URL, (css, double: string | undefined, single: string | undefined, unquoted: string | undefined) =>
         (double ?? single ?? unquoted) === ref ? css.replace(ref, () => url) : css);
     }
-    return buildPreviewDocument(body, initialThemeRef.current, declared, initialStateRef.current, autoHeight, hasBindings);
-  }, [html, resolvedAssets, autoHeight, hasBindings]);
+    return buildPreviewDocument(body, initialThemeRef.current, declared, initialStateRef.current, autoHeight, hasBindings || Boolean(surfaceId && actions.some((a) => a.kind)));
+  }, [html, resolvedAssets, autoHeight, hasBindings, surfaceId, actions]);
 
   const postToFrame = (msg: unknown) => {
     const win = frameRef.current?.contentWindow;
@@ -297,7 +330,7 @@ export function SandboxedWidgetFrame({
   }, [stateJson, identityKey]);
 
   const loadBindings = (fromWidget = false) => {
-    if (readOnly || surfaceId || !hasBindings || !sessionId) return;
+    if (readOnly || !hasBindings || (!sessionId && !surfaceId)) return;
     const now = Date.now();
     if (fromWidget && now - lastRefreshRef.current < 1000) return;
     lastRefreshRef.current = now;
@@ -306,17 +339,13 @@ export function SandboxedWidgetFrame({
     bindingAbortRef.current = controller;
     const seq = ++bindingSeqRef.current;
     setRefreshingData(true);
-    void api.getCanvasBindings(sessionId, block.id, turnId, controller.signal)
+    const req = surfaceId
+      ? api.getSurfaceBindings(surfaceId, block.id, controller.signal)
+      : api.getCanvasBindings(sessionId, block.id, turnId, controller.signal);
+    void req
       .then((res) => {
         if (controller.signal.aborted || seq !== bindingSeqRef.current) return;
-        const errs = res.errors && Object.keys(res.errors).length ? res.errors : undefined;
-        postToFrame({ type: "kageha:data", data: res.data ?? {}, ...(errs ? { errors: errs } : {}) });
-        if (errs) {
-          const summary = Object.entries(errs).map(([k, v]) => `${k}: ${v}`).join("; ");
-          setWidgetError({ kind: "binding", message: `Live data binding error: ${summary}` });
-        } else {
-          setWidgetError((prev) => (prev?.kind === "binding" ? null : prev));
-        }
+        applyBindings(res.data, res.errors);
       })
       .catch((err: unknown) => {
         if (controller.signal.aborted || seq !== bindingSeqRef.current) return;
@@ -325,10 +354,14 @@ export function SandboxedWidgetFrame({
       .finally(() => { if (seq === bindingSeqRef.current) setRefreshingData(false); });
   };
 
+  const bindingFetchKey = `${surfaceId ?? sessionId}:${turnId ?? ""}:${block.id}:${block.rev ?? 0}:${bindingsKey}`;
   useEffect(() => {
-    if (iframeLoadedRef.current && hasBindings && !readOnly && !surfaceId) loadBindings();
+    if (iframeLoadedRef.current && hasBindings && !readOnly && (sessionId || surfaceId) && loadedBindingsKeyRef.current !== bindingFetchKey) {
+      loadedBindingsKeyRef.current = bindingFetchKey;
+      loadBindings();
+    }
     return () => { bindingAbortRef.current?.abort(); };
-  }, [bindingsKey, block.rev, sessionId, block.id, turnId, readOnly, surfaceId]);
+  }, [bindingFetchKey, hasBindings, sessionId, readOnly, surfaceId]);
 
   useEffect(() => () => {
     if (saveTimerRef.current) {
@@ -341,10 +374,9 @@ export function SandboxedWidgetFrame({
     bindingAbortRef.current?.abort();
   }, [identityKey]);
 
-  const actionIdsJson = useMemo(() => JSON.stringify(actions.map((a) => a.id)), [actions]);
+  const actionMap = useMemo(() => new Map(actions.map((a) => [a.id, a])), [actions]);
   useLayoutEffect(() => {
     if (paused) return;
-    const allowed = new Set<string>(JSON.parse(actionIdsJson));
     function onMessage(event: MessageEvent) {
       if (event.source !== frameRef.current?.contentWindow) return;
       const msg = event.data;
@@ -385,17 +417,23 @@ export function SandboxedWidgetFrame({
         } catch { /* ignore unserializable widget state */ }
       } else if (msg.type === "kageha:refresh-data") {
         loadBindings(true);
-      } else if (msg.type === "canvas-payload" && typeof msg.action === "string" && allowed.has(msg.action)) {
+      } else if (msg.type === "canvas-payload" && typeof msg.action === "string" && actionMap.has(msg.action)) {
         setPayloads((prev) => ({ ...prev, [msg.action]: clampPayload(msg.payload) }));
-      } else if ((msg.type === "canvas-action" || msg.type === "kageha:canvas-action") && typeof msg.action === "string" && allowed.has(msg.action)) {
-        setHighlight(msg.action);
+      } else if ((msg.type === "canvas-action" || msg.type === "kageha:canvas-action") && typeof msg.action === "string") {
+        const decl = actionMap.get(msg.action);
+        if (!decl) return;
         const clean = clampPayload(msg.payload);
-        if (clean !== undefined) setPayloads((prev) => ({ ...prev, [msg.action]: clean }));
+        if (!readOnly && surfaceId && onSurfaceAction && decl.kind) {
+          void submitRef.current(msg.action, clean);
+        } else {
+          setHighlight(msg.action);
+          if (clean !== undefined) setPayloads((prev) => ({ ...prev, [msg.action]: clean }));
+        }
       }
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [paused, actionIdsJson, maxHeight, sessionId, surfaceId, block.id, turnId, version, hasBindings, readOnly]);
+  }, [paused, actionMap, maxHeight, sessionId, surfaceId, onSurfaceAction, block.id, turnId, version, hasBindings, readOnly]);
 
   useEffect(() => {
     if (!expanded) return;
@@ -429,7 +467,7 @@ export function SandboxedWidgetFrame({
   const effectiveHeight = fullBleed || expanded ? "100%" : autoHeight ? measuredHeight : initialHeight;
   const highlightedAction = highlight ? actions.find((a) => a.id === highlight) : undefined;
   const toolbarButtons = [
-    ...(hasBindings && !readOnly && !surfaceId ? [{ key: "refresh-data", onClick: () => loadBindings(false), title: "Refresh live data bindings", ariaLabel: "Refresh live data bindings", icon: <Database size={11} className={refreshingData ? "animate-pulse text-[var(--accent)]" : ""} /> }] : []),
+    ...(hasBindings && !readOnly && (sessionId || surfaceId) ? [{ key: "refresh-data", onClick: () => loadBindings(false), title: "Refresh live data bindings", ariaLabel: "Refresh live data bindings", icon: <Database size={11} className={refreshingData ? "animate-pulse text-[var(--accent)]" : ""} /> }] : []),
     { key: "copy", onClick: () => copyHtml(html), title: copiedHtml ? "Copied HTML" : "Copy HTML", ariaLabel: "Copy widget HTML", icon: copiedHtml ? <Check size={11} className="text-[var(--success)]" /> : <Copy size={11} /> },
     { key: "download", onClick: () => downloadBlob(html, "text/html;charset=utf-8", `${sanitizeFilename(block.title || block.id, "widget")}.html`), title: "Download HTML", ariaLabel: "Download widget HTML", icon: <Download size={11} /> },
     { key: "pause", onClick: () => setPaused((p) => !p), title: paused ? "Resume interactive preview" : "Pause interactive preview", ariaLabel: paused ? "Resume interactive preview" : "Pause interactive preview", icon: paused ? <Play size={11} /> : <Pause size={11} /> },
@@ -487,7 +525,10 @@ export function SandboxedWidgetFrame({
               if (initialStateRef.current !== null && initialStateRef.current !== undefined) {
                 postToFrame({ type: "kageha:state", state: initialStateRef.current });
               }
-              if (hasBindings && !readOnly && !surfaceId) loadBindings(false);
+              if (hasBindings && !readOnly && (sessionId || surfaceId)) {
+                loadedBindingsKeyRef.current = bindingFetchKey;
+                loadBindings(false);
+              }
             }}
             className={`w-full bg-transparent ${fullBleed || expanded ? "min-h-0 flex-1 border-0" : inline ? "rounded-md border-0" : "rounded-md border border-[var(--border)]"}`}
             style={{ height: effectiveHeight }}

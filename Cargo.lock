@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "data-encoding",
  "ego-tree",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-browser"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axum",
  "data-encoding",
@@ -1270,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-channels"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "data-encoding",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-computer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "fs2",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "fs2",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-credentials"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "argon2",
  "async-trait",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-execution"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-loop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes",
  "async-trait",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-models"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "data-encoding",
  "dotenvy",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fs2",
  "kageha-core",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "kageha-workspace"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -3404,7 +3404,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",

@@ -1,6 +1,6 @@
 import { clearComposerRecovery } from "./composerDraftStorage";
 import type {
-  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, CanvasHistory, CanvasPlacement, ModelTestResult, ModelsCatalog,
+  AgentPersona, AnsweredQuestionGroup, Attachment, BootstrapResponse, CanvasBoard, CanvasCard, CanvasHistory, CanvasPlacement, EventTriggerItem, ModelTestResult, ModelsCatalog,
   NotificationItem, PermissionsState, RemoteHost, RemoteState, RemoteTestReport, SessionDetail, SessionEnvironmentState,
   SessionFileEntry, SessionPreview, SessionSummary, WorkInboxSnapshot, WorkSurface,
 } from "./types";
@@ -67,6 +67,10 @@ const send = <T>(path: string, method: string, body?: unknown, headers?: Headers
   });
 const post = <T>(path: string, body?: unknown, headers?: HeadersInit) => send<T>(path, "POST", body, headers);
 const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
+const triggersChanged = <T>(res: T): T => {
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("kageha:triggers-changed"));
+  return res;
+};
 const compHeaders = (provider?: string): HeadersInit | undefined =>
   provider ? { "X-Kageha-Computer": provider } : undefined;
 
@@ -233,6 +237,13 @@ export const api = {
       signal ? { signal } : undefined,
     );
   },
+  getSurfaceBindings: (surfaceId: string, blockId: string, signal?: AbortSignal) => {
+    const q = new URLSearchParams({ blockId });
+    return request<{ ok: boolean; data: Record<string, unknown>; errors?: Record<string, string>; updated_at?: number }>(
+      `/api/surfaces/${enc(surfaceId)}/bindings?${q}`,
+      signal ? { signal } : undefined,
+    );
+  },
   getToolDetails: (sessionId: string, attemptId: string) =>
     request<{ arguments?: unknown; result?: string; error?: string; truncated?: boolean }>(sp(sessionId, `/tool-attempts/${enc(attemptId)}`)),
 
@@ -248,6 +259,21 @@ export const api = {
     post<Record<string, unknown>>(sp(sessionId, `/computer/${op}`), body, compHeaders(providerHeader)),
   getOverlay: (sessionId: string) => request<Record<string, unknown>>(sp(sessionId, "/overlay")),
   clearOverlay: (sessionId: string) => post<Record<string, unknown>>(sp(sessionId, "/overlay/clear"), {}),
+  captureDesktopPoint: (sessionId: string, body: { cancel?: boolean } = {}) =>
+    post<{
+      ok: boolean;
+      cancelled?: boolean;
+      timed_out?: boolean;
+      capture?: {
+        id: string;
+        window_id: number;
+        app: string;
+        title: string;
+        rect: [number, number, number, number];
+        attachment?: Record<string, unknown> | null;
+        preview_url?: string | null;
+      };
+    }>(sp(sessionId, "/overlay/capture"), body),
   machineCommand: (sessionId: string, command: string) => post<Record<string, unknown>>("/api/machine", { session_id: sessionId, command }),
 
   // Models, Settings, MCP, Integrations, Channels, Skills, Plugins, Hooks
@@ -369,8 +395,8 @@ export const api = {
 
   // Work Surfaces (Living Desk & actionable boards)
   getSurface: (id: string) => request<WorkSurface>(`/api/surfaces/${enc(id)}`),
-  postSurfaceAction: (id: string, body: { revision: number; block_id?: string; action_id: string; request_id: string; payload?: unknown }) =>
-    post<{ ok: boolean; idempotent?: boolean; state: string; receipt?: Record<string, unknown>; surface: WorkSurface }>(`/api/surfaces/${enc(id)}/actions`, body),
+  postSurfaceAction: (id: string, body: { revision: number; block_id?: string; action_id: string; request_id: string; payload?: unknown; compact?: boolean }) =>
+    post<{ ok: boolean; idempotent?: boolean; instant?: boolean; elapsed_ms?: number; data?: unknown; app_state?: unknown; state: string; receipt?: Record<string, unknown>; bindings?: { data: Record<string, unknown>; errors?: Record<string, string> }; surface?: WorkSurface }>(`/api/surfaces/${enc(id)}/actions`, body),
   projectSurface: (id: string, body: { window_id?: number } = {}) =>
     post<{ ok: boolean; projectionId: string; surfaceId: string; revision: number }>(`/api/surfaces/${enc(id)}/project`, body),
   pinCanvasAsApp: (body: { session_id: string; title?: string; cadence?: string; revision?: number }) =>
@@ -395,6 +421,25 @@ export const api = {
     }>(`/api/recall?${new URLSearchParams({ q, limit: String(limit) })}`, signal ? { signal } : undefined),
   archiveSurface: (id: string) =>
     del<{ ok: boolean; id: string; state: string }>(`/api/surfaces/${enc(id)}`),
+  listTriggers: (surfaceId?: string) =>
+    request<{ ok: boolean; items: EventTriggerItem[] }>(
+      surfaceId ? `/api/triggers?${new URLSearchParams({ surface_id: surfaceId })}` : "/api/triggers",
+    ),
+  createTrigger: (body: {
+    name: string;
+    kind: "kb_change" | "file_change" | "app_alert";
+    target: string;
+    instruction: string;
+    cooldown_secs?: number;
+    block_id?: string;
+    action_id?: string;
+    cadence_secs?: number;
+    skill_name?: string;
+    notify?: Array<"inbox" | "telegram">;
+  }) => post<{ ok: boolean; id: string }>("/api/triggers", body).then(triggersChanged),
+  toggleTrigger: (id: string, enabled: boolean) =>
+    post<{ ok: boolean; id: string; enabled: boolean }>(`/api/triggers/${enc(id)}/toggle`, { enabled }).then(triggersChanged),
+  deleteTrigger: (id: string) => del<{ ok: boolean; id: string }>(`/api/triggers/${enc(id)}`).then(triggersChanged),
   getCanvasHistory: (sessionId: string) => request<CanvasHistory>(sp(sessionId, "/canvas/history")),
   getCanvasRevision: (sessionId: string, revision: number) =>
     request<{ revision: number; branchId: string; board: CanvasBoard; createdAt: number }>(sp(sessionId, `/canvas/revisions/${revision}`)),

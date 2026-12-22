@@ -1380,6 +1380,7 @@ pub(crate) fn model(
                     model: p.model,
                     protocol: p.protocol,
                     reasoning_effort: p.reasoning_effort,
+                    session_header: p.session_header,
                 },
                 binding,
             )

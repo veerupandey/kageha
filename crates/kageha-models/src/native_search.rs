@@ -335,6 +335,7 @@ mod tests {
             model: "gpt-5.4".into(),
             key: String::new(),
             reasoning_effort: None,
+            session_header: None,
         };
         let fallback = Provider {
             url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),

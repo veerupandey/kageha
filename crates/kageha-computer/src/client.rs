@@ -811,13 +811,16 @@ mod tests {
             Self { root, executable }
         }
         fn launch(&self) -> ComputerClient {
-            ComputerClient::launch(
-                &self.executable,
-                &self.root.join("journal"),
-                "workspace",
-                "agent",
-            )
-            .unwrap()
+            for attempt in 0..8 {
+                match ComputerClient::launch(&self.executable, &self.root.join("journal"), "workspace", "agent") {
+                    Ok(client) => return client,
+                    Err(ClientError::Start(err)) if err.raw_os_error() == Some(26) && attempt < 7 => {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(err) => panic!("fixture launch failed: {err:?}"),
+                }
+            }
+            unreachable!()
         }
     }
     impl Drop for Fixture {

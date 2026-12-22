@@ -501,6 +501,7 @@ fn resume_checkpoint(
     ).map_err(db_error)?;
     if status != "completed" || recovery["recovery_mode"] == "continue" {
         crate::ui_schedules::continue_email_result(db, chat, &request, &next.request)?;
+        crate::ui_schedules::continue_reflex_result(db, chat, &request, &next.request)?;
     }
     Ok(carried_plan)
 }
@@ -1302,6 +1303,7 @@ mod sticky_tests {
             assert_eq!(spec["input"]["configuration"]["auto_recovery_continuation"], true);
             assert_eq!(spec["input"]["configuration"]["auto_recovery_resumes"], 1);
             assert_eq!(spec["input"]["configuration"]["resumed_from_turn"], fixture.turn);
+            assert_eq!(webui::recovered_wait(&conn, chat, &fixture.turn).unwrap(), Some(json!({"state":"continued","turn_id":next_turn})));
             let msgs = spec["input"]["messages"].to_string();
             assert!(msgs.contains("5/7 done") && msgs.contains("step 6 (Step 6)"), "{msgs}");
 

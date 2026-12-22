@@ -356,6 +356,9 @@ export function Composer() {
                     className="inline-flex items-center gap-1.5 text-left hover:text-white"
                   >
                     <span className="font-mono text-[10px] font-bold text-cyan-300">{i === 0 ? "①" : "②"}</span>
+                    {target.previewUrl && (
+                      <img src={target.previewUrl} alt="" className="h-4 w-5 rounded-[3px] border border-cyan-400/40 object-cover" />
+                    )}
                     <span className="max-w-[180px] truncate">{target.label}</span>
                   </button>
                   <button

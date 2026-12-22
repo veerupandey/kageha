@@ -98,7 +98,7 @@ fn request_budget_snapshot_prices_reported_usage_from_the_model_catalog() {
         crate::ui_store::put(&db, "catalog-model", id, json!({"id":id,"model":id,
             "usd_per_1k_input":0.002*rate,"usd_per_1k_output":0.006*rate,"usd_per_1k_cached_input":0.0002*rate})).unwrap();
         tools.providers.push(crate::ui_settings::Provider { model:id.into(),url:"https://fixture.test/v1".into(),key:String::new(),protocol:"openai_compat".into(),context_window:None,
-            reasoning_effort:None,supported_reasoning_efforts:Vec::new(),
+            reasoning_effort:None,supported_reasoning_efforts:Vec::new(),session_header:None,
             source:Some(crate::ui_credentials::ModelSource { db:fixture.db.clone(),id:id.into(),model:id.into(),provider:"fixture".into(),
                 protocol:"openai_compat".into(),url:"https://fixture.test/v1".into(),destination:"fixture.test".into() }) });
     }

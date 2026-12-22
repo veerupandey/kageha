@@ -275,10 +275,13 @@ impl Plan {
 }
 
 /// Cacheable reads whose results a call to `tool` can change, within one request.
-pub(crate) fn invalidated_by(tool: &str, _effect: crate::ui_tools::Effect, _arguments: &Value) -> Option<&'static [&'static str]> {
+pub(crate) fn invalidated_by(tool: &str, effect: crate::ui_tools::Effect, _arguments: &Value) -> Option<&'static [&'static str]> {
     match tool {
         "memory_put" | "memory_delete" => Some(&["memory_get", "memory_search"]),
-        "write_file" | "edit_file" | "shell" => Some(&["read_file"]),
+        "write_file" | "edit_file" => Some(&["read_file"]),
+        "shell" => Some(&["read_file", "mcp_call"]),
+        "computer" => Some(&["mcp_call"]),
+        "mcp_call" if effect != crate::ui_tools::Effect::Read => Some(&["mcp_call"]),
         _ => None,
     }
 }
@@ -437,7 +440,7 @@ mod tests {
                     assert!(matches!(plan, Plan::Read(_)), "{} should be a cacheable read", spec.name);
                 }
             }
-            assert!(matches!(tools.read_cache(&call("mcp_call", json!({"server":"s","tool":"t","arguments":{}}))), Plan::Dispatch));
+            assert!(matches!(tools.read_cache(&call("mcp_call", json!({"server":"s","tool":"t","arguments":{}}))), Plan::Invalidate { .. }));
         }
 
         #[test]
@@ -499,5 +502,15 @@ mod tests {
         initialize(&connection).unwrap();
         let left: i64 = connection.query_row("SELECT count(*) FROM ui_read_cache", [], |row| row.get(0)).unwrap();
         assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn mutating_mcp_computer_and_shell_invalidate_cached_mcp_observations() {
+        use crate::ui_tools::Effect;
+        assert_eq!(invalidated_by("mcp_call", Effect::Read, &json!({})), None);
+        assert_eq!(invalidated_by("mcp_call", Effect::Workspace, &json!({})), Some(&["mcp_call"][..]));
+        assert_eq!(invalidated_by("mcp_call", Effect::Action, &json!({})), Some(&["mcp_call"][..]));
+        assert_eq!(invalidated_by("computer", Effect::Action, &json!({})), Some(&["mcp_call"][..]));
+        assert_eq!(invalidated_by("shell", Effect::Workspace, &json!({})), Some(&["read_file", "mcp_call"][..]));
     }
 }

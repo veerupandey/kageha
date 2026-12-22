@@ -209,6 +209,8 @@ struct ScreenshotClip {
 struct PanelRequest {
     selection: SelectionRef,
     input: panel::Input,
+    #[serde(default)]
+    capture_semantic: bool,
 }
 
 #[derive(Default)]
@@ -218,6 +220,7 @@ struct Workspace {
     profiles: HashMap<String, Browser>,
     revision: u64,
     binding_epoch: Option<String>,
+    personal_recovery_attempted: bool,
 }
 
 impl Workspace {
@@ -1653,6 +1656,13 @@ impl Browsers {
                                         if matches!(alive, Ok(Ok(_))) {
                                             browser.transport = Some(cdp);
                                             let changed = ws.active != profile;
+                                            if changed {
+                                                let prev_name = ws.active.clone();
+                                                if let Some(prev) = ws.profiles.get_mut(&prev_name) {
+                                                    prev.layout = None;
+                                                    prev.clear_external_panel_layout(true, None).await;
+                                                }
+                                            }
                                             ws.active = profile.clone();
                                             if changed {
                                                 ws.revision = self.next_revision();
@@ -1767,6 +1777,9 @@ impl Browsers {
             };
             let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
             let ws: &mut Workspace = &mut *_ws_guard;
+            if method == "switch_profile" {
+                ws.personal_recovery_attempted = false;
+            }
             if recovering && request.params["binding_id"] != ws.binding() {
                 return Err("browser_binding_changed");
             }
@@ -1827,6 +1840,7 @@ impl Browsers {
                     }
                     if ws.active != profile {
                         previous.layout = None;
+                        previous.clear_external_panel_layout(true, None).await;
                     }
                 }
                 ws.active = profile;
@@ -1860,6 +1874,7 @@ impl Browsers {
             }
             let target_id = p.target_id.clone();
             if browser.selected != p.target_id {
+                browser.clear_external_panel_layout(false, None).await;
                 self.save_personal_selection(workspace, &ws.active, browser, &p.target_id, false)?;
                 browser.selected = p.target_id;
                 browser.save_private()?;
@@ -1941,13 +1956,14 @@ impl Browsers {
         // owned browser, with the same explicit tab membership.
         let mut cdp = match browser.transport.take() {
             Some(cdp) => cdp,
-            None => browser.connect().await?,
+            None if browser.owned() => browser.connect().await?,
+            None => return Err("cdp_disconnected"),
         };
         if method == "open_tab" { ws.revision = self.next_revision(); }
         let mut result = browser
             .operation(&mut cdp, method, &argument)
             .await;
-        if result == Err("cdp_disconnected") && method == "list_tabs" {
+        if result == Err("cdp_disconnected") && method == "list_tabs" && browser.owned() {
             // A cached socket can close between calls. Retry reads on the same
             // browser and target without repeating navigation or input.
             cdp = browser.connect().await?;
@@ -1958,6 +1974,7 @@ impl Browsers {
         }
         if let Ok(value) = &result {
             if method == "open_tab" {
+                browser.clear_external_panel_layout(false, None).await;
                 browser.selected = field(value, "target_id")?.to_owned();
                 browser.save_private()?;
                 browser.reset_selected_document();
@@ -2045,10 +2062,12 @@ impl Browsers {
             if browser.targets.len() >= MAX_TABS {
                 return Err("tab_capacity_exceeded");
             }
+            browser.clear_external_panel_layout(false, None).await;
             self.save_personal_selection(&request.workspace_id, &ws.active, browser, &claim.target_id, true)?;
             browser.targets.insert(claim.target_id.clone());
             browser.selected = claim.target_id;
             browser.reset_selected_document();
+            browser.reapply_preferred_layout().await;
             ws.revision = self.next_revision();
             return Ok(json!({"binding_id": ws.binding()}));
         }
@@ -2234,9 +2253,11 @@ impl Browsers {
         let mut _ws_guard = self.lock_or_create_workspace(workspace).await;
         let ws: &mut Workspace = &mut *_ws_guard;
         if self.standalone_epoch.is_some() && ws.selected().is_none()
+            && !ws.personal_recovery_attempted
             && (ws.active.is_empty() || is_external_personal_profile(&ws.active))
             && MachineAdapter::load(&self.root, workspace).is_none()
         {
+            ws.personal_recovery_attempted = true;
             let mut retained = crate::state::load_personal_workspace(&self.root, workspace)
                 .map_err(|_| "browser_profile_state_unavailable")?;
             if let Some(profile) = retained.active.filter(|name| is_external_personal_profile(name)) {
@@ -2245,7 +2266,7 @@ impl Browsers {
                     .filter(|saved| saved.tabs.port != 0 && cdp::debugger_path(&saved.tabs.debugger_path))
                 {
                     let saved_path = saved.tabs.debugger_path.clone();
-                    let recovered = tokio::time::timeout(PROFILE_PROBE_TIMEOUT, async {
+                    let recovered = tokio::time::timeout(CHROME_APPROVAL_TIMEOUT, async {
                         let transport = Cdp::connect(saved.tabs.port, &saved.tabs.debugger_path).await?;
                         let mut browser = Browser::new(None, saved.tabs.port, saved.tabs.debugger_path.clone(), transport);
                         Ok::<_, &'static str>(browser.restore_personal_tabs(saved, true).await?.then_some(browser))
@@ -2253,8 +2274,10 @@ impl Browsers {
                     if let Ok(Ok(Some(browser))) = recovered {
                         ws.profiles.insert(ws.active.clone(), browser);
                         ws.revision = self.next_revision();
-                    } else if personal_endpoint(&ws.active).is_some_and(|(_, path)| path != saved_path) {
-                        // The personal browser restarted: its saved tabs are gone, so stop
+                    } else if matches!(recovered, Ok(Ok(None)))
+                        || personal_endpoint(&ws.active).is_some_and(|(_, path)| path != saved_path)
+                    {
+                        // The personal browser restarted or its saved tabs are gone, so stop
                         // pointing the agent at them and fall back to the private browser.
                         let profile = std::mem::take(&mut ws.active);
                         self.forget_managed_personal_tabs(workspace, &profile)?;
@@ -2350,7 +2373,7 @@ impl Browsers {
             }
         }
         browser.save_private()?;
-        let layout = browser.layout.as_ref().map(|layout| layout.size);
+        let layout = browser.active_panel_layout();
         let document_id = browser.selected_document.clone();
         let private_restore_pending = browser.private_restore.is_some();
         let window_capable = browser.window_pid().is_some();
@@ -2405,12 +2428,7 @@ impl Browsers {
         let private_scroll = browser.owned();
         let live = self.live_state_for(&request.workspace_id);
         if let panel::Input::Layout { size } = &p.input {
-            if !browser.owned() && !matches!(active.as_str(), "private" | "machine") {
-                // External browsers (Chrome, Comet, etc.) keep their native window size.
-                // Do not overwrite live.layout_tx with panel dimensions or pointer mapping breaks.
-                return Ok(json!({"binding_id": ws.binding()}));
-            }
-            if browser.layout.as_ref().map(|layout| layout.size) == *size && size.is_some() {
+            if browser.owned() && browser.layout.as_ref().map(|layout| layout.size) == *size && size.is_some() {
                 if browser.reassert_panel_layout().await.is_ok() {
                     browser.invalidate_panel_cache();
                     let _ = live.layout_tx.send_replace(*size);
@@ -2475,6 +2493,7 @@ impl Browsers {
             PanelTransport { cdp, state }
         };
         let input = p.input;
+        let capture_semantic = p.capture_semantic;
         let native_user = private_scroll
             && request.client_id == format!("native-user-{}", request.workspace_id);
         let outcome = async {
@@ -2588,13 +2607,22 @@ impl Browsers {
                 pt.cdp.call(Some(&pt.state.session), "DOM.setFileInputFiles", json!({
                     "objectId":object, "files":files,
                 })).await.map_err(|_| "action_outcome_uncertain")?;
-                return Ok((None, None, None, true));
+                return Ok((None, None, None, None, true));
             }
             let intercept_chooser = native_user && request.authority.is_some() && matches!(
                 &input,
                 panel::Input::Click { .. } | panel::Input::MouseDown { .. }
                     | panel::Input::MouseUp { .. } | panel::Input::Press { .. }
             );
+            let semantic_target = match &input {
+                panel::Input::Click { x, y, .. } | panel::Input::MouseDown { x, y, .. } if capture_semantic => {
+                    tokio::time::timeout(
+                        Duration::from_millis(45),
+                        panel::read_semantic_target(&mut pt.cdp, &pt.state.session, viewport.context(), *x, *y),
+                    ).await.ok().flatten()
+                }
+                _ => None,
+            };
             let hover_xy = match &input {
                 panel::Input::Move { x, y, buttons: 0, .. } => Some((*x, *y)),
                 _ => None,
@@ -2702,7 +2730,7 @@ impl Browsers {
                     }
                 }
             }
-            Ok((chooser_view, sampled_cursor, clipboard, false))
+            Ok((chooser_view, sampled_cursor, clipboard, semantic_target, false))
         }
         .await;
         if owned {
@@ -2715,7 +2743,7 @@ impl Browsers {
             }
             browser.return_cdp(pt.cdp);
         }
-        let (chooser_view, sampled_cursor, clipboard, attached_only) = outcome?;
+        let (chooser_view, sampled_cursor, clipboard, semantic_target, attached_only) = outcome?;
         if attached_only {
             return Ok(json!({"attached": true}));
         }
@@ -2728,6 +2756,9 @@ impl Browsers {
         }
         if let Some(text) = clipboard {
             reply["clipboard"] = json!(text);
+        }
+        if let Some(st) = semantic_target {
+            reply["semantic_target"] = st;
         }
         Ok(reply)
     }
@@ -2808,7 +2839,7 @@ impl Browsers {
             request, dispatched, action, workspace, &elsewhere, ws, &active_profile, &live, &mut cdp,
         ).await;
         if outcome == Err("cdp_disconnected") && action == "observe" && !dispatched.load(Ordering::Relaxed) {
-            if let Some(b) = ws.profiles.get_mut(&active_profile) {
+            if let Some(b) = ws.profiles.get_mut(&active_profile).filter(|b| b.owned()) {
                 if let Ok(fresh) = b.connect().await {
                     cdp = fresh;
                     outcome = self.direct_exec_over(
@@ -3546,6 +3577,9 @@ async fn run_external_screencast_loop(cfg: &mut ScreencastConfig) -> Result<()> 
             _ = cfg.stop.changed() => {
                 if *cfg.stop.borrow() { break; }
             }
+            Ok(()) = cfg.layout_rx.changed() => {
+                last_capture_ms = 0;
+            }
             _ = interval.tick() => {
                 let now = protocol::now_ms();
                 if now.saturating_sub(cfg.last_poll_ms.load(Ordering::Relaxed)) > 5000 {
@@ -3637,6 +3671,13 @@ async fn run_external_screencast_loop(cfg: &mut ScreencastConfig) -> Result<()> 
                 last_capture_ms = protocol::now_ms();
                 cfg.publish_jpeg(frame_data.1["data"].as_str(), max_bytes, frame_data.0, &mut sequence);
             }
+        }
+    }
+    // Restore the external tab to native window metrics once no viewer is streaming this binding.
+    let mut ws = workspace_arc.lock().await;
+    if ws.binding() == cfg.binding_id {
+        if let Some(b) = ws.selected_mut().filter(|b| b.selected == cfg.target_id) {
+            b.clear_external_panel_layout(true, None).await;
         }
     }
     Ok(())
@@ -4027,6 +4068,7 @@ struct PanelSessionState {
     last_viewport_ms: u64,
     wheel_dom_until_ms: u64,
     file_chooser: Option<PanelFileChooser>,
+    layout_size: Option<panel::Size>,
 }
 
 impl PanelSessionState {
@@ -4044,6 +4086,7 @@ impl PanelSessionState {
             last_viewport_ms: 0,
             wheel_dom_until_ms: 0,
             file_chooser: None,
+            layout_size: None,
         }
     }
 
@@ -4391,6 +4434,11 @@ impl Browser {
         }
         // A fresh WebSocket connection cannot reuse session IDs from a closed socket.
         self.shared_panel_session = None;
+        if !self.owned() {
+            // Never silently open a new CDP WebSocket to an external browser (Comet/Chrome);
+            // each new connection prompts "Allow remote debugging?".
+            return Err("cdp_disconnected");
+        }
         self.connect().await
     }
 
@@ -4509,11 +4557,14 @@ impl Browser {
         if !self.owned() {
             let mut cdp = match self.transport.take() {
                 Some(cdp) => cdp,
-                None => self.connect().await?,
+                None => return Err("cdp_disconnected"),
             };
             let result = self.read_selection_over(&mut cdp).await;
             if result.is_ok() || result.as_ref().err() != Some(&"cdp_disconnected") {
                 self.transport = Some(cdp);
+            }
+            if result.is_ok() && self.layout_to_reapply().is_some() {
+                self.reapply_preferred_layout().await;
             }
             return result;
         }
@@ -4530,8 +4581,11 @@ impl Browser {
             self.selected = self.targets.first().cloned().unwrap_or_default();
             self.selected_document.clear();
             self.drop_layout_if_moved();
-            // The remaining tab keeps the panel's emulation (best effort).
-            self.reapply_preferred_layout().await;
+            // Owned browsers reapply on their own layout socket; external browsers reapply
+            // right after read_selection returns self.transport to avoid a second socket.
+            if self.owned() {
+                self.reapply_preferred_layout().await;
+            }
         }
         // A selected tab that is closed, crashed, discarded or hung is a bad tab, not a bad
         // browser. A hung renderer never answers, so bound the read; the outer probe for an
@@ -4605,13 +4659,93 @@ impl Browser {
         Ok((result, self.selected.clone(), document, viewport))
     }
 
+    fn active_panel_layout(&self) -> Option<panel::Size> {
+        self.layout.as_ref().map(|l| l.size).or_else(|| {
+            self.shared_panel_session.as_ref().filter(|s| s.target_id == self.selected).and_then(|s| s.layout_size)
+        })
+    }
+
+    async fn clear_external_panel_layout(&mut self, clear_preferred: bool, dispatched: Option<&AtomicBool>) {
+        if self.owned() { return; }
+        if clear_preferred { self.preferred_layout = None; }
+        let Some(mut cdp) = self.transport.take() else {
+            self.shared_panel_session = None;
+            self.viewport = None;
+            return;
+        };
+        if let Some(mut state) = self.shared_panel_session.take() {
+            if let Some(prev) = state.layout_size.take() {
+                if let Some(d) = dispatched { d.store(true, Ordering::Relaxed); }
+                if prev.mobile {
+                    let _ = cdp.call(Some(&state.session), "Emulation.setTouchEmulationEnabled", touch_emulation_params(false)).await;
+                }
+                let _ = cdp.command(Some(&state.session), "Emulation.clearDeviceMetricsOverride").await;
+                state.invalidate_cache();
+            }
+            if state.target_id == self.selected { self.shared_panel_session = Some(state); }
+            else { let _ = cdp.detach(&state.session).await; }
+        }
+        self.return_cdp(cdp);
+        self.viewport = None;
+    }
+
+    async fn set_external_panel_layout(&mut self, size: Option<panel::Size>, dispatched: &AtomicBool) -> Result<()> {
+        let Some(size) = size else {
+            self.clear_external_panel_layout(true, Some(dispatched)).await;
+            return Ok(());
+        };
+        if !(1..=3840).contains(&size.width) || !(1..=2400).contains(&size.height) { return Err("invalid_panel_geometry"); }
+        let selected = self.selected_target()?.to_owned();
+        let mut cdp = self.take_cdp().await?;
+        let mut state = match self.shared_panel_session.take() {
+            Some(s) if s.target_id == selected => s,
+            stale => {
+                if let Some(old) = stale {
+                    if old.layout_size.is_some() {
+                        let _ = cdp.command(Some(&old.session), "Emulation.clearDeviceMetricsOverride").await;
+                    }
+                    let _ = cdp.detach(&old.session).await;
+                }
+                match cdp.attach(&selected).await {
+                    Ok(session) => PanelSessionState::new(selected.clone(), session),
+                    Err(err) => {
+                        if err != "cdp_disconnected" { self.return_cdp(cdp); }
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        dispatched.store(true, Ordering::Relaxed);
+        let applied: Result<()> = async {
+            if state.layout_size.is_some_and(|p| p.mobile) && !size.mobile {
+                cdp.call(Some(&state.session), "Emulation.setTouchEmulationEnabled", touch_emulation_params(false)).await?;
+            }
+            cdp.call(Some(&state.session), "Emulation.setDeviceMetricsOverride", device_metrics_params(&size)).await?;
+            if size.mobile {
+                cdp.call(Some(&state.session), "Emulation.setTouchEmulationEnabled", touch_emulation_params(true)).await?;
+            }
+            Ok(())
+        }.await;
+        if applied.is_ok() {
+            state.layout_size = Some(size);
+            state.invalidate_cache();
+            self.preferred_layout = Some(size);
+            self.viewport = Some(size);
+        }
+        if !matches!(applied, Err("cdp_disconnected")) {
+            self.shared_panel_session = Some(state);
+            self.return_cdp(cdp);
+        }
+        applied
+    }
+
     async fn set_panel_layout_in_place(
         &mut self,
         size: Option<panel::Size>,
         dispatched: &AtomicBool,
     ) -> Result<()> {
         if !self.owned() {
-            return Ok(());
+            return self.set_external_panel_layout(size, dispatched).await;
         }
         if size.is_none() {
             let Some(mut layout) = self.layout.take() else {
@@ -4876,7 +5010,7 @@ impl Browser {
     fn layout_to_reapply(&self) -> Option<panel::Size> {
         layout_to_reapply(
             !self.selected.is_empty() && self.online,
-            self.layout.as_ref().map(|layout| layout.size),
+            self.active_panel_layout(),
             self.preferred_layout,
         )
     }
@@ -4884,19 +5018,20 @@ impl Browser {
     /// Best effort: put the viewer's last panel size back on a new or switched
     /// tab. Failures are logged; the viewer requests the size again anyway.
     async fn reapply_preferred_layout(&mut self) {
-        if !self.owned() {
-            return;
-        }
         let Some(size) = self.layout_to_reapply() else {
             return;
         };
-        let applied: Result<()> = async {
-            let mut cdp = self.connect().await?;
-            let session = cdp.attach(&self.selected).await?;
-            let dispatched = AtomicBool::new(false);
-            self.set_panel_layout(cdp, session, size, &dispatched).await
-        }
-        .await;
+        let dispatched = AtomicBool::new(false);
+        let applied: Result<()> = if !self.owned() {
+            self.set_external_panel_layout(Some(size), &dispatched).await
+        } else {
+            async {
+                let mut cdp = self.connect().await?;
+                let session = cdp.attach(&self.selected).await?;
+                self.set_panel_layout(cdp, session, size, &dispatched).await
+            }
+            .await
+        };
         match applied {
             Ok(()) => self.viewport = None,
             Err(error) => eprintln!("browser panel layout reapply skipped cause={error}"),
@@ -5605,14 +5740,19 @@ mod panel_layout_tests {
         let endpoint = format!("ws://127.0.0.1:{port}{path}");
         let connects = Arc::new(AtomicUsize::new(0));
         let connects_srv = Arc::clone(&connects);
+        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let methods_srv = Arc::clone(&methods);
         let server = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 connects_srv.fetch_add(1, Ordering::SeqCst);
+                let methods_conn = Arc::clone(&methods_srv);
                 tokio::spawn(async move {
                     let Ok(mut ws) = accept_async(stream).await else { return };
                     while let Some(Ok(Message::Text(text))) = ws.next().await {
                         let Ok(req) = serde_json::from_str::<Value>(&text) else { continue };
-                        let result = match req["method"].as_str().unwrap_or("") {
+                        let method = req["method"].as_str().unwrap_or("");
+                        methods_conn.lock().unwrap().push(method.to_owned());
+                        let result = match method {
                             "Browser.getVersion" => json!({"product": "Comet/136"}),
                             "Target.attachToTarget" => json!({"sessionId": "s-comet"}),
                             "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "f1", "loaderId": "l1"}}}),
@@ -5676,7 +5816,44 @@ mod panel_layout_tests {
         };
         browsers.dispatch(&bg_req).await.unwrap();
 
+        // 4. Responsive panel layout resize and native reset on Comet must share browser.transport (no 2nd connect).
+        let layout_req = protocol::Request {
+            protocol_version: 1, request_id: "lay".into(), instance_id: "i".into(), application_id: "a".into(),
+            workspace_id: "comet-ws".into(), client_id: "native-user-comet-ws".into(), state_root: root.path().display().to_string(),
+            service_epoch: None, deadline_ms: protocol::now_ms() + 5000, expected_binding: None, authority: None,
+            method: "panel_action".into(),
+            params: json!({
+                "selection": {"browser_id": browser_id, "target_id": "t1", "binding_id": binding},
+                "input": {"action": "layout", "size": {"width": 720, "height": 860, "dpr": 2.0, "mobile": false}}
+            }),
+        };
+        browsers.dispatch(&layout_req).await.unwrap();
+        let native_req = protocol::Request {
+            request_id: "lay-native".into(),
+            params: json!({
+                "selection": {"browser_id": browser_id, "target_id": "t1", "binding_id": binding},
+                "input": {"action": "layout", "size": null}
+            }),
+            ..layout_req
+        };
+        browsers.dispatch(&native_req).await.unwrap();
+
+        let seen = methods.lock().unwrap().clone();
+        assert!(seen.iter().any(|m| m == "Emulation.setDeviceMetricsOverride"), "external layout must apply emulation metrics");
+        assert!(seen.iter().any(|m| m == "Emulation.clearDeviceMetricsOverride"), "native reset must clear emulation metrics");
+        assert!(!seen.iter().any(|m| m == "Browser.setContentsSize"), "external layout must never resize native browser window");
         assert_eq!(connects.load(Ordering::SeqCst), 1, "external browser must never open extra CDP WebSockets");
+
+        // 5. After a dropped transport, polling selection must NEVER silently reconnect (no prompt storm).
+        {
+            let mut ws = browsers.lock_workspace("comet-ws").await.unwrap();
+            ws.profiles.get_mut("comet").unwrap().transport = None;
+        }
+        let sel1 = browsers.selection("comet-ws").await.unwrap();
+        let sel2 = browsers.selection("comet-ws").await.unwrap();
+        assert_eq!(sel1["tabs"], json!([]));
+        assert_eq!(sel2["tabs"], json!([]));
+        assert_eq!(connects.load(Ordering::SeqCst), 1, "selection polling must never silently reconnect external browser");
         server.abort();
     }
 }

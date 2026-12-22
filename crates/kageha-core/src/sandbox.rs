@@ -169,6 +169,7 @@ fn seatbelt_policy(
     ancestors: &[PathBuf],
     hidden: &[PathBuf],
     writes: &[PathBuf],
+    protected_hidden: &[PathBuf],
     network: bool,
 ) -> String {
     fn quoted(path: &Path) -> String {
@@ -193,18 +194,40 @@ fn seatbelt_policy(
         );
     }
     for p in writes { policy += &format!("(allow file-read* file-write* file-issue-extension (subpath {}))\n", quoted(p)); }
+    for p in protected_hidden {
+        policy += &format!(
+            "(deny file-read* file-write* file-issue-extension (subpath {}))\n",
+            quoted(p)
+        );
+    }
     if network { policy += "(allow network*)\n"; }
     policy
 }
 
 impl ProcessSandbox {
     pub fn command(&self, program: &str, args: &[String]) -> io::Result<Command> {
+        self.command_with_exclusions(program, args, &[])
+    }
+
+    /// Build a sandboxed command where `protected_hidden` subtrees are denied *after* write roots
+    /// (preventing a broad writable workspace from exposing nested `.kageha/` state).
+    pub fn command_with_exclusions(
+        &self,
+        program: &str,
+        args: &[String],
+        protected_hidden: &[PathBuf],
+    ) -> io::Result<Command> {
         let program = executable(program)?;
-        let (mut reads, writes, hidden) = (roots(&self.read_roots)?, roots(&self.write_roots)?, roots(&self.hidden_roots)?);
+        let (mut reads, writes, hidden, protected) = (
+            roots(&self.read_roots)?,
+            roots(&self.write_roots)?,
+            roots(&self.hidden_roots)?,
+            roots(protected_hidden)?,
+        );
         #[cfg(target_os = "macos")]
         let user_roots: Vec<PathBuf> = reads.iter().chain(&writes).cloned().collect();
         reads.push(program.clone());
-        for root in ["/usr/bin", "/usr/lib", "/usr/share", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library/Apple", "/opt/homebrew/Cellar", "/opt/homebrew/opt"] {
+        for root in ["/usr/bin", "/usr/lib", "/usr/share", "/bin", "/sbin", "/lib", "/lib64", "/System", "/Library/Apple", "/Library/Developer/CommandLineTools", "/opt/homebrew/Cellar", "/opt/homebrew/opt"] {
             if Path::new(root).exists() { reads.push(PathBuf::from(root)); }
         }
         // Public runtime configuration, never private-key directories or user dotfiles.
@@ -218,7 +241,7 @@ impl ProcessSandbox {
             let mut ancestors: Vec<PathBuf> = user_roots.iter().flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf)).collect();
             ancestors.sort();
             ancestors.dedup();
-            let policy = seatbelt_policy(&reads, &ancestors, &hidden, &writes, self.network);
+            let policy = seatbelt_policy(&reads, &ancestors, &hidden, &writes, &protected, self.network);
             let mut command = Command::new("/usr/bin/sandbox-exec");
             command.args(["-p", &policy]).arg(program).args(args);
             Ok(command)
@@ -231,12 +254,13 @@ impl ProcessSandbox {
             for p in &reads { command.arg("--ro-bind").arg(p).arg(p); }
             for p in &hidden { command.arg("--tmpfs").arg(p); }
             for p in &writes { command.arg("--bind").arg(p).arg(p); }
+            for p in &protected { command.arg("--tmpfs").arg(p); }
             command.arg("--").arg(program).args(args);
             Ok(command)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (reads, writes, hidden, args);
+            let _ = (reads, writes, hidden, protected, args);
             Err(invalid("Required process sandbox unsupported on this OS"))
         }
     }

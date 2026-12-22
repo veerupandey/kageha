@@ -21,7 +21,7 @@ const OPERATIONS: &[&str] = &[
     "info", "permissions", "activity", "list_apps", "list_windows", "launch_app", "observe", "inspect",
     "inspect_region", "preview", "start_preview_stream", "poll_preview_frame", "stop_preview_stream",
     "acquire", "renew", "release", "execute", "execute_batch", "receipt", "display", "live_start",
-    "live_frame", "live_audio", "live_steer", "live_typing", "live_stop", "overlay_draw", "overlay_clear", "overlay_actions",
+    "live_frame", "live_audio", "live_steer", "live_typing", "live_stop", "overlay_draw", "overlay_clear", "overlay_actions", "overlay_capture",
 ];
 const MAX_RECEIPTS: i64 = 4096;
 
@@ -717,7 +717,7 @@ impl<B: DesktopBackend> Controller<B> {
                     Err(message) => error("observation_failed", &message),
                 })
             }
-            "display" | "live_start" | "live_frame" | "live_audio" | "live_steer" | "live_typing" | "live_stop" | "overlay_draw" | "overlay_clear" | "overlay_actions" => {
+            "display" | "live_start" | "live_frame" | "live_audio" | "live_steer" | "live_typing" | "live_stop" | "overlay_draw" | "overlay_clear" | "overlay_actions" | "overlay_capture" => {
                 if self.live.as_ref().is_some_and(|(owner, _)| *owner != who) {
                     return rejected("desktop_busy", "Another operator owns the stream");
                 }
@@ -790,19 +790,26 @@ impl<B: DesktopBackend> Controller<B> {
                     return Ok(json!({"status":"ok","cancel_generation": next_gen}));
                 }
                 let mut native = args.clone();
-                if op == "overlay_draw" {
+                if matches!(op, "overlay_draw" | "overlay_capture") {
                     if let Some(obj) = native.as_object_mut() {
-                        obj.remove("allowed_bundle_ids");
-                        obj.remove("blocked_urls");
-                        obj.remove("allow_terminals");
+                        for k in ["allowed_bundle_ids", "blocked_urls", "allow_terminals"] { obj.remove(k); }
                     }
                     let policy = self.capture_policy(&who);
-                    if !policy.allowed_bundle_ids.is_empty() {
-                        native["allowed_bundle_ids"] = json!(policy.allowed_bundle_ids);
+                    if op == "overlay_capture" && native["cancel"] != true {
+                        if self.hold.is_some() { return rejected("human_intervention", "Desktop control is paused"); }
+                        if !policy.blocked_urls.is_empty() || !policy.allowed_bundle_ids.is_empty() {
+                            return Err("A scoped lease requires scoped preview".into());
+                        }
+                        private_capture_directory(&self.capture_root)?;
+                        let root = self.capture_root.canonicalize().unwrap_or_else(|_| self.capture_root.clone());
+                        let valid_dest = native["snapshot_path"].as_str().map(Path::new).is_some_and(|p| {
+                            p.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| d == root)
+                                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".png") && !n.contains('/'))
+                        });
+                        if !valid_dest { return rejected("capture_binding_failed", "Invalid capture output path"); }
                     }
-                    if !policy.blocked_urls.is_empty() {
-                        native["blocked_urls"] = json!(policy.blocked_urls);
-                    }
+                    if !policy.allowed_bundle_ids.is_empty() { native["allowed_bundle_ids"] = json!(policy.allowed_bundle_ids); }
+                    if !policy.blocked_urls.is_empty() { native["blocked_urls"] = json!(policy.blocked_urls); }
                     native["allow_terminals"] = json!(terminals_allowed_by_env());
                 }
                 if let Some((_, generation)) = &self.live { native["cancel_generation"] = json!(generation); }

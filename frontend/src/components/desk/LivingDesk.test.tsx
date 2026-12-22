@@ -107,4 +107,113 @@ describe("LivingDesk", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove app" }));
     await waitFor(() => expect(deleted).toEqual(["/api/surfaces/app-q4"]));
   });
+
+  it("executes zero-LLM instant actions and resolves live bindings on pinned personal apps", async () => {
+    const appSurface = makeSurface({
+      id: "app-live",
+      origin: { sessionId: "s1" },
+      state: "pinned_app",
+      title: "Ops Counter",
+      subtitle: "Personal app · 1 block",
+      board: {
+        version: 1,
+        blocks: [{
+          id: "ops",
+          type: "html",
+          title: "Ops",
+          data: {
+            html: "<div>Ops</div>",
+            bindings: [{ key: "metrics", kind: "file", path: "outputs/metrics.json" }],
+            actions: [{ id: "bump_now", label: "Bump", style: "primary", kind: "local_script" }],
+          },
+        }],
+      },
+      actions: [{ id: "bump_now", label: "Bump", kind: "local_script", operationRef: "app.local_script:scripts/bump.sh" }],
+      evidence: [],
+      updatedAt: 300,
+    });
+    const bindingCalls: string[] = [];
+    const actionCalls: Array<Record<string, unknown>> = [];
+    const inboxCalls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/surfaces/app-live") return jsonResponse(appSurface);
+      if (url.startsWith("/api/surfaces/app-live/bindings")) {
+        bindingCalls.push(url);
+        return jsonResponse({ ok: true, data: { metrics: { count: 1 } } });
+      }
+      if (url === "/api/surfaces/app-live/actions" && init?.method === "POST") {
+        actionCalls.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+        return jsonResponse({
+          ok: true, instant: true, elapsed_ms: 8, state: "completed",
+          data: { count: 2 }, app_state: { done: true },
+          bindings: { data: { metrics: { count: 2 } }, errors: {} },
+        });
+      }
+      if (url.includes("/api/work-inbox")) inboxCalls.push(url);
+      return jsonResponse({ attention: [], results: [], surfaces: [] });
+    }));
+
+    useAppStore.setState({
+      workInbox: { attention: [], results: [], surfaces: [{ id: "app-live", revision: 1, state: "pinned_app", title: "Ops Counter", subtitle: "Personal app · 1 block" }] },
+    });
+
+    render(<LivingDesk />);
+    fireEvent.click(screen.getByRole("button", { name: /Ops Counter/ }));
+    const bumpBtn = await screen.findByRole("button", { name: "Bump" });
+    fireEvent.click(bumpBtn);
+    await screen.findByText("Instant · 8ms");
+    expect(actionCalls).toHaveLength(1);
+    expect(actionCalls[0]).toMatchObject({ revision: 1, block_id: "ops", action_id: "bump_now", compact: true });
+    expect(inboxCalls).toHaveLength(0);
+    expect(bindingCalls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("manages zero-cost Event Reflexes on pinned apps with read-only local_script probes", async () => {
+    const appSurface = makeSurface({
+      id: "app-reflex", origin: { sessionId: "s1" }, state: "pinned_app", title: "Server Watch", subtitle: "Personal app · 1 block",
+      board: { version: 1, blocks: [{ id: "ops", type: "markdown", data: { text: "All services nominal." } }] },
+      actions: [{ id: "check_now", blockId: "ops", label: "Check Health", kind: "local_script", script: "scripts/check.sh", readOnly: true, operationRef: "app.local_script:scripts/check.sh" }],
+      updatedAt: 400,
+    });
+    let triggers: Array<Record<string, unknown>> = [];
+    const created: Array<Record<string, unknown>> = [];
+    const toggled: Array<{ id: string; enabled: boolean }> = [];
+    const deleted: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/surfaces/app-reflex") return jsonResponse(appSurface);
+      if (url === "/api/triggers?surface_id=app-reflex") return jsonResponse({ ok: true, items: triggers });
+      if (url === "/api/triggers" && init?.method === "POST") {
+        const b = JSON.parse(String(init.body)) as Record<string, unknown>;
+        created.push(b);
+        triggers = [{ id: "trig-1", name: b.name, kind: "app_alert", target: "app-reflex", instruction: b.instruction, origin_session: "s1", cooldown_secs: b.cooldown_secs, enabled: true, fire_count: 1, created_at: 400, reflex: { block_id: b.block_id, action_id: b.action_id, cadence_secs: b.cadence_secs, condition_state: "clear", consecutive_failures: 0, last_session_id: "sess-outcome-1", last_outcome: "completed", notify: b.notify, next_check_at: 700 } }];
+        return jsonResponse({ ok: true, id: "trig-1" });
+      }
+      if (url === "/api/triggers/trig-1/toggle" && init?.method === "POST") {
+        const { enabled } = JSON.parse(String(init.body)) as { enabled: boolean };
+        toggled.push({ id: "trig-1", enabled });
+        triggers = triggers.map((t) => ({ ...t, enabled }));
+        return jsonResponse({ ok: true, id: "trig-1", enabled });
+      }
+      if (url === "/api/triggers/trig-1" && init?.method === "DELETE") { deleted.push("trig-1"); triggers = []; return jsonResponse({ ok: true, id: "trig-1" }); }
+      return jsonResponse({ attention: [], results: [], surfaces: [] });
+    }));
+
+    useAppStore.setState({ workInbox: { attention: [], results: [], surfaces: [{ id: "app-reflex", revision: 1, state: "pinned_app", title: "Server Watch", subtitle: "Personal app · 1 block" }] } });
+    render(<LivingDesk />);
+    fireEvent.click(screen.getByRole("button", { name: /Server Watch/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Event reflexes" }));
+    expect(await screen.findByText("$0 LLM while quiet · wakes on alert")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Reflex instruction"), { target: { value: "Restart worker and summarize root cause." } });
+    fireEvent.click(screen.getByRole("button", { name: "Add reflex" }));
+    await screen.findByText("Watching");
+    expect(created[0]).toMatchObject({ kind: "app_alert", target: "app-reflex", block_id: "ops", action_id: "check_now", cadence_secs: 300, cooldown_secs: 300, notify: ["inbox"] });
+    fireEvent.click(screen.getByRole("button", { name: /Pause Server Watch/ }));
+    await screen.findByText("Paused");
+    expect(toggled).toEqual([{ id: "trig-1", enabled: false }]);
+    fireEvent.click(screen.getByRole("button", { name: /Delete Server Watch/ }));
+    await waitFor(() => expect(deleted).toEqual(["trig-1"]));
+  });
 });

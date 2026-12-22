@@ -43,6 +43,10 @@ pub(crate) trait ToolHost: Sync {
     fn route_health(&self) -> Option<std::sync::Arc<kageha_models::RouteHealth>> {
         None
     }
+    /// Stable conversation identity for provider session headers and prompt-cache affinity.
+    fn conversation_id(&self) -> Option<String> {
+        None
+    }
     fn before_tool(&self,_call:&ToolCall,_control:&Control<'_>)->io::Result<()>{Ok(())}
     fn recovery_revision(&self,_call:&ToolCall)->io::Result<Option<String>> {Ok(None)}
     /// How the read cache handles this call (Requirement 12). Asked after `before_tool`;
@@ -131,6 +135,7 @@ pub(crate) fn converse_hosted(
             context_window: None,
             reasoning_effort: None,
             supported_reasoning_efforts: Vec::new(),
+            session_header: None,
         });
     }
     use std::sync::{Arc, atomic::Ordering};
@@ -157,10 +162,14 @@ pub(crate) fn converse_hosted(
     let search_routes = std::sync::Arc::new(kageha_models::native_search::Routes::default());
     let patience = host.and_then(ToolHost::chain_patience);
     let route_health = host.and_then(ToolHost::route_health);
+    let conversation = host.and_then(ToolHost::conversation_id);
     let build_model = |providers: Vec<crate::ui_settings::Provider>| -> io::Result<kageha_models::HttpModel> {
         let mut model = crate::ui_credentials::model(providers)?
             .with_activity(activity.clone())
             .with_native_search_routes(search_routes.clone());
+        if let Some(conversation) = &conversation {
+            model = model.with_session_id(conversation);
+        }
         if let Some(health) = &route_health {
             model = model.with_route_health(health.clone()).with_fast_failover(true);
         }

@@ -97,6 +97,8 @@ class GlobalEventBus {
       "notification",
       "config_changed",
       "overlay_update",
+      "app_alert",
+      "desktop_point_ready",
     ];
     for (const kind of kinds) {
       es.addEventListener(kind, handleEvent as EventListener);

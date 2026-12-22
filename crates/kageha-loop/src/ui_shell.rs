@@ -1294,6 +1294,8 @@ mod tests {
         let mut fixture = fixture();
         fixture.escalation.allow_unconfined = true;
         let elsewhere = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        { fixture.escalation.hidden_roots = vec![elsewhere.path().to_path_buf()]; }
         let (outside, approved, auto_ok) = (elsewhere.path().join("unconfined.txt"), elsewhere.path().join("approved.txt"), elsewhere.path().join("auto.txt"));
         // Full permission runs persistent shell unconfined on the host with real HOME (GPU/Blender/CLIs work directly).
         let ran = fixture.shell_as("c-full", json!({"command": format!("printf escaped > {} && printf '%s' \"$HOME\"", outside.display())})).unwrap();

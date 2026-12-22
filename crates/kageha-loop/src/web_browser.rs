@@ -208,7 +208,9 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS ui_browser_handoffs(
             chat TEXT NOT NULL, turn TEXT NOT NULL, call_id TEXT NOT NULL, id TEXT NOT NULL UNIQUE,
             target TEXT NOT NULL, state TEXT NOT NULL, generation TEXT,
-            PRIMARY KEY(chat,turn,call_id));")
+            PRIMARY KEY(chat,turn,call_id));
+        CREATE INDEX IF NOT EXISTS ui_handoffs_pending
+            ON ui_browser_handoffs(chat) WHERE state IN ('waiting','taken');")
 }
 
 // Browser and tab identity survive a daemon reconnect to the same private
@@ -774,6 +776,7 @@ pub(crate) fn machine_user(db: &Database, chat: &str) -> io::Result<Option<bool>
 }
 
 pub(crate) fn release_user_control(connection: &Connection, chat: &str) -> io::Result<()> {
+    crate::browser_user_session::cancel_teaching(chat, None, None);
     let prior = control_record(&connection, chat)?;
     if let Some((_epoch, owner, authority, expires)) = prior {
         if owner.as_str() == "user" && expires > browser_client::milliseconds() {
@@ -972,6 +975,7 @@ pub(crate) fn view(
         "controlGeneration":generation,"viewport":selection["viewport"],"layout":layout,
         "screencast":{"available":!is_external_jxa && !frame.is_null() && !selection["viewport"].is_null()},
         "manualHandoff":handoff,
+        "teaching":crate::browser_user_session::teaching_status(chat),
         "runtimeRecovery":(selection["private_restore_pending"]==true)
             .then_some("Some tabs from the previous browser session have yet to be verified."),
         "frameVersion":browser_client::milliseconds(),"frame":frame}),
@@ -1410,6 +1414,16 @@ fn panel_input_params(selected: &Value, command: Value) -> Value {
     json!({"selection": browser_client::target(selected), "input": command})
 }
 
+fn panel_input_params_for(chat: &str, selected: &Value, command: Value) -> Value {
+    let want_semantic = matches!(command["action"].as_str(), Some("click" | "mousedown"))
+        && crate::browser_user_session::is_teaching(chat);
+    let mut params = panel_input_params(selected, command);
+    if want_semantic {
+        params["capture_semantic"] = json!(true);
+    }
+    params
+}
+
 fn lease_handoff(db: &Database, chat: &str, action: &str, payload: &Value, selected: &Value, epoch: &str) -> io::Result<Option<Value>> {
     if action == "return" {
         if !payload["controlGeneration"].is_null() {
@@ -1536,6 +1550,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
     // it must not prevent its owner from relinquishing control.
     let no_active_tab = selected["target_id"].as_str().is_none_or(str::is_empty);
     let relaxed_binding = (name == "lease" && matches!(payload["action"].as_str(), Some("take" | "return" | "renew")))
+        || name == "teach"
         || (name == "connect" && selected["profile"] == "machine")
         || (name == "action" && action == "navigate" && no_active_tab)
         || (payload["bindingId"].is_null()
@@ -1719,11 +1734,15 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 if action == "take" {
                     let (claimed, authority) = claim_client_with_ttl(db, chat, "user", true, PANEL_LEASE_TTL_MS, client)?;
                     client = claimed;
+                    crate::browser_user_session::began(chat, &selected);
                     if let Some(handoff) = &handoff {
                         mark_handoff_taken(db, chat, handoff, &authority)?;
                     }
-                } else if let Some(handoff) = &handoff {
-                    mark_handoff_returned(db, chat, handoff, &payload["controlGeneration"])?;
+                } else {
+                    if let Some(handoff) = &handoff {
+                        mark_handoff_returned(db, chat, handoff, &payload["controlGeneration"])?;
+                    }
+                    crate::browser_user_session::ended(db, chat, &selected)?;
                 }
                 return view(db, chat, &mut client, selected);
             }
@@ -1805,6 +1824,76 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 hide_and_clear_presentation(db, chat, presentation_state(db, chat)["window_pid"].as_u64());
             } else {
                 return Err(io::Error::other("Unsupported browser lease operation"));
+            }
+        }
+        "teach" => {
+            if crate::lean_browser::saved_mode(db, chat).is_some_and(|v| v["transport"] == "applescript") {
+                return Err(io::Error::other("Watch-me-once teaching requires a CDP-connected browser (Private, Chrome, or Comet)."));
+            }
+            match action {
+                "start" => {
+                    if selected["browser_id"].as_str().is_none_or(str::is_empty) {
+                        return Err(io::Error::other("Launch or connect a browser before starting Teach mode."));
+                    }
+                    let authority = match control(db, chat, &client.epoch)? {
+                        Some((owner, auth)) if owner == "user" => auth,
+                        Some(_) => return Err(io::Error::other("The agent is using this browser")),
+                        None => {
+                            let (claimed, auth) = claim_with_ttl(db, chat, "user", true, PANEL_LEASE_TTL_MS)?;
+                            client = claimed;
+                            crate::browser_user_session::began(chat, &selected);
+                            auth
+                        }
+                    };
+                    let gen = authority["generation"].as_u64();
+                    selected = client.selection().unwrap_or(selected);
+                    cache_selection(chat, &selected);
+                    crate::browser_user_session::start_teaching(chat, &selected, gen);
+                    crate::ui_session_events::notify();
+                    return view(db, chat, &mut client, selected);
+                }
+                "finish" => {
+                    let authority = require_user_control(
+                        db, chat, &client.epoch, &payload["controlGeneration"], true,
+                        "Browser control expired", "Browser control changed",
+                    )?;
+                    let gen = authority["generation"].as_u64();
+                    let req_tid = payload["teachingId"].as_str().filter(|s| !s.is_empty())
+                        .ok_or_else(|| io::Error::other("teachingId is required"))?;
+                    selected = client.selection().unwrap_or(selected);
+                    let trace = crate::browser_user_session::finish_teaching(db, chat, &selected, gen, Some(req_tid))?;
+                    let _ = release(db, chat, "user", &authority);
+                    crate::browser_user_session::discard(chat);
+                    crate::ui_session_events::notify();
+                    let mut out = view(db, chat, &mut client, selected)?;
+                    out["teachingTrace"] = trace;
+                    return Ok(out);
+                }
+                "cancel" => {
+                    let req_tid = payload["teachingId"].as_str().filter(|s| !s.is_empty());
+                    if control(db, chat, &client.epoch)?.is_some_and(|(owner, _)| owner == "user") {
+                        let authority = require_user_control(
+                            db, chat, &client.epoch, &payload["controlGeneration"], true,
+                            "Browser control expired", "Browser control changed",
+                        )?;
+                        let cur_gen = authority["generation"].as_u64();
+                        if crate::browser_user_session::is_teaching(chat) && req_tid.is_none() {
+                            return Err(io::Error::other("teachingId is required"));
+                        }
+                        if !crate::browser_user_session::cancel_teaching(chat, cur_gen, req_tid) {
+                            return Err(io::Error::other("Teaching session changed"));
+                        }
+                        let _ = release(db, chat, "user", &authority);
+                        crate::browser_user_session::discard(chat);
+                    } else if let Some(tid) = req_tid {
+                        if crate::browser_user_session::cancel_teaching(chat, payload["controlGeneration"].as_u64(), Some(tid)) {
+                            crate::browser_user_session::discard(chat);
+                        }
+                    }
+                    crate::ui_session_events::notify();
+                    return view(db, chat, &mut client, selected);
+                }
+                _ => return Err(io::Error::other("teach action must be start, finish, or cancel")),
             }
         }
         "action" | "layout" => {
@@ -1910,6 +1999,8 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                 }
                 call_result.inspect_err(|_| invalidate_selection_cache(chat))?;
             } else {
+                let mut action_semantic = None;
+                let mut action_gen = None;
                 let result = if name == "layout" {
                     let command = ws_layout_command(action, payload)?;
                     apply_panel_layout(db, chat, &mut client, &selected, command)
@@ -1918,11 +2009,20 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
                         db, chat, &client.epoch, &payload["controlGeneration"], false,
                         "Take control before sending input", "Browser control changed",
                     )?;
+                    action_gen = authority["generation"].as_u64();
                     let command = build_panel_command(action, payload, &selected)?;
-                    let params = panel_input_params(&selected, command);
-                    client.call("panel_action", params, Some(&authority))
+                    let params = panel_input_params_for(chat, &selected, command);
+                    let reply = client.call("panel_action", params, Some(&authority));
+                    if let Ok(ref v) = reply { action_semantic = v.get("semantic_target").cloned(); }
+                    reply
                 };
                 result.inspect_err(|_| invalidate_selection_cache(chat))?;
+                if name == "action" {
+                    selected = client.selection().unwrap_or(selected);
+                    cache_selection(chat, &selected);
+                    crate::browser_user_session::record_input(db, chat, action, payload, &selected, action_semantic.as_ref(), action_gen);
+                    return view(db, chat, &mut client, selected);
+                }
             }
         }
         _ => return Err(io::Error::other("Unsupported browser operation")),
@@ -1932,7 +2032,7 @@ fn operation(db: &Database, chat: &str, name: &str, payload: &Value) -> io::Resu
     match (name, payload["action"].as_str()) {
         ("lease", Some("take")) => crate::browser_user_session::began(chat, &selected),
         ("lease", Some("return")) => crate::browser_user_session::ended(db, chat, &selected)?,
-        ("action", Some(input)) => crate::browser_user_session::input(chat, input, payload, &selected),
+        ("action", Some(input)) => crate::browser_user_session::record_input(db, chat, input, payload, &selected, None, None),
         _ => {}
     }
     if name == "promote" || name == "action" && action == "tab_select" {
@@ -2163,7 +2263,7 @@ fn dispatch_ws_input(
         }
     };
     let command = build_panel_command(action, payload, &selected)?;
-    let params = panel_input_params(&selected, command);
+    let params = panel_input_params_for(chat, &selected, command);
     let result = client
         .call("panel_action", params, authority.as_ref())
         .inspect_err(|err| {
@@ -2175,6 +2275,12 @@ fn dispatch_ws_input(
                 session.authority = None;
             }
         })?;
+    if authority.is_some() {
+        crate::browser_user_session::record_input(
+            db, chat, action, payload, &selected, result.get("semantic_target"),
+            authority.as_ref().and_then(|a| a["generation"].as_u64()),
+        );
+    }
     let mut ack = json!({
         "kind": "ack",
         "ok": true,
@@ -2183,6 +2289,9 @@ fn dispatch_ws_input(
         "fileChooser": result["file_chooser"],
         "cssCursor": result["css_cursor"],
     });
+    if let Some(teaching) = crate::browser_user_session::teaching_status(chat) {
+        ack["teaching"] = teaching;
+    }
     if let Some(text) = result["clipboard"].as_str() {
         ack["clipboard"] = json!(text);
     }
@@ -2380,6 +2489,7 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
                     view_json["controlGeneration"],
                     view_json["tabs"],
                     view_json["manualHandoff"],
+                    view_json["teaching"],
                 ])
                 .to_string();
                 if last_state_fingerprint.as_deref() != Some(fp.as_str()) {
@@ -2422,7 +2532,15 @@ fn handle_live_ws(stream: &mut WsConnection, db: &Database, chat: &str) -> io::R
                     {
                         selected["binding_id"] = json!(next_meta.binding_id);
                     }
-                    let env = live_meta_envelope(&next_meta);
+                    if nav_changed && !next_meta.url.is_empty() {
+                        crate::browser_user_session::record_navigation(db, chat, &next_meta.url, &next_meta.title);
+                    }
+                    let mut env = live_meta_envelope(&next_meta);
+                    if nav_changed {
+                        if let Some(t) = crate::browser_user_session::teaching_status(chat) {
+                            env["teaching"] = t;
+                        }
+                    }
                     stream.send(0x1, env.to_string().as_bytes())?;
                     last_write = Instant::now();
                     last_meta = Some(next_meta);

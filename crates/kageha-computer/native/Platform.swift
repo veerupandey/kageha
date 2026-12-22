@@ -2706,7 +2706,7 @@ private let readOnlyMethods: Set<String> = [
   "capture_window", "inspect_region", "get_window_state", "observe", "inspect", "preview",
   "start_preview_stream", "poll_preview_frame", "stop_preview_stream",
   "display", "live_start", "live_stop", "live_steer", "live_typing", "live_audio", "live_frame",
-  "overlay_draw", "overlay_clear", "overlay_actions", "resolve_text_range", "release_held_inputs",
+  "overlay_draw", "overlay_clear", "overlay_actions", "overlay_capture", "resolve_text_range", "release_held_inputs",
 ]
 
 func call(_ request: [String: Any]) throws -> [String: Any] {
@@ -2726,6 +2726,10 @@ func call(_ request: [String: Any]) throws -> [String: Any] {
   switch method {
   case "overlay_actions":
     return ["ok": true, "actions": OverlayActionQueue.drain()]
+  case "overlay_capture":
+    let out = AnnotationOverlay.capture(args)
+    CATransaction.flush()
+    return out
   case "overlay_draw", "overlay_clear":
     if HUDSignal.state == .paused { try fail("Input cancelled by operator") }
     let out: [String: Any]
